@@ -1,0 +1,1000 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PCB Thermal · 功率板热分析</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef2f5;color:#192e40;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}header,.bar{display:flex;align-items:center;gap:9px;flex-wrap:wrap}header{background:#112a39;color:white;padding:14px 3%;border-bottom:3px solid #19b395}header strong{font-size:19px;letter-spacing:.5px}header small{color:#a9c4d0}.space{flex:1}main{max-width:1600px;margin:auto;display:grid;grid-template-columns:minmax(355px,400px) minmax(0,1fr);gap:16px;padding:18px}section,details{background:white;border:1px solid #d7e0e6;border-radius:10px;margin-bottom:12px;padding:15px;min-width:0}summary,h3{font-size:15px;font-weight:650;cursor:pointer;margin:0}summary{color:#152f42}summary+*{margin-top:12px}small,.hint,label{font-size:12px;color:#516b7e}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.wide{grid-column:1/-1}
+input,select,textarea,button,.file{font:inherit;color:inherit;border:1px solid #cad6de;background:white;padding:7px 9px;border-radius:6px;min-width:0}input:not([type=checkbox]),textarea{width:100%;display:block;color:#163047;font-size:13px;margin-top:3px}input[type=file]{font-size:11px}textarea{font:13px/1.65 monospace;resize:vertical;white-space:pre;overflow:auto}button,.file{cursor:pointer;font-weight:550;font-size:13px}button:hover,.file:hover{border-color:#12a28a}button:disabled{opacity:.5;cursor:wait}.go{background:#067f70;color:white;border-color:#047867;padding:9px 21px}.file{color:#163448}#status{padding:8px 0;font-size:13px;overflow-wrap:anywhere}.warn{color:#aa470a;background:#fff5e8;border-radius:6px;padding:8px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.warn:empty{display:none}.scene{background:#102735;border-radius:8px;margin:12px 0 8px;padding:12px;text-align:center}canvas{display:block;width:100%}#board{cursor:crosshair;margin:auto;max-height:440px;object-fit:contain}#curve{height:264px}.num{font-variant-numeric:tabular-nums}#legend{display:flex;flex-wrap:wrap;gap:10px}#legend span{font:12px monospace;border-bottom:3px solid;padding:4px}table{border-collapse:collapse;width:100%;font:13px monospace;text-align:right}td,th{padding:9px;border-bottom:1px solid #e6edf1}th{background:#f1f5f7}#matrix{overflow:auto;margin-top:10px}.actions{position:sticky;bottom:0;box-shadow:0 -3px 15px #16324310}#scale{background:linear-gradient(90deg,#172f71,#158bc3,#34cba2,#ffe76b,#ed482d);width:120px;height:8px;border-radius:5px}p{margin:6px 0}.bar select{max-width:100%}#output[hidden]{display:none}#sourcefiles{overflow-wrap:anywhere} @media(max-width:850px){main{display:block;padding:9px}.actions{position:static}header strong{font-size:16px}section,details{padding:11px}}
+#drop{display:block;padding:15px;text-align:center;cursor:pointer;border:1px dashed #168871;background:#e6f7f4;font-weight:700;color:#12695c;border-radius:9px;margin:12px 0}#drop:hover{background:#c9eee7}#choices input[type=checkbox],#match input[type=checkbox]{width:auto}#choices select{margin-left:auto}#choices>div:nth-child(odd){background:#f0f6f8}.tools{padding:9px;margin:10px 0;background:#e9f4f1;border-radius:8px}.tools button{padding:6px 8px}#editTip{color:#12695c}#envmode{width:100%}#envgrid{margin:9px 0}#auxsection{overflow:auto}[hidden]{display:none!important}header button,header .file{color:#153547}#offline{color:#99e3d6;font-size:12px}#driveText{min-height:116px}</style>
+<header><strong>PCB Thermal</strong><small>功率板热分析　/　v0.6.1</small><div class="space"></div><button id="guide">使用指南</button><button id="demo" class="file">恢复示例</button><label class="file">打开工程<input id="open" type="file" accept=".json" hidden style="display:none"></label><button id="save" class="file">保存工程</button></header>
+<main><aside id="setup">
+<details open><summary>PCB 与叠层</summary>
+<label id="drop">导入完整 Gerber ZIP · 无需解压
+<input hidden style="display:none" id="pack" type="file" accept=".zip"></label>
+<details id="importLog" hidden><summary>查看文件识别记录</summary><div id="audit" class="hint" style="white-space:pre-line;overflow-wrap:anywhere"></div></details>
+<div class="bar"><select id="kind"><option value="manual">矩形满铜板</option><option value="gerber">Gerber 实板</option></select><button id="preview">更新板图</button></div>
+<div id="imports" hidden><div id="recognized" style="background:#e5f5f2;padding:12px;border-radius:8px;white-space:pre-line;overflow-wrap:anywhere"></div>
+<details id="manualFiles"><summary>手动补选文件或调整层序（可选）</summary><p class="hint">手动导入时选择所有铜层，再从顶到底排序。切换板型或重新选择铜层将清空热源、测温区、附加孔与散热区。完整 ZIP 已自动匹配的文件无需重复选择。</p><input type="file" multiple id="files"><div id="sourcefiles"></div><label>板框 Gerber<input type="file" id="edge"></label><label>金属化钻孔 Excellon<input type="file" id="drill"></label><label><input id="pth" type="checkbox">确认未知镀层的孔均为金属化通孔</label><div id="fileinfo" class="hint"></div></details><small>板厚、各层铜厚和孔铜厚度需按板厂叠层核对。新板预填值为假设。</small></div>
+<div class="grid" id="dimensions"></div>
+<label>各层铜厚 µm · 顶到底，逗号分隔<input id="cu"></label><label>各层间介质厚度 mm · 留空等分<input id="gaps"></label>
+</details>
+<details><summary>材料、过孔与散热边界</summary><div class="grid" id="materials"></div><p class="hint">k 单位 W/(m·K)，表面综合换热系数 W/(m²·K)。</p>
+<label>附加通孔（选填）· 已导入的孔无需重复填写，X,Y,钻径 mm<textarea id="vias" rows="2"></textarea></label>
+<label>局部散热区 · 层,X,Y,宽,高,附加换热系数<textarea id="pads" rows="2" placeholder="2,30,20,10,8,500"></textarea></label><small>裸板接环境，密闭壳接内壁。</small></details>
+<details open><summary>散热环境</summary>
+<select id="envmode"><option value="bare">裸板 · 自然散热</option><option value="plastic">密闭塑料壳</option><option value="metal">密闭金属壳</option></select>
+<div id="housing" hidden><div class="grid" id="envgrid"></div>
+<p class="hint">外形尺寸 mm，质量填 0 时按空心盒估算。内部 h 指空气到内壁，外部 h 包含等效辐射。基座与外界同温。板面 h 在材料栏填写，切换壳体时默认调至 5。初温跟随环境。</p></div>
+<div class="grid"><label>垫厚 mm<input id="timT" type="number" step="any" value="0.8"></label><label>垫 k W/mK<input id="timK" type="number" step="any" value="3"></label><label>界面总 R″ mm²K/W<input id="timR" type="number" step="any" value="0"></label></div>
+<small>框选导热垫时按以上参数生成附加 h。裸板接环境，密闭壳接内壁。已画区域不会随输入更新。</small>
+</details>
+<details><summary>封装热模型 · 可选</summary>
+<p class="hint">留空时直接加热 PCB。每行填写位号,R1,C1,R2,C2,…，从芯片到安装面，各级先并电容再串电阻。单位 K/W、J/K。请用已核对端口的 Cauer 数据，末级电阻需含必要的焊料热阻。勿填 Foster 或 JA 网络。</p>
+<textarea id="rc" rows="3" placeholder="每个器件单独一行"></textarea>
+<button id="cloneRC">首行参数应用到全部 Q 位号</button>
+</details>
+<details><summary>采样电阻 · 计算损耗</summary>
+<div class="grid"><label>热源名<input id="rsName" value="Rs"></label><label>电阻 mΩ<input type="number" step="any" id="rsR" value="5"></label><label>电流 RMS A<input type="number" step="any" id="rsI" value="25"></label></div>
+<button id="rsApply">写入 I²R 功耗</button> <span id="rsOut"></span><p class="hint">可填两个独立热源名，用逗号隔开，两端各分配一半。逐个激励仍按每个端口 1 W。</p></details>
+<details open><summary>热源与测温区域</summary>
+<p class="hint">矩形中心坐标，原点在左下角，单位 mm。层号从 1 起。可点击右侧板图添加。</p>
+<label>锁定 Gerber 像素 µm · 0 自动<input type="number" min="0" max="200" step="1" id="rasterUM" value="0"></label>
+<p class="hint">跨网格复算可固定同一铜图。像素须 ≤ 最细网格的 1/10，且尽量不大于最小图元。越小越占内存。</p>
+<label>局部精细区外扩 mm · 0 关闭<input type="number" step=".5" min="0" max="500" id="focusMM" value="0"></label>
+<p class="hint">实验选项。先按所填网格建整板，保留热源、测点、散热区及其外围细格，远区按 3 倍间距降阶。建议从 6 mm 开始，结果页可与全板对照。不能绕过内存上限。</p>
+<label><input id="copperOnly" type="checkbox">仅在框内铜皮上注热和测温（Gerber）</label><label>热源 · 名称,层,X,Y,宽,高,功耗 W（有封装时为芯片损耗）<textarea id="sources" rows="7"></textarea></label>
+<div class="bar"><button id="copy">按热源设置测温区</button><button id="clear">清空两组</button></div>
+<label>测温 · 名称,层,X,Y,宽,高<textarea id="probes" rows="4"></textarea></label></details>
+<section class="actions"><div class="grid" id="times"></div><div class="bar" style="margin-top:12px"><select id="mode"><option value="unit">逐个激励 · 各 1 W</option><option value="load">同时发热 · 使用输入功耗</option></select><button id="shortRun">设置 2 s 耦合工况</button><button id="auditRun">求解前检查</button><button class="go" id="solve">开始计算</button></div><div id="status" role="status"></div></section>
+</aside>
+<div><section><div class="bar"><h3>板图</h3><select id="layer"></select><select id="place"><option value="">查看坐标</option><option value="boxH">框选热源</option><option value="boxT">框选测点</option><option value="boxP">框选导热垫</option><option value="move">拖动</option><option value="clone">复制到…</option><option value="snap">点选焊盘</option><option value="sources">＋ 热源</option><option value="probes">＋ 测点</option></select><div class="space"></div><span id="coord" class="num"></span></div>
+<div class="bar"><label>板图缩放 <select id="zoom"><option value="1">适合窗口</option><option value="2">2 ×</option><option value="4">4 ×</option></select></label><small>放大后可滚动查看细节</small></div>
+<div class="bar tools">
+<button id="boxHeat">框选热源</button><button id="boxSense">框选测点</button><button id="boxPad">框选导热垫</button><button id="movePort">拖动</button>
+<select id="target"></select><button id="stamp">复制到…</button><button id="rotate">旋转 90°</button><button id="dropPort">删除</button>
+<button id="back">撤销</button><button id="forward">重做</button></div>
+<div class="bar"><label>ΔX mm <input id="offsetX" type="number" step=".1" value="10" style="width:72px"></label><label>ΔY mm <input id="offsetY" type="number" step=".1" value="0" style="width:72px"></label><button id="offsetProbe">按偏移添加测点</button><small>以选中热源或测点为中心，同层同尺寸，右、上为正</small></div>
+<p class="hint" id="editTip">先选层，再拖框。橙色为热源，白色为测点，粉色为散热接触区域。无需 BOM。</p>
+<div class="bar"><label>测温区<select id="where"><option value="all">整块焊盘</option><option value="left">左边</option><option value="right">右边</option><option value="up">上边</option><option value="down">下边</option></select></label>
+<label>边缘宽 mm <input id="strip" type="number" min=".05" step=".1" value="0.5" style="width:68px"></label>
+<label>边缘方向<select id="direction"><option value="in">向内</option><option value="out">向外</option></select></label><label>离边间距 mm<input id="gapmm" type="number" min="0" step=".1" value="0" style="width:66px"></label>
+</div><div class="scene" style="overflow:auto;max-height:490px"><canvas id="board"></canvas></div><div class="bar"><small id="meta"></small><div class="space"></div><small>橙框 热源　白十字 测温　暗圆 过孔</small></div><div id="match" hidden>
+<div class="bar"><label class="file">附加贴片坐标 / BOM<input type="file" id="bom" hidden style="display:none" multiple accept=".csv,.txt,.pos,.tsv"></label>
+<label><input id="overlay" type="checkbox" checked> 标注焊盘</label></div>
+<p id="pinfo" class="hint"></p>
+<details><summary>核对发热区域 · 按位号匹配或在板图点选 · 默认按面积排序，不推断漏极</summary>
+<div class="bar"><label>筛选位号 / 型号 <input id="findref" placeholder="Q1、Rs 或型号"></label><button id="selectQ">勾选可用 Q 位号</button><button id="addBatch">加入热源与测点</button><button id="undo">撤回上次添加</button></div>
+<div style="max-height:210px;overflow:auto" id="choices"></div>
+<p class="hint">蓝框为外层焊盘候选，M 为宏孔径近似框，黄点为贴片中心。匹配依据为位号或附近几何，须核对漏极。边缘宽度从所选边沿指定方向量取，可留间距。向外时请确认测温条位于目标铜皮。紫框标示当前选中的引脚。新热源默认 1 W，同时发热前请修改。</p></details>
+</div>
+<details id="prebox" open hidden><summary>网格与接触检查</summary><p id="predesc" class="hint"></p><div id="pretab" style="overflow:auto"></div>
+<div id="holeBlock" hidden><div class="bar"><b>附近金属化孔</b><button id="holeCSV">过孔 CSV</button></div>
+<p class="hint">孔中心距热源或测点矩形 ≤ 2 mm。每层两列为钻孔外 0.05 / 0.15 mm 处环形采样覆铜率，不能判定网络连通。孔铜截面按输入钻径及镀厚计算。</p><div id="holeTab" style="overflow:auto;max-height:240px"></div></div></details><div class="warn" id="warning"></div></section>
+<div id="output" hidden>
+<section id="timeZ" hidden><div class="bar"><h3>瞬态热阻抗矩阵 · K/W</h3><label>时间 s<input type="number" step="any" id="matrixTime" style="width:85px"></label><label><input type="checkbox" id="hideSelf">隐藏同名项</label><button id="zsave">导出完整矩阵</button></div><div id="zgrid" style="overflow:auto"></div><small>行是测点，列是热源。橙色越深表示同一时刻的耦合越强。灰底按同名匹配，导出包含全部通道。数值取加热段线性插值。</small></section>
+<section id="fastcase" hidden><div class="bar"><h3>多器件功耗试算</h3><div class="space"></div><button id="casezero">全置零</button><button id="casereset">恢复输入</button></div>
+<p class="hint">由逐个 1 W 曲线线性叠加。改功耗立即更新本表，不影响下方单源图和原工程。可另存同时发热工程。</p>
+<div id="caseinputs" class="grid"></div><p class="hint" id="casemsg"></p><div id="casesummary" style="overflow:auto"></div>
+<div class="bar"><button class="go" id="casecsv">温度与温升 CSV</button><button id="mix">各热源贡献 CSV</button><button id="casejson">另存负载工程</button></div><details id="drive"><summary>分段功耗 · 错时发热与停机</summary>
+<p class="hint">从 0 秒开始，每行功耗保持到下一行。最后一行给出结束时间，总时长不超过本次 1 W 加热时长。功耗用 W，允许只列部分热源，未列项按 0 W。适用于分段平均损耗。</p>
+<textarea rows="5" id="driveText" spellcheck="false"></textarea>
+<div class="bar"><button id="driveExample">填入示例</button><label class="file">导入功耗 CSV<input id="driveFile" type="file" accept=".csv,.txt,.tsv" hidden style="display:none"></label><button id="driveSave">保存功耗</button><button class="go" id="driveRun">计算分段温升</button><button id="driveOut" disabled>温度 CSV</button></div>
+<p id="driveInfo" class="hint"></p><div id="driveTable" style="overflow:auto"></div>
+</details>
+</section>
+<section><div class="bar"><h3>温度分布</h3><select id="which"></select><select id="moment"></select><div class="space"></div><small id="low"></small><div id="scale"></div><small id="high"></small></div><div class="scene"><canvas id="heatmap"></canvas></div><small id="hot"></small></section>
+<details><summary>实测对比 · 当前激励</summary>
+<p class="hint">CSV 或制表符文本，首列 Time_s，其他列为测点名。以通电时刻为零，允许非均匀采样。加热、断电时刻须与工程相同。选择绝对温度时按工程环境温度扣除基线。</p>
+<div class="bar"><select id="measUnit"><option value="K">温升 K</option><option value="C">温度 °C</option></select><label>单源试验 W<input id="measPower" type="number" value="1" step="any" style="width:86px"></label>
+<button id="emptycsv">下载空表</button><label class="file">载入实测 CSV<input type="file" accept=".csv,.tsv,.txt" hidden id="readcsv"></label><button id="errcsv" disabled>导出逐点误差</button></div>
+<div id="compareBody" style="overflow:auto"></div><p id="compareMsg" class="hint"></p></details>
+<section id="auxsection" hidden><div class="bar"><h3>封装及壳体节点 · 当前激励</h3><button id="auxcsv">节点温度 CSV</button></div><div id="auxtable"></div></section><section><div class="bar"><h3>测温曲线</h3><select id="metric"><option value="T">温度 °C</option><option value="D">温升 K</option></select><label><input type="checkbox" id="log" checked>对数时间</label><div class="space"></div><button id="csv">当前 CSV</button><button id="all">全部 CSV</button></div>
+<canvas id="curve"></canvas><div id="legend"></div><p id="read" class="hint"></p><input type="range" id="scrub" min="0" step="1"></section>
+<section><div class="bar"><h3 id="keytitle"></h3><div class="space"></div><button id="keycsv">导出关键时刻</button></div><div id="keytable" style="overflow:auto"></div><small>取加热段，按时间线性插值。稳态独立求解。</small></section>
+<section>
+<div class="bar"><h3>前 2 秒温升 · K</h3><div class="space"></div><button id="earlyCSV">短时 CSV</button><button id="reference">同网格全板对照</button></div>
+<p id="earlyNote" class="hint"></p><div id="early" style="overflow:auto;max-height:285px"></div>
+<p class="hint">距离取热源与测点矩形中心。指定时刻线性插值，只显示加热段。对照差值为当前结果减全板，最大绝对差按共同采样点与截止点统计。全板也有离散误差。</p>
+</section><section>
+<div class="bar"><h3>网格复核</h3><div class="space"></div><button id="checkcsv">差异 CSV</button></div>
+<div class="grid"><label>细网格 mm<input type="number" id="finer" step=".05"></label><label>相对容差 %<input type="number" id="pct" value="2"></label><label>绝对容差 K<input type="number" id="absolute" value="0.05" step=".01"></label></div>
+<div class="bar"><select id="passes"><option value="1">加密 1 轮</option><option value="2">连续 2 轮</option><option value="3">连续 3 轮</option></select><button id="finecsv">最细网格温升 CSV</button><button id="tmcheck">时间步加倍复核</button><button id="checkmesh" class="go">复算并对比</button><small>按当前模式加密，时间与内存需求会上升</small></div>
+<p id="tmstatus" class="hint"></p><p id="checkinfo" class="hint"></p><div id="resultsCheck" style="overflow:auto;max-height:300px"></div>
+<p class="hint">每个时刻及稳态允许差值 = 绝对容差 + 相对容差 × 细网格温升绝对值。任一超限标为超差。细网格热源或测点短边小于 3 格时仍提示分辨率低。两级筛查不能证明实测精度。</p>
+<details><summary>原网格端口分辨率与覆铜率</summary><div id="porttable" style="overflow:auto"></div></details></section>
+<section><div class="bar"><h3 id="mtitle"></h3><div class="space"></div><button id="matrixcsv">稳态 CSV</button><button id="json">结果 JSON</button></div><div id="matrix"></div><small id="balance"></small></section></div>
+<section><h3>使用说明</h3><p>先更新板图，检查铜层、孔数及坐标，再运行。逐个激励时，每个热源独立施加 1 W，其余功率为零。切换为同时发热可预测实际温度。</p><p class="hint">主图和测点为板温；仅已设置封装的 Tj 节点估算结温。短时响应受厚度方向简化影响，请比较不同网格并用实测校准。断电后远端可能继续升温。</p></section></div></main><script>
+
+const $=k=>document.getElementById(k),v=k=>$(k).value,defaults={}
+for(let [g,fields] of Object.entries({dimensions:{width:['宽 mm',60],height:['高 mm',40],thick:['板厚 mm',1.6],cell:['网格 mm',1],ambient:['环境 °C',25],plate:['孔铜 µm',25]},materials:{top:['顶面 h',10],bottom:['底面 h',15],side:['侧边 h',10],kz:['基材厚向 k',.3],kxy:['面内 k',.9],rho:['密度 kg/m³',1850],cp:['比热 J/kgK',900]},times:{heat:['加热 s',120],cool:['冷却 s',30],steps:['每段步数',8]}})){
+for(let [k,[t,a]] of Object.entries(fields)){defaults[k]=a;$(g).insertAdjacentHTML('beforeend',`<label>${t}<input type=number step=any id="${k}" value="${a}"></label>`)}}
+let files=[],edge,drill,b,r,d,rev=0
+const msg=t=>$('status').textContent=t,warn=t=>$('warning').textContent=t
+function dirty(full=false){$('prebox').hidden=true;targets();rev++;r=null;$('output').hidden=true;if(full){if(v('kind')==='gerber'&&files.length)$('recognized').textContent='板图待更新，点击“更新板图”重新识别。';$('match').hidden=true;b=null;$('board').width=$('board').height=1;$('meta').textContent='请更新板图'}else if(b)draw(false);msg('参数已更改，请重新计算');warn('')}
+function showFiles(){
+$('imports').hidden=v('kind')==='manual'
+const ger=!$('imports').hidden
+for(const key of ['width','height']){
+ $(key).disabled=ger
+ if($(key).parentElement)$(key).parentElement.hidden=ger
+}
+$('manualFiles').open=ger&&(!files.length||!edge||!drill||!$('pth').checked)
+$('importLog').hidden=!ger||!$('audit').textContent
+$('recognized').textContent=files.length?'正在读取板框和钻孔…':'请导入完整 ZIP，或在下方手动补选文件。'
+$('sourcefiles').replaceChildren()
+files.forEach((f,i)=>{let row=document.createElement('div');row.textContent=`L${i+1} ${f.name} `
+if(i){let el=document.createElement('button');el.textContent='上移';el.onclick=()=>{files.splice(i-1,0,...files.splice(i,1));showFiles();dirty(true)};row.append(el)}
+$('sourcefiles').append(row)})
+$('fileinfo').textContent=[edge?.name,drill?.name,...(drill?.extra||[]).map(f=>f.name)].filter(Boolean).join(' · ')}
+for(let k of ['files','edge','drill'])$(k).onchange=async e=>{
+let data=await Promise.all([...e.target.files].map(async f=>({name:f.name,text:await f.text()})))
+if(k==='files'){resetParts();showPackages({});edge=drill=null;$('pth').checked=false;for(let name of ['vias','pads','sources','probes'])$(name).value='';files=data;$('cu').value=data.map(()=>35).join(',');$('gaps').value=''}
+if(k==='edge')edge=data[0];if(k==='drill'){drill=data[0];$('pth').checked=false};showFiles();dirty(true)}
+$('setup').oninput=e=>{if(['pack','timT','timR','timK','rsName','rsI','rsR','envmode'].includes(e.target.id))return;if(['sources','probes'].includes(e.target.id))undoState=null;if(e.target.id==='kind'){undoState=null;past=[];future=[];showPackages({});$('place').value='';showFiles();for(let k of ['vias','pads','sources','probes'])$(k).value=''}dirty(!e.target.id.startsWith("env_")&&!['focusMM','copperOnly','rc','sources','probes','mode','heat','cool','steps','ambient','pads'].includes(e.target.id))}
+function split(t){return t.trim()?t.replaceAll('，',',').split(',').map(x=>x.trim()):[]}
+function num(x){if(x===''||!isFinite(+x))throw Error('请检查数字 '+x);return +x}
+function rows(k,n){return v(k).split('\n').filter(t=>t.trim()).map((t,i)=>{let a=split(t);if(a.length!==n)throw Error(`${k} 第 ${i+1} 行需要 ${n} 列`);return n===3||k==='pads'?a.map(num):[a.shift(),...a.map(num)]})}
+function config(pre){
+let im=v('kind')==='gerber';if(im&&!files.length)throw Error('请选择铜层文件')
+let a={rasterMM:num(v('rasterUM')||'0')/1000,focus:num(v('focusMM')||'0'),copperOnly:!!$('copperOnly').checked,environment:environment(),packages:pre?{}:packages(),parts:im?parts:{},report:im?report:[],format:'PCB-Thermal-1',kind:v('kind'),mode:v('mode'),files:im?files:[],edge:im?edge:null,drill:im?drill:null,pth:$('pth').checked,cu:split(v('cu')).map(num),gaps:split(v('gaps')).map(num),vias:rows('vias',3),pads:rows('pads',6),sources:pre?[]:rows('sources',7),probes:pre?[]:rows('probes',6),mapLayer:+v('layer')||1}
+for(let k in defaults)a[k]=num(v(k));return a}
+function opts(k,arr){$(k).replaceChildren(...arr.map((x,i)=>new Option(x,k==='layer'?i+1:i)))}
+function load(a){
+ $('driveText').value=''
+$('rasterUM').value=(a.rasterMM||0)*1000;$('focusMM').value=a.focus??0;$('copperOnly').checked=!!a.copperOnly;canvas.style.touchAction='auto';setEnv(a.environment);showPackages(a.packages||{});resetParts(a.parts,a.report);$('place').value=a.kind==='gerber'?'snap':'';$('zoom').value='1'
+for(let k in defaults)$(k).value=a[k]??defaults[k]
+for(let k of ['cu','gaps','mode','kind'])$(k).value=a[k]
+for(let k of ['sources','probes','vias','pads'])$(k).value=a[k].map(x=>x.join(',')).join('\n')
+for(let k of ['files','edge','drill'])$(k).value=''
+files=a.files||[];edge=a.edge;drill=a.drill;$('pth').checked=!!a.pth;showFiles();dirty(true);opts('layer',a.cu.map((_,i)=>'L'+(i+1)));$('layer').value=a.mapLayer||1;run(true)}
+function demo(){
+let sources=Array.from({length:6},(_,i)=>['Q'+(i+1),1,12+18*Math.floor(i/2),i%2?16:29,5,5,i%2?1.5:1.2])
+sources.push(['Rs',1,30,6,5,2,.8])
+load({sources,probes:sources.map(x=>x.slice(0,6)),kind:'manual',mode:'unit',cu:[70,35],gaps:[],vias:sources.slice(0,6).flatMap(x=>[-1,1].map(z=>[x[2]+z,x[3],.3])),pads:[]})}
+$('demo').onclick=demo
+$('open').onchange=async e=>{try{let a=JSON.parse(await e.target.files[0].text());if(a.format!=='PCB-Thermal-1')throw Error('工程格式不匹配');load(a)}catch(err){warn(err.message)}e.target.value=''}
+$('copy').onclick=()=>{try{commit();$('probes').value=rows('sources',7).map(x=>x.slice(0,6).join(',')).join('\n');dirty()}catch(e){warn(e.message)}}
+$('clear').onclick=()=>{commit();showPackages({});$('sources').value=$('probes').value='';dirty()}
+async function post(path,obj){let res=await fetch('/'+path,{method:'POST',headers:{'X-Local':'TOKEN_HERE','Content-Type':'application/json'},body:JSON.stringify(obj)});let data=await res.json();if(!res.ok)throw Error(data.error);return data}
+const names=()=>d.mode==='unit'?d.sources.map(x=>x[0]):['Load']
+async function run(pre){
+let id=rev,buttons=['solve','preview','open','demo','auditRun'];buttons.forEach(k=>$(k).disabled=true)
+try{
+warn('');msg('正在建立热网络…');let a=config(pre),preview=b||await post('preview',a);if(id!==rev)return
+if(!b){b=preview;matchParts()}
+if(a.kind==='gerber'){
+ const mm=x=>+x.toFixed(4)
+ $('width').value=a.width=mm(b.w);$('height').value=a.height=mm(b.h)
+ const holes=b.vias.length-a.vias.length
+ const label=edge?'板框尺寸':'估算外接尺寸（缺板框）'
+ const desc=[label+'  '+a.width+' × '+a.height+' mm',files.length+' 层铜 · '+Math.max(0,holes)+' 个导入金属化圆孔'+(a.vias.length?' · 手动追加 '+a.vias.length+' 孔':''),
+ edge?'板框  '+edge.name:'请补选板框，估算尺寸仅供预览',
+ drill?'钻孔  '+[drill.name,...(drill.extra||[]).map(f=>f.name)].join('、'):'未发现 PTH 文件，请核对是否有通孔',
+ ...b.notes.filter(x=>x.includes('重复金属化')||x.includes('routed slots')).map(x=>x.includes('routed slots')?x.split(' ')[0]+' 个槽孔未建模':x)]
+ if(edge&&drill&&a.pth)desc.push('已自动匹配，无需再选文件。')
+ else if(drill&&!a.pth)desc.push('请核对钻孔镀层属性。')
+ $('recognized').textContent=desc.join('\n')
+}opts('layer',b.fill.map((_,i)=>'L'+(i+1)));$('layer').value=a.mapLayer<=b.fill.length?a.mapLayer:1;a.mapLayer=+v('layer')
+draw(false);warn(b.notes.join('\n'));if(pre){msg('板图已更新');return}
+msg('正在计算瞬态温度…');let start=performance.now(),data=await post('solve',a);if(id!==rev)return
+d=a;r=data;diagnostics();initLoadCase();$('output').hidden=false;warn(r.notes.join('\n'));opts('which',names().map(n=>n+(d.mode==='unit'?' · 1 W':'')));opts('moment',['持续发热稳态','加热结束','冷却结束'].slice(0,r.maps.length));$('moment').value=1;$('scrub').max=r.t.length-1;$('scrub').value=r.t.indexOf(d.heat)
+$('mtitle').textContent=d.mode==='unit'?'稳态热阻 · K/W':'稳态温升 · K'
+let table=document.createElement('table');for(let row of [['测点 ↓ / 热源 →',...names()],...d.probes.map(([n],i)=>[n,...r.steady.map(y=>y[i].toFixed(3))])]){let tr=table.insertRow();row.forEach(x=>tr.insertCell().textContent=x)}
+$('matrix').replaceChildren(table);$('balance').textContent=`稳态热平衡残差 ${r.balance.toExponential(2)} W · 瞬态最大残差 ${r.transient_balance_W.toExponential(2)} W · 稳态按持续加热计算`;refresh();msg(`${r.t.length} 个时刻 · ${names().length*d.probes.length} 条曲线 · ${((performance.now()-start)/1000).toFixed(2)} s`)
+}catch(e){if(!b&&v('kind')==='gerber'){$('manualFiles').open=true;$('recognized').textContent='板图解析未完成，请核对下方文件。'}warn(e.message);msg('请检查参数或本地服务')}finally{buttons.forEach(k=>$(k).disabled=false)}}
+$('preview').onclick=()=>run(true);$('solve').onclick=()=>run(false);$('layer').onchange=()=>dirty()
+
+
+function gradient(f){let p=[[23,47,113],[21,139,195],[52,203,162],[255,231,107],[237,72,45]],n=Math.min(3,Math.floor(4*f));return 'rgb('+p[n].map((x,i)=>Math.round(x+(p[n+1][i]-x)*(4*f-n))).join(',')+')'}
+function draw(hot){
+let {w,h,nx,ny,fill,vias,nodes}=b,l=+v('layer'),a=fill[l-1],c=$(hot?'heatmap':'board'),scale=Math.min(1400/w,900/h)
+c.width=Math.max(1,Math.round(w*scale));c.height=Math.max(1,Math.round(h*scale));c.style.width=`min(100%,${440*w/h}px)`
+if(!hot){
+ let z=+v('zoom')||1
+ c.style.maxHeight='none'
+ if(z>1)c.style.width=z*100+'%'
+}
+let g=c.getContext('2d'),dx=c.width/nx,dy=c.height/ny,lo=Infinity,hi=-Infinity,xp,yp,m
+if(hot){m=r.maps[+v('moment')][+v('which')];m.forEach((row,y)=>row.forEach((t,x)=>{if(a[y][x]>=0){lo=Math.min(lo,t);if(t>hi){hi=t;xp=x;yp=y}}}))
+$('low').textContent=(lo+d.ambient).toFixed(2)+' °C';$('high').textContent=(hi+d.ambient).toFixed(2)+' °C'
+$('hot').textContent=`L${l} 最高 ${(hi+d.ambient).toFixed(2)} °C　位置 ${((xp+.5)*w/nx).toFixed(2)}, ${((yp+.5)*h/ny).toFixed(2)} mm`}
+else $('meta').textContent=`${w.toFixed(2)} × ${h.toFixed(2)} mm · ${nx} × ${ny} 格 · ${nodes} 节点 · ${vias.length} 孔`
+a.forEach((row,y)=>row.forEach((t,x)=>{if(t<0)return;g.fillStyle=hot?gradient((m[y][x]-lo)/(hi-lo||1)):'rgb('+[26+.12*t,60+.23*t,66+.16*t].join(',')+')';g.fillRect(x*dx,(ny-1-y)*dy,dx+.3,dy+.3)}))
+let X=x=>x*c.width/w,Y=y=>c.height-y*c.height/h
+if(!hot){mark(g,X,Y,l)
+ try{for(let [k,x,y,u,vv] of rows('pads',6))if(k===l){g.fillStyle='#ff679740';g.strokeStyle='#ff6797';g.lineWidth=3;g.fillRect(X(x-u/2),Y(y+vv/2),u*scale,vv*scale);g.strokeRect(X(x-u/2),Y(y+vv/2),u*scale,vv*scale)}}catch{}
+}
+if(!hot)for(let [x,y] of vias){g.beginPath();g.arc(X(x),Y(y),Math.max(2,.17*scale),0,7);g.fillStyle='#122632';g.fill()}
+g.lineWidth=3;g.font='bold 23px monospace';g.textAlign='center'
+try{for(let [n,k,x,y,t,e] of rows('sources',7))if(k===l){
+g.strokeStyle='#ffb255';g.strokeRect(X(x-t/2),Y(y+e/2),t*scale,e*scale);g.fillStyle='#112c3d';g.fillRect(X(x)-n.length*8-4,Y(y+e/2)-29,n.length*16+8,28);g.fillStyle='white';g.fillText(n,X(x),Y(y+e/2)-7)}
+for(let [n,k,x,y,t,e] of rows('probes',6))if(k===l){g.strokeStyle='#fff';g.strokeRect(X(x-t/2),Y(y+e/2),t*scale,e*scale);g.fillStyle='white';g.fillRect(X(x)-9,Y(y)-2,18,4);g.fillRect(X(x)-2,Y(y)-9,4,18);g.shadowColor='#102735';g.shadowBlur=5;g.fillText(n,X(x),Y(y-e/2)+24);g.shadowBlur=0}}catch{}
+}
+$('zoom').onchange=()=>{if(b)draw(false)}
+function xy(e){let box=$('board').getBoundingClientRect();return [((e.clientX-box.left)*b.w/box.width).toFixed(2),((box.bottom-e.clientY)*b.h/box.height).toFixed(2)]}
+$('board').onmousemove=e=>{if(b)$('coord').textContent=xy(e).join(', ')+' mm'}
+$('board').onclick=e=>{let key=v('place');if(!b||!['sources','probes','snap'].includes(key))return;if(key==='snap')return snap(e);commit();let s=v(key).trim(),i=s?s.split('\n').length+1:1,src=key==='sources'
+$(key).value=(s?s+'\n':'')+(src?'Q':'T')+i+','+v('layer')+','+xy(e).join(',')+(src?',4,4,1':',1,1');dirty()}
+function keyRows(){
+ let j=+v('which'),times=[...new Set([.1,.5,1,2,3,10,30,60,d.heat].filter(x=>x<=d.heat))].sort((a,b)=>a-b)
+ function at(t,k){
+ let i=r.t.findIndex(x=>x>=t)
+ if(i<=0)return 0
+ let y=r.z[i-1][j][k]
+ return y+(r.z[i][j][k]-y)*(t-r.t[i-1])/(r.t[i]-r.t[i-1])
+ }
+ return [['source_to_probe',...times.map(x=>x+'s'),'steady'],...d.probes.map(([n],k)=>[names()[j]+'_to_'+n,...[...times.map(t=>at(t,k)),r.steady[j][k]].map(x=>x.toFixed(6))])]
+}
+$('keycsv').onclick=()=>download(names()[+v('which')]+(d.mode==='unit'?'_K_per_W':'_rise_K')+'.csv','\ufeff'+keyRows().map(row=>row.join(',')).join('\r\n'))
+function refresh(){
+if(!r)return
+draw(true);auxDisplay()
+$('keytitle').textContent=d.mode==='unit'?'瞬态热阻抗 · K/W':'关键时刻温升 · K'
+let tab=document.createElement('table')
+for(let row of keyRows()){let tr=tab.insertRow();for(let item of row)tr.insertCell().textContent=item}
+$('keytable').replaceChildren(tab)
+let c=$('curve'),g=c.getContext('2d'),w=c.width=Math.max(500,c.clientWidth*2),h=c.height=528,j=+v('which'),k=+v('scrub'),t=r.t,base=v('metric')==='T'?d.ambient:0
+let max=0;for(let z of r.z)max=Math.max(max,...z[j]);max=max*1.05||1
+let log=$('log').checked,tx=i=>log?Math.log10(1+t[i]/t[1]):t[i],X=i=>94+tx(i)/tx(t.length-1)*(w-150),Y=x=>h-61-x/max*(h-100)
+g.font='22px monospace';g.lineWidth=2;g.fillStyle='#456072';g.textAlign='right'
+for(let i=0;i<=4;i++){let x=max*i/4;g.fillText((base+x).toFixed(1),84,Y(x)+6);g.fillStyle='#dce4eb';g.fillRect(94,Y(x),w-150,2);g.fillStyle='#456072'}
+g.textAlign='center';for(let i=0;i<=4;i++){let n=tx(t.length-1)*i/4,x=log?t[1]*(10**n-1):n;g.fillText(+x.toPrecision(3)+'s',94+(w-150)*i/4,h-20)}
+$('legend').replaceChildren();d.probes.forEach(([name],p)=>{let color=['#007c75','#db612b','#425ecd','#ac407b','#407c29','#8054d7','#926114','#226390'][p%8];g.strokeStyle=color;g.lineWidth=3;g.beginPath();r.z.forEach((x,i)=>g.lineTo(X(i),Y(x[j][p])));g.stroke()
+let el=document.createElement('span');el.style.borderColor=color;el.textContent=name+' '+(r.z[k][j][p]+base).toFixed(3);$('legend').append(el)})
+g.fillStyle='#17293888';g.fillRect(X(k),14,2,h-75);$('read').textContent=`${+t[k].toPrecision(7)} s　${t[k]>d.heat?'冷却':'加热'} · 拖动滑块查看读数`
+}
+for(let k of ['which','moment','metric','log','scrub'])$(k).oninput=refresh
+window.onresize=()=>{if(b)draw(false);refresh()}
+function download(name,data){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data]));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)}
+$('save').onclick=()=>{try{download('PCB_project.json',JSON.stringify(config()))}catch(e){warn(e.message)}}
+$('json').onclick=()=>download('PCB_results.json',JSON.stringify({config:d,time_s:r.t,rise_K:r.z,steady_rise_K:r.steady,axes:['time','source','probe'],sources:names(),probes:d.probes.map(x=>x[0]),warnings:r.notes,node_names:r.aux_names,node_rise_K:r.aux,node_steady_K:r.aux_steady}))
+function csv(all){
+let cols=[],delta=v('metric')==='D'
+names().forEach((n,j)=>{if(all||j===+v('which'))d.probes.forEach(([m],k)=>cols.push([n+'_to_'+m+(delta?'_dT_K':'_C'),j,k]))})
+let lines=[['Time_s',...cols.map(x=>x[0])].join(',')]
+r.t.forEach((t,i)=>lines.push([+t.toPrecision(13),...cols.map(([,j,k])=>(r.z[i][j][k]+(delta?0:d.ambient)).toFixed(9))].join(',')))
+download((all?'All':names()[+v('which')])+(delta?'_rise':'_temperature')+'.csv','\ufeff'+lines.join('\r\n'))}
+$('csv').onclick=()=>csv(false);$('all').onclick=()=>csv(true);
+let parts={},report=[],undoState=null,choices=[]
+function resetParts(p={},log=[]){
+past=[];future=[];drag=null;
+ parts=p;report=log;undoState=null;choices=[]
+ $('audit').textContent=log.join('\n')
+ $('choices').replaceChildren()
+ $('match').hidden=true
+ $('findref').value=''
+}
+async function importZip(f){
+ if(!f)return
+ if(f.size>45000000)return warn('ZIP 超过 45 MB')
+ const id=rev
+ try{
+ msg('正在识别 Gerber…')
+ const res=await fetch('/archive',{method:'POST',headers:{'X-Local':'TOKEN_HERE'},body:f})
+ const data=await res.json()
+ if(!res.ok)throw Error(data.error)
+ if(id!==rev)return
+ if((files.length||v('sources'))&&!confirm('导入将替换当前工程。需要保留时，请取消并先保存工程。'))return msg('已取消导入')
+ load({...data,kind:'gerber',mode:'unit',cu:data.files.map(()=>35),gaps:[],vias:[],pads:[],sources:[],probes:[]})
+ $('place').value='snap'
+ }catch(err){warn(err.message);msg('导入失败，原工程保留')}
+}
+$('pack').onchange=e=>{importZip(e.target.files[0]);e.target.value=''}
+$('drop').ondragover=e=>e.preventDefault()
+$('drop').ondrop=e=>{e.preventDefault();importZip(e.dataTransfer.files[0])}
+$('bom').onchange=async e=>{
+ let id=rev
+ try{
+ const list=await Promise.all([...e.target.files].map(async f=>({name:f.name,text:await f.text()})))
+ const more=await post('parts',list)
+ if(id!==rev)return
+ if(!Object.keys(more).length)throw Error('未识别表头，请参照 README 的贴片坐标格式')
+ for(let [name,obj] of Object.entries(more))parts[name]={...parts[name],...obj}
+ dirty(true);await run(true)
+ }catch(err){warn(err.message)}finally{e.target.value=''}
+}
+function locate(o){return [o.bottom?b.fill.length:1,o.x-b.origin[0],o.y-b.origin[1]]}
+function mark(g,X,Y,l){
+ if(!$('overlay').checked||!b.flashes)return
+ g.save();g.lineWidth=2;g.strokeStyle='#63e1ff';g.font='bold 20px monospace'
+ for(let [k,x,y,w,h] of b.flashes)if(k===l)g.strokeRect(X(x-w/2),Y(y+h/2),X(w),Y(0)-Y(h))
+ for(let obj of choices)if(obj.checked&&obj.arr[obj.index]){
+ let [k,x,y,w,h]=obj.arr[obj.index]
+ if(k===l){g.strokeStyle='#eb87ff';g.lineWidth=4;g.strokeRect(X(x-w/2),Y(y+h/2),X(w),Y(0)-Y(h))}
+ }
+ for(let [n,o] of Object.entries(parts)){
+ if(o.x==null)continue
+ let [k,x,y]=locate(o);if(k!==l||(Object.keys(parts).length>50&&!(v('findref')?n.toLowerCase().includes(v('findref').toLowerCase()):/^Q|^RS/i.test(n))))continue
+ g.fillStyle='#ffe490';g.fillRect(X(x)-4,Y(y)-4,8,8);g.fillText(n,X(x)+6,Y(y)-6)
+ }
+ g.restore()
+}
+function matchParts(){
+ $('match').hidden=!b?.flashes
+ if(!b?.flashes)return
+ const linked=b.linked||0
+ const fs=b.flashes,byRef=new Map(),all=new Map(Object.entries(parts)),bins=new Map()
+ for(let p of fs){
+ let [l,x,y,w,h,n]=p
+ if(n){if(!byRef.has(n))byRef.set(n,[]);byRef.get(n).push(p);if(!all.has(n))all.set(n,{})}
+ else{
+ let key=[l,Math.floor(x/5),Math.floor(y/5)].join()
+ if(!bins.has(key))bins.set(key,[])
+ bins.get(key).push(p)
+ }}
+ choices=[];let outside=Object.values(parts).filter(o=>{if(o.x==null)return false;let [l,x,y]=locate(o);return x<0||x>b.w||y<0||y>b.h}).length
+ for(let [n,o] of all){
+ let arr=byRef.get(n)||[],why=arr.length?'位号':'缺坐标'
+ if(arr.length&&o.pins?.length)why='飞针匹配';if(!arr.length&&o.pins?.length)why='无对应闪孔';if(!arr.length&&o.x!=null&&!o.pins?.length){
+ let [l,x,y]=locate(o)
+ if(x<0||x>b.w||y<0||y>b.h){why='板外'}
+ else{
+ for(let i=-1;i<=1;i++)for(let j=-1;j<=1;j++)
+ for(let p of bins.get([l,Math.floor(x/5)+i,Math.floor(y/5)+j].join())||[])
+ if(Math.hypot(p[1]-x,p[2]-y)<=4&&p[7]!=='C')arr.push(p)
+ why=arr.length?'邻近推测':'未匹配'
+ }}
+ arr.sort((a,b)=>b[3]*b[4]-a[3]*a[4])
+ const tie=arr.length>1&&Math.abs(arr[0][3]*arr[0][4]-arr[1][3]*arr[1][4])<1e-5
+ choices.push({n,label:o.label||'',arr,why:why+(tie?' · 等大，请选脚':''),index:tie?-1:0,checked:false})
+ }
+ choices.sort((a,b)=>Number(!/^Q|^RS/i.test(a.n))-Number(!/^Q|^RS/i.test(b.n))||a.n.localeCompare(b.n,'en',{numeric:true}))
+ $('pinfo').textContent='板框原点 '+b.origin.join(', ')+' mm · '+fs.length+ ' 个候选 · '+linked+' 个飞针匹配 · '+choices.length+' 个位号 · '+outside+' 个坐标越界。'+(!fs.length?'可用 ＋ 热源 手动点选。':'')
+ listChoices()
+}
+function listChoices(){
+ let box=$('choices');box.replaceChildren()
+ for(let a of choices.filter(o=>(o.n+' '+o.label).toLowerCase().includes(v('findref').toLowerCase())).slice(0,150)){
+ let div=document.createElement('div'),check=document.createElement('input'),sel=document.createElement('select')
+ div.className='bar';div.style.padding='4px 0'
+ check.type='checkbox';check.disabled=!a.arr.length;check.checked=a.checked;check.onchange=()=>{a.checked=check.checked;draw(false)}
+ div.append(check,a.n+' '+a.label+' · '+a.why)
+ if(a.index<0)sel.add(new Option('请选择引脚',-1))
+ a.arr.forEach(([l,x,y,w,h,n,pin,kind],i)=>sel.add(new Option('L'+l+' '+(pin?'Pin '+pin+' ':'')+kind+' '+w+'×'+h+' @ '+x+', '+y,i)))
+ sel.value=a.index;sel.onchange=()=>{a.index=+sel.value;check.checked=a.checked=a.index>=0;draw(false)}
+ if(a.arr.length){
+ const btn=document.createElement('button')
+ btn.textContent='仅加测点'
+ btn.onclick=()=>appendPads([[a.n,a.arr[a.index]]],true)
+ div.append(sel,btn)
+ }
+ box.append(div)
+ }
+}
+function appendPads(items,probeOnly=false){
+ try{
+ if(!b||!items.length)throw Error('请先勾选候选焊盘')
+ const s=rows('sources',7),t=rows('probes',6)
+ for(const [name,pad] of items)if(!pad)throw Error(name+' 有多个等面积焊盘，请先指定引脚')
+ for(let [name,[l,x,y,w,h]] of items){
+ if(!probeOnly&&s.some(a=>a[0]===name||a[1]===l&&a[2]===x&&a[3]===y)||t.some(a=>a[0]===name))throw Error(name+' 位号或焊盘重复，请检查')
+ if(!/^[\w\u4e00-\u9fff][\w.\u4e00-\u9fff-]*$/.test(name))throw Error('位号不支持 '+name)
+ if(x-w/2< -1e-8||y-h/2< -1e-8||x+w/2>b.w+1e-8||y+h/2>b.h+1e-8)throw Error(name+' 超出板框')
+ if(!probeOnly)s.push([name,l,x,y,w,h,1])
+ let side=v('where'),a=+v('strip')
+ if(side!=='all'){
+ let hor=['left','right'].includes(side)
+ let gap=+v('gapmm'),outer=v('direction')==='out'
+ if(!(gap>=0&&a>0&&(outer||gap+a<=(hor?w:h))))throw Error(name+' 请检查边缘宽度及间距')
+ let shift=(gap+a/2)*(outer?1:-1)
+ if(hor){x+=(side==='left'?-1:1)*(w/2+shift);w=a}
+ else{y+=(side==='down'?-1:1)*(h/2+shift);h=a}
+ }
+ if(x-w/2< -1e-8||y-h/2< -1e-8||x+w/2>b.w+1e-8||y+h/2>b.h+1e-8)throw Error(name+' 测温条超出板框')
+ t.push([name,l,+x.toFixed(8),+y.toFixed(8),w,h])
+ }
+ if(Math.max(s.length,t.length)>24)throw Error('热源与测点各支持 24 个')
+ commit();undoState=[v('sources'),v('probes')]
+ $('sources').value=s.join('\n');$('probes').value=t.join('\n');dirty()
+ choices.forEach(a=>a.checked=false);listChoices();draw(false)
+ msg('已加入 '+items.length+(probeOnly?' 个测点':' 组热源和测点')+'，请核对位置及网格')
+ if(v('where')!=='all'&&+v('strip')<+v('cell'))warn('边缘宽度小于网格，建议减小网格复算。')
+ }catch(err){warn(err.message)}
+}
+function snap(e){
+ let [x,y]=xy(e).map(Number)
+ let p=b.flashes?.filter(([l,u,vv,w,h])=>l===+v('layer')&&Math.abs(x-u)<=w/2&&Math.abs(y-vv)<=h/2).sort((a,b)=>a[3]*a[4]-b[3]*b[4])[0]
+ if(!p)return warn('未点中蓝框。可切换至 ＋ 热源 手动添加。')
+ let name=prompt('确认位号 · '+p[5]+' '+p[6]+' · '+p[3]+' × '+p[4]+' mm，按外接矩形发热',p[5]||'Q'+(v('sources').split('\n').filter(Boolean).length+1))
+ if(name)appendPads([[name.trim(),p]])
+}
+$('overlay').onchange=()=>{if(b)draw(false)}
+$('findref').oninput=()=>{listChoices();if(b)draw(false)}
+$('selectQ').onclick=()=>{choices.forEach(a=>a.checked=/^Q\d/i.test(a.n)&&a.arr.length>0);$('findref').value='';listChoices();draw(false)}
+$('addBatch').onclick=()=>appendPads(choices.filter(a=>a.checked).map(a=>[a.n,a.arr[a.index]]))
+$('undo').onclick=()=>{if(undoState){[$('sources').value,$('probes').value]=undoState;undoState=null;dirty()}}
+
+// Compare two solutions at identical times; steady and transient have separate tests.
+function compareMesh(a,b0,cfg,pct,absolute){
+ if(a.nx===b0.nx&&a.ny===b0.ny)throw Error('实际网格相同，请减小目标尺寸')
+ if(a.t.length!==b0.t.length||a.t.some((x,i)=>x!==b0.t[i]))throw Error('时间轴不一致')
+ const out=[['Source','Probe','FinalHeat_coarse_K','FinalHeat_fine_K','MaxAbsDelta_K','At_s','SteadyDelta_K','MaxRatio','MinCells','Status','WorstRatio_s_or_steady','EarlyMax_K','EarlyTo_s','RasterCoarse_um','RasterFine_um','Focus_mm']]
+ const end=a.t.indexOf(cfg.heat),unit=cfg.mode==='unit'
+ for(let j=0;j<a.steady.length;j++)for(let k=0;k<cfg.probes.length;k++){
+ let max=-1,at=0,ratio=0,worst=0,early=0,stop=Math.min(2,cfg.heat)
+ const score=(x,y)=>Math.abs(x-y)/(absolute+pct*.01*Math.abs(y))
+ for(let i=0;i<a.t.length;i++){
+ let x=a.z[i][j][k],y=b0.z[i][j][k],diff=Math.abs(x-y)
+ if(a.t[i]<=stop)early=Math.max(early,diff)
+ else if(i&&a.t[i-1]<stop){
+ const f=(stop-a.t[i-1])/(a.t[i]-a.t[i-1])
+ early=Math.max(early,Math.abs((1-f)*(a.z[i-1][j][k]-b0.z[i-1][j][k])+f*(x-y)))
+ }
+ if(diff>max){max=diff;at=a.t[i]}
+ if(score(x,y)>ratio){ratio=score(x,y);worst=a.t[i]}
+ }
+ let u=a.steady[j][k],v=b0.steady[j][k]
+ if(score(u,v)>ratio){ratio=score(u,v);worst='steady'}
+ const spans=b0.ports.filter(p=>p.role==='source'?(unit?p.name===cfg.sources[j][0]:cfg.sources.some(s=>s[0]===p.name&&s[6]>0)):p.name===cfg.probes[k][0])
+ const cells=Math.min(...spans.map(p=>p.cells))
+ out.push([unit?cfg.sources[j][0]:'Load',cfg.probes[k][0],a.z[end][j][k],b0.z[end][j][k],max,at,Math.abs(u-v),ratio,cells,ratio>1?'DIFF':cells<2.99999?'THIN':'OK',worst,early,stop,a.pixel_um??'',b0.pixel_um??'',cfg.focus||0])
+ }
+ return out
+}
+let comparison=null
+function reportTable(id,rows0){
+ const tab=document.createElement('table')
+ for(const line of rows0){let tr=tab.insertRow();for(const x of line)tr.insertCell().textContent=typeof x==='number'?+x.toPrecision(5):x}
+ $(id).replaceChildren(tab)
+}
+function resetCheck(){
+ finest=null;$('finecsv').disabled=true;comparison=null;$('resultsCheck').replaceChildren();$('checkcsv').disabled=true
+ $('checkinfo').textContent='先查看小于 3 格的端口，再选择细网格。'
+}
+let viaRows=[]
+$('holeCSV').onclick=()=>csvRows('PTH_review.csv',viaRows)
+$('auditRun').onclick=async()=>{
+ const id=rev
+ try{
+ $('auditRun').disabled=true;msg('检查中，正在构建网格…')
+ let a=config(false),q=await post('solve',{...a,auditOnly:true})
+ if(id!==rev)return
+ $('prebox').hidden=false;$('prebox').open=true
+ $('predesc').textContent=q.nx+' × '+q.ny+' 格 · 板级节点 '+q.nodes+' · 上游内存估算 '+q.estimateMB+' MB（不含全部附加节点与输出）'
+ $('holeBlock').hidden=!q.viaReview.length
+ viaRows=[['附近端口','距框 mm','X mm','Y mm','钻径 mm','孔铜 mm²',...a.cu.flatMap((_,i)=>['L'+(i+1)+' 近 %','L'+(i+1)+' 远 %'])],...q.viaReview]
+ if(q.viaReview.length)reportTable('holeTab',viaRows)
+ reportTable('pretab',[['位置','类型','短边格数','网格覆铜 %','原图覆铜 %'],...q.ports.map(x=>[x.name,x.role==='source'?'热源':'测点',x.cells,100*x.fill,100*x.raw])])
+ warn(q.notes.join(String.fromCharCode(10)))
+ msg('检查完成，请在板图下方核对结果')
+ }catch(e){warn(e.message);msg('检查未通过')}finally{$('auditRun').disabled=false}
+}
+let shortRows=null
+function earlyView(ref=null){
+ const stop=Math.min(2,d.heat),ts=[.1,.5,1,2].filter(t=>t<stop).concat(stop)
+ const head=['激励','测点','中心距 mm',...ts.map(t=>t+' s')]
+ if(ref)head.push('全板末值 K','末值差 K','最大绝对差 K','稳态差 K')
+ const out=[head]
+ function sample(sol,t,j,k){
+  let i=sol.t.findIndex(x=>x>=t)
+  if(i<0)throw Error('采样时间不足')
+  if(sol.t[i]===t)return sol.z[i][j][k]
+  const v0=sol.z[i-1][j][k]
+  return v0+(sol.z[i][j][k]-v0)*(t-sol.t[i-1])/(sol.t[i]-sol.t[i-1])
+ }
+ names().forEach((name,j)=>d.probes.forEach(([p,l,x,y],k)=>{
+  const src=d.sources[j],dist=d.mode==='unit'?Math.hypot(x-src[2],y-src[3]):''
+  const row=[name,p,dist,...ts.map(t=>sample(r,t,j,k))]
+  if(ref){
+   const end=sample(ref,stop,j,k),delta=row.at(-1)-end
+   let peak=Math.abs(delta)
+   r.t.forEach((t,i)=>{if(t<=stop)peak=Math.max(peak,Math.abs(r.z[i][j][k]-ref.z[i][j][k]))})
+   row.push(end,delta,peak,r.steady[j][k]-ref.steady[j][k])
+  }
+  out.push(row)
+ }))
+ shortRows=out;reportTable('early',out)
+ $('reference').disabled=!d.focus
+ $('earlyNote').textContent=(r.reduction?'局部降阶节点 '+r.reduction.join(' → '):'全板求解')+' · 至 '+stop+' s'+(ref?' · 已与同网格全板比较':'')
+}
+$('earlyCSV').onclick=()=>{if(shortRows)csvRows('Early_K.csv',shortRows)}
+$('reference').onclick=async()=>{
+ if(!r||!d.focus)return
+ const sol=r,mark=rev
+ try{
+ $('reference').disabled=true;$('earlyNote').textContent='正在复算同网格完整模型…'
+ const full=await post('solve',{...d,focus:0,checkOnly:true})
+ if(r===sol&&mark===rev)earlyView(full)
+ }catch(e){if(r===sol)$('earlyNote').textContent=e.message}
+ finally{if(r===sol)$('reference').disabled=false}
+}
+function diagnostics(){
+ $('timeZ').hidden=d.mode!=='unit';$('matrixTime').value=Math.min(2,d.heat);paintTimeMatrix()
+ driveReset()
+ earlyView()
+ clearMeasure();$('measPower').disabled=d.mode!=='unit'
+ $('tmstatus').textContent=''
+ resetCheck()
+ $('finer').value=Math.max(.1,+(d.cell*.75).toPrecision(5))
+ $('mix').hidden=d.mode!=='unit'
+ reportTable('porttable',[['位置','类型','短边格数','网格覆铜 %','原图覆铜 %'],...r.ports.map(p=>[p.name,p.role==='probe'?'测点':'热源',p.cells,100*p.fill,100*p.raw])])
+}
+let finest=null
+$('finecsv').onclick=()=>{
+ if(!finest)return
+ const {sol,mm}=finest
+ const lines=[['Time_s',...names().flatMap(n=>d.probes.map(([p])=>n+'_to_'+p+'_rise_K'))]]
+ sol.t.forEach((t,i)=>lines.push([t,...sol.z[i].flat()]))
+ csvRows('Fine_'+mm+'mm.csv',lines)
+}
+$('checkmesh').onclick=async()=>{
+ if(!r)return
+ const original=r,cfg=d,mark=rev
+ resetCheck()
+ const keys=['checkmesh','finer','pct','absolute','passes','tmcheck','solve']
+ let completed=[],okCount=0
+ try{
+ let cell=num(v('finer')),pct=num(v('pct')),absolute=num(v('absolute')),passes=+v('passes')||1
+ if(cell<.1||cell>=cfg.cell||pct<=0||absolute<=0)throw Error('细网格须 ≥0.1 mm 且小于当前值，两项容差须为正数')
+ if(cfg.mode==='load'&&!cfg.sources.some(s=>s[6]>0))throw Error('所有功耗为零，无法判断')
+ keys.forEach(k=>$(k).disabled=true)
+ let last=original,prev=cfg.cell
+ for(let level=1;level<=passes;level++){
+ if(cell<.1||original.w*original.h*cfg.cu.length/cell**2>=650000)throw Error('下一档超出网格范围，已停止加密')
+ $('checkinfo').textContent='第 '+level+' 轮 · '+cell+' mm · 复算中，原结果保留…'
+ let fine=await post('solve',{...cfg,cell,checkOnly:true})
+ if(mark!==rev||r!==original)return
+ let rows0=compareMesh(last,fine,cfg,pct,absolute)
+ const csv0=rows0.map((row,i)=>[...row,...(i?[prev,cell,pct,absolute]:['Coarse_mm','Fine_mm','Rel_pct','Abs_K'])])
+ if(!comparison)comparison=csv0
+ else comparison.push(...csv0.slice(1))
+ finest={sol:fine,mm:cell}
+ const n=rows0.slice(1).filter(row=>row[9]==='OK').length
+ completed.push((fine.pixel_um!==last.pixel_um?'铜图像素已变化，建议锁定复算 · ':'')+prev+' → '+cell+' mm · '+n+'/'+(rows0.length-1)+' 满足')
+ okCount=n===rows0.length-1?okCount+1:0
+ $('checkinfo').textContent=completed.join(' ｜ ')+(okCount>=2?' · 连续两档满足数值容差':' · 尚无连续两档通过记录')+'。下表为最近一轮，原曲线不变。'+fine.notes.join(' ')
+ reportTable('resultsCheck',[['热源','测点','加热末粗 K','加热末细 K','最大差 K','时刻 s','稳态差 K','容差倍数','最少格数','结果','最差时刻 s','前 2 秒最大差 K'],...rows0.slice(1).map(row=>[...row.slice(0,9),{DIFF:'超差',THIN:'分辨率低',OK:'满足'}[row[9]],row[10],row[11]])])
+ if(cell<=.1)break
+ prev=cell;last=fine;cell=Math.max(.1,+(.75*cell).toPrecision(5))
+ }
+ }catch(e){$('checkinfo').textContent=completed.join(' ｜ ')+' '+e.message}finally{
+ keys.forEach(k=>$(k).disabled=false)
+ $('checkcsv').disabled=!comparison;$('finecsv').disabled=!finest
+ }
+}
+$('tmcheck').onclick=async()=>{
+ if(!r)return
+ const id=rev,cfg=d,sol=r
+ try{
+ if(cfg.steps>30||!Number.isInteger(cfg.steps))throw Error('请选 4～30 的整数步数后再加倍')
+ $('tmcheck').disabled=$('checkmesh').disabled=true
+ $('tmstatus').textContent='正在将每段步数加倍…'
+ const fine=await post('solve',{...cfg,steps:2*cfg.steps,checkOnly:true})
+ if(id!==rev||r!==sol)return
+ let peak=-1,where=''
+ sol.t.forEach((t,i)=>{
+ if(Math.abs(t-fine.t[2*i])>1e-8*(1+t))throw Error('时间轴不一致')
+ sol.z[i].forEach((row,j)=>row.forEach((val,k)=>{
+ let err=Math.abs(val-fine.z[2*i][j][k])
+ if(err>peak){peak=err;where=names()[j]+' → '+d.probes[k][0]+' @ '+(+t.toPrecision(5))+' s'}
+ }))
+ })
+ $('tmstatus').textContent='步数 '+cfg.steps+' → '+2*cfg.steps+' · 测点最大差 '+peak.toPrecision(4)+' K · '+where
+ }catch(e){$('tmstatus').textContent=e.message}finally{$('tmcheck').disabled=$('checkmesh').disabled=false}
+}
+for(let k of ['passes','finer','pct','absolute'])$(k).oninput=resetCheck
+function csvRows(name,arr){download(name,'\ufeff'+arr.map(x=>x.join(',')).join('\r\n'))}
+$('checkcsv').onclick=()=>{if(comparison)csvRows('Mesh_check.csv',comparison)}
+$('matrixcsv').onclick=()=>csvRows(d.mode==='unit'?'Steady_K_per_W.csv':'Steady_rise_K.csv',[['Probe_down_Source_across',...names()],...d.probes.map(([n],k)=>[n,...r.steady.map(line=>line[k])])])
+// Linear superposition from the independently computed step responses.
+function mixRows(cfg,solution){
+ let cols=[['Time_s','Probe',...cfg.sources.map(s=>s[0]+'_K'),'Sum_K','Temperature_C']]
+ solution.t.forEach((t,i)=>cfg.probes.forEach(([n],k)=>{
+ let vals=cfg.sources.map((s,j)=>solution.z[i][j][k]*s[6]),total=vals.reduce((a,b)=>a+b,0)
+ cols.push([t,n,...vals,total,cfg.ambient+total])
+ }))
+ return cols
+}
+$('mix').onclick=()=>exportCase(true)
+
+// Independent linear load cases remain separate from the active project.
+let caseFields=[]
+function initLoadCase(){
+ $('fastcase').hidden=d.mode!=='unit'
+ if(d.mode!=='unit')return
+ $('caseinputs').replaceChildren()
+ caseFields=d.sources.map(row=>{
+ let label=document.createElement('label'),field=document.createElement('input')
+ label.textContent=row[0]+' · W'
+ field.type='number';field.min=0;field.max=1000;field.step='any';field.value=row[6]
+ field.oninput=caseSummary;label.append(field);$('caseinputs').append(label)
+ return field
+ })
+ caseSummary()
+}
+function loadConfig(){
+ let sources=d.sources.map((row,j)=>{
+ let pw=caseFields[j].value
+ if(pw===''||!Number.isFinite(+pw)||+pw<0||+pw>1000)throw Error('请检查 '+row[0]+' 的功耗')
+ return [...row.slice(0,6),+pw]
+ })
+ return {...d,sources,mode:'load'}
+}
+function caseSummary(){
+ try{
+ let cfg=loadConfig(),p=cfg.sources.map(x=>x[6])
+ const sum=(z,k)=>p.reduce((v,x,j)=>v+x*z[j][k],0)
+ const end=r.t.indexOf(d.heat)
+ let body=cfg.probes.map(([n],k)=>{
+ let vec=r.z.map(z=>sum(z,k)),peak=Math.max(...vec)
+ return [n,vec[end],peak,r.t[vec.indexOf(peak)],peak+d.ambient,sum(r.steady,k)]
+ })
+ reportTable('casesummary',[['测点','加热末 K','峰值 K','峰值时刻 s','峰温 °C','稳态 K'],...body])
+ $('casemsg').textContent='合计 '+(+p.reduce((a,b)=>a+b,0).toPrecision(6))+' W · 同时起停，峰值按采样点统计'
+ }catch(e){$('casesummary').replaceChildren();$('casemsg').textContent=e.message}
+}
+function exportCase(detail){
+ try{
+ let cfg=loadConfig(),rows0=mixRows(cfg,r)
+ if(detail)return csvRows('Load_contributions.csv',rows0)
+ let n=cfg.probes.length
+ let wide=[['Time_s',...cfg.probes.flatMap(([name])=>[name+'_rise_K',name+'_C'])]]
+ r.t.forEach((t,i)=>wide.push([t,...rows0.slice(1+i*n,1+(i+1)*n).flatMap(row=>row.slice(-2))]))
+ csvRows('Load_time.csv',wide)
+ }catch(e){$('casemsg').textContent=e.message}
+}
+$('casecsv').onclick=()=>exportCase(false)
+$('casejson').onclick=()=>{try{download('PCB_load_case.json',JSON.stringify(loadConfig()))}catch(e){$('casemsg').textContent=e.message}}
+$('casezero').onclick=()=>{for(let f of caseFields)f.value=0;caseSummary()}
+$('casereset').onclick=initLoadCase
+
+const envDefaults={length:['外长 mm',90],width:['外宽 mm',60],height:['外高 mm',25],wall:['壁厚 mm',2],grams:['实重 g',0],density:['密度 kg/m³',2700],specific:['比热 J/kgK',900],conductivity:['壳 k W/mK',160],inside:['内部 h',5],outside:['外部 h',10],base:['基座热导 W/K',0]}
+for(let [k,[text0,val]] of Object.entries(envDefaults))$('envgrid').insertAdjacentHTML('beforeend','<label>'+text0+'<input type="number" step="any" id="env_'+k+'" value="'+val+'"></label>')
+function setEnv(env={}){
+ $('envmode').value=env.mode||'bare';$('housing').hidden=v('envmode')==='bare'
+ const preset=v('envmode')==='plastic'?{density:1150,specific:1400,conductivity:.22}:{}
+ for(let [k,[,def]] of Object.entries(envDefaults))$('env_'+k).value=env[k]??preset[k]??def
+}
+$('envmode').onchange=()=>{
+ const bare=v('envmode')==='bare'
+ let saved={mode:v('envmode')}
+ for(let k of ['length','width','height','wall','grams','inside','outside','base'])saved[k]=v('env_'+k)
+ setEnv(saved)
+ for(let k of ['top','bottom','side'])$(k).value=bare?defaults[k]:5
+ dirty()
+}
+function environment(){
+ const mode=v('envmode'),e={mode}
+ if(mode!=='bare')for(let k in envDefaults)e[k]=num(v('env_'+k))
+ return e
+}
+function packages(){
+ const p=Object.create(null)
+ for(let line of v('rc').split('\n').filter(x=>x.trim())){
+ let [n,...t]=split(line)
+ if(!n||p[n]||t.length%2||!t.length||t.length>24||t.some(z=>num(z)<=0))throw Error('请检查封装位号及 RC 参数 '+n)
+ p[n]=[];while(t.length)p[n].push([num(t.shift()),num(t.shift())])
+ }
+ return p
+}
+function showPackages(p){$('rc').value=Object.entries(p).map(([n,a])=>[n,...a.flat()].join(',')).join('\n')}
+function safe(fn){try{return fn()}catch(e){warn(e.message);$('editTip').textContent=e.message}}
+const historyFields=['sources','probes','pads','rc']
+let past=[],future=[],drag=null
+function snapState(){return historyFields.map(v)}
+function commit(){past.push(snapState());if(past.length>50)past.shift();future=[];undoState=null}
+function restore(from,to){if(!from.length)return;to.push(snapState());let state=from.pop();historyFields.forEach((k,i)=>$(k).value=state[i]);undoState=null;dirty()}
+$('back').onclick=()=>restore(past,future)
+$('forward').onclick=()=>restore(future,past)
+$('cloneRC').onclick=()=>safe(()=>{
+ const p=packages(),first=split(v('rc').trim().split('\n')[0])[0]
+ if(!first||!p[first])throw Error('请先填写一个已知模型')
+ if(!confirm('用首行 RC 覆盖当前所有 Q 位号的封装参数？'))return
+ for(let [n] of rows('sources',7))if(/^Q/i.test(n))p[n]=p[first]
+ commit();showPackages(p);dirty()
+})
+$('rsApply').onclick=()=>safe(()=>{
+ let a=rows('sources',7),names0=split(v('rsName')),pw=num(v('rsI'))**2*num(v('rsR'))/1000
+ if(pw<0||pw>1000||names0.length<1||names0.length>2||new Set(names0).size!==names0.length)throw Error('请检查分流电阻参数')
+ for(let n of names0){let row=a.find(o=>o[0]===n);if(!row)throw Error('先添加热源 '+n);row[6]=pw/names0.length}
+ commit();$('sources').value=a.join('\n');dirty();$('rsOut').textContent='合计 '+pw.toFixed(4)+' W'
+})
+function portRows(){
+ return {H:rows('sources',7),T:rows('probes',6),P:rows('pads',6).map((a,i)=>['垫'+(i+1),...a])}
+}
+function targets(){
+ const last=v('target'),a=[]
+ try{for(let [key,group] of Object.entries(portRows()))group.forEach(([n],i)=>a.push(new Option(({H:'热源 ',T:'测点 ',P:'导热垫 '})[key]+n,key+i)))}catch{}
+ $('target').replaceChildren(...a)
+ if(a.some(o=>o.value===last))$('target').value=last
+}
+function selectTool(k){
+ $('place').value=k
+ $('board').style.touchAction=['boxH','boxT','boxP','move','clone'].includes(k)?'none':'auto'
+ $('editTip').textContent=({boxH:'在散热焊盘上拖框，松开后输入位号。按当前测温规则同步生成测点。',boxT:'拖框指定独立测温区域。',boxP:'在顶层或底层框选导热垫。',move:'从要移动的框内拖动。重叠时优先下拉列表选中的对象。',clone:'点击新中心复制选中对象。同名测点和封装参数随热源一起复制。'})[k]||'点选焊盘，或直接拖框。'
+}
+for(let [id,key] of Object.entries({boxHeat:'boxH',boxSense:'boxT',boxPad:'boxP',movePort:'move',stamp:'clone'}))$(id).onclick=()=>selectTool(key)
+$('place').onchange=()=>selectTool(v('place'))
+function fit(row){
+ let [,l,x,y,w,h]=row
+ if(!b||![x,y,w,h].every(Number.isFinite)||w<=0||h<=0||x-w/2< -1e-7||y-h/2< -1e-7||x+w/2>b.w+1e-7||y+h/2>b.h+1e-7)throw Error('区域超出板框或尺寸无效')
+}
+const rnd=x=>Math.round(x*1e6)/1e6
+function savePorts(o,p,key){
+ if(o.H.length>24||o.T.length>24)throw Error('热源和测点分别最多 24 个')
+ commit()
+ $('sources').value=o.H.join('\n');$('probes').value=o.T.join('\n');$('pads').value=o.P.map(x=>x.slice(1)).join('\n');showPackages(p)
+ dirty();if(key)$('target').value=key
+}
+function nextName(a,prefix){let i=1;while(a.some(q=>q[0]===prefix+i))i++;return prefix+i}
+function askName(a,prefix){
+ const n=prompt('输入位号或测点名称',nextName(a,prefix))?.trim()
+ if(n&&(!/^[\w\u4e00-\u9fff][\w\u4e00-\u9fff-]*$/.test(n)||a.some(q=>q[0]===n)))throw Error('名称无效或已存在')
+ return n
+}
+$('offsetProbe').onclick=()=>safe(()=>{
+ const key=v('target'),o=portRows(),row=o[key[0]]?.[+key.slice(1)]
+ if(!b||!row||key[0]==='P')throw Error('先更新板图并选择热源或测点')
+ const [,l,x,y,w,h]=row
+ const item=[nextName([...o.T,...o.H],'TC'),l,rnd(x+num(v('offsetX'))),rnd(y+num(v('offsetY'))),w,h]
+ fit(item);o.T.push(item);savePorts(o,packages(),'T'+(o.T.length-1))
+ $('editTip').textContent=item[0]+' 已添加，可在测点表修改尺寸。请核对该位置是否有铜。'
+})
+function transform(action,xy0,key=v('target')){
+ const o=portRows(),p=packages(),kind=key[0],idx=+key.slice(1),arr=o[kind],row=arr?.[idx]
+ if(!b||!row)throw Error('请先更新板图并选定对象')
+ const [n,l,x,y]=row
+ const pair=kind==='H'&&o.T.find(t=>t[0]===n)
+ if(action==='delete'){
+ arr.splice(idx,1)
+ if(kind==='H'){delete p[n];if(pair)o.T.splice(o.T.indexOf(pair),1)}
+ return savePorts(o,p)
+ }
+ if(action==='clone'){
+ const name=kind==='P'?'垫'+(arr.length+1):askName([...o.H,...o.T],kind==='H'?'Q':'T')
+ if(!name)return
+ const copy=[...row];copy[0]=name;copy[1]=+v('layer');copy[2]=xy0[0];copy[3]=xy0[1];fit(copy)
+ if(kind==='P'&&![1,b.fill.length].includes(copy[1]))throw Error('导热垫只能在外层')
+ if(pair){let t=[...pair];t[0]=name;t[1]+=copy[1]-l;t[2]=rnd(t[2]+copy[2]-x);t[3]=rnd(t[3]+copy[3]-y);fit(t);if(t[1]<1||t[1]>b.fill.length)throw Error('测点层号越界');o.T.push(t)}
+ if(kind==='H'&&p[n])p[name]=p[n]
+ arr.push(copy);key=kind+(arr.length-1)
+ }else for(let a of pair?[row,pair]:[row]){
+ if(action==='rotate'){let dx=a[2]-x;a[2]=rnd(x-a[3]+y);a[3]=rnd(y+dx);[a[4],a[5]]=[a[5],a[4]]}
+ else{a[2]=rnd(a[2]+xy0[0]);a[3]=rnd(a[3]+xy0[1])}
+ fit(a)
+ }
+ savePorts(o,p,key)
+}
+$('rotate').onclick=()=>safe(()=>transform('rotate'))
+$('dropPort').onclick=()=>safe(()=>transform('delete'))
+function box(key,start,end){
+ const l=+v('layer'),x=rnd((start[0]+end[0])/2),y=rnd((start[1]+end[1])/2),w=rnd(Math.abs(end[0]-start[0])),h=rnd(Math.abs(end[1]-start[1]))
+ fit(['',l,x,y,w,h])
+ let o=portRows()
+ if(key==='boxH'){
+ let n=askName([...o.H,...o.T],'Q');if(n){appendPads([[n,[l,x,y,w,h]]]);$('target').value='H'+o.H.length}
+ return
+ }
+ if(key==='boxT'){
+ let n=askName(o.T,'T');if(!n)return
+ o.T.push([n,l,x,y,w,h])
+ }else{
+ if(![1,b.fill.length].includes(l))throw Error('导热垫请放在外层')
+ let t=num(v('timT')),k=num(v('timK')),r0=num(v('timR'))
+ if(t<=0||k<=0||r0<0)throw Error('检查导热垫厚度、导热系数和接触热阻')
+ o.P.push(['垫',l,x,y,w,h,rnd(1/(t*.001/k+r0*1e-6))])
+ }
+ savePorts(o,packages(),key[3]+(o[key[3]].length-1))
+}
+const canvas=$('board')
+canvas.onpointerdown=e=>safe(()=>{
+ let mode=v('place')
+ if(!b||!['boxH','boxT','boxP','move','clone'].includes(mode))return
+ const start=xy(e).map(Number)
+ if(mode==='clone')return transform('clone',start)
+ let key=null
+ if(mode==='move'){
+ let hits=[]
+ for(let [k,arr] of Object.entries(portRows()))arr.forEach(([,l,x,y,w,h],i)=>{if(l===+v('layer')&&Math.abs(x-start[0])<=w/2&&Math.abs(y-start[1])<=h/2)hits.push(k+i)})
+ if(!hits.length)throw Error('请从框内拖动')
+ key=hits.includes(v('target'))?v('target'):hits[0]
+ }
+ canvas.setPointerCapture(e.pointerId);drag={mode,start,key,id:e.pointerId}
+})
+canvas.onpointermove=e=>{
+ if(!drag||!b||drag.id!==e.pointerId)return
+ const [x,y]=xy(e).map(Number),[sx,sy]=drag.start
+ draw(false)
+ const g=canvas.getContext('2d'),dx=canvas.width/b.w,dy=canvas.height/b.h
+ g.strokeStyle='#f3fa89';g.lineWidth=3
+ if(drag.key){
+ let [,l,u,v0,w,h]=portRows()[drag.key[0]][+drag.key.slice(1)]
+ g.strokeRect((u+x-sx-w/2)*dx,(b.h-v0-y+sy-h/2)*dy,w*dx,h*dy)
+ }else g.strokeRect(sx*dx,(b.h-sy)*dy,(x-sx)*dx,(sy-y)*dy)
+ $('coord').textContent=Math.abs(x-sx).toFixed(2)+' × '+Math.abs(y-sy).toFixed(2)+' mm'
+}
+canvas.onpointercancel=()=>{drag=null;if(b)draw(false)}
+canvas.onpointerup=e=>safe(()=>{
+ if(!drag||drag.id!==e.pointerId)return
+ let {mode,start,key}=drag;drag=null
+ if(!b)return
+ const end=xy(e).map(Number);draw(false)
+ if(mode==='move')return transform(mode,end.map((x,i)=>x-start[i]),key)
+ box(mode,start,end)
+})
+function auxRows(){
+ let j=+v('which')
+ return [['Time_s',...r.aux_names.map(n=>n+'_C')],...r.t.map((t,i)=>[t,...r.aux[i][j].map(x=>x+d.ambient)])]
+}
+$('auxcsv').onclick=()=>csvRows(names()[+v('which')]+'_nodes.csv',auxRows())
+function auxDisplay(){
+ $('auxsection').hidden=!r.aux_names.length
+ if(!r.aux_names.length)return
+ let j=+v('which'),end=r.t.indexOf(d.heat)
+ reportTable('auxtable',[['节点','加热末 °C','结束 °C','稳态 °C'],...r.aux_names.map((n,i)=>[n,d.ambient+r.aux[end][j][i],d.ambient+r.aux.at(-1)[j][i],d.ambient+r.aux_steady[j][i]])])
+}
+
+let measured=null
+function clearMeasure(){
+ measured=null;$('compareBody').replaceChildren();$('compareMsg').textContent='';$('errcsv').disabled=true
+}
+function compareData(text,cfg,sol,j,absoluteC,watts){
+ let lines=text.replace(/^\ufeff/,'').split(/\r?\n/).filter(s=>s.trim())
+ if(lines.length<3)throw Error('需要表头和至少两行实测数据')
+ let sep=lines[0].includes('\t')?'\t':','
+ const fields=s=>s.split(sep).map(x=>x.trim().replace(/^"(.*)"$/,'$1'))
+ let header=fields(lines.shift())
+ if(!/^time_s$/i.test(header[0]))throw Error('首列需为 Time_s，时间从加热开始计秒')
+ let pairs=[]
+ header.slice(1).forEach((n,k)=>{let idx=cfg.probes.findIndex(row=>row[0]===n);if(idx>=0)pairs.push([k+1,idx,n])})
+ if(!pairs.length||new Set(header).size!==header.length)throw Error('检查测点列名是否对应且无重复')
+ if(cfg.mode==='unit'&&!(watts>0))throw Error('请填写实测单源阶跃的功耗')
+ let stats=pairs.map(()=>({peak:0,count:0,sse:0,sum:0,ref:0,early:0,ec:0})),last=-Infinity,i=1,ignored=0
+ let out=[['Source','Probe','Time_s','Measured_K','Predicted_K','Error_K']]
+ for(let line of lines){
+ let values=fields(line)
+ if(values.length!==header.length)throw Error('实测表格列数不一致')
+ let t=num(values[0])
+ if(t<=last)throw Error('时间须严格递增')
+ last=t
+ if(t<0||t>sol.t.at(-1)){ignored++;continue}
+ while(sol.t[i]<t)i++
+ let f=(t-sol.t[i-1])/(sol.t[i]-sol.t[i-1])
+ pairs.forEach(([col,k,n],p)=>{
+ if(!values[col])return
+ let m=num(values[col])-(absoluteC?cfg.ambient:0)
+ let pred=(sol.z[i-1][j][k]*(1-f)+sol.z[i][j][k]*f)*(cfg.mode==='unit'?watts:1),err=pred-m
+ let s=stats[p];s.count++;s.sum+=err;s.sse+=err*err;s.ref=Math.max(s.ref,Math.abs(m));s.peak=Math.max(s.peak,Math.abs(err))
+ if(t<=2){s.early=Math.max(s.early,Math.abs(err));s.ec++}
+ out.push([cfg.mode==='unit'?cfg.sources[j][0]:'Load',n,t,m,pred,err])
+ })
+ }
+ if(out.length<2)throw Error('无有效重叠数据')
+ const summary=[['测点','点数','偏差均值 K','RMSE K','最大绝对差 K','前 2 s 最大差 K','RMSE / 实测峰值 %']]
+ stats.forEach((s,p)=>{if(s.count){
+ const rms=Math.sqrt(s.sse/s.count)
+ summary.push([pairs[p][2],s.count,s.sum/s.count,rms,s.peak,s.ec?s.early:'—',s.ref>=.1?100*rms/s.ref:'—'])
+ }})
+ return {summary,out,ignored}
+}
+$('readcsv').onchange=async e=>{
+ let raw=e.target.files[0],sol=r,j=+v('which'),units=v('measUnit'),w=v('measPower')
+ e.target.value='';clearMeasure()
+ try{
+ if(!raw||raw.size>8000000)throw Error('请选择不超过 8 MB 的实测表')
+ let text=await raw.text()
+ if(r!==sol||+v('which')!==j||units!==v('measUnit')||w!==v('measPower'))return
+ measured=compareData(text,d,r,j,units==='C',d.mode==='unit'?num(w):1)
+ reportTable('compareBody',measured.summary)
+ $('compareMsg').textContent=names()[j]+' · '+(d.mode==='unit'?w+' W':'当前同时负载')+' · 忽略区间外 '+measured.ignored+' 行 · 误差为预测减实测'
+ $('errcsv').disabled=false
+ }catch(e){$('compareMsg').textContent=e.message}
+}
+$('errcsv').onclick=()=>{if(measured)csvRows('Measurement_errors.csv',measured.out)}
+$('emptycsv').onclick=()=>csvRows('Measurement_template.csv',[['Time_s',...d.probes.map(x=>x[0])],...r.t.map(t=>[t,...d.probes.map(()=>'')])])
+$('measPower').oninput=$('measUnit').oninput=clearMeasure
+$('which').oninput=()=>{clearMeasure();refresh()}
+
+// Superpose shifted 1 W responses with linearly interpolated step kernels.
+function driveCase(text,cfg,sol){
+ const rows0=text.trim().split(/\r?\n/).filter(t=>t.trim()).map(t=>t.split(/[,，\t]/).map(a=>a.trim()))
+ const head=rows0.shift()
+ if(!head||!/^time_s$/i.test(head[0])||head.length<2||new Set(head).size!==head.length)throw Error('首列 Time_s，后接热源名称，不可重复')
+ const ids=head.slice(1).map(n=>{let i=cfg.sources.findIndex(x=>x[0]===n);if(i<0)throw Error('未知热源 '+n);return i})
+ if(rows0.length<2||rows0.length>201)throw Error('请输入 1 至 200 段功耗及结束行')
+ let prev=ids.map(()=>0),last=-1,events=[]
+ const times=[]
+ rows0.forEach((row,i)=>{
+  if(row.length!==head.length)throw Error('第 '+(i+2)+' 行列数有误')
+  const [t,...pw]=row.map(num)
+  if((!i&&t!==0)||t<=last||t>cfg.heat)throw Error('时间从 0 递增，最大 '+cfg.heat+' s，请延长加热时间后再算')
+  if(pw.some(x=>x<0||x>1000))throw Error('各热源功耗应在 0 至 1000 W 之间')
+  if(i<rows0.length-1)pw.forEach((x,j)=>{if(x!==prev[j])events.push([t,ids[j],x-prev[j]])})
+  times.push(t);prev=pw;last=t
+ })
+ const stop=sol.t.indexOf(cfg.heat)
+ if(stop<1||cfg.mode!=='unit')throw Error('先运行逐个激励')
+ const changed=[...new Set(events.map(e=>e[0]))]
+ const detailed=(changed.length*stop+times.length)*Math.max(1,events.length)*cfg.probes.length<15000000
+ let grid=new Set(times)
+ if(detailed){
+  for(const t of changed)for(let i=1;i<=stop&&sol.t[i]+t<last;i++)grid.add(t+sol.t[i])
+ }else{
+  for(let i=0;i<=400;i++)grid.add(last*i/400)
+ }
+ const tvec=[...grid].sort((a,b)=>a-b)
+ const temps=tvec.map(()=>Array(cfg.probes.length).fill(0))
+ for(const [start,j,delta] of events){
+  let m=1
+  tvec.forEach((time,i)=>{
+   let u=time-start
+   if(u<=0)return
+   while(m<stop&&sol.t[m]<u)m++
+   const f=(u-sol.t[m-1])/(sol.t[m]-sol.t[m-1])
+   const a=sol.z[m-1][j],b=sol.z[m][j]
+   for(let k=0;k<a.length;k++)temps[i][k]+=delta*(a[k]+f*(b[k]-a[k]))
+  })
+ }
+ const summary=cfg.probes.map(([n],k)=>{
+  let peak=0;for(let i=1;i<temps.length;i++)if(temps[i][k]>temps[peak][k])peak=i
+  return [n,temps.at(-1)[k],temps[peak][k],tvec[peak],temps[peak][k]+cfg.ambient]
+ })
+ const csv=[['Time_s',...cfg.probes.flatMap(([n])=>[n+'_rise_K',n+'_C'])],...temps.map((row,i)=>[tvec[i],...row.flatMap(x=>[x,x+cfg.ambient])])]
+ return {csv,summary,detailed,negative:temps.some(a=>a.some(x=>x< -1e-5))}
+}
+let driveResult=null
+function driveReset(){
+ driveResult=null;$('driveOut').disabled=true;$('driveTable').replaceChildren()
+ $('driveInfo').textContent='功耗表独立保存。分段试算只更新本表，主图保持原工况。'
+}
+$('driveText').oninput=driveReset
+$('driveExample').onclick=()=>{
+ let line=(t,f)=>[t,...d.sources.map((s,i)=>f(i,s[6]))].join(',')
+ $('driveText').value=[['Time_s',...d.sources.map(s=>s[0])].join(','),line(0,(i,x)=>i%2?0:x),line(d.heat/3,(i,x)=>i%2?x:0),line(2*d.heat/3,()=>0),line(d.heat,()=>0)].join('\n')
+ driveReset()
+}
+$('driveFile').onchange=async e=>{
+ const file=e.target.files[0];if(!file)return
+ e.target.value=''
+ try{if(file.size>500000)throw Error('功耗表超过 500 KB');$('driveText').value=await file.text();driveReset()}catch(err){$('driveInfo').textContent=err.message}
+}
+$('driveRun').onclick=()=>{
+ driveReset()
+ try{
+ const result=driveCase(v('driveText'),d,r)
+ reportTable('driveTable',[['测点','结束 K','峰值 K','峰值时间 s','最高温 °C'],...result.summary])
+ driveResult=result;$('driveOut').disabled=false
+ $('driveInfo').textContent=(result.detailed?'已合并各阶跃采样时刻':'按 400 等分及切换时刻采样，短脉冲峰值可能漏采')+' · 线性叠加，仅更新本表。'+(result.negative?'发现负温升，需加密时间步或复核网格。':'')
+ }catch(e){$('driveInfo').textContent=e.message}
+}
+$('driveOut').onclick=()=>{if(driveResult)csvRows('BLDC_profile_temperature.csv',driveResult.csv)}
+$('driveSave').onclick=()=>download('BLDC_power.csv','\ufeff'+v('driveText'))
+
+function timeMatrix(){
+ if(!r||d.mode!=='unit')return
+ const t=num(v('matrixTime'))
+ if(t<0||t>d.heat)throw Error('时间须在 0 到 '+d.heat+' s 之间')
+ const i=r.t.findIndex(s=>s>=t)
+ const f=i?(t-r.t[i-1])/(r.t[i]-r.t[i-1]):0
+ return [['Probe_down_Source_across_'+t+'s_K_per_W',...names()],...d.probes.map(([n],k)=>[n,...names().map((_,j)=>i?(1-f)*r.z[i-1][j][k]+f*r.z[i][j][k]:0)])]
+}
+function paintTimeMatrix(){
+ $('zgrid').replaceChildren()
+ try{
+ const rows=timeMatrix();if(!rows)return
+ const table=document.createElement('table'),hide=$('hideSelf').checked
+ const off=[]
+ rows.slice(1).forEach(row=>row.slice(1).forEach((x,j)=>{if(row[0]!==rows[0][j+1])off.push(x)}))
+ const max=Math.max(1e-12,...off)
+ rows.forEach((row,k)=>{
+ const tr=table.insertRow()
+ row.forEach((x,j)=>{
+ const td=tr.insertCell()
+ if(!k||!j){td.textContent=k||j?x:'测点 ↓ / 热源 →';return}
+ const same=row[0]===rows[0][j]
+ td.textContent=hide&&same?'—':+x.toPrecision(5)
+ td.style.backgroundColor=same?'#e8eef4':'rgba(245,154,50,'+Math.min(.78,Math.max(0,x/max)*.78)+')'
+ td.title=rows[0][j]+' → '+row[0]+' · '+x+' K/W'
+ })
+ })
+ $('zgrid').replaceChildren(table)
+ }catch(e){$('zgrid').textContent=e.message}
+}
+$('matrixTime').oninput=$('hideSelf').onchange=paintTimeMatrix
+$('zsave').onclick=()=>{try{csvRows('Zth_'+v('matrixTime')+'s.csv',timeMatrix())}catch(e){$('zgrid').textContent=e.message}}
+$('shortRun').onclick=()=>{
+ $('mode').value='unit';$('heat').value=2;$('cool').value=0;$('steps').value=16;dirty()
+ msg('已设为单源 1 W、加热 2 s、冷却 0 s、每段 16 步。网格和材料不变。')
+}
+
+$('guide').onclick=()=>download('PCB_Thermal_guide.txt','\ufeff'+"# PCB Thermal 0.6.1 · BLDC 功率板热分析\n\n## 打开程序\n\n- 单文件版保存完整的 PCB_Thermal_v0.6.1.html。用桌面 Chrome 或 Edge 打开，首次启动也不需要联网。等待“离线引擎已就绪”。浏览器脚本和 WebAssembly 必须可用，聊天软件内置预览可能无法运行。计算在独立线程中完成，停止并重启会放弃正在计算的任务，保留页面上的输入。不要在运行中刷新。保存工程会下载 JSON，含板图和网络信息。\n- Windows x64 便携版解压整个 ZIP 至较短的本地路径，双击根目录 start.bat。无需安装 Python，依赖位于 runtime，不能单独移动启动脚本。保留黑色窗口，若未自动打开浏览器，复制窗口内的 127.0.0.1 地址。关掉窗口即停止服务。selftest.bat 可离线检查核心功能。便携版的 Thermal/index.html 需要本机服务，不能当成独立版打开。\n- 两版共享工程格式。单文件版使用 Pyodide 0.27.7、NumPy 2.0.2、SciPy 1.14.1、OpenBLAS 0.3.26。WebAssembly 使用 32 位索引，默认按约 1.38 GB 预估求解限额筛查，实际可用内存取决于浏览器。大板或多档细网格可用 Windows x64 便携版。该版含 CPython 3.12.10、NumPy 2.2.6、SciPy 1.15.3。程序自身不上传工程。\n\n## 2 秒热耦合与分段功耗\n\n1. 导入 Gerber ZIP，核对叠层和过孔。按实物框选 Q1 漏极焊盘并配置热电偶测温区，用复制、移动、旋转设置 Q2～Q6，再加 Rs。无需 BOM。首次试算可先使用内置示例。\n2. 点“设置 2 s 耦合工况”，切为逐个 1 W 激励，冷却 0，每段 16 步。不会替换材料、网格及原始功耗。求解前检查后点开始计算。任意输入加热时刻可读瞬态热阻抗矩阵，行是测点，列是热源。测点在漏极边缘时，结果是该处的板温响应。只有测点名称与热源名称相同才标为灰底。\n3. 在多器件功耗试算内展开“分段功耗”。可点填入示例或载入 UTF-8 CSV。第一行为 Time_s,Q1,Q2,Rs，后续每行填时间和各器件功耗 W。例子如下。\n\n    Time_s,Q1,Q2,Rs\n    0,1,0,0.2\n    0.5,0,1.5,0.2\n    1.5,0,0,0\n    2,0,0,0\n\n4. 每行功耗保持至下一行，最后一行仅确定终点。未列的热源按零处理，列名严格匹配。最多 200 段，终点不得超过已求解的加热时长。若需先发热 2 秒再冷却 3 秒，将单源加热时长设 5 秒，功耗表从第 2 秒起置零、最后一行填第 5 秒。功耗表需单独保存，载入工程会清空该表。\n5. 各功耗变化量乘以相应的延时 1 W 阶跃曲线再相加，假定材料与边界线性恒定。输出是板上各测点的温度和温升，主图仍显示原工况。小表合并阶跃采样点，大表改用 400 等分附加切换时刻，峰值可能低估。避免直接输入 20 kHz PWM 开关波形，请用各阶段的平均损耗。没有进行非线性电热反馈或 RC 拟合。\n6. 网格复核可选连续两轮或三轮，会按指定轮数复算直至达到尺寸或资源上限。建议固定 Gerber 像素并观察连续两次比较，数值稳定仍需独立实测。\n\n## 快速验证相距 10 mm 的耦合\n\n1. 先按下面的流程建立发热焊盘。板图上方选“热源 Q1”，设 ΔX 为 10 mm、ΔY 为 0，点“按偏移添加测点”。新增 TC 与所选区域同层同尺寸，使用矩形中心距。可在测点表调整宽高，或先选漏极边测点再偏移。若有实际热电偶，优先用真实位置。改动后用板图“撤销”，位号列表的“撤回上次添加”只针对批量添加。\n2. 选逐个激励，设加热 2 s，冷却 0。先设 0.5 mm 网格、局部精细区外扩 0，求解前检查。核对附近孔表各层近环和远环，两圈各沿圆周采样 64 点，按灰度平均。距离从孔中心量到最近热源或测点矩形，框内为零。最多显示最近 250 个孔。孔径按钻径解释，若钻孔文件给的是成品孔径需核对。部分覆铜只是复核提示，不会改写上游孔壁模型。\n3. 计算后看“前 2 秒温升”。单源每次 1 W 时温升 K 数值等于该阶跃的瞬态热阻抗 K/W。负载模式是实际温升，不显示单一距离。0.1、0.5、1、2 s 按时间线性插值，提前关断时只统计加热段。温升很小时优先看绝对差。短时 CSV 只含摘要，完整曲线仍从原出口导出。\n4. 再做网格复核，比较前 2 秒最大差，同时看时间步加倍结果。自动导入可能随网格更换铜图像素，差异 CSV 会记录。若计划最细 0.25 mm，可先固定 25 µm 或更小，重新计算粗、细两档。锁定仅固定 Gerber 栅格，单元面等效计算仍会随网格改变。像素可设 5～200 µm，填 0 使用上游自动规则。\n5. 需要加速时，试填局部精细区外扩 6 mm。全板仍按指定网格组装 FVM，在热源、测点、导热垫矩形外围保留独立节点，远处使用每轴约三倍步长的双线性插值。板边、缺失层节点附近保留细格。远处没有逐孔强制加密。热导按 PᵀKP 投影，热容按行和集中，封装、壳体节点保持独立。热图远处由插值恢复。建模内存上限不变，局部区域过大时可能没有加速。\n6. 点“同网格全板对照”，复算关闭降阶的完整模型，主曲线仍为原结果。短时 CSV 增加末值、最大绝对差及稳态差。若超出容差，增大外扩或关闭降阶。局部降阶可能过度平滑狭窄铜路和隔离带，微弱响应可能出现负值。能量守恒不保证局部精度。最终判断建议用全板多档网格和实测数据。\n\n## 从零开始，不用 BOM\n\n1. 按本指南顶部说明运行相应版本。\n2. “导入 Gerber ZIP”选单板制造包。先用 sample/BLDC.zip 演练。也可用“打开工程”读 JSON。检查板框、孔数、铜层顺序。板图统一俯视，左下为原点，向上为正 Y。按板厂资料填写板厚、铜厚和介质厚度，修改后点“更新板图”。35 µm 是默认值。叠层错误会直接影响热扩散。\n3. 在板图选层，放大到 2× 或 4×。先选测温方式，再选“点选焊盘”点击漏极蓝框。没有蓝框或区域由多个图形组成时，用“框选热源”拖一个矩形，输入 Q1。按实际散热面框选，不要把整个封装外形当作漏极。点选功能取点击处最小的候选外接框，注意核对。\n4. 比如热电偶贴在焊盘右侧外面，选“右边”“向外”，离边间距 0.1 mm、边缘宽 0.5 mm。生成一条与边等长的测温区。若焊点很小，在左侧测温表调整中心与宽高，或“框选测点”另建 TC1。可同时保留整块平均和局部温度。间距从边界到条带近边计算。改变规则只影响后续新增的区域。\n5. 下拉框选热源 Q1，点击“复制到…”后点新中心并输入 Q2。重复至 Q6。同名测点和已填的 RC 会一起复制。旋转按俯视逆时针 90°。拖动从框内开始，重叠对象以列表选择优先。同名测点随热源移动，独立测点需另行定位。误操作用撤销或重做。左侧文本框可精调尺寸和坐标，直接编辑文本用系统撤销，改名时同步更新测点和 RC。\n6. 框选采样电阻散热区，输入 Rs。采样电阻菜单填 5 mΩ、25 A RMS 时写入 3.125 W。也可分别建 Rs1、Rs2，填写 Rs1,Rs2 后平分损耗。两端是两个独立端口，逐个激励时会分别施加 1 W。该处理不含电阻体内部热桥。\n7. 在“散热环境”选模式。设置环境温度，板、壳和空气初始均为该温度。再次核对“材料、过孔与散热边界”内的板面换热。切换场景会重设板面 h。按下“求解前检查”后核对网格分辨率和焊盘接触。先用 1 mm 检查设置，再逐步细化。\n8. 用“逐个激励”获得每个热源单独 1 W 的响应。板面可选择温度或温升后导出全部 CSV，Q1_to_Q2 表示 Q1 加热，Q2 测温。六 MOS 加一个分流电阻各配一个测点时，共 49 条。矩阵行是测点，列是热源。时间列为秒，非等间隔。只要加热曲线时冷却设 0。\n9. “多器件功耗试算”基于同一线性模型叠加，要求功耗同时起停。要看合成热图或壳温，另存负载工程后打开并运行。保存的 JSON 包含原始铜层、网络等信息，请注意保密。\n\n## 壳体与封装\n\n- 裸板为固定等效换热系数，未自动计算气流。局部散热区直接连到恒温环境。没有实际散热支路时不要添加。\n- 密闭壳使用壳内空气、内壁和外壁三个节点。PCB 表面及侧边经 h 到空气，空气经内部 h 到内壁，壳壁热导按壳材导热系数 × 中面面积 / 壁厚估算，外壁经外部 h 和可选基座热导连接环境。质量填 0 时按空心长方体估算，否则用实重。壳热容平分在内外节点。空气体积只扣除 PCB 包围盒，体积热容按 1200 J/(m³·K) 估算。固定 h 可含等效辐射。非 CFD，不能解析壳体面内温差、局部安装面温度和独立辐射。\n- 选择 PCB 背面所在层，输入导热垫参数，点“框选导热垫”。h = 1/(压缩厚度 m / k + 双面合计面接触热阻 m²K/W)。界面框输入 mm²K/W，后台乘 10⁻⁶。已有区域只储存换算后的附加 h，修改后请重画。该支路与空气散热并联，不扣除被覆盖面积的自然对流，厚垫自身热容未计入。壳体模式下该支路连接内壁。同一层的附加区域不可重叠。\n- 默认直接给 PCB 加热。配置封装后同一功率从芯片结点注入。每行格式为 Q1,R1,C1,R2,C2，支持 1～12 级 Cauer，每对参数为 K/W、J/K。拓扑为结点并 C1、串 R1、下级并 C2、串 R2 至 PCB。最后的热阻按接触权重并联分配到各单元。核对厂商安装面的定义、RC 顺序、封装是否单面散热和焊料热阻是否重复。首行可批量复制给相同的 Q 型号。请勿使用 Foster、整板 JA 或已经包含本板的模型。仅提供热网络接入，无 RC 拟合。Tj 为模型估算，不能由板面温度直接代替。\n- 节点温度 CSV 为当前激励下的 °C，含已配置的 Tj、壳内空气及内外壁。板面测点 CSV 和网格复核仍只针对板温。\n\n## 可信度判断\n\n- “仅在框内铜皮上注热和测温”默认关闭，便于旧版复现。启用后按 Gerber 覆铜栅格与矩形、单元三者的面积交集分配功率并平均测点。覆盖不超过 1% 会拒绝计算。原图覆铜是导入栅格的估计值，不含网名筛选。框内若包含其他铜岛仍会一起计入。网格覆铜与原图差超过 10 个百分点会提示。该选项不会改变单元间热导，无法消除窄缝和过孔的空间离散误差。\n- “网格复核”默认 2% 相对加 0.05 K 绝对容差，按各采样时刻与稳态检查。建议先检查 0.25～0.5 mm，再按内存情况加密。最多 3 轮，每轮用上一档结果作基准。达到指定轮数、尺寸下限或资源限制即停止。主曲线不变，可单独导出最后完成一档的测点温升。累计差异 CSV 包含所有完成轮次。短边少于 3 格时仍标分辨率不足。全板加密会消耗大量时间和内存，预估值不是硬性保证。局部降阶与全板复核见上文。\n- “时间步加倍复核”固定网格，将每段步数加倍，在共有时间点比较全部板温通道。短时热耦合重点查前 2 s。数值筛查通过不能保证实测精度。\n- 实测对比可下载空表。支持简单 UTF-8 CSV 或制表符文本，首列 Time_s、其余为测点名，时间严格递增。允许空值及不同采样间隔。以通电为零，软件按时间插值且不外推。单源输入实际恒定阶跃 W，合成负载按工程值。绝对温度减工程环境温度。误差为预测减实测。RMSE 按有效样点等权统计，实测绝对峰值小于 0.1 K 不给归一化百分比。没有自动补偿热电偶延迟或非恒定功率。建议用一组数据调整物理参数，另一组独立验证。\n")
+demo()
+
+</script></html>

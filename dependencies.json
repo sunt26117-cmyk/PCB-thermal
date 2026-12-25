@@ -1,0 +1,58 @@
+{
+  "web/python_stdlib.zip": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/python_stdlib.zip",
+    "16611534726e5d8ac2bd8f926410b2dcb8d6f49aa24913463533b457a2115c16"
+  ],
+  "web/blas-license": [
+    "https://raw.githubusercontent.com/OpenMathLib/OpenBLAS/v0.3.26/LICENSE",
+    "190b5a9c8d9723fe958ad33916bd7346d96fab3c5ea90832bb02d854f620fcff"
+  ],
+  "web/LICENSE": [
+    "https://raw.githubusercontent.com/pyodide/pyodide/0.27.7/LICENSE",
+    "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5"
+  ],
+  "web/pyodide-lock.json": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide-lock.json",
+    "9c45b916001a750f4102fc287494f3eab215909c7535c626a20db80fd6333e2c"
+  ],
+  "web/numpy-2.0.2-cp312-cp312-pyodide_2024_0_wasm32.whl": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/numpy-2.0.2-cp312-cp312-pyodide_2024_0_wasm32.whl",
+    "ebb61241d962b98b21597d7ce43b67668a6d5bab3acec4fbe958657320d7cd08"
+  ],
+  "web/pyodide.asm.wasm": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.asm.wasm",
+    "a50dd1843f805a0b7c45b61037ee0d7b26dfe85efe0e18ef95a34ad24e401f5f"
+  ],
+  "web/pyodide.asm.js": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.asm.js",
+    "6b4c90de5b7172873f04f21884d0e9d2274e305fe32116558fe3e4fbe3618d51"
+  ],
+  "web/pyodide.js": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.js",
+    "b4cb23a53aba19c221659b9fb40a2f18281d685691dc06647fb0afd0681baf98"
+  ],
+  "web/scipy-1.14.1-cp312-cp312-pyodide_2024_0_wasm32.whl": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/scipy-1.14.1-cp312-cp312-pyodide_2024_0_wasm32.whl",
+    "997c50a61564a8ce6a56ea98a42e7f4427e5eb98475a73233e83df6a184f415c"
+  ],
+  "web/py-license": [
+    "https://raw.githubusercontent.com/python/cpython/v3.12.10/LICENSE",
+    "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"
+  ],
+  "web/openblas-0.3.26.zip": [
+    "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/openblas-0.3.26.zip",
+    "787ea9a8a5cd160204388d03324b3b7ce5c9aea14b5680cec987f837e76c5198"
+  ],
+  "win/python.zip": [
+    "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+    "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+  ],
+  "win/scipy-1.15.3-cp312-cp312-win_amd64.whl": [
+    "",
+    "52092bc0472cfd17df49ff17e70624345efece4e1a12b23783a1ac59a1b728ed"
+  ],
+  "win/numpy-2.2.6-cp312-cp312-win_amd64.whl": [
+    "",
+    "c1f9540be57940698ed329904db803cf7a402f3fc200bfe599334c9bd84a40b2"
+  ]
+}

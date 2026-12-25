@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+*.pyc
+web/
+win/
+portable/
+*.zip
+!Thermal/sample/BLDC.zip
+*.csv
+*.log
+PCB_Thermal_*.html
