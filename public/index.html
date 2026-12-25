@@ -1,0 +1,1060 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCB Thermal · 功率板热分析</title>
+  <meta name="description" content="面向 BLDC 三相桥与分流电阻的 PCB 瞬态热分析工具，支持 Gerber ZIP 导入、焊盘框选、外壳与封装热网络建模及分段功耗分析。">
+  <meta property="og:title" content="PCB Thermal · 功率板热分析">
+  <meta property="og:description" content="面向 BLDC 三相桥与分流电阻的 PCB 瞬态热分析工具，支持 Gerber ZIP 导入、焊盘框选、外壳与封装热网络建模及分段功耗分析。">
+  <link rel="stylesheet" href="/web/styles.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/three.module.js",
+        "three/addons/": "/vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="cae-shell">
+    <!-- Top 3-Zone CAE Workstation Header -->
+    <header class="cae-header">
+      <div class="header-brand">
+        <h1>BLDC PCB Thermal</h1>
+        <span class="ver-tag">CAE v1.0</span>
+        <span id="offline" class="engine-status" data-state="loading">引擎加载中…</span>
+      </div>
+
+      <div class="header-tools">
+        <button id="btnOpenProject" type="button" class="btn btn-dark">打开工程</button>
+        <input id="fileOpenProject" type="file" accept=".json" hidden>
+        <button id="btnSaveProject" type="button" class="btn btn-dark">保存工程</button>
+        <button id="btnLoadSampleZip" type="button" class="btn btn-dark">示例 Gerber</button>
+        <button id="btnResetDemo" type="button" class="btn btn-dark">恢复默认</button>
+        <a id="btnDownloadHtml" href="/download/BLDC_PCB_Thermal_v1.0.html" download="BLDC_PCB_Thermal_v1.0.html" class="btn btn-dark" data-server-only="true">下载单文件 HTML</a>
+        <button id="btnGuide" type="button" class="btn btn-dark">工程指南</button>
+      </div>
+
+      <div class="header-actions">
+        <button id="cancelWork" type="button" class="btn btn-danger" style="display:none;">停止计算</button>
+        <button id="btnRunSolve" type="button" class="btn btn-primary">开始仿真</button>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="cae-workspace">
+      <!-- Left Collapsible Engineering Parameter Tree -->
+      <aside id="leftTree" class="left-tree" aria-label="仿真参数树">
+
+        <!-- 1. Gerber & PCB Stackup -->
+        <details class="param-group" open>
+          <summary>
+            <span>1. 板卡结构与叠层 (2~6L)</span>
+            <span id="sumBoardMeta" class="summary-meta">100×72 mm · 4L</span>
+          </summary>
+          <div class="param-body">
+            <div id="gerberDropzone" class="dropzone">
+              <div>
+                <div style="font-weight:600;font-size:12px;">导入 Gerber + 钻孔 ZIP</div>
+                <div id="gerberStatus" class="note-hint">支持拖放 ZIP，免 BOM / STEP 即可建模</div>
+              </div>
+              <button id="btnPickGerber" type="button" class="btn btn-sm">选择 ZIP</button>
+              <input id="fileGerber" type="file" accept=".zip" hidden>
+            </div>
+
+            <!-- Parsed Gerber Components / Pads Locator -->
+            <div id="gerberComponentsBox" class="sub-box" style="display:none;">
+              <div class="sub-box-title">
+                <span>Gerber 元件 / 焊盘定位</span>
+                <span id="compCountBadge" class="unit">0 项</span>
+              </div>
+              <input id="inCompSearch" type="text" placeholder="搜索位号或型号（如 Q1、Rs、MOSFET）…" style="width:100%;padding:4px 7px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;">
+              <div id="compList" class="comp-list"></div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="inBoardW">板长 X <span class="unit">mm</span></label>
+                <input id="inBoardW" type="number" step="0.5" min="10" max="200">
+              </div>
+              <div class="field">
+                <label for="inBoardH">板宽 Y <span class="unit">mm</span></label>
+                <input id="inBoardH" type="number" step="0.5" min="10" max="200">
+              </div>
+              <div class="field">
+                <label for="inBoardThick">总板厚 <span class="unit">mm</span></label>
+                <input id="inBoardThick" type="number" step="0.1" min="0.4" max="6.0">
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="selLayers">铜层数 <span class="unit">L</span></label>
+                <select id="selLayers">
+                  <option value="2">2 层板 (双面)</option>
+                  <option value="4">4 层板 (常用功率板)</option>
+                  <option value="6">6 层板 (高密 BLDC)</option>
+                  <option value="8">8 层板</option>
+                  <option value="10">10 层板</option>
+                  <option value="12">12 层板</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="selCuPreset">铜厚预设 <span class="unit">µm</span></label>
+                <select id="selCuPreset">
+                  <option value="custom">自定义各层铜厚</option>
+                  <option value="2oz_1oz">外 2oz (70) / 内 1oz (35)</option>
+                  <option value="2oz_all">全层 2oz (70 µm)</option>
+                  <option value="3oz_2oz">外 3oz (105) / 内 2oz (70)</option>
+                  <option value="1oz_all">全层 1oz (35 µm)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="sub-box">
+              <div class="sub-box-title">
+                <span>各层铜厚与层间介质推荐</span>
+                <div class="row-bar">
+                  <label class="check-label" style="font-size:11px;">
+                    <input id="chkSymmetric" type="checkbox" checked> 对称约束
+                  </label>
+                  <button id="btnRecommendStackup" type="button" class="btn btn-xs">一键推荐介质</button>
+                </div>
+              </div>
+              <div id="stackupContainer" class="form-grid"></div>
+              <div id="closureIndicator" class="closure-bar">板厚闭合检查中…</div>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="inViaD">默认过孔孔径 <span class="unit">mm</span></label>
+                <input id="inViaD" type="number" step="0.05" min="0.1" max="3.0">
+              </div>
+              <div class="field">
+                <label for="inViaWall">孔壁镀铜厚 <span class="unit">µm</span></label>
+                <input id="inViaWall" type="number" step="1" min="5" max="100">
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!-- 2. Materials & Electro-Thermal Nonlinear Compensation -->
+        <details class="param-group">
+          <summary>
+            <span>2. 材料属性与电热非线性</span>
+            <span id="sumMatMeta" class="summary-meta">线性 FVM</span>
+          </summary>
+          <div class="param-body">
+            <div class="row-between">
+              <div class="field" style="flex:1;">
+                <label for="selMatPreset">一键材料预设</label>
+                <select id="selMatPreset">
+                  <option value="fr4_standard">标准 FR-4 (Tg150)</option>
+                  <option value="fr4_high_tg">车规高 Tg FR-4 (Tg170)</option>
+                  <option value="high_k_fr4">高导热绝缘板 (1.0 W/m·K)</option>
+                </select>
+              </div>
+              <button id="btnApplyMatPreset" type="button" class="btn btn-sm" style="margin-top:15px;">应用</button>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="inKCu">铜导热系数 k_Cu <span class="unit">W/(m·K)</span></label>
+                <input id="inKCu" type="number" step="1" min="100" max="420">
+              </div>
+              <div class="field">
+                <label for="inKFr4">介质面内 k_xy <span class="unit">W/(m·K)</span></label>
+                <input id="inKFr4" type="number" step="0.05" min="0.1" max="10">
+              </div>
+              <div class="field">
+                <label for="inKZ">介质法向 k_z <span class="unit">W/(m·K)</span></label>
+                <input id="inKZ" type="number" step="0.05" min="0.1" max="10">
+              </div>
+              <div class="field">
+                <label for="inRho">基材密度 ρ <span class="unit">kg/m³</span></label>
+                <input id="inRho" type="number" step="10" min="500" max="5000">
+              </div>
+              <div class="field">
+                <label for="inCp">基材比热 c_p <span class="unit">J/(kg·K)</span></label>
+                <input id="inCp" type="number" step="10" min="200" max="3000">
+              </div>
+              <div class="field">
+                <label for="inRhoCu">铜密度 ρ_Cu <span class="unit">kg/m³</span></label>
+                <input id="inRhoCu" type="number" step="10" min="5000" max="12000">
+              </div>
+            </div>
+
+            <!-- Electro-thermal Nonlinear Coupling Sub-panel -->
+            <div class="sub-box">
+              <div class="sub-box-title">
+                <label class="check-label">
+                  <input id="chkNonlinear" type="checkbox">
+                  <span>启用电热非线性耦合 (Picard)</span>
+                </label>
+                <span class="unit">自动直算</span>
+              </div>
+              <p class="note-hint">启用后自动切换为「同时发热」实际功耗直算，关闭 1 W 线性叠加，保证物理自洽。</p>
+
+              <div id="nonlinearFields" style="display:flex;flex-direction:column;gap:6px;">
+                <label class="check-label">
+                  <input id="chkCopperK" type="checkbox">
+                  <span>铜导热随温度变化 k_Cu(T) = k_ref + a_k(T - 25)</span>
+                </label>
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="inKRef">k_ref <span class="unit">W/(m·K)</span></label>
+                    <input id="inKRef" type="number" step="1" value="398">
+                  </div>
+                  <div class="field">
+                    <label for="inAK">温漂 a_k <span class="unit">W/(m·K²)</span></label>
+                    <input id="inAK" type="number" step="0.01" value="-0.13">
+                  </div>
+                  <div class="field">
+                    <label for="selKLevel">精度级别</label>
+                    <select id="selKLevel">
+                      <option value="1">L1 层均值</option>
+                      <option value="2">L2 逐单元</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="selConvInputMode">换热系数口径</label>
+                    <select id="selConvInputMode">
+                      <option value="combined">综合值 (含辐射，禁叠加)</option>
+                      <option value="conv_only">纯对流 (允许叠加辐射)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="inEmissivity">表面发射率 ε <span class="unit">0~1</span></label>
+                    <input id="inEmissivity" type="number" step="0.05" min="0.05" max="1.0" value="0.9">
+                  </div>
+                </div>
+
+                <div class="row-bar">
+                  <label class="check-label">
+                    <input id="chkRadiation" type="checkbox"> 启用 Stefan-Boltzmann 辐射
+                  </label>
+                  <label class="check-label">
+                    <input id="chkAutoNatConv" type="checkbox"> 自动自然对流关联式
+                  </label>
+                  <label class="check-label">
+                    <input id="chkTimOcc" type="checkbox" checked> 扣减 TIM 遮挡对流面积
+                  </label>
+                </div>
+
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="inTolT">收敛 ΔT <span class="unit">K</span></label>
+                    <input id="inTolT" type="number" step="0.005" value="0.02">
+                  </div>
+                  <div class="field">
+                    <label for="inRelax">松弛因子</label>
+                    <input id="inRelax" type="number" step="0.05" min="0.1" max="1.0" value="0.5">
+                  </div>
+                  <div class="field">
+                    <label for="inTLimit">报警限值 <span class="unit">°C</span></label>
+                    <input id="inTLimit" type="number" step="5" min="60" max="250" value="175">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!-- 3. Boundaries, Enclosure & PCB->Enclosure Heatsink Wizard -->
+        <details class="param-group" open>
+          <summary>
+            <span>3. 散热边界、外壳与散热片向导</span>
+            <span id="sumBndMeta" class="summary-meta">裸板 · 25°C</span>
+          </summary>
+          <div class="param-body">
+            <div class="row-bar">
+              <button id="btnConvBare" type="button" class="btn btn-xs">裸板自然对流 (8/5/6)</button>
+              <button id="btnConvSealed" type="button" class="btn btn-xs">密闭腔体 (3/2/3)</button>
+              <button id="btnConvFan" type="button" class="btn btn-xs">轻度风冷 (25/20/20)</button>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="inAmbient">环境温度 T_amb <span class="unit">°C</span></label>
+                <input id="inAmbient" type="number" step="1" min="-40" max="150">
+              </div>
+              <div class="field">
+                <label for="inTopH">顶面对流 h_top <span class="unit">W/(m²·K)</span></label>
+                <input id="inTopH" type="number" step="0.5" min="0" max="5000">
+              </div>
+              <div class="field">
+                <label for="inBotH">底面对流 h_bot <span class="unit">W/(m²·K)</span></label>
+                <input id="inBotH" type="number" step="0.5" min="0" max="5000">
+              </div>
+              <div class="field">
+                <label for="inSideH">侧边对流 h_side <span class="unit">W/(m²·K)</span></label>
+                <input id="inSideH" type="number" step="0.5" min="0" max="5000">
+              </div>
+            </div>
+
+            <!-- Sealed ECU Enclosure -->
+            <div class="sub-box">
+              <div class="sub-box-title">
+                <span>ECU 外壳环境</span>
+                <select id="selEnvMode" style="font-size:11.5px;padding:2px 6px;">
+                  <option value="bare">裸板直面空气</option>
+                  <option value="sealed">密闭金属 ECU 外壳</option>
+                </select>
+              </div>
+              <div id="enclosureFields" style="display:none;flex-direction:column;gap:6px;">
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="inEncL">壳长 <span class="unit">mm</span></label>
+                    <input id="inEncL" type="number" step="1">
+                  </div>
+                  <div class="field">
+                    <label for="inEncW">壳宽 <span class="unit">mm</span></label>
+                    <input id="inEncW" type="number" step="1">
+                  </div>
+                  <div class="field">
+                    <label for="inEncH">壳高 <span class="unit">mm</span></label>
+                    <input id="inEncH" type="number" step="1">
+                  </div>
+                  <div class="field">
+                    <label for="inEncWall">壁厚 <span class="unit">mm</span></label>
+                    <input id="inEncWall" type="number" step="0.5">
+                  </div>
+                  <div class="field">
+                    <label for="inEncTopGap">顶净空 <span class="unit">mm</span></label>
+                    <input id="inEncTopGap" type="number" step="0.5">
+                  </div>
+                  <div class="field">
+                    <label for="inEncBotGap">底净空 <span class="unit">mm</span></label>
+                    <input id="inEncBotGap" type="number" step="0.5">
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="inEncOutH">外壳外侧 h_out <span class="unit">W/(m²·K)</span></label>
+                    <input id="inEncOutH" type="number" step="1">
+                  </div>
+                  <div class="field">
+                    <label for="inEncWallK">壳体导热 k_wall <span class="unit">W/(m·K)</span></label>
+                    <input id="inEncWallK" type="number" step="5">
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- PCB -> Enclosure Heatsink Wizard -->
+            <div class="sub-box">
+              <div class="sub-box-title">
+                <span>PCB → 外壳散热片 / 导热垫向导</span>
+                <button id="btnOpenHeatsinkWizard" type="button" class="btn btn-xs btn-primary">+ 添加散热片</button>
+              </div>
+              <div id="heatsinkList" class="note-hint">尚未配置导热垫或铝散热块。</div>
+            </div>
+          </div>
+        </details>
+
+        <!-- 4. Heat Sources, P(T) Coupling, & Probes -->
+        <details class="param-group" open>
+          <summary>
+            <span>4. 热源、P(T) 温漂与测温点</span>
+            <span id="sumSrcMeta" class="summary-meta">7 热源 · 6 测点</span>
+          </summary>
+          <div class="param-body">
+            <div class="row-between">
+              <span style="font-weight:600;font-size:12px;">发热器件 (MOS / 分流电阻)</span>
+              <div class="row-bar">
+                <button id="btnImportPowerCsv" type="button" class="btn btn-xs">导入 P(T) CSV</button>
+                <button id="btnShuntCalc" type="button" class="btn btn-xs">分流 I²R</button>
+                <button id="btnAddSource" type="button" class="btn btn-xs">+ 热源</button>
+                <button id="btnClearSources" type="button" class="btn btn-xs">清空</button>
+              </div>
+            </div>
+            <div class="mini-table-wrap">
+              <table class="mini-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>层</th>
+                    <th>X(mm)</th>
+                    <th>Y(mm)</th>
+                    <th>宽×高</th>
+                    <th>P(W)</th>
+                    <th>P(T)</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="tbodySources"></tbody>
+              </table>
+            </div>
+
+            <div class="row-between" style="margin-top:4px;">
+              <span style="font-weight:600;font-size:12px;">测温点 (支持漏极焊盘边缘，允许 0 个)</span>
+              <div class="row-bar">
+                <button id="btnGenEdgeProbes" type="button" class="btn btn-xs">自动生成边缘测点</button>
+                <button id="btnAddProbe" type="button" class="btn btn-xs">+ 测点</button>
+                <button id="btnClearProbes" type="button" class="btn btn-xs">清空</button>
+              </div>
+            </div>
+            <div class="mini-table-wrap">
+              <table class="mini-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>层</th>
+                    <th>X(mm)</th>
+                    <th>Y(mm)</th>
+                    <th>尺寸(mm)</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="tbodyProbes"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+
+        <!-- 5. Cauer Package Models -->
+        <details class="param-group">
+          <summary>
+            <span>5. 器件封装 Cauer 结温模型</span>
+            <span id="sumPkgMeta" class="summary-meta">3 器件</span>
+          </summary>
+          <div class="param-body">
+            <div class="row-between">
+              <span class="note-hint">由焊盘温度推算芯片结温 Tj (R_jc / R_cb / C_j / C_c)</span>
+              <button id="btnAddPkg" type="button" class="btn btn-xs">+ 封装</button>
+            </div>
+            <div class="mini-table-wrap">
+              <table class="mini-table">
+                <thead>
+                  <tr>
+                    <th>关联热源</th>
+                    <th>R_jc(K/W)</th>
+                    <th>R_cb(K/W)</th>
+                    <th>C_j(J/K)</th>
+                    <th>C_c(J/K)</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="tbodyPackages"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+
+        <!-- 6. Operating Conditions & Solver Settings -->
+        <details class="param-group" open>
+          <summary>
+            <span>6. 工况模式与网格精度</span>
+            <span id="sumRunMeta" class="summary-meta">单次脉冲 · 2s</span>
+          </summary>
+          <div class="param-body">
+            <div class="form-grid">
+              <div class="field">
+                <label for="selRunMode">运行工况模式</label>
+                <select id="selRunMode">
+                  <option value="pulse">单次脉冲 (加热 + 冷却)</option>
+                  <option value="steady">纯稳态求解 (Steady)</option>
+                  <option value="multistage">多段自定义功耗</option>
+                  <option value="periodic">周期脉冲 / PWM 工况</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="selSolveMode">热源激励方式</label>
+                <select id="selSolveMode">
+                  <option value="load">同时发热 (实际功耗)</option>
+                  <option value="unit">单器件 1 W 矩阵 (线性)</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Pulse Mode Controls -->
+            <div id="modePulsePanel" class="sub-box">
+              <div class="row-bar">
+                <button type="button" class="btn btn-xs pulse-preset" data-heat="2" data-cool="2">2s 堵转</button>
+                <button type="button" class="btn btn-xs pulse-preset" data-heat="60" data-cool="30">60s 爬坡</button>
+                <button type="button" class="btn btn-xs pulse-preset" data-heat="300" data-cool="120">300s 持续</button>
+                <button type="button" class="btn btn-xs pulse-preset" data-heat="1800" data-cool="0">1800s 热平衡</button>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="inHeatS">加热时间 t_heat <span class="unit">s</span></label>
+                  <input id="inHeatS" type="number" step="0.5" min="0.01" max="100000">
+                </div>
+                <div class="field">
+                  <label for="inCoolS">冷却时间 t_cool <span class="unit">s</span></label>
+                  <input id="inCoolS" type="number" step="0.5" min="0" max="100000">
+                </div>
+              </div>
+            </div>
+
+            <!-- Multistage Mode Controls -->
+            <div id="modeMultistagePanel" class="sub-box" style="display:none;">
+              <div class="row-between">
+                <span style="font-size:11.5px;font-weight:600;">分段功耗时间表 (精确对齐转折点)</span>
+                <button id="btnAddStage" type="button" class="btn btn-xs">+ 时间节点</button>
+              </div>
+              <div id="multistageList" style="display:flex;flex-direction:column;gap:5px;"></div>
+            </div>
+
+            <!-- Periodic Mode Controls -->
+            <div id="modePeriodicPanel" class="sub-box" style="display:none;">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="inPerPeriod">周期 T <span class="unit">s</span></label>
+                  <input id="inPerPeriod" type="number" step="0.1" min="0.00001" max="10000">
+                </div>
+                <div class="field">
+                  <label for="inPerDuty">占空比 D <span class="unit">%</span></label>
+                  <input id="inPerDuty" type="number" step="1" min="1" max="99">
+                </div>
+                <div class="field">
+                  <label for="inPerPeak">峰值倍率 <span class="unit">×P</span></label>
+                  <input id="inPerPeak" type="number" step="0.1" min="0" max="20">
+                </div>
+                <div class="field">
+                  <label for="inPerValley">谷值倍率 <span class="unit">×P</span></label>
+                  <input id="inPerValley" type="number" step="0.1" min="0" max="20">
+                </div>
+                <div class="field">
+                  <label for="inPerCycles">循环周期数</label>
+                  <input id="inPerCycles" type="number" step="1" min="1" max="50">
+                </div>
+                <div class="field">
+                  <label for="inPerDur">高频等效时长 <span class="unit">s</span></label>
+                  <input id="inPerDur" type="number" step="1" min="0.1" max="10000">
+                </div>
+              </div>
+              <p class="note-hint">周期 &lt; 5 ms（如 20 kHz PWM）自动按平均等效功耗推进，避免无意义微步爆炸。</p>
+            </div>
+
+            <div class="sub-box">
+              <div class="sub-box-title">
+                <span>网格尺度与局部聚焦</span>
+                <div class="row-bar">
+                  <button id="btnMeshFast" type="button" class="btn btn-xs mesh-preset-btn" data-tier="fast">快速</button>
+                  <button id="btnMeshEng" type="button" class="btn btn-xs mesh-preset-btn" data-tier="engineering">工程</button>
+                  <button id="btnMeshFine" type="button" class="btn btn-xs mesh-preset-btn" data-tier="fine">精细</button>
+                </div>
+              </div>
+              <div class="form-grid-3">
+                <div class="field">
+                  <label for="inCellMm">网格单元 <span class="unit">mm</span></label>
+                  <input id="inCellMm" type="number" step="0.1" min="0.25" max="10">
+                </div>
+                <div class="field">
+                  <label for="inSteps">每段步数</label>
+                  <input id="inSteps" type="number" step="1" min="4" max="60">
+                </div>
+                <div class="field">
+                  <label for="inFocusMm">局部聚焦 <span class="unit">mm</span></label>
+                  <input id="inFocusMm" type="number" step="5" min="0" max="200" value="0" title="0 表示全板均匀细网格；填 10~30 mm 保持热源周围精细网格并降阶远区">
+                </div>
+              </div>
+              <div id="meshCoverageBar" class="closure-bar">网格覆盖度计算中…</div>
+              <div class="row-between">
+                <span id="meshHint" class="note-hint">推荐网格计算中…</span>
+                <button id="btnApplyMeshRec" type="button" class="btn btn-xs">采用工程推荐</button>
+              </div>
+            </div>
+
+            <!-- Adaptive Thermal Submodeling -->
+            <div class="sub-box">
+              <div class="sub-box-title">
+                <label class="check-label">
+                  <input id="chkSubmodel" type="checkbox">
+                  <span>局部热子模型加密 (Submodeling)</span>
+                </label>
+                <span class="unit">精确块消元</span>
+              </div>
+              <p class="note-hint">整板粗算 + 热源局部 Gerber 细网格重栅格化（单向热边界 + 可选双向功耗反馈）。</p>
+              <div id="submodelFields" style="display:flex;flex-direction:column;gap:6px;">
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="selSubMargin">外扩距离 <span class="unit">mm</span></label>
+                    <select id="selSubMargin">
+                      <option value="10">10 mm</option>
+                      <option value="15" selected>15 mm</option>
+                      <option value="20">20 mm</option>
+                      <option value="25">25 mm</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="selSubFineCell">局部细网格 <span class="unit">mm</span></label>
+                    <select id="selSubFineCell">
+                      <option value="0.4">0.4 mm</option>
+                      <option value="0.5" selected>0.5 mm</option>
+                      <option value="0.6">0.6 mm</option>
+                      <option value="0.8">0.8 mm</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="selSubTarget">加密目标</label>
+                    <select id="selSubTarget">
+                      <option value="">全部热源</option>
+                    </select>
+                  </div>
+                </div>
+                <label class="check-label">
+                  <input id="chkSubBidir" type="checkbox" checked>
+                  <span>启用双向器件功耗反馈 P(T)（热边界仍为单向粗→细传递）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </details>
+      </aside>
+
+      <!-- Resizable Split Handle -->
+      <div id="splitHandle" class="split-handle" role="separator" aria-orientation="vertical" aria-label="调整参数栏宽度"></div>
+
+      <!-- Right Main CAE Stage -->
+      <section class="right-stage" aria-label="仿真视图与结果工作台">
+        <!-- Stale Result Warning Banner -->
+        <div id="staleBanner" class="stale-banner" role="status">
+          <span>当前参数已修改，正在显示上一次仿真结果（换层/旋转视角不丢失结果）。</span>
+          <button id="btnReRunStale" type="button" class="btn btn-xs btn-primary">重新仿真</button>
+        </div>
+
+        <!-- Viewport Control Bar -->
+        <div class="viewport-bar">
+          <div class="seg-tabs" role="tablist" aria-label="主视图切换">
+            <button id="tabView2D" type="button" role="tab" aria-selected="true" class="active">2D 精确编辑</button>
+            <button id="tabView3D" type="button" role="tab" aria-selected="false">3D 模型与热图</button>
+            <button id="tabViewMatrix" type="button" role="tab" aria-selected="false">热耦合矩阵</button>
+          </div>
+
+          <div class="viewport-controls">
+            <div id="layerStrip" class="layer-strip" aria-label="铜层切换"></div>
+
+            <select id="selMoment" aria-label="仿真时刻">
+              <option value="0">持续发热稳态</option>
+            </select>
+
+            <select id="selCase" aria-label="热源工况" style="display:none;"></select>
+
+            <select id="selColormap" aria-label="云图配色">
+              <option value="turbo">Turbo 配色</option>
+              <option value="inferno">Inferno 配色</option>
+              <option value="viridis">Viridis 配色</option>
+              <option value="engineering">工程蓝红</option>
+            </select>
+
+            <select id="selScaleMode" aria-label="色标范围">
+              <option value="unified">全层统一色标</option>
+              <option value="layer">当前层自适应</option>
+              <option value="locked">锁定上下限</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Main Canvas Stage + Colorbar -->
+        <div class="viewport-main">
+          <!-- 2D Editor Pane -->
+          <div id="pane2D" class="pane active">
+            <div class="cad-toolbar-2d">
+              <div class="row-bar">
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn btn-active" data-tool="select">选择/拖动</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="source">框选热源</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="probe">框选测点</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="pad">框选导热垫</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="inspect">点选测温</button>
+                <button id="btnUndo" type="button" class="btn btn-xs btn-dark">撤销</button>
+                <button id="btnRedo" type="button" class="btn btn-xs btn-dark">重做</button>
+              </div>
+              <div class="row-bar">
+                <label class="check-label" style="color:#cbd5e1;font-size:11.5px;">
+                  <input id="chkShowSilk2D" type="checkbox" checked> 显示丝印/元件
+                </label>
+                <label class="check-label" style="color:#cbd5e1;font-size:11.5px;">
+                  <input id="chkShowHeat2D" type="checkbox" checked> 叠加温度云图
+                </label>
+                <button id="btnZoomReset" type="button" class="btn btn-xs btn-dark">适配视野</button>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="canvas2d" data-testid="pcb-2d-canvas"></canvas>
+              <div id="hoverBadge2D" class="pick-badge">滚轮指针缩放 · 右键/空白拖动平移 · 仿真后点击读取温度</div>
+            </div>
+          </div>
+
+          <!-- 3D Viewer Pane -->
+          <div id="pane3D" class="pane">
+            <div class="canvas-wrap">
+              <div id="viewer3dHost"></div>
+              <div id="ansysLegend" class="ansys-legend">
+                <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>顶面对流</span>
+                <span class="legend-item"><span class="swatch" style="background:#34d399;"></span>底面对流</span>
+                <span class="legend-item"><span class="swatch" style="background:#fbbf24;"></span>侧边对流</span>
+                <span class="legend-item"><span class="swatch" style="background:#f472b6;"></span>TIM/散热片</span>
+                <span class="legend-item"><span class="swatch" style="background:#f43f5e;"></span>热源</span>
+              </div>
+              <div id="pickBadge3D" class="pick-badge">左键旋转 · 右键平移 · 滚轮缩放 · 点击铜层表面读取精确温度</div>
+            </div>
+
+            <!-- Compact 3D Control Dock -->
+            <div class="dock-3d">
+              <div class="row-bar">
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="iso">ISO</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="top">顶视</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="bottom">底视</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="front">前视</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="side">侧视</button>
+                <select id="sel3dMode" aria-label="3D 显示模式" style="background:#0b1220;color:#f1f5f9;border:1px solid #334155;border-radius:4px;padding:2px 6px;">
+                  <option value="hybrid">铜皮+热图混合</option>
+                  <option value="thermal">纯温度云图</option>
+                  <option value="solid">实体结构</option>
+                </select>
+                <select id="selSoloLayer" aria-label="单层独显" style="background:#0b1220;color:#f1f5f9;border:1px solid #334155;border-radius:4px;padding:2px 6px;">
+                  <option value="-1">全部铜层</option>
+                </select>
+              </div>
+              <div class="row-bar">
+                <label>Z放大 <input id="rngZScale" type="range" min="1" max="15" step="0.5" value="3"> <span id="lblZScale" class="mono">3.0×</span></label>
+                <label>爆炸 <input id="rngExplode" type="range" min="0" max="14" step="0.5" value="0"> <span id="lblExplode" class="mono">0mm</span></label>
+                <label><input id="chk3dDiel" type="checkbox" checked> 介质</label>
+                <label><input id="chk3dComp" type="checkbox" checked> 元件</label>
+                <label><input id="chk3dVias" type="checkbox" checked> 过孔</label>
+                <label><input id="chk3dBnd" type="checkbox" checked> 边界箭头</label>
+                <label><input id="chk3dEnc" type="checkbox" checked> 外壳</label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Thermal Coupling Matrix Pane -->
+          <div id="paneMatrix" class="pane matrix-pane">
+            <div id="matrixHost"></div>
+          </div>
+
+          <!-- Right Vertical Colorbar -->
+          <aside class="colorbar-rail" aria-label="温度色标">
+            <span class="colorbar-title">°C</span>
+            <div class="colorbar-body">
+              <canvas id="colorbarCanvas"></canvas>
+              <div id="colorbarTicks" class="colorbar-ticks">
+                <span>100.0</span>
+                <span>81.3</span>
+                <span>62.5</span>
+                <span>43.8</span>
+                <span>25.0</span>
+              </div>
+            </div>
+            <span id="colorbarScope" class="colorbar-title">统一</span>
+          </aside>
+        </div>
+
+        <!-- Result KPI Summary Strip -->
+        <div class="kpi-strip" aria-label="仿真核心指标">
+          <div class="kpi-cell">
+            <span class="kpi-label">板面最高温度 (当前时刻)</span>
+            <span id="kpiMaxBoard" class="kpi-val">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">最高芯片结温 Tj</span>
+            <span id="kpiMaxTj" class="kpi-val">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">总发热功耗 ΣP</span>
+            <span id="kpiTotalP" class="kpi-val">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">环境温度 / 裕量 (vs 限值)</span>
+            <span id="kpiMargin" class="kpi-val">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">热流守恒误差</span>
+            <span id="kpiBalance" class="kpi-val">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">求解状态 / 迭代轮次</span>
+            <span id="kpiStatus" class="kpi-val">待仿真</span>
+          </div>
+        </div>
+
+        <!-- Bottom Analytical Result Tabs -->
+        <section class="results-dock" aria-label="详细分析结果">
+          <div class="results-tabs">
+            <div class="tab-list" role="tablist">
+              <button type="button" class="tab-btn active" data-rtab="curves">温升曲线</button>
+              <button type="button" class="tab-btn" data-rtab="hotspots">热点 Top-5 & 测点</button>
+              <button type="button" class="tab-btn" data-rtab="mix">多器件试算</button>
+              <button type="button" class="tab-btn" data-rtab="log">收敛与边界热流</button>
+              <button type="button" class="tab-btn" data-rtab="verify">复核与导出</button>
+            </div>
+            <div class="row-bar">
+              <button id="btnExportCsv" type="button" class="btn btn-xs">导出曲线 CSV</button>
+              <button id="btnExportReport" type="button" class="btn btn-xs">导出摘要 JSON</button>
+            </div>
+          </div>
+
+          <div class="results-body">
+            <div id="rpanel-curves" class="res-panel active">
+              <div id="chartHost" class="chart-host"></div>
+            </div>
+
+            <div id="rpanel-hotspots" class="res-panel">
+              <div class="form-grid" style="gap:12px;">
+                <div>
+                  <div style="font-weight:600;font-size:12px;margin-bottom:4px;">当前层局部峰值热点 Top-5（点击跳转定位）</div>
+                  <div class="mini-table-wrap" style="max-height:145px;">
+                    <table class="mini-table">
+                      <thead>
+                        <tr><th>#</th><th>层</th><th>X (mm)</th><th>Y (mm)</th><th>温度 (°C)</th><th>温升 (K)</th></tr>
+                      </thead>
+                      <tbody id="tbodyHotspots"></tbody>
+                    </table>
+                  </div>
+                </div>
+                <div>
+                  <div style="font-weight:600;font-size:12px;margin-bottom:4px;">测点、结温与散热块节点读数</div>
+                  <div class="mini-table-wrap" style="max-height:145px;">
+                    <table class="mini-table">
+                      <thead>
+                        <tr><th>节点名称</th><th>当前/末刻 (°C)</th><th>稳态 (°C)</th><th>稳态温升 (K)</th></tr>
+                      </thead>
+                      <tbody id="tbodyProbeSummary"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="rpanel-mix" class="res-panel">
+              <div id="mixHost"></div>
+            </div>
+
+            <div id="rpanel-log" class="res-panel">
+              <div id="logHost" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;font-size:12px;"></div>
+            </div>
+
+            <div id="rpanel-verify" class="res-panel">
+              <div class="row-bar" style="margin-bottom:8px;">
+                <button id="btnVerifyMesh" type="button" class="btn btn-sm">网格加密复核 (0.75× 网格)</button>
+                <button id="btnVerifySteps" type="button" class="btn btn-sm">时间步加倍复核 (2× 步数)</button>
+                <button id="btnLoadMeasuredCsv" type="button" class="btn btn-sm">导入实测温度 CSV 叠加</button>
+                <input id="fileMeasuredCsv" type="file" accept=".csv,.txt" hidden>
+              </div>
+              <div id="verifyHost" class="note-hint">可在完成主仿真后运行网格或时间步敏感性检查，或叠加实测热电偶曲线对比误差。</div>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Heatsink & TIM Wizard -->
+  <dialog id="dlgHeatsink" class="cae-modal">
+    <div class="modal-head">
+      <h2>PCB → 外壳散热片 / 导热垫向导</h2>
+      <button type="button" class="btn btn-xs btn-dark modal-close">关闭</button>
+    </div>
+    <div class="modal-content">
+      <div class="form-grid">
+        <div class="field">
+          <label for="hsName">散热块名称</label>
+          <input id="hsName" type="text" value="HS_ECU">
+        </div>
+        <div class="field">
+          <label for="hsLayer">安装面</label>
+          <select id="hsLayer">
+            <option value="bottom">底面 (L_end，推荐贴铝壳)</option>
+            <option value="top">顶面 (L1)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="hsX">中心 X <span class="unit">mm</span></label>
+          <input id="hsX" type="number" step="0.5" value="44">
+        </div>
+        <div class="field">
+          <label for="hsY">中心 Y <span class="unit">mm</span></label>
+          <input id="hsY" type="number" step="0.5" value="42">
+        </div>
+        <div class="field">
+          <label for="hsW">贴合宽 X <span class="unit">mm</span></label>
+          <input id="hsW" type="number" step="1" value="54">
+        </div>
+        <div class="field">
+          <label for="hsH">贴合高 Y <span class="unit">mm</span></label>
+          <input id="hsH" type="number" step="1" value="28">
+        </div>
+      </div>
+
+      <div class="sub-box">
+        <div class="sub-box-title">导热垫 (TIM) 与散热块热阻参数</div>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="hsTimT">TIM 厚度 <span class="unit">mm</span></label>
+            <input id="hsTimT" type="number" step="0.1" value="1.0">
+          </div>
+          <div class="field">
+            <label for="hsTimK">TIM 导热 <span class="unit">W/(m·K)</span></label>
+            <input id="hsTimK" type="number" step="0.5" value="3.0">
+          </div>
+          <div class="field">
+            <label for="hsTimRc">接触热阻 <span class="unit">mm²·K/W</span></label>
+            <input id="hsTimRc" type="number" step="5" value="50">
+          </div>
+          <div class="field">
+            <label for="hsMat">散热块材料</label>
+            <select id="hsMat">
+              <option value="al6063">6063 铝合金 (200 W/m·K)</option>
+              <option value="adc12">ADC12 压铸铝 (96 W/m·K)</option>
+              <option value="cu">紫铜块 (390 W/m·K)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="hsBlkH">块厚 <span class="unit">mm</span></label>
+            <input id="hsBlkH" type="number" step="0.5" value="5.0">
+          </div>
+          <div class="field">
+            <label for="hsMassG">质量 m <span class="unit">g</span></label>
+            <input id="hsMassG" type="number" step="5" value="35">
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="hsRSink">散热块→壳体/环境热阻 R_sink <span class="unit">K/W</span></label>
+            <input id="hsRSink" type="number" step="0.2" value="2.5">
+          </div>
+          <div class="field">
+            <label for="hsDynamic">瞬态建模模式</label>
+            <select id="hsDynamic">
+              <option value="dynamic">动态热容模式 (含 C_block=m·cp，推荐 0~2s 瞬态)</option>
+              <option value="fast">快速等效模式 (仅等效 h_eq)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div id="hsPreviewCalc" class="closure-bar">热阻链路计算中…</div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn modal-close">取消</button>
+      <button id="btnConfirmHeatsink" type="button" class="btn btn-primary">添加到板卡</button>
+    </div>
+  </dialog>
+
+  <!-- Modal: Power P(T) CSV & Per-Source Editor -->
+  <dialog id="dlgPowerModel" class="cae-modal">
+    <div class="modal-head">
+      <h2>器件功耗 P(T) 温漂模型与 CSV 导入</h2>
+      <button type="button" class="btn btn-xs btn-dark modal-close">关闭</button>
+    </div>
+    <div class="modal-content">
+      <div class="sub-box">
+        <div class="sub-box-title">
+          <span>批量导入 CSV（支持参数表或实测 (Ref, Temperature_C, Power_W) 自动 OLS 拟合）</span>
+          <button id="btnPickPowerCsvFile" type="button" class="btn btn-xs">选择 CSV 文件</button>
+          <input id="filePowerCsv" type="file" accept=".csv,.txt" hidden>
+        </div>
+        <textarea id="txtPowerCsv" rows="4" class="mono" style="width:100%;font-size:11.5px;padding:6px;border:1px solid #cbd5e1;border-radius:4px;" placeholder="示例 1 (参数表):&#10;Ref,P0_W,Tref_C,Alpha_per_K,TempNode&#10;Q1_UH,4.5,25,0.0045,Junction&#10;&#10;示例 2 (实测点拟合):&#10;Ref,Temperature_C,Power_W&#10;Q1_UH,25,4.5&#10;Q1_UH,85,5.7&#10;Q1_UH,125,6.5"></textarea>
+        <div class="row-between">
+          <span id="csvFitSummary" class="note-hint">粘贴或导入 CSV 后点击「解析并应用」</span>
+          <button id="btnApplyPowerCsv" type="button" class="btn btn-xs btn-primary">解析并应用 CSV</button>
+        </div>
+      </div>
+
+      <div class="sub-box">
+        <div class="sub-box-title">单器件精细配置（含 BLDC MOS 导通/开关损耗拆分）</div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="pmSrcSelect">目标器件</label>
+            <select id="pmSrcSelect"></select>
+          </div>
+          <div class="field">
+            <label for="pmKind">温漂公式类型</label>
+            <select id="pmKind">
+              <option value="off">恒定功耗 (无温漂)</option>
+              <option value="alpha">模式 A: P0·[1 + α(T - T_ref)]</option>
+              <option value="beta">模式 B: P0 + β(T - T_ref)</option>
+              <option value="mos_split">BLDC MOS 拆分: P_cond·Kr(Tj) + P_sw</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pmNode">温度反馈节点</label>
+            <select id="pmNode">
+              <option value="Junction">芯片结温 Tj (推荐 MOS)</option>
+              <option value="Pad">PCB 焊盘温度 (推荐分流电阻)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pmTRef">参考温度 T_ref <span class="unit">°C</span></label>
+            <input id="pmTRef" type="number" step="1" value="25">
+          </div>
+        </div>
+        <div id="pmParamsGrid" class="form-grid-3"></div>
+        <div id="pmKrWrap" class="field" style="display:none;">
+          <label for="pmKrTable">分段归一化 Rds(on) 倍率表 (每行 T_C, Kr)</label>
+          <textarea id="pmKrTable" rows="3" class="mono" style="font-size:11.5px;padding:5px;border:1px solid #cbd5e1;border-radius:4px;">25, 1.00
+75, 1.28
+125, 1.62
+150, 1.82
+175, 2.04</textarea>
+        </div>
+        <div class="row-between">
+          <span class="note-hint">配置任意器件温漂后，建议勾选「启用电热非线性耦合」执行 Picard 迭代。</span>
+          <button id="btnSaveSinglePm" type="button" class="btn btn-xs btn-primary">保存该器件模型</button>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn modal-close">完成</button>
+    </div>
+  </dialog>
+
+  <!-- Modal: Shunt Resistor I²R Helper -->
+  <dialog id="dlgShunt" class="cae-modal">
+    <div class="modal-head">
+      <h2>分流电阻 I²R 发热换算</h2>
+      <button type="button" class="btn btn-xs btn-dark modal-close">关闭</button>
+    </div>
+    <div class="modal-content">
+      <div class="form-grid-3">
+        <div class="field">
+          <label for="shuntTarget">写入热源</label>
+          <select id="shuntTarget"></select>
+        </div>
+        <div class="field">
+          <label for="shuntI">有效电流 I_rms <span class="unit">A</span></label>
+          <input id="shuntI" type="number" step="1" value="50">
+        </div>
+        <div class="field">
+          <label for="shuntR">阻值 R <span class="unit">mΩ</span></label>
+          <input id="shuntR" type="number" step="0.1" value="1.0">
+        </div>
+      </div>
+      <div id="shuntResult" class="closure-bar">P = I²·R = 2.50 W</div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn modal-close">取消</button>
+      <button id="btnApplyShunt" type="button" class="btn btn-primary">写入功耗</button>
+    </div>
+  </dialog>
+
+  <!-- Modal: Engineering Guide -->
+  <dialog id="dlgGuide" class="cae-modal">
+    <div class="modal-head">
+      <h2>BLDC PCB Thermal CAE v1.0 工程使用指南</h2>
+      <button type="button" class="btn btn-xs btn-dark modal-close">关闭</button>
+    </div>
+    <div class="modal-content" style="font-size:12.5px;line-height:1.6;">
+      <p style="margin:0;"><strong>1. 无损换层与 3D 检查：</strong>仿真完成后，FVM 引擎通过二进制 Float32Array 一次性传回全部物理铜层温度场。切换 L1~LN 铜层、2D/3D 视图、爆炸间距或色标范围均不会丢失结果；修改物理参数时系统会标记结果过期但保留上一次快照供对比。</p>
+      <p style="margin:0;"><strong>2. 2~6 层叠层一键推荐：</strong>根据总板厚与各层铜厚自动计算满足厚闭约束的 Core/Prepreg 介质厚度，修改任一介质层后自动保持对称并按比例重分配其余介质。</p>
+      <p style="margin:0;"><strong>3. 电热非线性耦合：</strong>勾选后自动进入实际功耗直算模式（关闭 1 W 线性叠加），通过 Picard 阻尼迭代联合求解器件 P(T)（含 MOS 导通/开关损耗拆分及实测 CSV 自动 OLS 拟合）、铜皮 k_Cu(T)、自然对流与辐射换热，并给出迭代残差与热失控判据。</p>
+      <p style="margin:0;"><strong>4. PCB→外壳散热片：</strong>向导支持快速等效 h_eq 与动态热容 C_block=m·cp 两种模式，0~2 s 短时大电流瞬态推荐使用动态热容模式以计入铝块吸热缓冲效应。</p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-primary modal-close">知道了</button>
+    </div>
+  </dialog>
+
+  <div id="statusToast" class="status-toast" role="status" aria-live="polite"></div>
+
+  <script src="/bridge.js"></script>
+  <script type="module" src="/web/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,297 @@
+"""Electro-thermal nonlinear coupling, natural convection, radiation, and copper k(T)."""
+import numpy as np
+from pcbthermal.geometry import coverage_fraction
+
+SIGMA_SB = 5.670374419e-8  # Stefan-Boltzmann constant W/(m^2*K^4)
+
+
+def air_properties(T_film_C):
+    """Dry air thermophysical properties at 1 atm around T_film_C (-20..200 C)."""
+    T_K = max(220.0, min(550.0, float(T_film_C) + 273.15))
+    beta = 1.0 / T_K
+    # Smooth power-law fits accurate within ~1.5% over 250..500 K
+    r = T_K / 300.0
+    k = 0.0263 * (r ** 0.85)
+    nu = 1.589e-5 * (r ** 1.72)
+    alpha = 2.25e-5 * (r ** 1.74)
+    pr = nu / alpha
+    return dict(k=k, nu=nu, alpha=alpha, pr=pr, beta=beta)
+
+
+def rayleigh(dT, L_char, props):
+    g = 9.80665
+    return g * props['beta'] * abs(dT) * (max(L_char, 1e-4) ** 3) / (props['nu'] * props['alpha'])
+
+
+def h_natural_horizontal(T_s_C, T_amb_C, area_m2, perim_m, face='top'):
+    """McAdams / Lloyd-Moran natural convection correlation for horizontal plates."""
+    dT = float(T_s_C) - float(T_amb_C)
+    if abs(dT) < 0.05:
+        return 2.0
+    L_char = max(1e-3, area_m2 / max(perim_m, 1e-3))
+    props = air_properties(0.5 * (T_s_C + T_amb_C))
+    Ra = rayleigh(dT, L_char, props)
+    hot_facing_up = (face == 'top' and dT > 0) or (face == 'bottom' and dT < 0)
+    if hot_facing_up:
+        Nu = 0.54 * (Ra ** 0.25) if Ra < 1e7 else 0.15 * (Ra ** (1.0 / 3.0))
+    else:
+        Nu = 0.27 * (Ra ** 0.25)
+    return float(max(1.0, min(60.0, Nu * props['k'] / L_char)))
+
+
+def h_natural_vertical(T_s_C, T_amb_C, height_m):
+    """Churchill-Chu natural convection correlation for vertical plates."""
+    dT = float(T_s_C) - float(T_amb_C)
+    if abs(dT) < 0.05:
+        return 2.0
+    L = max(1e-3, float(height_m))
+    props = air_properties(0.5 * (T_s_C + T_amb_C))
+    Ra = rayleigh(dT, L, props)
+    denom = (1.0 + (0.492 / props['pr']) ** (9.0 / 16.0)) ** (8.0 / 27.0)
+    Nu = (0.825 + (0.387 * (Ra ** (1.0 / 6.0))) / denom) ** 2
+    return float(max(1.0, min(60.0, Nu * props['k'] / L)))
+
+
+def h_radiation(T_s_C, T_r_C, emissivity=0.9):
+    """Linearized radiative heat transfer coefficient h_rad = eps * sigma * (Ts+Tr)*(Ts^2+Tr^2)."""
+    eps = max(0.0, min(1.0, float(emissivity)))
+    Ts = max(200.0, float(T_s_C) + 273.15)
+    Tr = max(200.0, float(T_r_C) + 273.15)
+    return float(eps * SIGMA_SB * (Ts + Tr) * (Ts * Ts + Tr * Tr))
+
+
+def copper_k_at_temp(T_C, k_ref=398.0, a_k=-0.13, t_ref=25.0):
+    """Temperature-dependent copper conductivity k_Cu(T) clamped to physical bounds."""
+    return np.clip(k_ref + a_k * (np.asarray(T_C, dtype=float) - t_ref), 200.0, 450.0)
+
+
+def eval_piecewise_kr(T_C, table):
+    """Evaluate normalized Rds(on) multiplier Kr(T) via piecewise linear interpolation."""
+    pts = sorted([(float(p[0]), float(p[1])) for p in table], key=lambda x: x[0])
+    if not pts:
+        return 1.0
+    T = float(T_C)
+    if T <= pts[0][0]:
+        if len(pts) >= 2:
+            t0, k0 = pts[0]
+            t1, k1 = pts[1]
+            slope = (k1 - k0) / max(t1 - t0, 1e-9)
+            return max(0.05, k0 + slope * (T - t0))
+        return max(0.05, pts[0][1])
+    if T >= pts[-1][0]:
+        if len(pts) >= 2:
+            t0, k0 = pts[-2]
+            t1, k1 = pts[-1]
+            slope = (k1 - k0) / max(t1 - t0, 1e-9)
+            return max(0.05, k1 + slope * (T - t1))
+        return max(0.05, pts[-1][1])
+    for i in range(len(pts) - 1):
+        t0, k0 = pts[i]
+        t1, k1 = pts[i + 1]
+        if t0 <= T <= t1:
+            f = (T - t0) / max(t1 - t0, 1e-9)
+            return max(0.05, k0 + f * (k1 - k0))
+    return 1.0
+
+
+def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_idx, ambient_C):
+    """Compute per-source power vector P(T) in W and feedback temperatures."""
+    n_src = len(sources)
+    powers = np.zeros(n_src, dtype=float)
+    fb_temps = np.zeros(n_src, dtype=float)
+    warnings = []
+    for j, row in enumerate(sources):
+        name = row[0]
+        base_p = float(row[6])
+        model = (power_models or {}).get(name)
+        node_mode = (model or {}).get('tempNode', 'Junction')
+        tj_key = 'Tj_' + name
+        if node_mode == 'Junction' and tj_key in aux_name_to_idx:
+            T_fb = float(T_vec_C[aux_name_to_idx[tj_key]])
+        else:
+            w = Q_unit[:, j]
+            T_fb = float(w @ T_vec_C[:len(w)])
+        fb_temps[j] = T_fb
+        if not model or not model.get('enabled', True):
+            powers[j] = base_p
+            continue
+        kind = model.get('kind', 'alpha')
+        t_ref = float(model.get('tRef', 25.0))
+        dT = T_fb - t_ref
+        if kind == 'beta':
+            p0 = float(model.get('p0', base_p))
+            beta = float(model.get('beta', 0.0))
+            p_val = p0 + beta * dT
+        elif kind == 'mos_split':
+            p_cond = float(model.get('pCond', base_p))
+            p_sw = float(model.get('pSw', 0.0))
+            p_other = float(model.get('pOther', 0.0))
+            kr_pts = model.get('krTable')
+            if kr_pts and len(kr_pts) >= 2:
+                kr = eval_piecewise_kr(T_fb, kr_pts)
+            else:
+                alpha_c = float(model.get('alpha', 0.004))
+                kr = max(0.05, 1.0 + alpha_c * dT)
+            p_val = p_cond * kr + p_sw + p_other
+        else:  # 'alpha'
+            p0 = float(model.get('p0', base_p))
+            alpha = float(model.get('alpha', 0.0))
+            p_val = p0 * (1.0 + alpha * dT)
+        t_min = model.get('validMinC')
+        t_max = model.get('validMaxC')
+        if t_min is not None and t_max is not None and (T_fb < t_min - 0.5 or T_fb > t_max + 0.5):
+            warnings.append(f'{name} 温度 {T_fb:.1f}°C 超出拟合区间 [{t_min:.0f}, {t_max:.0f}]°C')
+        powers[j] = max(0.0, min(5000.0, float(p_val)))
+    return powers, fb_temps, warnings
+
+
+def build_tim_occlusion_masks(net, d):
+    """Return (top_mask, bottom_mask) in [0,1] representing TIM-covered fraction per cell."""
+    ny, nx = net.ny, net.nx
+    dx, dy = net.dx, net.dy
+    L = net.problem.board.layers
+    top_occ = np.zeros((ny, nx), dtype=float)
+    bot_occ = np.zeros((ny, nx), dtype=float)
+    all_pads = []
+    for row in d.get('pads', []):
+        all_pads.append((int(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4])))
+    for blk in d.get('heatsinkBlocks', []):
+        for pad in blk.get('pads', []):
+            all_pads.append((int(pad[0]), float(pad[1]), float(pad[2]), float(pad[3]), float(pad[4])))
+    for l, x, y, a, c in all_pads:
+        poly = np.array([
+            [x - a / 2, y - c / 2],
+            [x + a / 2, y - c / 2],
+            [x + a / 2, y + c / 2],
+            [x - a / 2, y + c / 2],
+        ]) * 0.001
+        cov = coverage_fraction(poly, nx, ny, dx, dy, samples=4)
+        if l == 1:
+            top_occ = np.minimum(1.0, top_occ + cov)
+        elif l == L:
+            bot_occ = np.minimum(1.0, bot_occ + cov)
+    return top_occ, bot_occ
+
+
+def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None):
+    """Update net.S, net.g_top, net.g_bottom, net.g_side, net.g_amb and reassemble net.K."""
+    b = net.problem.board
+    L = b.layers
+    ny, nx = net.ny, net.nx
+    nl_cfg = d.get('nonlinear') or {}
+    amb = float(d['ambient'])
+    env_mode = (d.get('environment') or {}).get('mode', 'bare')
+
+    # 1. Copper k(T) update
+    cu_cfg = nl_cfg.get('copperK') or {}
+    if cu_cfg.get('enabled'):
+        k_ref = float(cu_cfg.get('kRef', 398.0))
+        a_k = float(cu_cfg.get('aK', -0.13))
+        t_ref = float(cu_cfg.get('tRef', 25.0))
+        level = int(cu_cfg.get('level', 1))
+        if level == 2:
+            k_grid = copper_k_at_temp(T_layers_C, k_ref, a_k, t_ref)
+        else:
+            layer_means = np.array([
+                float(T_layers_C[k][net.active].mean()) if net.active.any() else amb
+                for k in range(L)
+            ])
+            k_grid = copper_k_at_temp(layer_means, k_ref, a_k, t_ref)[:, None, None] * np.ones((1, ny, nx))
+        f = net.fill[:L]
+        tc = base_state['tc']
+        diel_t = base_state['diel_t']
+        k_lam = base_state['k_lam']
+        net.S[:L] = (f * k_grid * tc + k_lam[:, None, None] * diel_t) * net.cover[None]
+        if base_state['face_context'] is not None:
+            k0 = float(base_state['k_cu_base'])
+            ratio = np.array([float(k_grid[k][net.active].mean()) / k0 if net.active.any() else 1.0 for k in range(L)])
+            _, cu_sheet_old, bare_sheet = base_state['face_context']
+            cu_only = cu_sheet_old - bare_sheet
+            net._face_context = (net.S[:L].copy(), bare_sheet + cu_only * ratio, bare_sheet)
+        net._lateral = None
+    else:
+        net.S[:L] = base_state['S_base']
+        net._face_context = base_state['face_context']
+        net._lateral = None
+
+    # 2. Convection & radiation update
+    conv_mode = nl_cfg.get('convectionInputMode', 'combined')  # 'conv_only' | 'combined'
+    auto_nat = bool(nl_cfg.get('autoNaturalConv', False))
+    rad_cfg = nl_cfg.get('radiation') or {}
+    rad_on = bool(rad_cfg.get('enabled', False)) and (conv_mode == 'conv_only')
+    emissivity = float(rad_cfg.get('emissivity', 0.9))
+    orient = nl_cfg.get('orientation', 'horizontal')
+    deduct_tim = bool(nl_cfg.get('deductTimOcclusion', True))
+
+    T_top_mean = float(T_layers_C[0][net.active].mean()) if net.active.any() else amb
+    T_bot_mean = float(T_layers_C[L - 1][net.active].mean()) if net.active.any() else amb
+    T_side_mean = 0.5 * (T_top_mean + T_bot_mean)
+    T_rad_ref = float(shell_in_C) if (env_mode != 'bare' and shell_in_C is not None) else amb
+
+    area_m2 = b.width * b.height
+    perim_m = 2.0 * (b.width + b.height)
+    if auto_nat:
+        if orient == 'vertical':
+            h_top_conv = h_natural_vertical(T_top_mean, amb, b.height)
+            h_bot_conv = h_natural_vertical(T_bot_mean, amb, b.height)
+        else:
+            h_top_conv = h_natural_horizontal(T_top_mean, amb, area_m2, perim_m, face='top')
+            h_bot_conv = h_natural_horizontal(T_bot_mean, amb, area_m2, perim_m, face='bottom')
+        h_side_conv = h_natural_vertical(T_side_mean, amb, max(b.total_thickness(), 0.005))
+    else:
+        h_top_conv = float(b.h_top)
+        h_bot_conv = float(b.h_bottom)
+        h_side_conv = float(b.h_side)
+
+    h_rad_top = h_radiation(T_top_mean, T_rad_ref, emissivity) if rad_on else 0.0
+    h_rad_bot = h_radiation(T_bot_mean, T_rad_ref, emissivity) if rad_on else 0.0
+    h_rad_side = h_radiation(T_side_mean, T_rad_ref, emissivity) if rad_on else 0.0
+
+    cell_area = net.cover * (net.dx * net.dy) * net.active
+    top_open = (1.0 - base_state['top_occ']) if deduct_tim else np.ones((ny, nx))
+    bot_open = (1.0 - base_state['bot_occ']) if deduct_tim else np.ones((ny, nx))
+
+    net.g_top[:] = 0.0
+    net.g_bottom[:] = 0.0
+    g_rad_shell = np.zeros_like(net.g_top)
+
+    if env_mode == 'bare':
+        net.g_top[0] = (h_top_conv + h_rad_top) * cell_area * top_open
+        net.g_bottom[L - 1] = (h_bot_conv + h_rad_bot) * cell_area * bot_open
+    else:
+        net.g_top[0] = h_top_conv * cell_area * top_open
+        net.g_bottom[L - 1] = h_bot_conv * cell_area * bot_open
+        if rad_on:
+            g_rad_shell[0] = h_rad_top * cell_area * top_open
+            g_rad_shell[L - 1] = h_rad_bot * cell_area * bot_open
+
+    h_side_base = float(base_state['h_side_base'])
+    if h_side_base > 1e-12:
+        net.g_side = base_state['g_side_base'] * ((h_side_conv + h_rad_side) / h_side_base)
+
+    net.g_rad_shell = g_rad_shell
+    net.g_amb = net.g_top + net.g_bottom + net.g_heatsink + net.g_side + net.g_block + g_rad_shell + net.g_pin
+    net.K = net._assemble()
+    return dict(
+        h_top_eff=h_top_conv + h_rad_top,
+        h_bot_eff=h_bot_conv + h_rad_bot,
+        h_side_eff=h_side_conv + h_rad_side,
+        h_rad_top=h_rad_top,
+        h_rad_bot=h_rad_bot,
+    )
+
+
+def has_nonlinear(d):
+    nl = d.get('nonlinear') or {}
+    if not nl.get('enabled', False):
+        return False
+    if (nl.get('copperK') or {}).get('enabled'):
+        return True
+    if (nl.get('radiation') or {}).get('enabled') and nl.get('convectionInputMode', 'combined') == 'conv_only':
+        return True
+    if nl.get('autoNaturalConv'):
+        return True
+    pmodels = nl.get('powerModels') or {}
+    if any(m.get('enabled', True) for m in pmodels.values()):
+        return True
+    return False

@@ -1,0 +1,23 @@
+{
+  "name": "bldc-pcb-thermal",
+  "version": "0.6.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "tsc --noEmit",
+    "build:html": "node scripts/build-standalone.mjs",
+    "start": "node server.ts",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test server.test.ts"
+  },
+  "dependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.188.0",
+    "express": "^5.3.0",
+    "three": "^0.188.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}
