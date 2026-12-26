@@ -7,32 +7,82 @@ from physics_nonlinear import apply_nonlinear_state, eval_component_powers
 from thermal_ports import Bordered, extend
 
 
+EXTREME_TEMP_DEFAULT_C = 350.0
+
+
+def fuse_temp_limit(config):
+    limit = float((config or {}).get('tLimitC', 175.0))
+    custom = (config or {}).get('runawayTempC')
+    if custom is not None:
+        val = float(custom)
+        if np.isfinite(val):
+            return val
+    return max(EXTREME_TEMP_DEFAULT_C, limit + 100.0)
+
+
+def is_fuse_status(status):
+    return status in ('thermal_runaway_risk', 'extreme_temp_fuse')
+
+
 def thermal_status(peak_C, config):
-    limit = float(config.get('tLimitC', 175.0))
+    cfg = config or {}
+    limit = float(cfg.get('tLimitC', 175.0))
+    fuse_limit = fuse_temp_limit(cfg)
     if not np.isfinite(peak_C):
-        raise ValueError('温度出现非有限值，已停止求解，请检查热失控风险')
-    if peak_C > limit + 50:
-        return 'thermal_runaway_risk'
+        raise ValueError('温度出现非有限值，已触发熔断停止求解')
+    if peak_C > fuse_limit:
+        return 'extreme_temp_fuse'
     if peak_C > limit:
         return 'limit_exceeded'
     return None
 
 
+def evaluate_verdict(peak_C, t_limit_C=175.0, converged=True, stop_reason='completed',
+                     has_cauer_tj=False, fuse=False):
+    limit = float(t_limit_C)
+    tj_conclusion = 'available' if has_cauer_tj else '无结温结论'
+    if peak_C is None or not np.isfinite(peak_C) or fuse or not converged:
+        return dict(
+            verdict='undetermined',
+            verdict_label='无法判定',
+            t_limit_C=round(limit, 2),
+            peak_ref_C=None if (peak_C is None or not np.isfinite(peak_C)) else round(float(peak_C), 3),
+            design_margin_K=None if (peak_C is None or not np.isfinite(peak_C)) else round(limit - float(peak_C), 3),
+            stop_reason=stop_reason or ('extreme_temp_fuse' if fuse else 'not_converged'),
+            has_cauer_tj=bool(has_cauer_tj),
+            tj_conclusion=tj_conclusion,
+        )
+    peak = float(peak_C)
+    margin = limit - peak
+    exceeded = peak > limit
+    return dict(
+        verdict='exceeded' if exceeded else 'pass',
+        verdict_label='超限' if exceeded else '通过',
+        t_limit_C=round(limit, 2),
+        peak_ref_C=round(peak, 3),
+        design_margin_K=round(margin, 3),
+        stop_reason=stop_reason or 'completed',
+        has_cauer_tj=bool(has_cauer_tj),
+        tj_conclusion=tj_conclusion,
+    )
+
+
 class SteadyGuard:
-    """Shared steady-state damping and positive-feedback stop criterion."""
+    """Shared steady-state damping and extreme-distortion / positive-feedback fuse."""
 
     def __init__(self, config, base_power):
-        self.config = config
+        self.config = config or {}
         self.base_power = base_power
-        self.relax = float(config.get('relax', 0.5))
+        self.relax = float(self.config.get('relax', 0.5))
         self.previous = np.inf
         self.growth = 0
 
     def check(self, iteration, delta, power, peak):
         status = thermal_status(peak, self.config)
-        # The first radiation estimate uses cold surfaces. A temperature
-        # overshoot alone does not establish positive power feedback.
-        if status == 'thermal_runaway_risk' and not np.any(power > self.base_power):
+        # Mere temperature overshoot above tLimitC (even > limit+50) never stops solving.
+        # Only extreme unphysical overheating (sustained past iteration 1 or with power growth)
+        # or confirmed positive-feedback divergence trips the early-stop fuse.
+        if status == 'extreme_temp_fuse' and iteration <= 1 and not np.any(power > self.base_power):
             status = 'limit_exceeded'
         if iteration > 3 and delta > 1.15 * self.previous:
             self.growth += 1
@@ -63,6 +113,125 @@ def _energy_meter(ground, idx_I, idx_B, K_IB, board_size):
     return measure
 
 
+def solve_steady_picard(initial_theta, base_power, nl_cfg, amb, step_fn, check_conv_fn=None):
+    """Shared steady-state Picard solver loop for both global board and local submodels.
+
+    `step_fn(theta, iteration)` must return a dict with:
+        theta_new (ndarray), powers (ndarray), meta (dict, optional)
+    `check_conv_fn(theta, powers, dT, dP, step_info)` returns bool if extra balance check is needed.
+    """
+    cfg = nl_cfg or {}
+    tol_T = float(cfg.get('tolT', 0.02))
+    tol_P = float(cfg.get('tolP', 0.001))
+    max_iter = max(1, int(cfg.get('maxIter', 50)))
+    t_limit = float(cfg.get('tLimitC', 175.0))
+
+    theta = initial_theta.copy()
+    prev_p = np.asarray(base_power, dtype=float).copy()
+    guard = SteadyGuard(cfg, prev_p)
+
+    converged = False
+    status = 'not_converged'
+    last_dT = 0.0
+    last_dP = 0.0
+    max_T_C = float(np.max(theta) + amb) if theta.size else float(amb)
+    iter_used = 0
+    step_info = {}
+
+    with fvm.factor_reuse():
+        for it in range(1, max_iter + 1):
+            iter_used = it
+            step_info = step_fn(theta, it)
+            theta_new = step_info['theta_new']
+            powers = np.asarray(step_info['powers'], dtype=float)
+            if not np.isfinite(theta_new).all() or not np.isfinite(powers).all():
+                raise ValueError('稳态迭代出现非有限温度或功耗，已触发熔断停止求解')
+
+            dT = float(np.max(np.abs(theta_new - theta)))
+            dP = float(np.max(np.abs(powers - prev_p)) / max(float(np.max(np.abs(powers))), 1e-6))
+            max_T_C = float(np.max(theta_new) + amb)
+            last_dT, last_dP = dT, dP
+
+            risk = guard.check(it, dT, powers, max_T_C)
+            prev_p = powers
+
+            if is_fuse_status(risk):
+                # Keep the un-relaxed iterate that triggered the fuse so the
+                # returned steady temperature field matches peak_C consistently.
+                theta = theta_new
+                status = risk
+                converged = False
+                break
+
+            relax = guard.relax
+            theta = relax * theta_new + (1.0 - relax) * theta
+
+            tol_ok = dT <= tol_T and dP <= tol_P
+            extra_ok = True if check_conv_fn is None else bool(check_conv_fn(theta, powers, dT, dP, step_info))
+            if tol_ok and extra_ok:
+                converged = True
+                status = 'limit_exceeded' if max_T_C > t_limit else 'converged'
+                break
+
+    return dict(
+        theta=theta,
+        powers=prev_p,
+        iterations=iter_used,
+        converged=converged,
+        status=status,
+        peak_C=max_T_C,
+        max_dT_K=last_dT,
+        rel_dP=last_dP,
+        info=step_info,
+    )
+
+
+def advance_linear_cn_step(lu, C_vec, x_prev, Q_step, dt, startup=False,
+                           B_mat=None, K_IB=None, b_prev=None, b_mid=None, b_next=None,
+                           A_mat=None):
+    """Shared linear Rannacher-2-half-step (startup) and Crank-Nicolson step for global/local systems."""
+    is_col = x_prev.ndim == 2
+    if is_col:
+        c_over_dt = (C_vec / dt)[:, None]
+        if startup:
+            rhs_mid = c_over_dt * x_prev + 0.5 * Q_step
+            mid = lu.solve(rhs_mid)
+            rhs_end = c_over_dt * mid + 0.5 * Q_step
+            x_next = lu.solve(rhs_end)
+            res = 0.0
+            if A_mat is not None:
+                res = max(float(np.max(np.abs(A_mat @ mid - rhs_mid))),
+                          float(np.max(np.abs(A_mat @ x_next - rhs_end))))
+            return x_next, mid, res
+        rhs = B_mat @ x_prev + Q_step
+        x_next = lu.solve(rhs)
+        res = float(np.max(np.abs(A_mat @ x_next - rhs))) if A_mat is not None else 0.0
+        return x_next, x_prev, res
+
+    c_over_dt = C_vec / dt
+    if startup:
+        rhs_mid = c_over_dt * x_prev + 0.5 * Q_step
+        if K_IB is not None and b_mid is not None:
+            rhs_mid = rhs_mid - 0.5 * (K_IB @ b_mid)
+        mid = lu.solve(rhs_mid)
+        rhs_end = c_over_dt * mid + 0.5 * Q_step
+        if K_IB is not None and b_next is not None:
+            rhs_end = rhs_end - 0.5 * (K_IB @ b_next)
+        x_next = lu.solve(rhs_end)
+        res = 0.0
+        if A_mat is not None:
+            res = max(float(np.max(np.abs(A_mat @ mid - rhs_mid))),
+                      float(np.max(np.abs(A_mat @ x_next - rhs_end))))
+        return x_next, mid, res
+
+    rhs = B_mat @ x_prev + Q_step
+    if K_IB is not None and b_prev is not None and b_next is not None:
+        rhs = rhs - 0.5 * (K_IB @ (b_prev + b_next))
+    x_next = lu.solve(rhs)
+    res = float(np.max(np.abs(A_mat @ x_next - rhs))) if A_mat is not None else 0.0
+    return x_next, x_prev, res
+
+
 class PicardStepper:
     """One instance per transient pass. Internal retries preserve requested output times."""
 
@@ -84,8 +253,21 @@ class PicardStepper:
         self.factor = None
         self.factor_scale = None
         self.log = dict(steps=0, iterations=0, max_iterations=0, subdivisions=0,
-                        factorizations=0, peak_C=self.ambient, peak_time_s=0.0,
+                        factorizations=0, factor_retries=0, peak_C=self.ambient, peak_time_s=0.0,
                         max_dT_K=0., max_dP_pct=0., max_residual_W=0., max_balance_W=0.)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        """Release cached sparse LU factor and assembled system matrices."""
+        self.factor = None
+        self.factor_scale = None
+        self.system = None
 
     def _assemble(self, state, scale, forced):
         temp = state + self.ambient
@@ -117,15 +299,18 @@ class PicardStepper:
         return K, C, Q @ power, ground, border, power, cross
 
     def _solve(self, matrix, rhs, border, factor_scale):
-        # Reuse a nearby factor only as a preconditioner. Check the current system.
+        # Reuse a nearby factor only as a preconditioner; fall back cleanly on failure.
         if self.factor is not None and self.factor_scale == factor_scale:
-            solution = np.zeros_like(rhs)
-            residual = rhs
-            for _ in range(6):
-                solution += self.factor.solve(residual[:, None])[:, 0]
-                residual = rhs - matrix @ solution
-                if np.linalg.norm(residual, 1) < 1e-10:
-                    return solution
+            try:
+                solution = np.zeros_like(rhs)
+                residual = rhs
+                for _ in range(6):
+                    solution += self.factor.solve(residual[:, None])[:, 0]
+                    residual = rhs - matrix @ solution
+                    if np.linalg.norm(residual, 1) < 1e-10 and np.isfinite(solution).all():
+                        return solution
+            except (RuntimeError, ValueError):
+                self.log['factor_retries'] += 1
         self.factor = None
         self.factor = Bordered(matrix, border) if border else fvm.lu_factor(matrix)
         self.factor_scale = factor_scale
@@ -166,10 +351,12 @@ class PicardStepper:
             delta = float(np.max(np.abs(candidate - guess[idx])))
             dp = (np.inf if previous_power is None else
                   float(np.max(np.abs(power - previous_power) / np.maximum(np.abs(power), 1e-6))))
-            if status == 'thermal_runaway_risk':
+            if is_fuse_status(status):
+                self.log['stop_reason'] = status
                 break
             if not np.isfinite(delta) or not np.isfinite(power).all():
-                raise ValueError('瞬态迭代出现非有限温度或功耗，已停止求解')
+                self.log['stop_reason'] = 'non_finite'
+                raise ValueError('瞬态迭代出现非有限温度或功耗，已触发熔断停止求解')
             if delta <= float(cfg.get('tolT', 0.02)) and dp <= float(cfg.get('tolP', 0.001)):
                 guess[idx] = candidate
                 average = before[idx] + weight * increment
@@ -197,7 +384,12 @@ class PicardStepper:
             guess[idx] += relax * (candidate - guess[idx])
             previous_delta, previous_power = delta, power
         if depth >= 3 or int(cfg.get('maxIter', 50)) < 2:
-            reason = '热失控风险' if status == 'thermal_runaway_risk' else '瞬态 Picard 未收敛'
+            if status == 'extreme_temp_fuse':
+                reason = f'极端高温熔断（>{fuse_temp_limit(cfg):.0f} °C）'
+            elif status == 'thermal_runaway_risk':
+                reason = '正反馈热失控熔断'
+            else:
+                reason = '瞬态 Picard 未收敛'
             power_change = f'{100 * dp:.4g}%' if np.isfinite(dp) else '尚无相邻迭代'
             raise ValueError(f'{reason}，t={start + dt:.8g} s，峰值 {peak:.3f} °C，'
                              f'ΔT={delta:.4g} K，ΔP={power_change}')

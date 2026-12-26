@@ -143,17 +143,43 @@ def extend(net, d, Q, info):
         ):
             raise ValueError('壳体净尺寸不足，请检查外形、壁厚和板厚')
 
+        inner_h_mm = inner[2] * 1000.0
+        has_top_gap = env.get('topGap') is not None
+        has_bot_gap = env.get('botGap') is not None
+        if has_top_gap or has_bot_gap:
+            top_gap_mm = positive(env.get('topGap', 0.0), '顶净空', True)
+            bot_gap_mm = positive(env.get('botGap', 0.0), '底净空', True)
+            if top_gap_mm + d['thick'] + bot_gap_mm > inner_h_mm + 0.001:
+                raise ValueError(
+                    f'壳体内部净高不足（{inner_h_mm:.2f} mm < 顶净空 {top_gap_mm:.2f} + 板厚 {d["thick"]:.2f} + 底净空 {bot_gap_mm:.2f} mm），请调整壳高、壁厚或净空'
+                )
+        else:
+            free_h = max(0.0, inner_h_mm - float(d['thick']))
+            top_gap_mm = free_h * 0.5
+            bot_gap_mm = free_h * 0.5
+
         def area(v):
             return 2 * float(v @ np.roll(v, 1))
 
         mass = positive(env.get('grams', 0), '壳重', True) * 0.001 or (dims.prod() - inner.prod()) * get('density')
         cm = mass * get('specific')
-        air = node((inner.prod() - info['w'] * info['h'] * d['thick'] * 1e-9) * 1200, 'Air')
+        # Effective air height accounts for explicit topGap/botGap clearance envelope
+        eff_cavity_h_m = min(inner[2], max(d['thick'] * 0.001, (top_gap_mm + d['thick'] + bot_gap_mm) * 0.001)) if (has_top_gap or has_bot_gap) else inner[2]
+        air_vol_m3 = max(1e-9, inner[0] * inner[1] * eff_cavity_h_m - info['w'] * info['h'] * d['thick'] * 1e-9)
+        air = node(air_vol_m3 * 1200.0, 'Air')
         inside = node(cm * 0.5, 'Shell_in')
         outside = node(cm * 0.5, 'Shell_out')
         border += 3
         gcase = get('conductivity') * area(dims - t) / t
-        link(air, inside, get('inside') * area(inner))
+        # Confinement correction when top/bottom clearance is very tight (pure air conduction floor k_air/gap)
+        h_in_base = get('inside')
+        k_air = 0.026
+        h_in_top = max(h_in_base, k_air / max(top_gap_mm * 0.001, 2e-4)) if top_gap_mm > 0 and top_gap_mm < 2.5 else h_in_base
+        h_in_bot = max(h_in_base, k_air / max(bot_gap_mm * 0.001, 2e-4)) if bot_gap_mm > 0 and bot_gap_mm < 2.5 else h_in_base
+        area_face = inner[0] * inner[1]
+        area_side = max(0.0, area(inner) - 2.0 * area_face)
+        g_air_wall = area_face * (h_in_top + h_in_bot) + area_side * h_in_base
+        link(air, inside, g_air_wall)
         link(inside, outside, gcase)
         gou = get('outside') * area(dims) + positive(env.get('base', 0), '基座热导', True)
         rows.append(outside)
@@ -179,8 +205,33 @@ def extend(net, d, Q, info):
         for bnode, blk in block_nodes:
             r_to_shell = positive(blk.get('r_sink_K_W', 0.2), '散热块到壳体内壁热阻')
             link(bnode, inside, 1.0 / r_to_shell)
-        info['shell'] = dict(grams=mass * 1000, capacity=cm, external_W_K=gou)
-        info['notes'].append('密闭壳为集中参数近似。板面 h 接壳内空气，辐射与散热区接内壁，基座与外界同温。')
+        info['shell'] = dict(
+            mode=mode,
+            grams=round(mass * 1000, 3),
+            capacity=round(cm, 3),
+            external_W_K=round(gou, 5),
+            internal_W_K=round(g_air_wall, 5),
+            inside_h=round(h_in_base, 3),
+            eff_inside_top_h=round(h_in_top, 3),
+            eff_inside_bot_h=round(h_in_bot, 3),
+            outside_h=round(get('outside'), 3),
+            wall_k=round(get('conductivity'), 3),
+            wall_density=round(get('density'), 2),
+            wall_cp=round(get('specific'), 2),
+            base_W_K=round(positive(env.get('base', 0), '基座热导', True), 5),
+            top_gap_mm=round(top_gap_mm, 3),
+            bot_gap_mm=round(bot_gap_mm, 3),
+            inner_height_mm=round(inner_h_mm, 3),
+            air_volume_cm3=round(air_vol_m3 * 1e6, 3),
+        )
+        mode_lbl = '塑料壳' if mode == 'plastic' else '金属壳'
+        info['notes'].append(
+            f'密闭{mode_lbl}（集中参数近似，顶净空 {top_gap_mm:.1f} / 底净空 {bot_gap_mm:.1f} mm，腔内空气 {air_vol_m3 * 1e6:.1f} cm³）。板面 h 接壳内空气，辐射与散热区接内壁，基座与外界同温。'
+        )
+        if top_gap_mm < 2.5 or bot_gap_mm < 2.5:
+            info['notes'].append(
+                f'窄间隙提示：净空小于 2.5 mm 时已计入空气导热下限（顶 {h_in_top:.2f} / 底 {h_in_bot:.2f} W/(m²·K)）。'
+            )
 
     if dyn_blocks:
         info['notes'].append(f'已启用 {len(dyn_blocks)} 个动态散热块热容节点（C = m·cp），参与 0~2 s 瞬态吸热计算。')

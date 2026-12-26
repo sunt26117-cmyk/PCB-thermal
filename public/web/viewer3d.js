@@ -780,7 +780,8 @@ export class PCBViewer3D {
 
   _buildEnclosure(project, w, h, total) {
     const env = project.environment || {};
-    if (env.mode !== 'sealed') return;
+    if (!['sealed', 'metal', 'plastic'].includes(env.mode)) return;
+    const isPlastic = env.mode === 'plastic';
     const len = Number(env.length || w + 20);
     const wid = Number(env.width || h + 18);
     const ht = Number(env.height || 26);
@@ -791,16 +792,17 @@ export class PCBViewer3D {
     const boxGeo = new THREE.BoxGeometry(len, ht, wid);
     const wire = new THREE.LineSegments(
       new THREE.EdgesGeometry(boxGeo),
-      new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.72 })
+      new THREE.LineBasicMaterial({ color: isPlastic ? 0x38bdf8 : 0x64748b, transparent: true, opacity: 0.72 })
     );
     wire.position.y = centerY;
     const shell = new THREE.Mesh(
       boxGeo,
       new THREE.MeshStandardMaterial({
-        color: 0x475569,
+        color: isPlastic ? 0x0f172a : 0x475569,
         transparent: true,
-        opacity: 0.08,
-        roughness: 0.6,
+        opacity: isPlastic ? 0.1 : 0.08,
+        roughness: isPlastic ? 0.75 : 0.45,
+        metalness: isPlastic ? 0.05 : 0.55,
         depthWrite: false,
         side: THREE.DoubleSide,
       })

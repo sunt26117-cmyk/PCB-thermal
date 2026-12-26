@@ -1142,10 +1142,12 @@ def case_8_switching_and_limits():
     if not off.any() or not np.all(powers[off] == 0) or not np.all(powers[~off] > 0):
         raise AssertionError('Power history crosses a switching event')
     statuses = []
+    verdicts = []
     for run in (engine.run, submodel.run_submodel_ui):
-        for limit in (90, 35):
-            logged = run(dict(d, runMode='steady', nonlinear=dict(d['nonlinear'], tLimitC=limit)))
+        for nl_extra in ({'tLimitC': 90}, {'tLimitC': 35}, {'tLimitC': 35, 'runawayTempC': 40}):
+            logged = run(dict(d, runMode='steady', nonlinear=dict(d['nonlinear'], **nl_extra)))
             statuses.append(logged['nonlinear_log']['status'])
+            verdicts.append(logged['verdict'])
         try:
             run(dict(d, nonlinear=dict(d['nonlinear'], maxIter=1)))
         except ValueError as exc:
@@ -1154,9 +1156,10 @@ def case_8_switching_and_limits():
         else:
             raise AssertionError('Unconverged transient accepted')
     return dict(name='Case 8: switching, thermal limits and rejected steps',
-                passed=statuses == ['limit_exceeded', 'thermal_runaway_risk'] * 2
+                passed=statuses == ['limit_exceeded', 'limit_exceeded', 'extreme_temp_fuse'] * 2
+                and verdicts == ['exceeded', 'exceeded', 'undetermined'] * 2
                 and local['nonlinear_log']['converged'] and local['transient_balance_W'] < 1e-8,
-                statuses=statuses, samples=len(times))
+                statuses=statuses, verdicts=verdicts, samples=len(times))
 
 
 def run_all():

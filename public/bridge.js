@@ -168,6 +168,7 @@ async function nativeRequest(path, o) {
 async function localRequest(path, o) {
   if (nativeMode) return nativeRequest(path, o);
   if (fail) throw Error(fail);
+  if (!w) throw Error('计算引擎尚未初始化，请稍后重试或点击「停止」重启引擎。');
   const raw =
     path === '/archive'
       ? o.body instanceof Uint8Array
@@ -177,7 +178,12 @@ async function localRequest(path, o) {
   return new Promise((resolve, reject) => {
     const id = ++seq;
     waiting.set(id, { resolve, reject });
-    w.postMessage({ id, path: path.slice(1), raw, gzip: typeof DecompressionStream !== 'undefined' });
+    try {
+      w.postMessage({ id, path: path.slice(1), raw, gzip: typeof DecompressionStream !== 'undefined' });
+    } catch (err) {
+      waiting.delete(id);
+      reject(Error('向计算引擎发送任务失败: ' + (err?.message || String(err))));
+    }
   });
 }
 
@@ -198,7 +204,12 @@ function restartEngine() {
     setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
     return;
   }
-  if (w) w.terminate();
+  if (w) {
+    try {
+      w.terminate();
+    } catch (_) {}
+    w = null;
+  }
   engineFail('计算已停止，当前工程输入已保留。');
   fail = '';
   setEngineLabel('重启中…', 'loading');
@@ -218,6 +229,7 @@ window.readDesktopStatus = async (signal) => {
 
 window.localRequest = localRequest;
 window.restartThermalEngine = restartEngine;
+window.recoverThermalEngine = restartEngine;
 
 document.addEventListener('DOMContentLoaded', () => {
   const cancelBtn = document.getElementById('cancelWork');

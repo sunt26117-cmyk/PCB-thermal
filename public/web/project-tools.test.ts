@@ -45,3 +45,61 @@ test('global bounds and point reads use every fine window and fall back to the c
   assert.equal(sample(4.5)?.source, 'global');
   assert.equal(computeFieldBounds(field, global, 0, 0, 'all', 25, null, localFieldMetadata(result)).maxC, 67);
 });
+
+test('calculationReport includes unified verdict, Tj conclusion, source audit, perf, marginTrials, and environment', () => {
+  const snapshot = {
+    snapshotTime: '2026-12-26T00:00:00Z',
+    stale: false,
+    snapshotAmbient: 25,
+    snapshotProbes: ['P1'],
+    snapshotCases: ['同时发热'],
+    snapshotSummary: { maxBoardC: 182.4, totalP: 12, balanceW: 0.01 },
+    snapshotInputs: {
+      cell: 1.0,
+      nonlinear: { tLimitC: 175 },
+      environment: { mode: 'metal', wallK: 150, topGap: 5, botGap: 4 },
+    },
+    data: {
+      t: [0],
+      z: [[[157.4]]],
+      aux_names: [],
+      aux: [[[]]],
+      t_limit_C: 175,
+      verdict: 'exceeded',
+      verdict_label: '超限',
+      design_margin_K: -7.4,
+      peak_ref_C: 182.4,
+      stop_reason: 'completed',
+      refinement_status: 'converged',
+      window_strategy: 'adaptive',
+      has_cauer_tj: false,
+      tj_conclusion: '无结温结论',
+      ports: [
+        { role: 'source', name: 'Q1', fill: 0.8, raw: 0.9, via_count: 6, warnings: [] },
+        { role: 'probe', name: 'P1', fill: 1.0 },
+      ],
+      submodel: {
+        window_strategy: 'adaptive',
+        stop_reason: 'converged',
+        refinement_status: 'converged',
+        perf: { peak_os_mb: 128.4, peak_python_mb: 22.1, memory_scope: 'native_process_peak' },
+        margin_trials: [{ trial: 1, margin_mm: 6, seam_max_K: 0.4, flux_err_pct: 2.1, skipped: false }],
+      },
+    },
+  };
+  const report = calculationReport(snapshot);
+  assert.equal(report.verdict, 'exceeded');
+  assert.equal(report.verdictLabel, '超限');
+  assert.equal(report.designMargin_K, -7.4);
+  assert.equal(report.stopReason, 'completed');
+  assert.equal(report.refinementStatus, 'converged');
+  assert.equal(report.windowStrategy, 'adaptive');
+  assert.equal(report.hasCauerTj, false);
+  assert.equal(report.tjConclusion, '无结温结论');
+  assert.equal(report.meshSource, 'global_coarse+submodel_fine');
+  assert.equal(report.environment?.mode, 'metal');
+  assert.equal(report.sourceAudit.length, 1);
+  assert.equal(report.sourceAudit[0].name, 'Q1');
+  assert.equal(report.perf?.peak_os_mb, 128.4);
+  assert.equal(report.marginTrials?.length, 1);
+});

@@ -9,20 +9,35 @@ import { PCBViewer3D } from './viewer3d.js';
 import { renderColorbar, renderCouplingMatrix, renderTransientChart } from './charts.js';
 import {
   CONVECTION_PRESETS,
+  ENCLOSURE_MATERIAL_PRESETS,
   HEATSINK_MATERIALS,
   MATERIAL_PRESETS,
+  STOP_REASON_LABELS,
+  CAUER_MAX_STAGES,
+  CAUER_PRESETS,
+  buildCauerSolverDict,
+  buildSourceAuditRows,
   buildStarterBoardItems,
   checkThicknessClosure,
   computeFieldBounds,
   localFieldMetadata,
   computeHeatsinkEquivalent,
   computeMeshPresetsAndStats,
-  findTopHotspots,
+  createCauerPackage,
+  evaluateThermalVerdict,
+  findActiveTopHotspots,
+  formatPeakMemory,
+  fosterToCauer,
+  getPackageName,
+  normalizeCauerPackage,
   parsePowerCsv,
   parseRdsOnTable,
   pruneOrphanedSourceBindings,
   rebalanceGaps,
   recommendMeshForBoard,
+  summarizeCauerStages,
+  validateEnclosureClearance,
+  validateEnvironmentCombo,
   verificationRequest,
   recommendStackup,
 } from './physics-utils.js';
@@ -137,34 +152,28 @@ async function apiJson(path, payload) {
 
 function buildSolverPayload(overrides = {}) {
   const p = store.state.project;
-  // Convert Cauer package array [[name, r_jc, r_cb, c_j, c_c], ...] -> { [name]: [[r_jc, c_j], [r_cb, c_c]] }
-  const pkgDict = {};
-  const validSourceNames = new Set((p.sources || []).map((s) => s[0]));
-  for (const row of p.packages || []) {
-    const [name, r1, r2, c1, c2] = row;
-    if (name && validSourceNames.has(name) && r1 > 0 && c1 > 0) {
-      const stages = [[Number(r1), Number(c1)]];
-      if (r2 > 0 && c2 > 0) stages.push([Number(r2), Number(c2)]);
-      pkgDict[name] = stages;
-    }
-  }
+  // Convert Cauer package array (legacy 2-stage or 1-6 stage { name, stages }) -> { [name]: [[R1, C1], ...] }
+  const pkgDict = buildCauerSolverDict(p.sources, p.packages);
 
   const env = p.environment || {};
+  const normEnvMode = env.mode === 'sealed' ? 'metal' : (env.mode || 'bare');
   const envPayload =
-    env.mode === 'sealed' || env.mode === 'metal' || env.mode === 'plastic'
+    normEnvMode === 'metal' || normEnvMode === 'plastic'
       ? {
-          mode: env.mode === 'plastic' ? 'plastic' : 'metal',
+          mode: normEnvMode,
           length: Number(env.length || p.w + 20),
           width: Number(env.width || p.h + 18),
           height: Number(env.height || 28),
           wall: Number(env.wall || 2.5),
-          density: Number(env.wallRho || 2700),
-          specific: Number(env.wallCp || 900),
-          conductivity: Number(env.wallK || 150),
-          inside: 5.0,
-          outside: Number(env.outH || 10),
-          base: 0,
-          grams: 0,
+          density: Number(env.wallRho ?? (normEnvMode === 'plastic' ? 1200 : 2700)),
+          specific: Number(env.wallCp ?? (normEnvMode === 'plastic' ? 1300 : 900)),
+          conductivity: Number(env.wallK ?? (normEnvMode === 'plastic' ? 0.25 : 150)),
+          inside: Number(env.inside ?? (normEnvMode === 'plastic' ? 4.5 : 5.0)),
+          outside: Number(env.outH ?? (normEnvMode === 'plastic' ? 8 : 10)),
+          base: Number(env.base ?? 0),
+          grams: Number(env.grams ?? 0),
+          topGap: Number(env.topGap ?? 12),
+          botGap: Number(env.botGap ?? 6),
         }
       : { mode: 'bare' };
 
@@ -211,11 +220,17 @@ function buildSolverPayload(overrides = {}) {
     nonlinear: p.nonlinear,
     submodel: {
       enabled: Boolean(p.submodel?.enabled),
+      window_strategy: ['adaptive', 'fixed', 'full_board'].includes(p.submodel?.window_strategy)
+        ? p.submodel.window_strategy
+        : (p.submodel?.adaptive ? 'adaptive' : 'fixed'),
       margin_mm: Number(p.submodel?.margin_mm || 15),
       fine_cell_mm: Number(p.submodel?.fine_cell_mm || 0.5),
       bidirectional_power: p.submodel?.bidirectional_power !== false,
-      adaptive: Boolean(p.submodel?.adaptive),
+      adaptive: (p.submodel?.window_strategy || (p.submodel?.adaptive ? 'adaptive' : 'fixed')) === 'adaptive',
       multi_window: Boolean(p.submodel?.multi_window),
+      flux_tol_pct: Number(p.submodel?.flux_tol_pct ?? 5),
+      seam_tol_K: Number(p.submodel?.seam_tol_K ?? 1),
+      max_margin_trials: Math.max(1, Math.min(5, Math.round(Number(p.submodel?.max_margin_trials ?? 3)))),
       target_names: p.submodel?.target_source ? [p.submodel.target_source] : [],
     },
     ...overrides,
@@ -264,6 +279,11 @@ async function runSimulation() {
     return;
   }
   try {
+    const clearance = validateEnclosureClearance(p.environment, p.thick);
+    if (!clearance.ok) {
+      showToast('外壳净空不足：' + clearance.message, 5000);
+      return;
+    }
     setBusy(true, '等待求解器');
     await waitForEngineReady();
     // Enforce strict physics rule: nonlinear / multistage / periodic / submodel must use simultaneous 'load' mode
@@ -398,6 +418,20 @@ function computeResultSummary(res, fieldData, project) {
   }
 
   const maxTjC = getMaxTjForMoment(res, amb, mIdx, 0, project);
+  const hasCauerTj = Boolean(res.has_cauer_tj ?? (res.aux_names || []).some((nm) => nm.startsWith('Tj_')));
+  const tLimitC = Number(res.t_limit_C ?? project.nonlinear?.tLimitC ?? 175);
+  const peakRefC = maxTjC !== null ? Math.max(maxBoardC, maxTjC) : maxBoardC;
+  const nlStatus = res.nonlinear_log?.status || 'linear';
+  const fused = nlStatus === 'extreme_temp_fuse' || nlStatus === 'thermal_runaway_risk';
+  const converged = res.nonlinear_log ? Boolean(res.nonlinear_log.converged) : true;
+  const verdict = evaluateThermalVerdict({
+    peakC: res.peak_ref_C ?? peakRefC,
+    tLimitC,
+    converged,
+    fuse: fused,
+    stopReason: res.stop_reason ?? res.submodel?.stop_reason ?? 'completed',
+    hasCauerTj,
+  });
 
   const nlPowers = res.nonlinear_log?.final_powers_W;
   const totalP = nlPowers
@@ -407,10 +441,19 @@ function computeResultSummary(res, fieldData, project) {
   return {
     maxBoardC,
     maxTjC,
+    hasCauerTj,
+    tjConclusion: verdict.tjConclusion,
     totalP,
     ambient: amb,
+    tLimitC: verdict.tLimitC,
+    peakRefC: verdict.peakC ?? peakRefC,
+    designMarginK: res.design_margin_K ?? verdict.marginK,
+    verdict: res.verdict ?? verdict.verdict,
+    verdictLabel: res.verdict_label ?? verdict.label,
+    stopReason: res.stop_reason ?? res.submodel?.stop_reason ?? verdict.stopReason,
+    refinementStatus: res.refinement_status ?? res.submodel?.refinement_status ?? 'not_enabled',
     balanceW: Math.max(Math.abs(res.balance ?? 0), Math.abs(res.transient_balance_W ?? 0)),
-    nlStatus: res.nonlinear_log?.status || 'linear',
+    nlStatus,
     nlIters: res.nonlinear_log?.iterations || 0,
   };
 }
@@ -460,17 +503,37 @@ function syncFormFromState() {
   $('inTopH').value = p.topH;
   $('inBotH').value = p.botH;
   $('inSideH').value = p.sideH;
-  const env = p.environment;
-  $('selEnvMode').value = env.mode || 'bare';
-  $('enclosureFields').style.display = env.mode === 'sealed' ? 'flex' : 'none';
-  $('inEncL').value = env.length;
-  $('inEncW').value = env.width;
-  $('inEncH').value = env.height;
-  $('inEncWall').value = env.wall;
-  $('inEncTopGap').value = env.topGap;
-  $('inEncBotGap').value = env.botGap;
-  $('inEncOutH').value = env.outH;
-  $('inEncWallK').value = env.wallK;
+  const env = p.environment || {};
+  const normMode = env.mode === 'sealed' ? 'metal' : (env.mode || 'bare');
+  if (env.mode === 'sealed') env.mode = 'metal';
+  const showEnc = normMode === 'metal' || normMode === 'plastic';
+  $('selEnvMode').value = normMode;
+  $('enclosureFields').style.display = showEnc ? 'flex' : 'none';
+  $('inEncL').value = env.length ?? p.w + 20;
+  $('inEncW').value = env.width ?? p.h + 18;
+  $('inEncH').value = env.height ?? 28;
+  $('inEncWall').value = env.wall ?? 2.5;
+  $('inEncTopGap').value = env.topGap ?? 12;
+  $('inEncBotGap').value = env.botGap ?? 6;
+  if ($('inEncInH')) $('inEncInH').value = env.inside ?? 5.0;
+  $('inEncOutH').value = env.outH ?? 10;
+  $('inEncWallK').value = env.wallK ?? (normMode === 'plastic' ? 0.25 : 150);
+  if ($('inEncWallRho')) $('inEncWallRho').value = env.wallRho ?? (normMode === 'plastic' ? 1200 : 2700);
+  if ($('inEncWallCp')) $('inEncWallCp').value = env.wallCp ?? (normMode === 'plastic' ? 1300 : 900);
+  if ($('inEncBaseG')) $('inEncBaseG').value = env.base ?? 0;
+  if ($('inEncGrams')) $('inEncGrams').value = env.grams ?? 0;
+  if ($('btnConvSealed')) {
+    $('btnConvSealed').title = normMode === 'bare'
+      ? '裸板模式禁止直接套用密闭腔体预设，请先切换为塑料壳或金属壳'
+      : '套用密闭腔体自然对流参考值';
+  }
+  if ($('enclosureClearanceHint')) {
+    const clr = validateEnclosureClearance(env, p.thick);
+    $('enclosureClearanceHint').textContent = showEnc
+      ? (clr.ok ? `净高 ${clr.innerHeightMm} mm · 净空有效` : `⚠ ${clr.message}`)
+      : '';
+    $('enclosureClearanceHint').style.color = clr.ok ? '#475569' : '#b91c1c';
+  }
 
   // Run Mode & Mesh
   $('selRunMode').value = p.runMode || 'pulse';
@@ -493,16 +556,36 @@ function syncFormFromState() {
   if ($('chkCopperOnly')) $('chkCopperOnly').checked = p.copperOnly !== false;
 
   // Submodeling settings
-  const sub = p.submodel || { enabled: false, margin_mm: 15, fine_cell_mm: 0.5, bidirectional_power: true, target_source: '' };
+  const sub = p.submodel || {
+    enabled: false,
+    window_strategy: 'fixed',
+    margin_mm: 15,
+    fine_cell_mm: 0.5,
+    bidirectional_power: true,
+    flux_tol_pct: 5,
+    seam_tol_K: 1,
+    max_margin_trials: 3,
+    target_source: '',
+  };
+  const subStrat = ['adaptive', 'fixed', 'full_board'].includes(sub.window_strategy)
+    ? sub.window_strategy
+    : (sub.adaptive ? 'adaptive' : 'fixed');
   if ($('chkSubmodel')) {
     $('chkSubmodel').checked = Boolean(sub.enabled);
     $('submodelFields').style.opacity = sub.enabled ? '1' : '0.62';
+    if ($('selSubStrategy')) $('selSubStrategy').value = subStrat;
     $('selSubMargin').value = String(sub.margin_mm ?? 15);
     $('selSubFineCell').value = String(sub.fine_cell_mm ?? 0.5);
+    if ($('inSubFluxTol')) $('inSubFluxTol').value = String(sub.flux_tol_pct ?? 5);
+    if ($('inSubSeamTol')) $('inSubSeamTol').value = String(sub.seam_tol_K ?? 1);
+    if ($('inSubMaxTrials')) $('inSubMaxTrials').value = String(sub.max_margin_trials ?? 3);
     $('chkSubBidir').checked = sub.bidirectional_power !== false;
-    $('chkSubAdaptive').checked = Boolean(sub.adaptive);
     $('chkSubMulti').checked = Boolean(sub.multi_window);
     for (const input of $('submodelFields').querySelectorAll('input, select')) input.disabled = !sub.enabled;
+    if (sub.enabled && subStrat === 'full_board') {
+      $('selSubMargin').disabled = true;
+    }
+    if ($('inSubMaxTrials')) $('inSubMaxTrials').disabled = !sub.enabled || subStrat !== 'adaptive';
     const tgtSel = $('selSubTarget');
     const curTgt = sub.target_source || '';
     tgtSel.innerHTML =
@@ -513,9 +596,11 @@ function syncFormFromState() {
   }
 
   // Summary badges in collapsible headers
+  const envLabel = normMode === 'metal' ? '金属壳' : normMode === 'plastic' ? '塑料壳' : '裸板';
+  const stratLabels = { adaptive: '自适应', fixed: '固定窗口', full_board: '整板细网格' };
   $('sumBoardMeta').textContent = `${p.w}×${p.h} mm · ${p.layers}L`;
   $('sumMatMeta').textContent = nl.enabled ? '电热非线性 (Picard)' : '线性 FVM';
-  $('sumBndMeta').textContent = `${env.mode === 'sealed' ? '密闭壳' : '裸板'} · ${p.ambient}°C`;
+  $('sumBndMeta').textContent = `${envLabel} · ${p.ambient}°C`;
   $('sumSrcMeta').textContent = `${p.sources.length} 热源 · ${p.probes.length} 测点`;
   $('sumPkgMeta').textContent = `${p.packages.length} 器件`;
   const modeLabels = {
@@ -524,7 +609,7 @@ function syncFormFromState() {
     multistage: `多段 (${p.multistage.length}点)`,
     periodic: `周期 ${p.periodic.period_s}s`,
   };
-  $('sumRunMeta').textContent = (modeLabels[p.runMode] || '脉冲') + (sub.enabled ? ` · 子模型${sub.fine_cell_mm}mm` : '');
+  $('sumRunMeta').textContent = (modeLabels[p.runMode] || '脉冲') + (sub.enabled ? ` · 子模型${stratLabels[subStrat] || ''}${sub.fine_cell_mm}mm` : '');
 
   updateMeshCoverageDisplay();
   renderComponentsPanel();
@@ -917,8 +1002,14 @@ function renderSourcesTable() {
 
   if (!p.sources.length) {
     tbody.innerHTML =
-      '<tr><td colspan="8" style="color:#64748b;text-align:center;padding:8px;">当前无发热源（点击「+ 热源」或从 Gerber 元件列表添加；仿真至少需要 1 个热源）</td></tr>';
+      '<tr><td colspan="9" style="color:#64748b;text-align:center;padding:8px;">当前无发热源（点击「+ 热源」或从 Gerber 元件列表添加；仿真至少需要 1 个热源）</td></tr>';
     return;
+  }
+
+  const pkgBySource = new Map();
+  for (const row of p.packages || []) {
+    const norm = normalizeCauerPackage(row);
+    if (norm) pkgBySource.set(norm.name, norm);
   }
 
   tbody.innerHTML = p.sources
@@ -927,6 +1018,12 @@ function renderSourcesTable() {
       const isSel = sel?.kind === 'source' && sel?.index === idx;
       const pm = pmMap[name];
       const pmLabel = pm && pm.enabled ? (pm.kind === 'mos_split' ? 'MOS' : pm.kind === 'beta' ? 'β' : 'α') : '恒定';
+      const pkg = pkgBySource.get(name);
+      const injLabel = pkg ? `结·${pkg.stages.length}阶` : '铜皮';
+      const injTitle = pkg
+        ? `功率 100% 注入结节点 Tj_${name}（${pkg.stages.length} 阶 Cauer，点击编辑）`
+        : '未绑定 Cauer：当前功率直接注入铜皮焊盘（点击绑定 4 阶 Cauer 改为结注热）';
+      const injCls = pkg ? 'btn btn-xs btn-primary edit-cauer-btn' : 'btn btn-xs edit-cauer-btn';
       const escName = escapeHtml(name);
       return `
         <tr class="${isSel ? 'selected' : ''}" data-idx="${idx}">
@@ -940,6 +1037,7 @@ function renderSourcesTable() {
           </div></td>
           <td><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}"></td>
           <td><button type="button" class="btn btn-xs edit-pm-btn" data-name="${escName}">${pmLabel}</button></td>
+          <td><button type="button" class="${injCls}" data-name="${escName}" title="${escapeHtml(injTitle)}">${injLabel}</button></td>
           <td><button type="button" class="btn btn-xs del-src-btn" data-idx="${idx}" aria-label="删除热源 ${escName}">×</button></td>
         </tr>
       `;
@@ -959,6 +1057,10 @@ function renderSourcesTable() {
     btn.onclick = () => openPowerModelModal(btn.dataset.name);
   });
 
+  tbody.querySelectorAll('.edit-cauer-btn').forEach((btn) => {
+    btn.onclick = () => openCauerModal(btn.dataset.name, 4);
+  });
+
   tbody.querySelectorAll('.del-src-btn').forEach((btn) => {
     btn.onclick = () => {
       const idx = Number(btn.dataset.idx);
@@ -976,6 +1078,36 @@ function renderSourcesTable() {
       }
     };
   });
+
+  renderSourceAuditSummary();
+}
+
+function renderSourceAuditSummary() {
+  const host = $('sourceAuditHost');
+  if (!host) return;
+  const p = store.state.project;
+  const ports = store.state.result?.data?.ports;
+  if (!ports || !ports.length) {
+    host.textContent = p.sources.length ? '仿真后此处显示各热源铜皮/焊盘覆盖率、框内过孔数及异常提示。' : '';
+    return;
+  }
+  const rows = buildSourceAuditRows(p.sources, ports).filter((r) => r.available);
+  if (!rows.length) {
+    host.textContent = '';
+    return;
+  }
+  const warnCount = rows.filter((r) => r.warnings.length > 0).length;
+  const header = warnCount > 0
+    ? `<div style="color:#b45309;font-weight:600;margin-bottom:2px;">热源覆盖校验（${warnCount} 项需关注 · 上次求解）：</div>`
+    : `<div style="color:#0f766e;font-weight:600;margin-bottom:2px;">热源覆盖校验（${rows.length} 项均无明显异常 · 上次求解）：</div>`;
+  const items = rows.map((r) => {
+    const warnTxt = r.warnings.length ? ` <span style="color:#b91c1c;">⚠ ${escapeHtml(r.warnings.join('、'))}</span>` : '';
+    const modeTag = r.copperOnly ? '仅铜焊盘' : '几何面';
+    return `<div class="mono" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">` +
+      `<strong>${escapeHtml(r.name)}</strong> L${r.layer} ${r.powerW}W · 铜覆盖 ${r.rawPct ?? '—'}% / 网格 ${r.fillPct ?? '—'}% · ${modeTag} · 过孔 ${r.viaCount ?? 0}${warnTxt}` +
+      `</div>`;
+  }).join('');
+  host.innerHTML = header + items;
 }
 
 function renderProbesTable() {
@@ -1036,46 +1168,44 @@ function renderPackagesTable() {
   const p = store.state.project;
   const tbody = $('tbodyPackages');
   const addBtn = $('btnAddPkg');
-  if (addBtn) {
-    addBtn.disabled = p.sources.length === 0;
-    addBtn.title = p.sources.length === 0 ? '请先添加发热源后再绑定 Cauer 封装' : '为热源添加 Cauer 结温封装模型';
+  const addBtn6 = $('btnAddPkg6');
+  const batchBtn = $('btnBindAllMosCauer');
+  const noSrc = p.sources.length === 0;
+  for (const b of [addBtn, addBtn6, batchBtn]) {
+    if (!b) continue;
+    b.disabled = noSrc;
+    b.title = noSrc ? '请先添加发热源后再绑定 Cauer 封装' : b.title || '';
   }
 
   if (!p.packages.length) {
-    const emptyMsg =
-      p.sources.length === 0
-        ? '当前无发热源，封装绑定已同步清空（重新添加热源后可再配置）'
-        : '尚未配置器件封装（点击「+ 封装」绑定 R_jc / C_j 以计算芯片结温 Tj）';
+    const emptyMsg = noSrc
+      ? '当前无发热源，封装绑定已同步清空（重新添加热源后可再配置）'
+      : '尚未配置器件封装（未绑定时功率直接加在铜皮上；点击「+ 4阶封装」或热源表「铜皮」按钮改为结注热）';
     tbody.innerHTML = `<tr><td colspan="6" style="color:#64748b;text-align:center;padding:8px;">${emptyMsg}</td></tr>`;
     return;
   }
 
   tbody.innerHTML = p.packages
-    .map(
-      (row, idx) => `
+    .map((row, idx) => {
+      const norm = normalizeCauerPackage(row);
+      if (!norm) return '';
+      const sum = summarizeCauerStages(norm.stages);
+      const escName = escapeHtml(norm.name);
+      return `
       <tr data-idx="${idx}">
-        <td>
-          <select class="pkg-f" data-col="0" style="width:74px;">
-            ${p.sources.map((s) => `<option value="${escapeHtml(s[0])}" ${s[0] === row[0] ? 'selected' : ''}>${escapeHtml(s[0])}</option>`).join('')}
-          </select>
-        </td>
-        <td><input type="number" class="pkg-f" data-col="1" step="0.1" value="${row[1]}"></td>
-        <td><input type="number" class="pkg-f" data-col="2" step="0.1" value="${row[2]}"></td>
-        <td><input type="number" class="pkg-f" data-col="3" step="0.005" value="${row[3]}"></td>
-        <td><input type="number" class="pkg-f" data-col="4" step="0.01" value="${row[4]}"></td>
-        <td><button type="button" class="btn btn-xs del-pkg-btn" data-idx="${idx}" aria-label="删除封装 ${escapeHtml(row[0])}">×</button></td>
+        <td class="mono" style="font-weight:600;">${escName}</td>
+        <td><span class="mono">${sum.order} 阶</span></td>
+        <td class="mono">${sum.totalR.toFixed(3)}</td>
+        <td class="mono">${sum.totalC.toFixed(4)}</td>
+        <td><button type="button" class="btn btn-xs edit-pkg-btn" data-name="${escName}">编辑</button></td>
+        <td><button type="button" class="btn btn-xs del-pkg-btn" data-idx="${idx}" aria-label="删除封装 ${escName}">×</button></td>
       </tr>
-    `
-    )
+    `;
+    })
     .join('');
 
-  tbody.querySelectorAll('.pkg-f').forEach((el) => {
-    el.onchange = () => {
-      const idx = Number(el.closest('tr').dataset.idx);
-      const col = Number(el.dataset.col);
-      p.packages[idx][col] = col === 0 ? el.value : Number(el.value);
-      store.markProjectDirty();
-    };
+  tbody.querySelectorAll('.edit-pkg-btn').forEach((btn) => {
+    btn.onclick = () => openCauerModal(btn.dataset.name, 4);
   });
   tbody.querySelectorAll('.del-pkg-btn').forEach((btn) => {
     btn.onclick = () => {
@@ -1241,6 +1371,7 @@ function renderAllViews() {
 
   renderKpiStrip();
   renderResultTabs();
+  renderSourceAuditSummary();
 }
 
 function renderKpiStrip() {
@@ -1274,40 +1405,47 @@ function renderKpiStrip() {
       : { maxC: amb };
   const sum = res.snapshotSummary;
   const momentTjC = getMaxTjForMoment(res.data, amb, st.view.momentIdx, st.view.caseIdx, st.project);
-  const tLimit = Number(st.project.nonlinear?.tLimitC || 175);
-  const peakRef = momentTjC !== null ? momentTjC : bAll.maxC;
-  const margin = tLimit - peakRef;
+  const tLimit = Number(res.data.t_limit_C ?? st.project.nonlinear?.tLimitC ?? 175);
+  const peakRef = momentTjC !== null ? Math.max(bAll.maxC, momentTjC) : bAll.maxC;
+  const nl = res.data.nonlinear_log;
+  const sub = res.data.submodel;
+  const fused = Boolean(nl && (nl.status === 'extreme_temp_fuse' || nl.status === 'thermal_runaway_risk'));
+  const converged = nl ? Boolean(nl.converged) : true;
+  const stopKey = res.data.stop_reason ?? sub?.stop_reason ?? 'completed';
+  const stopTxt = STOP_REASON_LABELS[stopKey] || stopKey;
+  const verdict = evaluateThermalVerdict({
+    peakC: peakRef,
+    tLimitC: tLimit,
+    converged,
+    fuse: fused,
+    stopReason: stopKey,
+    hasCauerTj: momentTjC !== null,
+  });
+  const fineCellTxt = sub && Number.isFinite(Number(sub.mesh?.dx_f_mm))
+    ? `${Number(sub.mesh.dx_f_mm).toFixed(2)}mm`
+    : '';
+  const meshTag = sub ? `细 ${fineCellTxt}` : '粗网格';
 
-  $('kpiMaxBoard').textContent = `${bAll.maxC.toFixed(1)} °C`;
-  $('kpiMaxTj').textContent = momentTjC !== null ? `${momentTjC.toFixed(1)} °C` : '未配封装';
+  $('kpiMaxBoard').textContent = `${bAll.maxC.toFixed(1)} °C (${sub ? '含细' : '粗'})`;
+  $('kpiMaxTj').textContent = momentTjC !== null ? `${momentTjC.toFixed(1)} °C` : '无结温结论';
   $('kpiTotalP').textContent = `${sum.totalP.toFixed(2)} W`;
-  $('kpiMargin').textContent = `${amb}°C / ${margin >= 0 ? '+' : ''}${margin.toFixed(1)} K`;
-  $('kpiMargin').className = margin < 0 ? 'kpi-val danger' : margin < 15 ? 'kpi-val warn' : 'kpi-val ok';
+  $('kpiMargin').textContent = verdict.marginK != null
+    ? `${amb}°C / ${verdict.marginK >= 0 ? '+' : ''}${verdict.marginK.toFixed(1)} K`
+    : `${amb}°C / 无法判定`;
+  $('kpiMargin').className = verdict.verdict === 'exceeded' || verdict.verdict === 'undetermined'
+    ? 'kpi-val danger'
+    : (verdict.marginK < 15 ? 'kpi-val warn' : 'kpi-val ok');
   $('kpiBalance').title = '稳态与瞬态中最大的绝对能量收支差额，子模型模式仅统计局部内部区域';
   $('kpiBalance').textContent = `${sum.balanceW.toExponential(1)} W`;
 
-  const nl = res.data.nonlinear_log;
-  const sub = res.data.submodel;
-  if (nl && nl.enabled) {
-    const map = {
-      converged: ['已收敛', 'ok'],
-      limit_exceeded: ['超温限值', 'danger'],
-      thermal_runaway_risk: ['热失控风险', 'danger'],
-      divergence_guard_stopped: ['松弛保护停止', 'warn'],
-      not_converged: ['未达容差', 'warn'],
-    };
-    const [txt, cls] = map[nl.status] || ['完成', 'ok'];
-    $('kpiStatus').textContent = sub
-      ? `子模型${txt} (${nl.iterations}轮 · ${sub.mesh?.dx_f_mm}mm)`
-      : `${txt} (${nl.iterations}轮)`;
-    $('kpiStatus').className = `kpi-val ${cls}`;
-  } else if (sub) {
-    $('kpiStatus').textContent = `子模型完成 (${sub.mesh?.dx_f_mm}mm)`;
-    $('kpiStatus').className = 'kpi-val ok';
-  } else {
-    $('kpiStatus').textContent = `线性求解完成`;
-    $('kpiStatus').className = 'kpi-val ok';
-  }
+  const vCls = verdict.verdict === 'pass' ? 'ok' : (verdict.verdict === 'exceeded' ? 'danger' : 'warn');
+  const iterSuffix = nl && nl.enabled ? ` · ${nl.iterations}轮` : '';
+  const refineSuffix = fused || !converged
+    ? ` · ${stopTxt}`
+    : (sub ? ` · ${meshTag}` : '');
+  $('kpiStatus').textContent = `${verdict.label}${iterSuffix}${refineSuffix}`;
+  $('kpiStatus').className = `kpi-val ${vCls}`;
+  $('kpiStatus').title = `限值 ${tLimit}°C · ${meshTag} · ${stopTxt}${momentTjC === null ? ' · 无结温结论（未配 Cauer）' : ''}`;
 }
 
 function renderResultTabs() {
@@ -1323,9 +1461,9 @@ function renderResultTabs() {
   if (res.fieldData && res.data?.fields_meta) {
     const w = st.board?.w || st.project.w;
     const h = st.board?.h || st.project.h;
-    const hotspots = findTopHotspots(
+    const hotspots = findActiveTopHotspots(
       res.fieldData,
-      res.data.fields_meta,
+      res.data,
       st.view.momentIdx,
       st.view.caseIdx,
       st.view.activeLayer,
@@ -1346,11 +1484,12 @@ function renderResultTabs() {
             <td class="mono">${hs.yMm.toFixed(1)}</td>
             <td class="mono" style="font-weight:700;color:#b91c1c;">${hs.tempC.toFixed(2)}</td>
             <td class="mono">+${hs.riseK.toFixed(2)}</td>
+            <td class="mono" style="font-size:10.5px;color:${hs.source === 'submodel' ? '#0369a1' : '#64748b'};">${hs.source === 'submodel' ? `细 ${hs.cellMm}mm` : `粗 ${hs.cellMm}mm`}</td>
           </tr>
         `
           )
           .join('')
-      : '<tr><td colspan="6" style="color:#64748b;">当前层无显著热点</td></tr>';
+      : '<tr><td colspan="7" style="color:#64748b;">当前层无显著热点</td></tr>';
 
     hsBody.querySelectorAll('.hotspot-row').forEach((tr) => {
       tr.onclick = () => {
@@ -1369,7 +1508,7 @@ function renderResultTabs() {
       };
     });
   } else {
-    hsBody.innerHTML = '<tr><td colspan="6" style="color:#64748b;">仿真后自动列出 Top-5 热点</td></tr>';
+    hsBody.innerHTML = '<tr><td colspan="7" style="color:#64748b;">仿真后自动列出 Top-5 热点</td></tr>';
   }
 
   if (res.data) {
@@ -1459,12 +1598,20 @@ function renderResultTabs() {
         峰值 ${log.peak_C.toFixed(2)} °C（${log.peak_time_s.toPrecision(5)} s）· 二分重试 ${log.subdivisions} 次 · 矩阵分解 ${log.factorizations} 次
       </div>`;
     }
+    const topVerdict = res.data.verdict_label ?? res.snapshotSummary?.verdictLabel ?? '无法判定';
+    const topStopKey = res.data.stop_reason ?? res.data.submodel?.stop_reason ?? 'completed';
+    const topStopTxt = STOP_REASON_LABELS[topStopKey] || topStopKey;
+    const topMargin = res.data.design_margin_K ?? res.snapshotSummary?.designMarginK;
+    const topMem = formatPeakMemory(res.data.submodel?.perf || res.data.perf);
+    const hasTj = Boolean(res.data.has_cauer_tj ?? (res.data.aux_names || []).some((nm) => nm.startsWith('Tj_')));
     const nlHtml =
       nl && nl.enabled
         ? `
         <div class="sub-box">
-          <div class="sub-box-title">电热求解状态 (${nl.status})</div>
+          <div class="sub-box-title">电热求解状态 (${escapeHtml(nl.status)}) · 结论：${escapeHtml(topVerdict)}</div>
           <div class="mono" style="font-size:11.5px;line-height:1.7;">
+            限值 ${res.data.t_limit_C ?? st.project.nonlinear?.tLimitC ?? 175}°C · 裕量 ${topMargin != null ? `${topMargin >= 0 ? '+' : ''}${Number(topMargin).toFixed(2)} K` : '—'} · 停止原因：${escapeHtml(topStopTxt)} · ${hasTj ? '含 Cauer 结温' : '无结温结论'}<br>
+            内存统计：${escapeHtml(topMem.summary)}<br>
             稳态 Picard · ${res.data.submodel ? '粗板与局部各项最大值 · ' : ''}轮次 ${nl.iterations} · 末轮 ΔT=${nl.max_dT_K.toPrecision(4)} K · ΔP=${nl.rel_dP_pct.toPrecision(4)}% · 稳态收支误差=${nl.balance_pct.toPrecision(4)}%<br>
             ${res.data.submodel ? '粗板' : '整板'}稳态换热 · h_top=${nl.eff_h?.h_top_eff?.toFixed(2) ?? '—'}, h_bot=${nl.eff_h?.h_bot_eff?.toFixed(2) ?? '—'} W/(m²·K)<br>
             稳态功耗 (W): [${(nl.final_powers_W || []).map((v, i) => `${st.project.sources[i]?.[0]}:${v.toFixed(2)}`).join(', ')}]
@@ -1473,7 +1620,7 @@ function renderResultTabs() {
           <div class="note-hint">${(res.data.notes || []).map(escapeHtml).join('<br>')}</div>
         </div>
       `
-        : `<div class="sub-box"><div class="sub-box-title">求解器记录</div><div class="note-hint">${(res.data.notes || []).map(escapeHtml).join('<br>') || '无附加记录。'}</div></div>`;
+        : `<div class="sub-box"><div class="sub-box-title">求解器记录 · 结论：${escapeHtml(topVerdict)}</div><div class="mono" style="font-size:11.5px;line-height:1.7;">限值 ${res.data.t_limit_C ?? st.project.nonlinear?.tLimitC ?? 175}°C · 裕量 ${topMargin != null ? `${topMargin >= 0 ? '+' : ''}${Number(topMargin).toFixed(2)} K` : '—'} · 停止原因：${escapeHtml(topStopTxt)} · ${hasTj ? '含 Cauer 结温' : '无结温结论'}<br>内存统计：${escapeHtml(topMem.summary)}</div><div class="note-hint">${(res.data.notes || []).map(escapeHtml).join('<br>') || '无附加记录。'}</div></div>`;
     const sub = res.data.submodel;
     let subHtml = '';
     if (sub) {
@@ -1546,10 +1693,43 @@ function renderResultTabs() {
           (Number(win.y_I_max ?? 0) - Number(win.y_I_min ?? 0))
       );
       const areaRatio = win.area_ratio != null ? Number(win.area_ratio) : Math.min(1, winArea / boardArea);
+      const memInfo = formatPeakMemory(perf);
+      const trials = sub.margin_trials || [];
+      const stratMap = { adaptive: '自适应扩边', fixed: '固定窗口', full_board: '整板细网格' };
+      const stratLabel = stratMap[sub.window_strategy] || sub.window_strategy || '固定窗口';
+      const subStopTxt = STOP_REASON_LABELS[sub.stop_reason] || sub.stop_reason || 'completed';
+      const trialTableHtml = trials.length
+        ? `<div style="margin-top:6px;overflow-x:auto;">
+            <table class="mini-table" style="font-size:11px;">
+              <thead>
+                <tr><th>轮次</th><th>外扩 (mm)</th><th>粗网格边界</th><th>接缝 ΔT (K)</th><th>截断热流差 (%)</th><th>质量状态</th><th>备注</th></tr>
+              </thead>
+              <tbody>
+                ${trials.map((tr, ti) => {
+                  const q0 = (tr.quality || [])[0];
+                  const bTxt = (tr.bounds || []).map((b) => `[${b.join(',')}]`).join(' ');
+                  const rTxt = tr.skipped ? '跳过重复' : (q0?.rating === 'pass' ? '通过' : '需复核');
+                  const noteTxt = tr.skipped
+                    ? (STOP_REASON_LABELS[tr.reason] || tr.reason || '边界未变')
+                    : ((q0?.reasons || []).join(', ') || '—');
+                  return `<tr>
+                    <td class="mono">${tr.round ?? ti + 1}</td>
+                    <td class="mono">${Number(tr.margin_mm ?? 0).toFixed(1)}</td>
+                    <td class="mono">${escapeHtml(bTxt || '—')}</td>
+                    <td class="mono">${q0?.seam_max_K != null ? Number(q0.seam_max_K).toFixed(3) : '—'}</td>
+                    <td class="mono">${q0?.cut_pct_of_steady_power != null ? Number(q0.cut_pct_of_steady_power).toFixed(2) : '—'}</td>
+                    <td>${escapeHtml(rTxt)}</td>
+                    <td>${escapeHtml(noteTxt)}</td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>`
+        : '';
       subHtml = `
         <div class="sub-box" style="grid-column:1 / -1;">
           <div class="sub-box-title">
-            <span>Adaptive Thermal Submodeling 工程诊断</span>
+            <span>Adaptive Thermal Submodeling 工程诊断（${escapeHtml(stratLabel)} · ${escapeHtml(subStopTxt)}）</span>
             <span class="mono" style="color:#0369a1;">${escapeHtml(sub.coupling_mode || '')}</span>
           </div>
           <div class="mono" style="font-size:11px;line-height:1.65;color:#1e293b;">
@@ -1562,10 +1742,12 @@ function renderResultTabs() {
             ${energyRows}
             <strong>耦合口径</strong>：${escapeHtml(sub.coupling_mode || '')} · <strong>外壳边界</strong>：${escapeHtml(sub.shell_boundary_note || '')}<br>
             <strong>子模型窗口</strong>：X [${Number(win.x_I_min ?? 0).toFixed(1)}, ${Number(win.x_I_max ?? 0).toFixed(1)}] × Y [${Number(win.y_I_min ?? 0).toFixed(1)}, ${Number(win.y_I_max ?? 0).toFixed(1)}] mm（面积占比 ${(areaRatio * 100).toFixed(1)}% · 截断边 ${nCut}/4）<br>
-            <strong>细网格与性能</strong>：局部 ${msh.local_nx}×${msh.local_ny} (${msh.local_cells} 单元 · ${msh.dx_f_mm}×${msh.dy_f_mm} mm · 过孔 ${msh.vias_in_submodel ?? 0}) · 耗时 ${perf.elapsed_ms ?? '—'} ms · Python 跟踪峰值 ${perf.peak_python_mb ?? '—'} MB · 边界历史 ${perf.boundary_history_kb ?? '—'} KB<br>
+            <strong>细网格与性能</strong>：局部 ${msh.local_nx}×${msh.local_ny} (${msh.local_cells} 单元 · ${msh.dx_f_mm}×${msh.dy_f_mm} mm · 过孔 ${msh.vias_in_submodel ?? 0}) · 耗时 ${perf.elapsed_ms ?? '—'} ms · ${escapeHtml(memInfo.summary)} · 边界历史 ${perf.boundary_history_kb ?? '—'} KB<br>
+            <strong>窗口策略与终止</strong>：${escapeHtml(stratLabel)} · 试算 ${trials.length || 1} 轮 · 终止原因：${escapeHtml(subStopTxt)}<br>
             ${outerTxt}
             ${outer.history?.length ? ` · 末轮稳态 ΔP ${outer.history.at(-1).steady_dP_pct.toPrecision(4)}% · 瞬态 ΔP ${outer.history.at(-1).transient_dP_pct.toPrecision(4)}%` : ''}
           </div>
+          ${trialTableHtml}
           ${
             qc
               ? `
@@ -1627,6 +1809,85 @@ function updateHeatsinkPreview() {
   });
   $('hsPreviewCalc').textContent = `接触面积 ${area.toFixed(0)} mm² · R_TIM=${calc.rTim} + R_c=${calc.rContact} + R_blk=${calc.rBlock} + R_sink=${calc.rSink} = ${calc.rTotal} K/W · 等效 h_eq=${calc.hEq} W/(m²·K) · 热容 C_block=${calc.cBlock} J/K`;
   return { mat, area, calc };
+}
+
+let cauerDraftStages = [];
+
+function renderCauerStagesEditor() {
+  const tbody = $('tbodyCauerStages');
+  const sumEl = $('cauerSummary');
+  const addBtn = $('btnCauerAddStage');
+  if (!tbody) return;
+  const n = cauerDraftStages.length;
+  const labels = CAUER_PRESETS[n]?.stageLabels || Array.from({ length: n }, (_, i) => (i === 0 ? '结层 (Tj)' : i === n - 1 ? '焊料/焊盘' : `中间层 ${i + 1}`));
+  tbody.innerHTML = cauerDraftStages
+    .map(([r, c], i) => {
+      const tau = Number(r) * Number(c);
+      const tauTxt = Number.isFinite(tau) && tau > 0 ? (tau < 1e-3 ? `${(tau * 1e6).toFixed(0)} μs` : tau < 1 ? `${(tau * 1e3).toFixed(2)} ms` : `${tau.toFixed(3)} s`) : '—';
+      return `
+        <tr data-idx="${i}">
+          <td class="mono" style="text-align:center;">${i + 1}</td>
+          <td style="font-size:11.5px;color:#475569;">${escapeHtml(labels[i] || `第 ${i + 1} 级`)}</td>
+          <td><input type="number" class="cauer-in" data-idx="${i}" data-col="0" step="0.01" min="0.0001" value="${r}" style="width:92px;"></td>
+          <td><input type="number" class="cauer-in" data-idx="${i}" data-col="1" step="0.0001" min="0.000001" value="${c}" style="width:96px;"></td>
+          <td class="mono" style="font-size:11px;color:#334155;">${tauTxt}</td>
+          <td><button type="button" class="btn btn-xs cauer-del-stage" data-idx="${i}" ${n <= 1 ? 'disabled' : ''} aria-label="删除第 ${i + 1} 级">×</button></td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  tbody.querySelectorAll('.cauer-in').forEach((inp) => {
+    inp.oninput = () => {
+      const i = Number(inp.dataset.idx);
+      const col = Number(inp.dataset.col);
+      cauerDraftStages[i][col] = Number(inp.value);
+      const sum = summarizeCauerStages(cauerDraftStages);
+      const tau = cauerDraftStages[i][0] * cauerDraftStages[i][1];
+      const tauCell = inp.closest('tr').children[4];
+      if (tauCell) {
+        tauCell.textContent = Number.isFinite(tau) && tau > 0 ? (tau < 1e-3 ? `${(tau * 1e6).toFixed(0)} μs` : tau < 1 ? `${(tau * 1e3).toFixed(2)} ms` : `${tau.toFixed(3)} s`) : '—';
+      }
+      if (sumEl) {
+        sumEl.textContent = `当前 ${sum.order} 阶 · ΣR_th(j-b) = ${sum.totalR.toFixed(4)} K/W · ΣC_th = ${sum.totalC.toFixed(4)} J/K · τ 范围 ${sum.minTau ? sum.minTau.toExponential(2) : '—'} ~ ${sum.maxTau ? sum.maxTau.toExponential(2) : '—'} s`;
+      }
+    };
+  });
+
+  tbody.querySelectorAll('.cauer-del-stage').forEach((btn) => {
+    btn.onclick = () => {
+      if (cauerDraftStages.length <= 1) return;
+      cauerDraftStages.splice(Number(btn.dataset.idx), 1);
+      renderCauerStagesEditor();
+    };
+  });
+
+  if (addBtn) addBtn.disabled = n >= CAUER_MAX_STAGES;
+  for (const order of [2, 4, 6]) {
+    const presetBtn = $(`btnCauerPreset${order}`);
+    if (presetBtn) presetBtn.classList.toggle('btn-primary', n === order);
+  }
+  if (sumEl) {
+    const sum = summarizeCauerStages(cauerDraftStages);
+    sumEl.textContent = `当前 ${sum.order} 阶 · ΣR_th(j-b) = ${sum.totalR.toFixed(4)} K/W · ΣC_th = ${sum.totalC.toFixed(4)} J/K · τ 范围 ${sum.minTau ? sum.minTau.toExponential(2) : '—'} ~ ${sum.maxTau ? sum.maxTau.toExponential(2) : '—'} s`;
+  }
+}
+
+function openCauerModal(sourceName, defaultOrder = 4) {
+  const p = store.state.project;
+  if (!p.sources.length) return showToast('请先添加发热源后再绑定 Cauer 封装');
+  const sel = $('cauerSrcSelect');
+  const target = sourceName && p.sources.some((s) => s[0] === sourceName) ? sourceName : p.sources[0][0];
+  sel.innerHTML = p.sources
+    .map((s) => `<option value="${escapeHtml(s[0])}" ${s[0] === target ? 'selected' : ''}>${escapeHtml(s[0])} (${s[6]} W · L${s[1]})</option>`)
+    .join('');
+  const existing = (p.packages || []).map(normalizeCauerPackage).find((pkg) => pkg && pkg.name === target);
+  cauerDraftStages = existing
+    ? existing.stages.map(([r, c]) => [Number(r), Number(c)])
+    : createCauerPackage(target, defaultOrder).stages;
+  if ($('fosterConvMsg')) $('fosterConvMsg').textContent = '';
+  renderCauerStagesEditor();
+  $('dlgCauer').showModal();
 }
 
 function openPowerModelModal(sourceName) {
@@ -2119,6 +2380,11 @@ function bindEvents() {
 
   // Boundaries & Convection Presets
   const applyConvPreset = (key) => {
+    const check = validateEnvironmentCombo(store.state.project.environment?.mode, key);
+    if (!check.ok) {
+      showToast(check.message, 5000);
+      return;
+    }
     const pr = CONVECTION_PRESETS[key];
     Object.assign(store.state.project, { topH: pr.topH, botH: pr.botH, sideH: pr.sideH });
     store.markProjectDirty();
@@ -2136,19 +2402,32 @@ function bindEvents() {
   bindNum('inSideH', (v) => (store.state.project.sideH = v), true);
 
   $('selEnvMode').onchange = () => {
-    store.state.project.environment.mode = $('selEnvMode').value;
+    const nextMode = $('selEnvMode').value;
+    const env = store.state.project.environment;
+    const prevMode = env.mode === 'sealed' ? 'metal' : env.mode;
+    env.mode = nextMode;
+    if ((nextMode === 'plastic' || nextMode === 'metal') && prevMode !== nextMode) {
+      const preset = ENCLOSURE_MATERIAL_PRESETS[nextMode];
+      if (preset) Object.assign(env, preset);
+    }
     store.markProjectDirty();
     syncFormFromState();
+    if (viewer3d) viewer3d.setBoard(store.state.board, store.state.project, store.state.view);
     refreshPreview();
   };
   bindNum('inEncL', (v) => (store.state.project.environment.length = v), true);
   bindNum('inEncW', (v) => (store.state.project.environment.width = v), true);
-  bindNum('inEncH', (v) => (store.state.project.environment.height = v), true);
-  bindNum('inEncWall', (v) => (store.state.project.environment.wall = v));
-  bindNum('inEncTopGap', (v) => (store.state.project.environment.topGap = v), true);
-  bindNum('inEncBotGap', (v) => (store.state.project.environment.botGap = v), true);
-  bindNum('inEncOutH', (v) => (store.state.project.environment.outH = v));
-  bindNum('inEncWallK', (v) => (store.state.project.environment.wallK = v));
+  bindNum('inEncH', (v) => { store.state.project.environment.height = v; syncFormFromState(); }, true);
+  bindNum('inEncWall', (v) => { store.state.project.environment.wall = v; syncFormFromState(); });
+  bindNum('inEncTopGap', (v) => { store.state.project.environment.topGap = Math.max(0, v); syncFormFromState(); }, true);
+  bindNum('inEncBotGap', (v) => { store.state.project.environment.botGap = Math.max(0, v); syncFormFromState(); }, true);
+  if ($('inEncInH')) bindNum('inEncInH', (v) => (store.state.project.environment.inside = Math.max(0.1, v)));
+  bindNum('inEncOutH', (v) => (store.state.project.environment.outH = Math.max(0.1, v)));
+  bindNum('inEncWallK', (v) => (store.state.project.environment.wallK = Math.max(0.01, v)));
+  if ($('inEncWallRho')) bindNum('inEncWallRho', (v) => (store.state.project.environment.wallRho = Math.max(100, v)));
+  if ($('inEncWallCp')) bindNum('inEncWallCp', (v) => (store.state.project.environment.wallCp = Math.max(100, v)));
+  if ($('inEncBaseG')) bindNum('inEncBaseG', (v) => (store.state.project.environment.base = Math.max(0, v)));
+  if ($('inEncGrams')) bindNum('inEncGrams', (v) => (store.state.project.environment.grams = Math.max(0, v)));
 
   // Heatsink Wizard
   $('btnOpenHeatsinkWizard').onclick = () => {
@@ -2270,14 +2549,112 @@ function bindEvents() {
     showToast(added.length ? `已为 ${added.length} 个热源生成焊盘边缘测点` : '所有热源已有边缘测点');
   };
 
-  $('btnAddPkg').onclick = () => {
+  const bindAddCauer = (order) => {
     const p = store.state.project;
     if (!p.sources.length) return showToast('请先添加发热源后再绑定 Cauer 封装');
-    store.pushUndo();
-    p.packages.push([p.sources[0][0], 0.8, 1.2, 0.015, 0.06]);
-    store.markProjectDirty();
-    syncFormFromState();
+    const boundNames = new Set((p.packages || []).map(getPackageName));
+    const nextSrc = p.sources.find((s) => !boundNames.has(s[0])) || p.sources[0];
+    openCauerModal(nextSrc[0], order);
   };
+  $('btnAddPkg').onclick = () => bindAddCauer(4);
+  if ($('btnAddPkg6')) $('btnAddPkg6').onclick = () => bindAddCauer(6);
+  if ($('btnBindAllMosCauer')) {
+    $('btnBindAllMosCauer').onclick = () => {
+      const p = store.state.project;
+      if (!p.sources.length) return showToast('请先添加发热源后再绑定 Cauer 封装');
+      const boundNames = new Set((p.packages || []).map(getPackageName));
+      let added = 0;
+      store.pushUndo();
+      for (const s of p.sources) {
+        const name = String(s[0] || '');
+        if (/^(Q\d|U\d|MOS|FET)/i.test(name) && !boundNames.has(name)) {
+          p.packages.push(createCauerPackage(name, 4));
+          boundNames.add(name);
+          added++;
+        }
+      }
+      if (!added) {
+        return showToast('所有 MOS 热源均已绑定 Cauer 封装');
+      }
+      store.markProjectDirty();
+      syncFormFromState();
+      showToast(`已为 ${added} 个 MOS 热源批量绑定 4 阶 Cauer（功率注入结 Tj）`);
+    };
+  }
+  if ($('cauerSrcSelect')) {
+    $('cauerSrcSelect').onchange = () => {
+      const target = $('cauerSrcSelect').value;
+      const existing = (store.state.project.packages || []).map(normalizeCauerPackage).find((pkg) => pkg && pkg.name === target);
+      if (existing) {
+        cauerDraftStages = existing.stages.map(([r, c]) => [Number(r), Number(c)]);
+        renderCauerStagesEditor();
+      }
+    };
+  }
+  for (const order of [2, 4, 6]) {
+    const btn = $(`btnCauerPreset${order}`);
+    if (btn) {
+      btn.onclick = () => {
+        cauerDraftStages = CAUER_PRESETS[order].stages.map(([r, c]) => [Number(r), Number(c)]);
+        renderCauerStagesEditor();
+      };
+    }
+  }
+  if ($('btnCauerAddStage')) {
+    $('btnCauerAddStage').onclick = () => {
+      if (cauerDraftStages.length >= CAUER_MAX_STAGES) return;
+      const last = cauerDraftStages[cauerDraftStages.length - 1] || [0.4, 0.05];
+      cauerDraftStages.push([Number((last[0] * 1.1).toFixed(4)), Number((last[1] * 2.5).toFixed(5))]);
+      renderCauerStagesEditor();
+    };
+  }
+  if ($('btnConvertFoster')) {
+    $('btnConvertFoster').onclick = () => {
+      const msg = $('fosterConvMsg');
+      const lines = ($('txtFosterInput')?.value || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const pairs = [];
+      for (const line of lines) {
+        const parts = line.split(/[\s,;]+/).map(Number);
+        if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+          pairs.push({ r: parts[0], tau: parts[1] });
+        }
+      }
+      try {
+        const converted = fosterToCauer(pairs);
+        cauerDraftStages = converted.map(([r, c]) => [Number(r.toPrecision(5)), Number(c.toPrecision(5))]);
+        renderCauerStagesEditor();
+        const rIn = pairs.reduce((a, b) => a + b.r, 0);
+        const rOut = converted.reduce((a, [r]) => a + r, 0);
+        if (msg) msg.textContent = `已转换为 ${converted.length} 阶 Cauer（ΣR_th: ${rIn.toFixed(4)} → ${rOut.toFixed(4)} K/W）`;
+      } catch (err) {
+        if (msg) msg.textContent = `转换失败：${err.message}`;
+      }
+    };
+  }
+  if ($('btnSaveCauer')) {
+    $('btnSaveCauer').onclick = () => {
+      const p = store.state.project;
+      const name = $('cauerSrcSelect').value;
+      const validStages = cauerDraftStages
+        .map(([r, c]) => [Number(r), Number(c)])
+        .filter(([r, c]) => Number.isFinite(r) && Number.isFinite(c) && r > 0 && c > 0);
+      if (!name || !validStages.length) {
+        return showToast('请填写至少 1 级有效的正值 R_i / C_i 参数');
+      }
+      if (validStages.length !== cauerDraftStages.length) {
+        return showToast('存在零/负/无效的 R_i 或 C_i，请检查后再保存');
+      }
+      store.pushUndo();
+      const idx = (p.packages || []).findIndex((row) => getPackageName(row) === name);
+      const nextObj = { name, stages: validStages };
+      if (idx >= 0) p.packages[idx] = nextObj;
+      else p.packages.push(nextObj);
+      $('dlgCauer').close();
+      store.markProjectDirty();
+      syncFormFromState();
+      showToast(`已保存 ${name} 的 ${validStages.length} 阶 Cauer 结温模型（功率注入结 Tj）`);
+    };
+  }
 
   // Power P(T) CSV & Single Model Modal
   $('btnImportPowerCsv').onclick = () => {
@@ -2473,38 +2850,72 @@ function bindEvents() {
 
   // Adaptive Thermal Submodeling controls
   if ($('chkSubmodel')) {
-    $('chkSubmodel').onchange = () => {
+    const ensureSub = () => {
       const p = store.state.project;
-      if (!p.submodel) p.submodel = { enabled: false, margin_mm: 15, fine_cell_mm: 0.5, bidirectional_power: true, target_source: '' };
-      p.submodel.enabled = $('chkSubmodel').checked;
-      if (p.submodel.enabled && p.mode === 'unit') {
-        p.mode = 'load';
+      if (!p.submodel) {
+        p.submodel = {
+          enabled: false,
+          window_strategy: 'fixed',
+          margin_mm: 15,
+          fine_cell_mm: 0.5,
+          bidirectional_power: true,
+          adaptive: false,
+          multi_window: false,
+          flux_tol_pct: 5,
+          seam_tol_K: 1,
+          max_margin_trials: 3,
+          target_source: '',
+        };
+      }
+      return p.submodel;
+    };
+    $('chkSubmodel').onchange = () => {
+      const sub = ensureSub();
+      sub.enabled = $('chkSubmodel').checked;
+      if (sub.enabled && store.state.project.mode === 'unit') {
+        store.state.project.mode = 'load';
       }
       store.markProjectDirty();
       syncFormFromState();
     };
+    if ($('selSubStrategy')) {
+      $('selSubStrategy').onchange = () => {
+        const sub = ensureSub();
+        sub.window_strategy = $('selSubStrategy').value;
+        sub.adaptive = sub.window_strategy === 'adaptive';
+        store.markProjectDirty();
+        syncFormFromState();
+      };
+    }
     $('selSubMargin').onchange = () => {
-      store.state.project.submodel.margin_mm = Number($('selSubMargin').value);
+      ensureSub().margin_mm = Number($('selSubMargin').value);
       store.markProjectDirty();
       syncFormFromState();
     };
     $('selSubFineCell').onchange = () => {
-      store.state.project.submodel.fine_cell_mm = Number($('selSubFineCell').value);
+      ensureSub().fine_cell_mm = Number($('selSubFineCell').value);
       store.markProjectDirty();
       syncFormFromState();
     };
     $('selSubTarget').onchange = () => {
-      store.state.project.submodel.target_source = $('selSubTarget').value;
+      ensureSub().target_source = $('selSubTarget').value;
       store.markProjectDirty();
     };
-    for (const [id, key] of [['chkSubAdaptive', 'adaptive'], ['chkSubMulti', 'multi_window']]) {
-      $(id).onchange = () => {
-        store.state.project.submodel[key] = $(id).checked;
-        store.markProjectDirty();
-      };
+    if ($('inSubFluxTol')) {
+      bindNum('inSubFluxTol', (v) => (ensureSub().flux_tol_pct = Math.max(0.1, Math.min(50, v))));
     }
+    if ($('inSubSeamTol')) {
+      bindNum('inSubSeamTol', (v) => (ensureSub().seam_tol_K = Math.max(0.05, Math.min(20, v))));
+    }
+    if ($('inSubMaxTrials')) {
+      bindNum('inSubMaxTrials', (v) => (ensureSub().max_margin_trials = Math.max(1, Math.min(5, Math.round(v)))));
+    }
+    $('chkSubMulti').onchange = () => {
+      ensureSub().multi_window = $('chkSubMulti').checked;
+      store.markProjectDirty();
+    };
     $('chkSubBidir').onchange = () => {
-      store.state.project.submodel.bidirectional_power = $('chkSubBidir').checked;
+      ensureSub().bidirectional_power = $('chkSubBidir').checked;
       store.markProjectDirty();
     };
   }
@@ -2668,7 +3079,7 @@ function bindEvents() {
     if (probeVals.length > 0) return { label: '主测点', val: Math.max(...probeVals) };
     if (fieldObj && resObj.fields_meta) {
       const m = Math.min(momentIdx, (resObj.fields_meta.moments || 1) - 1);
-      const b = computeFieldBounds(fieldObj, resObj.fields_meta, m, 0, 'all', 0, null, resObj.submodel_fields_meta || null);
+      const b = computeFieldBounds(fieldObj, resObj.fields_meta, m, 0, 'all', 0, null, localFieldMetadata(resObj));
       return { label: '全板峰值', val: b.maxC };
     }
     throw Error('缺少可复核的测点或温度场');
@@ -2758,13 +3169,33 @@ function bindEvents() {
     add('p', `计算时间 ${report.solvedAt} · 环境温度 ${report.ambient_C} °C`);
     if (snapshot.stale) add('p', '本报告来自上次仿真快照，当前工程参数已更改。');
     const inputs = report.inputs;
-    add('p', `板卡 ${inputs.width} × ${inputs.height} mm · ${inputs.layers} 层 · ${inputs.runMode} · 网格 ${inputs.cell} mm`);
+    const stopTxt = STOP_REASON_LABELS[report.stopReason] || report.stopReason || 'completed';
+    const memInfo = formatPeakMemory(report.perf);
+    add('p', `判定结论：${report.verdictLabel} · 温度限值 ${report.tLimit_C} °C · 设计余量 ${report.designMargin_K != null ? `${report.designMargin_K >= 0 ? '+' : ''}${Number(report.designMargin_K).toFixed(2)} K` : '—'} · 停止原因：${stopTxt} · 细化状态：${report.refinementStatus}`);
+    add('p', `结温结论：${report.hasCauerTj ? '已配置 Cauer 封装模型' : '无结温结论'} · 温度来源：${report.meshSource === 'global_coarse+submodel_fine' ? '整板粗网格 + 局部细网格' : '整板粗网格'}`);
+    add('p', `板卡 ${inputs.width} × ${inputs.height} mm · ${inputs.layers} 层 · ${inputs.runMode} · 网格 ${inputs.cell} mm · 环境模式 ${report.environment?.mode || 'bare'}`);
     add('p', `板面峰值 ${report.summary.maxBoardC.toFixed(2)} °C · 总功率 ${report.summary.totalP.toFixed(3)} W · 能量差额 ${report.summary.balanceW.toExponential(3)} W`);
+    add('p', `内存统计：${memInfo.summary}`);
+    if ((report.sourceAudit || []).length) {
+      add('h2', '热源铜皮/焊盘与过孔校验');
+      report.sourceAudit.forEach((pt) => {
+        const wTxt = (pt.warnings || []).length ? ` · ⚠ ${pt.warnings.join('、')}` : '';
+        add('p', `${pt.name} (L${pt.layer}, ${pt.powerW ?? '—'} W) · 铜覆盖 ${(Number(pt.raw ?? 0) * 100).toFixed(1)}% / 网格 ${(Number(pt.fill ?? 0) * 100).toFixed(1)}% · ${pt.copperOnly ? '仅铜焊盘' : '几何面'} · 过孔 ${pt.via_count ?? 0}${wTxt}`);
+      });
+    }
     const windows = report.submodel_windows || (report.submodel ? [report.submodel] : []);
     windows.forEach((item, index) => {
       const q = item.quality;
       add('p', `局部窗口 ${index + 1} · ${item.sources.join('、')} · ${q?.rating === 'pass' ? '通过一致性检查' : '需复核'} · 接缝最大温差 ${q?.seam_max_K?.toFixed(3) ?? '—'} K`);
     });
+    if ((report.marginTrials || []).length) {
+      add('h2', '子模型扩边试算轮次');
+      report.marginTrials.forEach((tr, ti) => {
+        const q0 = (tr.quality || [])[0];
+        const statusTxt = tr.skipped ? `跳过重复（${STOP_REASON_LABELS[tr.reason] || tr.reason}）` : (q0?.rating === 'pass' ? '通过' : '需复核');
+        add('p', `第 ${tr.round ?? ti + 1} 轮 · 外扩 ${Number(tr.margin_mm ?? 0).toFixed(1)} mm · ${statusTxt} · 接缝 ΔT ${q0?.seam_max_K?.toFixed(3) ?? '—'} K`);
+      });
+    }
     (report.notes ?? []).forEach((note) => add('p', note));
     add('button', '打印 / 保存为 PDF').onclick = () => {
       const rule = doc.createElement('style');

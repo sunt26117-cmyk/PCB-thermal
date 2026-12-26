@@ -326,7 +326,8 @@
                 <span>ECU 外壳环境</span>
                 <select id="selEnvMode" style="font-size:11.5px;padding:2px 6px;">
                   <option value="bare">裸板直面空气</option>
-                  <option value="sealed">密闭金属 ECU 外壳</option>
+                  <option value="plastic">塑料壳</option>
+                  <option value="metal">金属壳</option>
                 </select>
               </div>
               <div id="enclosureFields" style="display:none;flex-direction:column;gap:6px;">
@@ -349,22 +350,47 @@
                   </div>
                   <div class="field">
                     <label for="inEncTopGap">顶净空 <span class="unit">mm</span></label>
-                    <input id="inEncTopGap" type="number" step="0.5">
+                    <input id="inEncTopGap" type="number" step="0.5" min="0">
                   </div>
                   <div class="field">
                     <label for="inEncBotGap">底净空 <span class="unit">mm</span></label>
-                    <input id="inEncBotGap" type="number" step="0.5">
+                    <input id="inEncBotGap" type="number" step="0.5" min="0">
+                  </div>
+                </div>
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="inEncInH">内侧 h_in <span class="unit">W/m²K</span></label>
+                    <input id="inEncInH" type="number" step="0.5" min="0.1">
+                  </div>
+                  <div class="field">
+                    <label for="inEncOutH">外侧 h_out <span class="unit">W/m²K</span></label>
+                    <input id="inEncOutH" type="number" step="1" min="0.1">
+                  </div>
+                  <div class="field">
+                    <label for="inEncWallK">导热 k_wall <span class="unit">W/mK</span></label>
+                    <input id="inEncWallK" type="number" step="0.5" min="0.01">
+                  </div>
+                </div>
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="inEncWallRho">密度 ρ <span class="unit">kg/m³</span></label>
+                    <input id="inEncWallRho" type="number" step="50" min="100">
+                  </div>
+                  <div class="field">
+                    <label for="inEncWallCp">比热 cp <span class="unit">J/kgK</span></label>
+                    <input id="inEncWallCp" type="number" step="50" min="100">
+                  </div>
+                  <div class="field">
+                    <label for="inEncBaseG">基座热导 <span class="unit">W/K</span></label>
+                    <input id="inEncBaseG" type="number" step="0.1" min="0">
                   </div>
                 </div>
                 <div class="form-grid">
                   <div class="field">
-                    <label for="inEncOutH">外壳外侧 h_out <span class="unit">W/(m²·K)</span></label>
-                    <input id="inEncOutH" type="number" step="1">
+                    <label for="inEncGrams">壳重 <span class="unit">g（0=按密度自动）</span></label>
+                    <input id="inEncGrams" type="number" step="5" min="0">
                   </div>
-                  <div class="field">
-                    <label for="inEncWallK">壳体导热 k_wall <span class="unit">W/(m·K)</span></label>
-                    <input id="inEncWallK" type="number" step="5">
-                  </div>
+                  <div id="enclosureClearanceHint" class="note-hint" style="align-self:end;"></div>
                 </div>
               </div>
             </div>
@@ -411,12 +437,14 @@
                     <th>宽×高</th>
                     <th>P(W)</th>
                     <th>P(T)</th>
+                    <th title="绑定 Cauer 后功率 100% 注入 MOS 结 Tj，未绑定则直接加在铜皮上">注热</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody id="tbodySources"></tbody>
               </table>
             </div>
+            <div id="sourceAuditHost" class="note-hint" style="margin-top:4px;font-size:11px;line-height:1.5;"></div>
 
             <div class="row-between" style="margin-top:4px;">
               <span style="font-weight:600;font-size:12px;">测温点 (支持漏极焊盘边缘，允许 0 个)</span>
@@ -447,23 +475,29 @@
         <!-- 5. Cauer Package Models -->
         <details class="param-group">
           <summary>
-            <span>5. 器件封装 Cauer 结温模型</span>
+            <span>5. 器件封装 Cauer 结温模型 (1~6 阶)</span>
             <span id="sumPkgMeta" class="summary-meta">3 器件</span>
           </summary>
           <div class="param-body">
-            <div class="row-between">
-              <span class="note-hint">由焊盘温度推算芯片结温 Tj (R_jc / R_cb / C_j / C_c)</span>
-              <button id="btnAddPkg" type="button" class="btn btn-xs">+ 封装</button>
+            <div class="note-hint" style="margin-bottom:4px;line-height:1.45;">
+              已绑定的器件<strong>功率 100% 施加在结节点 Tj</strong>（经 R₁C₁→…→RₙCₙ 传至焊盘，不直接加在铜皮上）。默认 4 阶，支持 6 阶及规格书 Foster→Cauer 转换。
+            </div>
+            <div class="row-between" style="flex-wrap:wrap;gap:4px;">
+              <div class="row-bar" style="flex-wrap:wrap;gap:4px;">
+                <button id="btnAddPkg" type="button" class="btn btn-xs btn-primary">+ 4阶封装</button>
+                <button id="btnAddPkg6" type="button" class="btn btn-xs">+ 6阶封装</button>
+                <button id="btnBindAllMosCauer" type="button" class="btn btn-xs">MOS 批量绑 4阶</button>
+              </div>
             </div>
             <div class="mini-table-wrap">
               <table class="mini-table">
                 <thead>
                   <tr>
                     <th>关联热源</th>
-                    <th>R_jc(K/W)</th>
-                    <th>R_cb(K/W)</th>
-                    <th>C_j(J/K)</th>
-                    <th>C_c(J/K)</th>
+                    <th>阶数</th>
+                    <th>ΣR_th(K/W)</th>
+                    <th>ΣC_th(J/K)</th>
+                    <th>编辑</th>
                     <th></th>
                   </tr>
                 </thead>
@@ -602,6 +636,14 @@
               <div id="submodelFields" style="display:flex;flex-direction:column;gap:6px;">
                 <div class="form-grid-3">
                   <div class="field">
+                    <label for="selSubStrategy">窗口策略</label>
+                    <select id="selSubStrategy">
+                      <option value="adaptive">自适应扩边</option>
+                      <option value="fixed" selected>固定窗口</option>
+                      <option value="full_board">整板细网格</option>
+                    </select>
+                  </div>
+                  <div class="field">
                     <label for="selSubMargin">外扩距离 <span class="unit">mm</span></label>
                     <select id="selSubMargin">
                       <option value="10">10 mm</option>
@@ -619,25 +661,40 @@
                       <option value="0.8">0.8 mm</option>
                     </select>
                   </div>
-                  <div class="field">
-                    <label for="selSubTarget">加密目标</label>
-                    <select id="selSubTarget">
-                      <option value="">全部热源</option>
-                    </select>
-                  </div>
                 </div>
-                <label class="check-label">
-                  <input id="chkSubAdaptive" type="checkbox">
-                  <span>按接缝温差和热流差自动扩大外扩距离</span>
-                </label>
-                <label class="check-label">
-                  <input id="chkSubMulti" type="checkbox">
-                  <span>分开加密距离较远的热源</span>
-                </label>
-                <label class="check-label">
-                  <input id="chkSubBidir" type="checkbox" checked>
-                  <span>启用双向器件功耗反馈 P(T)（热边界仍为单向粗→细传递）</span>
-                </label>
+                <div class="field">
+                  <label for="selSubTarget">加密目标</label>
+                  <select id="selSubTarget">
+                    <option value="">全部热源</option>
+                  </select>
+                </div>
+                <details id="submodelAdvanced" style="border:1px solid #e2e8f0;border-radius:6px;padding:4px 8px;background:#f8fafc;">
+                  <summary style="cursor:pointer;font-size:11.5px;color:#334155;font-weight:600;">高级参数（收敛容差与窗口选项）</summary>
+                  <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                    <div class="form-grid-3">
+                      <div class="field">
+                        <label for="inSubFluxTol">热流容差 <span class="unit">%</span></label>
+                        <input id="inSubFluxTol" type="number" step="0.5" min="0.1" max="50" value="5">
+                      </div>
+                      <div class="field">
+                        <label for="inSubSeamTol">接缝容差 <span class="unit">K</span></label>
+                        <input id="inSubSeamTol" type="number" step="0.2" min="0.05" max="20" value="1">
+                      </div>
+                      <div class="field">
+                        <label for="inSubMaxTrials">最大试算 <span class="unit">轮</span></label>
+                        <input id="inSubMaxTrials" type="number" step="1" min="1" max="5" value="3">
+                      </div>
+                    </div>
+                    <label class="check-label">
+                      <input id="chkSubMulti" type="checkbox">
+                      <span>分开加密距离较远的热源</span>
+                    </label>
+                    <label class="check-label">
+                      <input id="chkSubBidir" type="checkbox" checked>
+                      <span>启用双向器件功耗反馈 P(T)（热边界仍为单向粗→细传递）</span>
+                    </label>
+                  </div>
+                </details>
               </div>
             </div>
           </div>
@@ -839,7 +896,7 @@
                   <div class="mini-table-wrap" style="max-height:145px;">
                     <table class="mini-table">
                       <thead>
-                        <tr><th>#</th><th>层</th><th>X (mm)</th><th>Y (mm)</th><th>温度 (°C)</th><th>温升 (K)</th></tr>
+                        <tr><th>#</th><th>层</th><th>X (mm)</th><th>Y (mm)</th><th>温度 (°C)</th><th>温升 (K)</th><th>来源</th></tr>
                       </thead>
                       <tbody id="tbodyHotspots"></tbody>
                     </table>
@@ -1039,6 +1096,67 @@
     </div>
     <div class="modal-foot">
       <button type="button" class="btn modal-close">完成</button>
+    </div>
+  </dialog>
+
+  <!-- Modal: Multi-stage Cauer (1-6) & Foster->Cauer Converter -->
+  <dialog id="dlgCauer" class="cae-modal" style="max-width:680px;width:min(680px,95vw);">
+    <div class="modal-head">
+      <h2>Cauer 结温热网络编辑（1~6 阶）</h2>
+      <button type="button" class="btn btn-xs btn-dark modal-close">关闭</button>
+    </div>
+    <div class="modal-content" style="gap:10px;">
+      <div class="closure-bar" style="font-size:11.5px;line-height:1.5;background:#eff6ff;border-color:#bfdbfe;color:#1e3a8a;">
+        绑定后，该元件的输入功率 <strong>100% 注入第 1 级结节点 Tj</strong>（已从铜皮节点移除），经 R₁/C₁ → … → Rₙ/Cₙ 逐级传导，末级 Rₙ 按焊盘有效铜面积并联到 PCB。
+      </div>
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+        <div class="field" style="flex:1;min-width:170px;">
+          <label for="cauerSrcSelect">关联热源</label>
+          <select id="cauerSrcSelect"></select>
+        </div>
+        <div class="row-bar" style="flex-wrap:wrap;gap:4px;align-self:flex-end;">
+          <button id="btnCauerPreset2" type="button" class="btn btn-xs">2阶简化</button>
+          <button id="btnCauerPreset4" type="button" class="btn btn-xs btn-primary">4阶典型 MOS</button>
+          <button id="btnCauerPreset6" type="button" class="btn btn-xs">6阶高保真</button>
+        </div>
+      </div>
+
+      <div class="row-between">
+        <span style="font-weight:600;font-size:12px;">Cauer 梯形网络参数（由结 Tj → 焊盘）</span>
+        <button id="btnCauerAddStage" type="button" class="btn btn-xs">+ 增加阶数</button>
+      </div>
+      <div class="mini-table-wrap" style="max-height:none;overflow-y:visible;">
+        <table class="mini-table">
+          <thead>
+            <tr>
+              <th style="width:42px;">级</th>
+              <th>物理位置参考</th>
+              <th>R_i (K/W)</th>
+              <th>C_i (J/K)</th>
+              <th>τ_i (s)</th>
+              <th style="width:36px;"></th>
+            </tr>
+          </thead>
+          <tbody id="tbodyCauerStages"></tbody>
+        </table>
+      </div>
+      <div id="cauerSummary" class="closure-bar mono" style="font-size:11.5px;">—</div>
+
+      <details class="sub-box" style="padding:8px 10px;">
+        <summary style="cursor:pointer;font-weight:600;font-size:12px;">从规格书 Foster (Rᵢ, τᵢ) 一键转换为 Cauer</summary>
+        <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
+          <span class="note-hint">每行填一组 <span class="mono">R_i(K/W), tau_i(s)</span>（逗号/空格/Tab 分隔，1~6 行）。采用对称 Lanczos 正交化精确转换，保留总热阻与瞬态阻抗 ZthJC(t)。</span>
+          <textarea id="txtFosterInput" rows="4" class="mono" style="width:100%;font-size:11.5px;padding:6px;border:1px solid #cbd5e1;border-radius:4px;" placeholder="0.08, 0.0001&#10;0.22, 0.0012&#10;0.45, 0.015&#10;0.65, 0.12"></textarea>
+          <div class="row-between" style="flex-wrap:wrap;gap:6px;">
+            <span id="fosterConvMsg" class="note-hint"></span>
+            <button id="btnConvertFoster" type="button" class="btn btn-xs btn-primary">转换为 Cauer 并填入</button>
+          </div>
+        </div>
+      </details>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn modal-close">取消</button>
+      <button id="btnSaveCauer" type="button" class="btn btn-primary">保存封装模型</button>
     </div>
   </dialog>
 

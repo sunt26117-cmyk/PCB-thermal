@@ -302,14 +302,46 @@ def reset_baseline() -> None:
 def peak_rss_bytes() -> Optional[float]:
     """!
     @brief Largest resident size this process has reached (to compare with the estimate after a run).
-    @return Bytes (macOS reports bytes, Linux kilobytes) or None where `resource` does not exist.
+    @return Bytes (macOS bytes, Linux KiB, Windows PeakWorkingSetSize) or None where unavailable (e.g. WASM).
     """
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return float(counters.PeakWorkingSetSize)
+            return None
+        except (OSError, AttributeError, ImportError):
+            return None
     try:
         import resource
     except ImportError:
         return None
-    peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    return peak if sys.platform == "darwin" else peak * 1024.0
+    try:
+        peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if peak <= 0:
+            return None
+        return peak if sys.platform == "darwin" else peak * 1024.0
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def default_fraction() -> float:

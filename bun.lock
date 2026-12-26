@@ -13,9 +13,6 @@
         "tsx": "^4.23.16",
         "typescript": "^7.1.2",
       },
-      "devDependencies": {
-        "esbuild": "^0.28.2",
-      },
     },
   },
   "packages": {

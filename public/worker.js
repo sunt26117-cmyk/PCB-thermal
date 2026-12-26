@@ -27,17 +27,21 @@ from intake import archive, parts
 
 def dispatch(path, raw):
     engine.LAST_FIELD_BYTES = None
-    if path == 'archive':
-        value = archive(bytes(raw.to_py()))
-    else:
-        d = json.loads(raw)
-        if path == 'parts':
-            value = parts(d)
-        elif path == 'submodel':
-            value = submodel.run_submodel_ui(d)
+    try:
+        if path == 'archive':
+            value = archive(bytes(raw.to_py()))
         else:
-            value = engine.run(d, path == 'preview')
-    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+            d = json.loads(raw)
+            if path == 'parts':
+                value = parts(d)
+            elif path == 'submodel':
+                value = submodel.run_submodel_ui(d)
+            else:
+                value = engine.run(d, path == 'preview')
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except Exception:
+        engine.LAST_FIELD_BYTES = None
+        raise
 
 def take_fields():
     buf = engine.LAST_FIELD_BYTES
@@ -63,17 +67,25 @@ onmessage = ({ data }) => {
       const result = py.runPython('dispatch(_path, _arg)');
       const fieldPy = py.runPython('take_fields()');
       if (fieldPy) {
-        const u8 = fieldPy.toJs({ create_proxies: false });
-        fieldPy.destroy();
+        let u8;
+        try {
+          u8 = fieldPy.toJs({ create_proxies: false });
+        } finally {
+          fieldPy.destroy();
+        }
         let ab = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
           ? u8.buffer : u8.slice().buffer;
         let compressed = false;
         if (data.gzip && typeof CompressionStream !== 'undefined' && ab.byteLength >= 262144) {
-          const stream = new Blob([ab]).stream().pipeThrough(new CompressionStream('gzip'));
-          const packed = await new Response(stream).arrayBuffer();
-          if (packed.byteLength < ab.byteLength) {
-            ab = packed;
-            compressed = true;
+          try {
+            const stream = new Blob([ab]).stream().pipeThrough(new CompressionStream('gzip'));
+            const packed = await new Response(stream).arrayBuffer();
+            if (packed.byteLength < ab.byteLength) {
+              ab = packed;
+              compressed = true;
+            }
+          } catch (_) {
+            compressed = false;
           }
         }
         postMessage({ id, result, fieldBuffer: ab, compressed }, [ab]);
@@ -81,9 +93,15 @@ onmessage = ({ data }) => {
         postMessage({ id, result });
       }
     } catch (e) {
+      try {
+        if (py) py.runPython('engine.LAST_FIELD_BYTES = None');
+      } catch (_) {}
       postMessage({ id, error: String(e) });
     } finally {
-      if (py && py.globals.has('_arg')) py.globals.delete('_arg');
+      if (py) {
+        if (py.globals.has('_arg')) py.globals.delete('_arg');
+        if (py.globals.has('_path')) py.globals.delete('_path');
+      }
     }
   });
 };

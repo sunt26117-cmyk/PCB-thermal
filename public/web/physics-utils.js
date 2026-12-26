@@ -693,7 +693,11 @@ export function pruneOrphanedSourceBindings(project, renameMap = null) {
   // Optional rename pass first so renaming a source preserves its package & P(T) model
   if (renameMap && typeof renameMap === 'object') {
     for (const row of project.packages || []) {
-      if (renameMap[row[0]]) row[0] = renameMap[row[0]];
+      const nm = getPackageName(row);
+      if (nm && renameMap[nm]) {
+        if (Array.isArray(row)) row[0] = renameMap[nm];
+        else row.name = renameMap[nm];
+      }
     }
     if (project.nonlinear?.powerModels) {
       for (const [oldName, newName] of Object.entries(renameMap)) {
@@ -715,7 +719,7 @@ export function pruneOrphanedSourceBindings(project, renameMap = null) {
   }
 
   const prevPkgCount = (project.packages || []).length;
-  project.packages = (project.packages || []).filter((row) => validNames.has(row[0]));
+  project.packages = (project.packages || []).filter((row) => validNames.has(getPackageName(row)));
   const removedPackages = prevPkgCount - project.packages.length;
 
   let removedPowerModels = 0;
@@ -1142,7 +1146,7 @@ export function buildStarterBoardItems(wMm, hMm, layers = 2, isSampleBldc = fals
       ['P_Q3_edge', 1, round2(Math.min(w - 1.5, x2 + sw * 0.5 + 1.0)), yTop, 1.5, 1.5],
       ['P_Bot_center', L, x2, yTop, 2.5, 2.5],
     ];
-    packages = [['Q3_VH', 0.8, 1.2, 0.015, 0.06]];
+    packages = [createCauerPackage('Q3_VH', 4)];
   } else {
     // User Gerber import: start completely clean with 0 sources, 0 probes, 0 packages
     sources = [];
@@ -1228,12 +1232,12 @@ export function createDefaultProject() {
     pads: [],
     heatsinkBlocks: [],
     packages: [
-      ['Q1_UH', 0.8, 1.2, 0.015, 0.06],
-      ['Q3_VH', 0.8, 1.2, 0.015, 0.06],
-      ['Q5_WH', 0.8, 1.2, 0.015, 0.06],
+      createCauerPackage('Q1_UH', 4),
+      createCauerPackage('Q3_VH', 4),
+      createCauerPackage('Q5_WH', 4),
     ],
     environment: {
-      mode: 'bare', // 'bare' | 'sealed'
+      mode: 'bare', // 'bare' | 'plastic' | 'metal'
       length: 120,
       width: 90,
       height: 28,
@@ -1241,7 +1245,10 @@ export function createDefaultProject() {
       wallK: 150,
       wallRho: 2700,
       wallCp: 900,
+      inside: 5.0,
       outH: 10,
+      base: 0,
+      grams: 0,
       topGap: 12,
       botGap: 6,
     },
@@ -1275,9 +1282,15 @@ export function createDefaultProject() {
     },
     submodel: {
       enabled: false,
+      window_strategy: 'fixed', // 'adaptive' | 'fixed' | 'full_board'
       margin_mm: 15,
       fine_cell_mm: 0.5,
       bidirectional_power: true,
+      adaptive: false,
+      multi_window: false,
+      flux_tol_pct: 5,
+      seam_tol_K: 1,
+      max_margin_trials: 3,
       target_source: '',
     },
   };
@@ -1307,12 +1320,17 @@ export function migrateProjectV061(raw) {
   p.mode = p.mode === 'unit' || p.mode === 'load' ? p.mode : 'load';
   p.pads = Array.isArray(p.pads) ? p.pads : [];
   p.heatsinkBlocks = Array.isArray(p.heatsinkBlocks) ? p.heatsinkBlocks : [];
-  p.packages = Array.isArray(p.packages) ? p.packages : [];
+  p.packages = Array.isArray(p.packages)
+    ? p.packages.map((row) => normalizeCauerPackage(row)).filter(Boolean)
+    : [];
   p.vias = Array.isArray(p.vias) ? p.vias : [];
   p.silkscreen = raw.silkscreen && typeof raw.silkscreen === 'object' ? raw.silkscreen : { top: null, bottom: null };
   p.sources = Array.isArray(raw.sources) ? raw.sources : base.sources;
   p.probes = Array.isArray(raw.probes) ? raw.probes : base.probes;
-  p.environment = { ...base.environment, ...(raw.environment || {}) };
+  const rawEnv = raw.environment || {};
+  const rawMode = rawEnv.mode === 'sealed' ? 'metal' : rawEnv.mode;
+  const envMode = ['bare', 'plastic', 'metal'].includes(rawMode) ? rawMode : 'bare';
+  p.environment = { ...base.environment, ...rawEnv, mode: envMode };
   p.periodic = { ...base.periodic, ...(raw.periodic || {}) };
   p.nonlinear = {
     ...base.nonlinear,
@@ -1321,7 +1339,19 @@ export function migrateProjectV061(raw) {
     copperK: { ...base.nonlinear.copperK, ...((raw.nonlinear && raw.nonlinear.copperK) || {}) },
     powerModels: { ...((raw.nonlinear && raw.nonlinear.powerModels) || {}) },
   };
-  p.submodel = { ...base.submodel, ...(raw.submodel || {}) };
+  const rawSub = raw.submodel || {};
+  const rawStrat = String(rawSub.window_strategy || '').toLowerCase();
+  const windowStrategy = ['adaptive', 'fixed', 'full_board'].includes(rawStrat)
+    ? rawStrat
+    : rawSub.adaptive
+      ? 'adaptive'
+      : 'fixed';
+  p.submodel = {
+    ...base.submodel,
+    ...rawSub,
+    window_strategy: windowStrategy,
+    adaptive: windowStrategy === 'adaptive',
+  };
   if (!Array.isArray(p.multistage) || p.multistage.length < 2) {
     const pMap = {};
     for (const s of p.sources) pMap[s[0]] = Number(s[6] || 0);
@@ -1373,3 +1403,490 @@ export function verificationRequest(payload, result, kind) {
   if (cell >= payload.cell) throw Error('已达到整板复核网格下限');
   return { path, body: { ...payload, cell }, label: `${payload.cell} → ${cell} mm` };
 }
+
+export const ENCLOSURE_MATERIAL_PRESETS = {
+  metal: { wallK: 150, wallRho: 2700, wallCp: 900, wall: 2.5, outH: 10, inside: 5.0 },
+  plastic: { wallK: 0.25, wallRho: 1200, wallCp: 1300, wall: 2.5, outH: 8, inside: 4.5 },
+};
+
+export const STOP_REASON_LABELS = {
+  completed: '正常完成',
+  converged: '窗口收敛停止',
+  fixed_complete: '固定窗口单次完成',
+  full_board_complete: '整板细网格完成',
+  window_unchanged: '扩边边界未变，已跳过重算',
+  window_full_board: '已扩展至整板',
+  max_trials_reached: '达到最大试算轮次',
+  review_stopped: '一致性待复核，已停止扩边',
+  not_converged: '未达迭代容差',
+  extreme_temp_fuse: '极端高温熔断早停',
+  thermal_runaway_risk: '正反馈热失控熔断',
+  non_finite: '数值非有限熔断',
+};
+
+export function evaluateThermalVerdict({
+  peakC,
+  tLimitC = 175,
+  converged = true,
+  fuse = false,
+  stopReason = 'completed',
+  hasCauerTj = false,
+} = {}) {
+  const limit = Number(tLimitC);
+  const tjConclusion = hasCauerTj ? 'available' : '无结温结论';
+  if (!Number.isFinite(peakC) || !Number.isFinite(limit) || fuse || !converged) {
+    return {
+      verdict: 'undetermined',
+      label: '无法判定',
+      tLimitC: Number.isFinite(limit) ? round2(limit) : 175,
+      peakC: Number.isFinite(peakC) ? round3(peakC) : null,
+      marginK: Number.isFinite(peakC) && Number.isFinite(limit) ? round3(limit - peakC) : null,
+      stopReason: stopReason || (fuse ? 'extreme_temp_fuse' : 'not_converged'),
+      hasCauerTj: Boolean(hasCauerTj),
+      tjConclusion,
+    };
+  }
+  const marginK = limit - peakC;
+  const exceeded = peakC > limit;
+  return {
+    verdict: exceeded ? 'exceeded' : 'pass',
+    label: exceeded ? '超限' : '通过',
+    tLimitC: round2(limit),
+    peakC: round3(peakC),
+    marginK: round3(marginK),
+    stopReason: stopReason || 'completed',
+    hasCauerTj: Boolean(hasCauerTj),
+    tjConclusion,
+  };
+}
+
+export function validateEnvironmentCombo(mode, presetKey) {
+  const norm = mode === 'sealed' ? 'metal' : (mode || 'bare');
+  if (norm === 'bare' && presetKey === 'sealed_cavity') {
+    return {
+      ok: false,
+      message: '“裸板直面空气”不能与“密闭腔体”对流预设组合，请先将 ECU 外壳切换为塑料壳或金属壳。',
+    };
+  }
+  return { ok: true, message: '' };
+}
+
+export function validateEnclosureClearance(env, boardThickMm) {
+  if (!env || env.mode === 'bare') return { ok: true, message: '', innerHeightMm: null };
+  const h = Number(env.height || 0);
+  const wall = Number(env.wall || 0);
+  const topGap = Number(env.topGap ?? 0);
+  const botGap = Number(env.botGap ?? 0);
+  const thick = Number(boardThickMm || 1.6);
+  const innerH = h - 2 * wall;
+  if (innerH <= thick) {
+    return {
+      ok: false,
+      innerHeightMm: round2(innerH),
+      message: `壳体净高 ${innerH.toFixed(2)} mm 不大于板厚 ${thick.toFixed(2)} mm`,
+    };
+  }
+  if (topGap < 0 || botGap < 0) {
+    return { ok: false, innerHeightMm: round2(innerH), message: '顶净空与底净空不能为负数' };
+  }
+  const needed = topGap + thick + botGap;
+  if (needed > innerH + 0.001) {
+    return {
+      ok: false,
+      innerHeightMm: round2(innerH),
+      message: `顶净空 + 板厚 + 底净空 = ${needed.toFixed(2)} mm，超出壳体净高 ${innerH.toFixed(2)} mm`,
+    };
+  }
+  return { ok: true, innerHeightMm: round2(innerH), message: '' };
+}
+
+export function findActiveTopHotspots(
+  fieldData,
+  resultData,
+  momentIdx,
+  caseIdx,
+  layerIdx,
+  wMm,
+  hMm,
+  ambientC = 25,
+  fillGrid = null,
+  { count = 5, minDistMm = 4.0 } = {}
+) {
+  if (!fieldData || !resultData?.fields_meta) return [];
+  const locals = localFieldMetadata(resultData);
+  const insideAnyLocal = (x, y) =>
+    locals.some(
+      (m) =>
+        m.w_mm > 0 &&
+        m.h_mm > 0 &&
+        x >= m.x0_mm &&
+        x <= m.x0_mm + m.w_mm &&
+        y >= m.y0_mm &&
+        y <= m.y0_mm + m.h_mm
+    );
+
+  const candidates = [];
+  // 1. Collect local-peak candidates from every fine submodel window
+  for (const subMeta of locals) {
+    const localHits = findTopHotspots(
+      fieldData,
+      subMeta,
+      momentIdx,
+      caseIdx,
+      layerIdx,
+      subMeta.w_mm,
+      subMeta.h_mm,
+      ambientC,
+      null,
+      { count: count * 3, minDistMm }
+    );
+    const cellMm = round2(subMeta.dx_mm || subMeta.w_mm / Math.max(1, subMeta.nx));
+    for (const h of localHits) {
+      candidates.push({
+        layer: h.layer,
+        xMm: round2(subMeta.x0_mm + h.xMm),
+        yMm: round2(subMeta.y0_mm + h.yMm),
+        riseK: h.riseK,
+        tempC: h.tempC,
+        source: 'submodel',
+        cellMm,
+      });
+    }
+  }
+
+  // 2. Collect coarse global peaks outside fine submodel windows
+  const gMeta = resultData.fields_meta;
+  const gCellMm = round2(wMm / Math.max(1, gMeta.nx));
+  const globalHits = findTopHotspots(
+    fieldData,
+    gMeta,
+    momentIdx,
+    caseIdx,
+    layerIdx,
+    wMm,
+    hMm,
+    ambientC,
+    fillGrid,
+    { count: count * 3, minDistMm }
+  );
+  for (const h of globalHits) {
+    if (!insideAnyLocal(h.xMm, h.yMm)) {
+      candidates.push({
+        layer: h.layer,
+        xMm: h.xMm,
+        yMm: h.yMm,
+        riseK: h.riseK,
+        tempC: h.tempC,
+        source: 'global',
+        cellMm: gCellMm,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => b.riseK - a.riseK);
+  const selected = [];
+  const minDistSq = minDistMm * minDistMm;
+  for (const c of candidates) {
+    if (selected.some((s) => (c.xMm - s.xMm) ** 2 + (c.yMm - s.yMm) ** 2 < minDistSq)) continue;
+    selected.push({ rank: selected.length + 1, ...c });
+    if (selected.length >= count) break;
+  }
+  return selected;
+}
+
+export function buildSourceAuditRows(sources, ports) {
+  const portByName = new Map();
+  for (const pt of ports || []) {
+    if (pt?.role === 'source' && pt.name) portByName.set(pt.name, pt);
+  }
+  return (sources || []).map((row) => {
+    const [name, layer, , , a, c, powerW] = row;
+    const pt = portByName.get(name) || null;
+    if (!pt) {
+      return {
+        name,
+        layer: Number(layer),
+        powerW: Number(powerW || 0),
+        areaMm2: round2(Number(a || 0) * Number(c || 0)),
+        fillPct: null,
+        rawPct: null,
+        cells: null,
+        copperOnly: false,
+        viaCount: null,
+        warnings: [],
+        available: false,
+      };
+    }
+    return {
+      name,
+      layer: Number(pt.layer ?? layer),
+      powerW: Number(pt.power_W ?? powerW ?? 0),
+      areaMm2: round2(Number(pt.area_mm2 ?? Number(a || 0) * Number(c || 0))),
+      fillPct: pt.fill != null ? round2(Number(pt.fill) * 100) : null,
+      rawPct: pt.raw != null ? round2(Number(pt.raw) * 100) : null,
+      cells: pt.cells != null ? round2(Number(pt.cells)) : null,
+      copperOnly: Boolean(pt.copperOnly),
+      viaCount: pt.via_count != null ? Number(pt.via_count) : null,
+      warnings: Array.isArray(pt.warnings) ? pt.warnings : [],
+      available: true,
+    };
+  });
+}
+
+export function formatPeakMemory(perf) {
+  if (!perf) return { osLabel: '—', pythonLabel: '—', summary: '无内存统计' };
+  const osVal = perf.peak_os_mb;
+  const pyVal = perf.peak_python_mb;
+  const osLabel = osVal != null && Number.isFinite(Number(osVal))
+    ? `${Number(osVal).toFixed(1)} MB (OS 进程峰值)`
+    : '不可用 (WASM 浏览器环境)';
+  const pythonLabel = pyVal != null && Number.isFinite(Number(pyVal))
+    ? `${Number(pyVal).toFixed(2)} MB (Python tracemalloc)`
+    : '—';
+  return {
+    osLabel,
+    pythonLabel,
+    scope: perf.memory_scope || (osVal != null ? 'native_process_peak' : 'wasm_python_tracemalloc'),
+    summary: `OS 峰值: ${osLabel} · ${pythonLabel}`,
+  };
+}
+
+// ============================================================================
+// Multi-Stage Cauer Thermal Network (1–6 stages, legacy 2-stage compatible)
+// ============================================================================
+
+export const CAUER_MAX_STAGES = 6;
+
+export const CAUER_PRESETS = {
+  2: {
+    label: '2 阶简化（结-壳-板）',
+    stageLabels: ['结层 (Tj)', '壳/焊盘'],
+    stages: [
+      [0.8, 0.015],
+      [1.2, 0.06],
+    ],
+  },
+  4: {
+    label: '4 阶典型功率 MOS（TOLL/D2PAK）',
+    stageLabels: ['结层 (Tj)', '芯片体层', '引线框架/铜底', '焊料/焊盘'],
+    stages: [
+      [0.12, 0.0005],
+      [0.28, 0.0035],
+      [0.45, 0.025],
+      [0.55, 0.12],
+    ],
+  },
+  6: {
+    label: '6 阶高保真功率 MOS',
+    stageLabels: ['有源结层 (Tj)', '硅片体层', '固晶焊料', '铜底板/热沉块', '塑封/界面层', '回流锡膏层'],
+    stages: [
+      [0.06, 0.00018],
+      [0.14, 0.0009],
+      [0.18, 0.0035],
+      [0.28, 0.014],
+      [0.34, 0.048],
+      [0.40, 0.16],
+    ],
+  },
+};
+
+export function createCauerPackage(name, order = 4) {
+  const key = CAUER_PRESETS[order] ? order : 4;
+  return {
+    name: String(name || '').trim(),
+    stages: CAUER_PRESETS[key].stages.map(([r, c]) => [Number(r), Number(c)]),
+  };
+}
+
+export function getPackageName(row) {
+  if (Array.isArray(row)) return typeof row[0] === 'string' ? row[0] : '';
+  if (row && typeof row === 'object') return typeof row.name === 'string' ? row.name : '';
+  return '';
+}
+
+export function normalizeCauerPackage(row) {
+  if (!row) return null;
+  if (Array.isArray(row)) {
+    const [name, r1, r2, c1, c2] = row;
+    if (!name || typeof name !== 'string') return null;
+    const stages = [];
+    if (Number(r1) > 0 && Number(c1) > 0) stages.push([Number(r1), Number(c1)]);
+    if (Number(r2) > 0 && Number(c2) > 0) stages.push([Number(r2), Number(c2)]);
+    return stages.length ? { name, stages } : null;
+  }
+  if (typeof row === 'object' && typeof row.name === 'string' && row.name.trim()) {
+    const rawStages = Array.isArray(row.stages) ? row.stages : [];
+    const stages = rawStages
+      .slice(0, 12)
+      .map((pair) => [Number(pair?.[0]), Number(pair?.[1])])
+      .filter(([r, c]) => Number.isFinite(r) && Number.isFinite(c) && r > 0 && c > 0);
+    if (!stages.length) return null;
+    return { name: row.name.trim(), stages };
+  }
+  return null;
+}
+
+export function summarizeCauerStages(stages) {
+  const valid = (stages || []).filter(([r, c]) => Number.isFinite(Number(r)) && Number.isFinite(Number(c)) && Number(r) > 0 && Number(c) > 0);
+  if (!valid.length) return { order: 0, totalR: 0, totalC: 0, minTau: 0, maxTau: 0 };
+  let totalR = 0;
+  let totalC = 0;
+  let minTau = Infinity;
+  let maxTau = 0;
+  for (const [rRaw, cRaw] of valid) {
+    const r = Number(rRaw);
+    const c = Number(cRaw);
+    const tau = r * c;
+    totalR += r;
+    totalC += c;
+    if (tau < minTau) minTau = tau;
+    if (tau > maxTau) maxTau = tau;
+  }
+  return {
+    order: valid.length,
+    totalR,
+    totalC,
+    minTau: Number.isFinite(minTau) ? minTau : 0,
+    maxTau,
+  };
+}
+
+export function buildCauerSolverDict(sources, packages) {
+  const validSourceNames = new Set((sources || []).map((s) => s[0]));
+  const dict = {};
+  for (const row of packages || []) {
+    const norm = normalizeCauerPackage(row);
+    if (norm && validSourceNames.has(norm.name) && norm.stages.length >= 1) {
+      dict[norm.name] = norm.stages.slice(0, 12).map(([r, c]) => [Number(r), Number(c)]);
+    }
+  }
+  return dict;
+}
+
+/**
+ * Exact Foster RC -> Cauer RC ladder synthesis via symmetric Lanczos tridiagonalization
+ * with two-pass full Gram-Schmidt re-orthogonalization.
+ * Input: [{ r, tau }] or [[r, tau], ...] where Z_foster(s) = sum r_i / (1 + s * tau_i).
+ * Output: [[R_1, C_1], ..., [R_n, C_n]] ordered from junction (Tj) to case/pad.
+ */
+export function fosterToCauer(fosterItems) {
+  const raw = (fosterItems || [])
+    .map((item) => (Array.isArray(item) ? { r: Number(item[0]), tau: Number(item[1]) } : { r: Number(item?.r), tau: Number(item?.tau) }))
+    .filter(({ r, tau }) => Number.isFinite(r) && Number.isFinite(tau) && r > 0 && tau > 0);
+  if (!raw.length) throw new Error('请至少输入 1 组有效的 Foster (R, τ) 参数');
+  if (raw.length > CAUER_MAX_STAGES) throw new Error(`当前界面最多支持 ${CAUER_MAX_STAGES} 阶转换`);
+
+  // Merge duplicate time constants (within 1e-6 relative) to keep distinct eigenvalues
+  raw.sort((a, b) => a.tau - b.tau);
+  const merged = [];
+  for (const pt of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && Math.abs(pt.tau - prev.tau) / prev.tau < 1e-6) {
+      prev.r += pt.r;
+    } else {
+      merged.push({ r: pt.r, tau: pt.tau });
+    }
+  }
+
+  const n = merged.length;
+  const lambda = merged.map((p) => 1.0 / p.tau);
+  const b = merged.map((p) => Math.sqrt(p.r / p.tau));
+  const bNormSq = b.reduce((acc, v) => acc + v * v, 0);
+  const bNorm = Math.sqrt(bNormSq);
+  if (!Number.isFinite(bNorm) || bNorm <= 0) throw new Error('Foster 参数范数无效');
+
+  const Q = [];
+  const alpha = new Array(n).fill(0);
+  const beta = new Array(Math.max(0, n - 1)).fill(0);
+  let q = b.map((v) => v / bNorm);
+  let actualN = n;
+
+  for (let k = 0; k < n; k++) {
+    Q.push(q);
+    // w = A * q
+    const w = q.map((v, i) => lambda[i] * v);
+    const ak = w.reduce((acc, v, i) => acc + v * q[i], 0);
+    alpha[k] = ak;
+    // Two-pass full Gram-Schmidt re-orthogonalization against all previous basis vectors
+    for (let pass = 0; pass < 2; pass++) {
+      for (let j = 0; j <= k; j++) {
+        const qj = Q[j];
+        const dot = w.reduce((acc, v, i) => acc + v * qj[i], 0);
+        for (let i = 0; i < n; i++) w[i] -= dot * qj[i];
+      }
+    }
+    if (k < n - 1) {
+      const bk = Math.sqrt(w.reduce((acc, v) => acc + v * v, 0));
+      if (!Number.isFinite(bk) || bk < 1e-12 * bNorm) {
+        actualN = k + 1;
+        break;
+      }
+      beta[k] = bk;
+      q = w.map((v) => v / bk);
+    }
+  }
+
+  // Extract Cauer (R_k, C_k) from tridiagonal matrix T
+  const stages = [];
+  let cCurr = 1.0 / bNormSq;
+  let gPrev = 0.0;
+  for (let k = 0; k < actualN; k++) {
+    const gCurr = cCurr * alpha[k] - gPrev;
+    if (!Number.isFinite(gCurr) || gCurr <= 0 || !Number.isFinite(cCurr) || cCurr <= 0) {
+      throw new Error('该组 Foster 参数数值病态，无法生成正定 Cauer 梯形网络，请检查 τ 是否跨越过大或重复');
+    }
+    stages.push([1.0 / gCurr, cCurr]);
+    if (k < actualN - 1) {
+      const bk = beta[k];
+      cCurr = (gCurr * gCurr) / (cCurr * bk * bk);
+      gPrev = gCurr;
+    }
+  }
+  return stages;
+}
+
+export function evalCauerImpedanceComplex(stages, omega) {
+  // Continued fraction from bottom (ground/pad) up to junction (Tj):
+  // Z_n = R_n; for k = n-1..0: Y = j*omega*C_k + 1/Z_{k+1}; Z_k = R_k + 1/Y
+  let zRe = 0;
+  let zIm = 0;
+  for (let k = stages.length - 1; k >= 0; k--) {
+    const [r, c] = stages[k];
+    if (k === stages.length - 1) {
+      // Bottom resistor connects to ground in parallel with nothing below:
+      // node k has C_k to ground and R_k to ground -> Z_node = 1 / (1/R_k + j*w*C_k)
+      const yRe = 1 / r;
+      const yIm = omega * c;
+      const denom = yRe * yRe + yIm * yIm;
+      zRe = yRe / denom;
+      zIm = -yIm / denom;
+    } else {
+      // Series R_k to previous node, then shunt C_k to ground
+      const sRe = zRe + r;
+      const sIm = zIm;
+      const sDen = sRe * sRe + sIm * sIm;
+      const yRe = sRe / sDen;
+      const yIm = -sIm / sDen + omega * c;
+      const yDen = yRe * yRe + yIm * yIm;
+      zRe = yRe / yDen;
+      zIm = -yIm / yDen;
+    }
+  }
+  return { re: zRe, im: zIm };
+}
+
+export function evalFosterImpedanceComplex(fosterItems, omega) {
+  let re = 0;
+  let im = 0;
+  for (const item of fosterItems) {
+    const r = Array.isArray(item) ? Number(item[0]) : Number(item.r);
+    const tau = Array.isArray(item) ? Number(item[1]) : Number(item.tau);
+    const wt = omega * tau;
+    const denom = 1 + wt * wt;
+    re += r / denom;
+    im += (-r * wt) / denom;
+  }
+  return { re, im };
+}
+
+

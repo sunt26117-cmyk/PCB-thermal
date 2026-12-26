@@ -22,6 +22,21 @@ import {
   migrateProjectV061,
   createDefaultProject,
   buildStarterBoardItems,
+  evaluateThermalVerdict,
+  validateEnvironmentCombo,
+  validateEnclosureClearance,
+  findActiveTopHotspots,
+  buildSourceAuditRows,
+  formatPeakMemory,
+  CAUER_PRESETS,
+  createCauerPackage,
+  normalizeCauerPackage,
+  getPackageName,
+  buildCauerSolverDict,
+  summarizeCauerStages,
+  fosterToCauer,
+  evalCauerImpedanceComplex,
+  evalFosterImpedanceComplex,
 } from './physics-utils.js';
 
 test('recommendStackup closes exact thickness for 2L, 4L, 6L, 8L, and 12L boards', () => {
@@ -295,7 +310,8 @@ test('pruneOrphanedSourceBindings removes orphaned Cauer packages & P(T) models 
   proj.sources[0][0] = 'Q1_TOP';
   const r1 = pruneOrphanedSourceBindings(proj, { Q1_UH: 'Q1_TOP' });
   assert.equal(r1.removedPackages, 0);
-  assert.equal(proj.packages[0][0], 'Q1_TOP');
+  assert.equal(getPackageName(proj.packages[0]), 'Q1_TOP');
+  assert.equal(proj.packages[0].stages.length, 4);
   assert.ok(proj.nonlinear.powerModels.Q1_TOP);
   assert.equal(proj.nonlinear.powerModels.Q1_UH, undefined);
 
@@ -393,3 +409,233 @@ test('verification refines the active model and rejects ineffective time refinem
   assert.throws(() => verificationRequest(payload, {}, 'mesh'));
   assert.equal(verificationRequest({ ...payload, submodel: { enabled: false } }, {}, 'mesh').path, '/run');
 });
+
+test('evaluateThermalVerdict returns three-state conclusion and marks missing Cauer Tj', () => {
+  const passRes = evaluateThermalVerdict({ peakC: 162.5, tLimitC: 175, converged: true, hasCauerTj: true });
+  assert.equal(passRes.verdict, 'pass');
+  assert.equal(passRes.label, '通过');
+  assert.equal(passRes.marginK, 12.5);
+  assert.equal(passRes.tjConclusion, 'available');
+
+  const exceedRes = evaluateThermalVerdict({ peakC: 190.2, tLimitC: 175, converged: true, hasCauerTj: false });
+  assert.equal(exceedRes.verdict, 'exceeded');
+  assert.equal(exceedRes.label, '超限');
+  assert.equal(exceedRes.marginK, -15.2);
+  assert.equal(exceedRes.tjConclusion, '无结温结论');
+
+  const fuseRes = evaluateThermalVerdict({
+    peakC: 410,
+    tLimitC: 175,
+    converged: false,
+    fuse: true,
+    stopReason: 'extreme_temp_fuse',
+    hasCauerTj: false,
+  });
+  assert.equal(fuseRes.verdict, 'undetermined');
+  assert.equal(fuseRes.label, '无法判定');
+  assert.equal(fuseRes.stopReason, 'extreme_temp_fuse');
+  assert.equal(fuseRes.tjConclusion, '无结温结论');
+
+  const nonConv = evaluateThermalVerdict({ peakC: 120, tLimitC: 175, converged: false });
+  assert.equal(nonConv.verdict, 'undetermined');
+  assert.equal(nonConv.label, '无法判定');
+});
+
+test('validateEnvironmentCombo rejects bare board with sealed_cavity and accepts enclosures', () => {
+  const bad = validateEnvironmentCombo('bare', 'sealed_cavity');
+  assert.equal(bad.ok, false);
+  assert.ok(bad.message.includes('裸板'));
+  assert.equal(validateEnvironmentCombo('bare', 'natural').ok, true);
+  assert.equal(validateEnvironmentCombo('plastic', 'sealed_cavity').ok, true);
+  assert.equal(validateEnvironmentCombo('metal', 'sealed_cavity').ok, true);
+  assert.equal(validateEnvironmentCombo('sealed', 'sealed_cavity').ok, true);
+});
+
+test('validateEnclosureClearance checks inner height against board thickness and top/bottom gaps', () => {
+  assert.equal(validateEnclosureClearance({ mode: 'bare', height: 2, wall: 1, topGap: 9, botGap: 9 }, 1.6).ok, true);
+  const ok = validateEnclosureClearance({ mode: 'metal', height: 20, wall: 2, topGap: 6, botGap: 4 }, 1.6);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.innerHeightMm, 16);
+
+  const tooTight = validateEnclosureClearance({ mode: 'plastic', height: 12, wall: 2, topGap: 4, botGap: 4 }, 1.6);
+  assert.equal(tooTight.ok, false);
+  assert.ok(tooTight.message.includes('超出壳体净高'));
+
+  const neg = validateEnclosureClearance({ mode: 'metal', height: 20, wall: 2, topGap: -1, botGap: 2 }, 1.6);
+  assert.equal(neg.ok, false);
+  assert.ok(neg.message.includes('负数'));
+});
+
+test('migrateProjectV061 migrates sealed mode to metal and sets Stage 1 enclosure and submodel defaults', () => {
+  const migrated = migrateProjectV061({
+    w: 80,
+    h: 60,
+    layers: 2,
+    environment: { mode: 'sealed', wall: 2.5, height: 18, topGap: 5, botGap: 4 },
+    submodel: { enabled: true, adaptive: true, margin_mm: 10 },
+  });
+  assert.equal(migrated.environment.mode, 'metal');
+  assert.equal(typeof migrated.environment.inside, 'number');
+  assert.equal(typeof migrated.environment.base, 'number');
+  assert.equal(typeof migrated.environment.grams, 'number');
+  assert.equal(migrated.submodel.window_strategy, 'adaptive');
+  assert.equal(migrated.submodel.flux_tol_pct, 5);
+  assert.equal(migrated.submodel.seam_tol_K, 1);
+  assert.equal(migrated.submodel.max_margin_trials, 3);
+
+  const def = createDefaultProject();
+  assert.equal(def.environment.mode, 'bare');
+  assert.equal(typeof def.environment.inside, 'number');
+  assert.equal(def.submodel.window_strategy, 'fixed');
+  assert.equal(def.submodel.flux_tol_pct, 5);
+  assert.equal(def.submodel.seam_tol_K, 1);
+  assert.equal(def.submodel.max_margin_trials, 3);
+});
+
+test('findActiveTopHotspots merges global and multiple fine windows and suppresses overlapped coarse peaks', () => {
+  const gMeta = { moments: 1, cases: 1, layers: 1, ny: 4, nx: 4, offset_floats: 0 };
+  const w1 = {
+    moments: 1, cases: 1, layers: 1, ny: 2, nx: 2, offset_floats: 16,
+    x0_mm: 0, y0_mm: 0, w_mm: 20, h_mm: 20, dx_mm: 10, dy_mm: 10,
+  };
+  const w2 = {
+    moments: 1, cases: 1, layers: 1, ny: 2, nx: 2, offset_floats: 20,
+    x0_mm: 20, y0_mm: 20, w_mm: 20, h_mm: 20, dx_mm: 10, dy_mm: 10,
+  };
+  const buf = new Float32Array(24);
+  // Global board: put a huge stale coarse peak inside w1 at (1,1)=90 and a real outside peak at (0,3)=55
+  buf[1 * 4 + 1] = 90;
+  buf[0 * 4 + 3] = 55;
+  // Fine window w1: actual peak is 70 K
+  buf[16 + 0] = 70;
+  // Fine window w2: actual peak is 80 K
+  buf[20 + 3] = 80;
+
+  const hits = findActiveTopHotspots(
+    buf,
+    { fields_meta: gMeta, window_fields_meta: [w1, w2] },
+    0,
+    0,
+    0,
+    40,
+    40,
+    25,
+    null,
+    { count: 5, minDistMm: 4 }
+  );
+  assert.equal(hits[0].source, 'submodel');
+  assert.equal(hits[0].tempC, 105);
+  assert.equal(hits[1].source, 'submodel');
+  assert.equal(hits[1].tempC, 95);
+  assert.equal(hits[2].source, 'global');
+  assert.equal(hits[2].tempC, 80);
+  // Overlapped global coarse peak of 90 K (115 °C) inside w1 must NOT appear
+  assert.ok(hits.every((h) => h.tempC !== 115));
+});
+
+test('buildSourceAuditRows and formatPeakMemory handle available and missing solver metrics cleanly', () => {
+  const rows = buildSourceAuditRows(
+    [['Q1', 1, 10, 10, 4, 4, 3.5], ['Q2', 1, 20, 20, 4, 4, 2.0]],
+    [{ role: 'source', name: 'Q1', layer: 1, power_W: 3.5, area_mm2: 16, fill: 0.42, raw: 0.85, cells: 4, copperOnly: true, via_count: 0, warnings: ['铜覆盖 <50%'] }]
+  );
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].available, true);
+  assert.equal(rows[0].fillPct, 42);
+  assert.equal(rows[0].rawPct, 85);
+  assert.equal(rows[0].viaCount, 0);
+  assert.equal(rows[0].warnings[0], '铜覆盖 <50%');
+  assert.equal(rows[1].available, false);
+  assert.equal(rows[1].fillPct, null);
+
+  const nativeMem = formatPeakMemory({ peak_os_mb: 142.34, peak_python_mb: 28.5, memory_scope: 'native_process_peak' });
+  assert.ok(nativeMem.osLabel.includes('142.3 MB'));
+  assert.ok(nativeMem.pythonLabel.includes('28.50 MB'));
+
+  const wasmMem = formatPeakMemory({ peak_os_mb: null, peak_python_mb: 19.25 });
+  assert.ok(wasmMem.osLabel.includes('WASM'));
+  assert.ok(wasmMem.pythonLabel.includes('19.25 MB'));
+  assert.equal(wasmMem.scope, 'wasm_python_tracemalloc');
+});
+
+test('Cauer 4-stage / 6-stage presets, legacy 2-stage migration, and solver dict serialization work seamlessly', () => {
+  const legacy = ['Q1', 0.8, 1.2, 0.015, 0.06];
+  const normLegacy = normalizeCauerPackage(legacy);
+  assert.equal(normLegacy.name, 'Q1');
+  assert.deepEqual(normLegacy.stages, [[0.8, 0.015], [1.2, 0.06]]);
+
+  const pkg4 = createCauerPackage('Q2', 4);
+  const pkg6 = createCauerPackage('Q3', 6);
+  assert.equal(pkg4.stages.length, 4);
+  assert.equal(pkg6.stages.length, 6);
+
+  const sum4 = summarizeCauerStages(pkg4.stages);
+  assert.equal(sum4.order, 4);
+  assert.ok(Math.abs(sum4.totalR - 1.4) < 1e-6);
+
+  const sum6 = summarizeCauerStages(pkg6.stages);
+  assert.equal(sum6.order, 6);
+  assert.ok(Math.abs(sum6.totalR - 1.4) < 1e-6);
+
+  const migrated = migrateProjectV061({
+    w: 80,
+    h: 60,
+    layers: 2,
+    sources: [['Q1', 1, 20, 20, 5, 5, 3], ['Q2', 1, 40, 20, 5, 5, 3], ['Q3', 1, 60, 20, 5, 5, 3]],
+    packages: [legacy, pkg4, pkg6],
+  });
+  assert.equal(migrated.packages[0].stages.length, 2);
+  assert.equal(migrated.packages[1].stages.length, 4);
+  assert.equal(migrated.packages[2].stages.length, 6);
+
+  const solverDict = buildCauerSolverDict(migrated.sources, [...migrated.packages, createCauerPackage('ORPHAN', 4)]);
+  assert.deepEqual(Object.keys(solverDict).sort(), ['Q1', 'Q2', 'Q3']);
+  assert.equal(solverDict.Q1.length, 2);
+  assert.equal(solverDict.Q2.length, 4);
+  assert.equal(solverDict.Q3.length, 6);
+
+  // Rename legacy array format cleanly too
+  const projLegacy = { sources: [['Q1_NEW', 1, 20, 20, 5, 5, 3]], packages: [['Q1', 0.8, 1.2, 0.015, 0.06]], nonlinear: { powerModels: {} }, multistage: [] };
+  pruneOrphanedSourceBindings(projLegacy, { Q1: 'Q1_NEW' });
+  assert.equal(projLegacy.packages.length, 1);
+  assert.equal(getPackageName(projLegacy.packages[0]), 'Q1_NEW');
+});
+
+test('fosterToCauer reproduces 4-stage and 6-stage MOS Foster impedance across 5+ decades of frequency', () => {
+  const foster4 = [
+    { r: 0.08, tau: 1e-4 },
+    { r: 0.22, tau: 1.5e-3 },
+    { r: 0.45, tau: 2e-2 },
+    { r: 0.65, tau: 0.18 },
+  ];
+  const foster6 = [
+    { r: 0.04, tau: 2e-5 },
+    { r: 0.09, tau: 1.8e-4 },
+    { r: 0.16, tau: 1.2e-3 },
+    { r: 0.26, tau: 8e-3 },
+    { r: 0.38, tau: 5.5e-2 },
+    { r: 0.47, tau: 0.35 },
+  ];
+
+  for (const foster of [foster4, foster6]) {
+    const cauer = fosterToCauer(foster);
+    assert.equal(cauer.length, foster.length);
+    for (const [r, c] of cauer) {
+      assert.ok(r > 0 && Number.isFinite(r), `Invalid Cauer R: ${r}`);
+      assert.ok(c > 0 && Number.isFinite(c), `Invalid Cauer C: ${c}`);
+    }
+    const rSumIn = foster.reduce((a, b) => a + b.r, 0);
+    const rSumOut = cauer.reduce((a, [r]) => a + r, 0);
+    assert.ok(Math.abs(rSumOut - rSumIn) < 1e-6, `Total Rth mismatch: ${rSumOut} vs ${rSumIn}`);
+
+    for (const exp of [-2, -1, 0, 1, 2, 3, 4, 5]) {
+      const w = 10 ** exp;
+      const zF = evalFosterImpedanceComplex(foster, w);
+      const zC = evalCauerImpedanceComplex(cauer, w);
+      const err = Math.hypot(zC.re - zF.re, zC.im - zF.im);
+      const mag = Math.max(Math.hypot(zF.re, zF.im), 1e-12);
+      assert.ok(err / mag < 1e-5, `Order ${foster.length} freq ${w} rad/s rel err=${err / mag}`);
+    }
+  }
+  assert.ok(CAUER_PRESETS[4].stages.length === 4 && CAUER_PRESETS[6].stages.length === 6);
+});
+

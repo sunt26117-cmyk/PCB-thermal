@@ -914,6 +914,8 @@ summary:focus-visible {
   font-weight: 700;
   color: var(--text-primary);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .kpi-val.warn {
