@@ -38,6 +38,7 @@ hiddenimports = [
     "scipy.sparse.linalg",
     "scipy.sparse.csgraph",
     "scipy.spatial",
+    "scipy.ndimage",
     "scipy.interpolate",
     "scipy.special._ufuncs_cxx",
     "webview",

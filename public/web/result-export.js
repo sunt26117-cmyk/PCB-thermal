@@ -60,6 +60,12 @@ export function calculationReport(snapshot) {
     marginTrials: data.submodel?.margin_trials || null,
     submodel: data.submodel || null,
     submodel_windows: data.submodel_windows || null,
+    electrical: data.electrical
+      ? (() => {
+          const { fields: _f, network: _n, ...elMeta } = data.electrical;
+          return elMeta;
+        })()
+      : null,
     notes: data.notes,
   };
 }

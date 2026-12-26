@@ -723,6 +723,188 @@
             </div>
           </div>
         </details>
+
+        <!-- 7. Copper / Via Current Injection & Electrothermal Coupling -->
+        <details id="secElectrical" class="param-group">
+          <summary>
+            <span>7. 铜皮/过孔电流注入与电热耦合</span>
+            <span id="sumElMeta" class="summary-meta">未启用</span>
+          </summary>
+          <div class="param-body">
+            <div class="row-between">
+              <label class="check-label" style="font-weight:600;font-size:12px;">
+                <input id="chkElectrical" type="checkbox">
+                <span>启用铜皮/过孔电流焦耳热分析</span>
+              </label>
+              <span class="unit">FVM 电热耦合</span>
+            </div>
+
+            <div id="electricalFields" style="display:flex;flex-direction:column;gap:6px;">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="selElAction">分析模式</label>
+                  <select id="selElAction">
+                    <option value="coupled">电热耦合 (瞬态/稳态)</option>
+                    <option value="dc">冷态直流 (电阻/压降/J)</option>
+                    <option value="ampacity">过流/载流能力反推</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="inElCurrent">注入总电流 I <span class="unit">A</span></label>
+                  <input id="inElCurrent" type="number" step="1" min="0.01" max="5000" value="20">
+                </div>
+                <div class="field">
+                  <label for="selElReturnMode">多出口分流</label>
+                  <select id="selElReturnMode">
+                    <option value="shared">自然等电位分流 (shared)</option>
+                    <option value="split">指定各出口份额 (split)</option>
+                  </select>
+                </div>
+                <div class="field" id="wrapElColdTemp" style="display:none;">
+                  <label for="inElColdTemp">冷态参考温度 <span class="unit">°C</span></label>
+                  <input id="inElColdTemp" type="number" step="1" min="-40" max="200" value="25">
+                </div>
+                <div class="field" id="wrapElEventMode">
+                  <label for="selElEventMode">越限定位精度</label>
+                  <select id="selElEventMode" title="电热耦合瞬态越限时间局部回退复算精度">
+                    <option value="engineering" selected>工程 1 ms (推荐)</option>
+                    <option value="fast">快速 10 ms</option>
+                    <option value="high">高精度 0.1 ms</option>
+                    <option value="off">关闭局部复算</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- Limits & Ampacity Search -->
+              <div class="form-grid">
+                <div class="field">
+                  <label for="inElRiseLimit">温升限值 ΔT <span class="unit">K (可选)</span></label>
+                  <input id="inElRiseLimit" type="number" step="5" min="1" max="250" placeholder="如 30 或留空">
+                </div>
+                <div class="field">
+                  <label for="inElDropLimit">压降限值 ΔV <span class="unit">mV (可选)</span></label>
+                  <input id="inElDropLimit" type="number" step="5" min="1" max="50000" placeholder="如 100 或留空">
+                </div>
+              </div>
+
+              <div id="elSearchBox" class="sub-box" style="display:none;">
+                <div class="sub-box-title">
+                  <span>载流能力反推搜索区间</span>
+                  <span class="unit">仅 bracketed 报告允许电流</span>
+                </div>
+                <div class="form-grid-3">
+                  <div class="field">
+                    <label for="inElSearchMax">最大试算 <span class="unit">A</span></label>
+                    <input id="inElSearchMax" type="number" step="5" min="0.5" max="5000" value="80">
+                  </div>
+                  <div class="field">
+                    <label for="inElSearchTol">收敛容差 <span class="unit">A</span></label>
+                    <input id="inElSearchTol" type="number" step="0.1" min="0.01" max="50" value="0.2">
+                  </div>
+                  <div class="field">
+                    <label for="inElSearchTrials">最多试算 <span class="unit">次</span></label>
+                    <input id="inElSearchTrials" type="number" step="1" min="4" max="40" value="16">
+                  </div>
+                </div>
+              </div>
+
+              <!-- Ports Configuration -->
+              <div class="sub-box">
+                <div class="sub-box-title">
+                  <span>电流端口 (1 入口 IN · 1~63 出口 OUT)</span>
+                  <div class="row-bar">
+                    <button id="btnElPickTool" type="button" class="btn btn-xs">选网预览</button>
+                    <button id="btnElAddIn" type="button" class="btn btn-xs">+ 入口</button>
+                    <button id="btnElAddOut" type="button" class="btn btn-xs">+ 出口</button>
+                    <button id="btnElClearPorts" type="button" class="btn btn-xs">清空</button>
+                  </div>
+                </div>
+                <div class="note-hint" style="line-height:1.45;">
+                  点选仅预览同一连通网络；求解前需在 2D 框选<strong>实际物理接触区</strong>（电极按理想等电位处理，请勿框选整块大铺铜）或点击吸附过孔。
+                </div>
+                <div class="mini-table-wrap">
+                  <table class="mini-table">
+                    <thead>
+                      <tr>
+                        <th>名</th>
+                        <th>向</th>
+                        <th>层</th>
+                        <th>类型/位置</th>
+                        <th>尺寸/孔</th>
+                        <th id="thElShare" style="display:none;">份额</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody id="tbodyElPorts"></tbody>
+                  </table>
+                </div>
+                <div id="elPortHint" class="closure-bar" style="display:none;"></div>
+              </div>
+
+              <!-- Manual Copper Rects & Via Arrays (for boards without Gerber) -->
+              <div id="elManualGeomBox" class="sub-box">
+                <div class="sub-box-title">
+                  <span>无 Gerber 手动铜皮与过孔阵列</span>
+                  <div class="row-bar">
+                    <button id="btnElAddRect" type="button" class="btn btn-xs">+ 铜条</button>
+                    <button id="btnElAddViaArr" type="button" class="btn btn-xs">+ 过孔阵</button>
+                  </div>
+                </div>
+                <div class="mini-table-wrap">
+                  <table class="mini-table">
+                    <thead>
+                      <tr><th>层</th><th>X</th><th>Y</th><th>宽W</th><th>高H</th><th></th></tr>
+                    </thead>
+                    <tbody id="tbodyElRects"></tbody>
+                  </table>
+                </div>
+                <div class="mini-table-wrap" style="margin-top:4px;">
+                  <table class="mini-table">
+                    <thead>
+                      <tr><th>X</th><th>Y</th><th>W×H</th><th>列×行</th><th>孔径</th><th></th></tr>
+                    </thead>
+                    <tbody id="tbodyElViaArrays"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Electrical Mesh & Copper Resistivity -->
+              <details class="sub-box" style="padding:5px 8px;">
+                <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#334155;">铜电阻率 ρ(T) 与电栅格精度</summary>
+                <div class="form-grid-3" style="margin-top:6px;">
+                  <div class="field">
+                    <label for="inElPixelMm">像素 <span class="unit">mm</span></label>
+                    <input id="inElPixelMm" type="number" step="0.02" min="0.01" max="0.2" value="0.1">
+                  </div>
+                  <div class="field">
+                    <label for="inElCellMm">电网格 <span class="unit">mm</span></label>
+                    <input id="inElCellMm" type="number" step="0.05" min="0.05" max="2.0" value="0.2">
+                  </div>
+                  <div class="field">
+                    <label for="inElAlpha">温漂 α <span class="unit">/K</span></label>
+                    <input id="inElAlpha" type="number" step="0.0001" min="0" max="0.02" value="0.00393">
+                  </div>
+                  <div class="field">
+                    <label for="inElRho">ρ_ref <span class="unit">nΩ·m</span></label>
+                    <input id="inElRho" type="number" step="0.1" min="1" max="500" value="17.24">
+                  </div>
+                  <div class="field">
+                    <label for="inElRefC">T_ref <span class="unit">°C</span></label>
+                    <input id="inElRefC" type="number" step="1" min="-40" max="100" value="20">
+                  </div>
+                </div>
+              </details>
+
+              <!-- Direct Action Buttons -->
+              <div class="el-action-bar">
+                <button id="btnRunElPick" type="button" class="btn btn-xs">选网高亮</button>
+                <button id="btnRunElDc" type="button" class="btn btn-xs">冷态直流</button>
+                <button id="btnRunElAmpacity" type="button" class="btn btn-xs">载流反推</button>
+                <button id="btnRunElCoupled" type="button" class="btn btn-xs btn-primary">电热耦合</button>
+              </div>
+            </div>
+          </div>
+        </details>
       </aside>
 
       <!-- Resizable Split Handle -->
@@ -752,6 +934,12 @@
             </select>
 
             <select id="selCase" aria-label="热源工况" style="display:none;"></select>
+
+            <select id="selFieldOverlayMode" aria-label="物理场云图类型">
+              <option value="temperature">温度场 (°C)</option>
+              <option value="J_A_mm2">电流密度 (A/mm²)</option>
+              <option value="drop_mV">相对压降 (mV)</option>
+            </select>
 
             <select id="selColormap" aria-label="云图配色">
               <option value="turbo">Turbo 配色</option>
@@ -802,6 +990,10 @@
                 <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="probe">框选测点</button>
                 <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="pad">框选导热垫</button>
                 <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="inspect">点选测温</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_pick" title="点击铜皮预览整个连通网络与过孔">选网</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_in" title="框选物理入口接触区，或直接点击过孔吸附">入口IN</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_out" title="框选物理出口接触区，或直接点击过孔吸附">出口OUT</button>
+                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_rect" title="无 Gerber 时在当前层手画铜皮条">画铜皮</button>
                 <button id="btnUndo" type="button" class="btn btn-xs btn-dark">撤销</button>
                 <button id="btnRedo" type="button" class="btn btn-xs btn-dark">重做</button>
                 <button id="btnPickCurve2D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 2D 热图点选发热点，再点击生成该点的完整温升曲线">生成曲线</button>
@@ -876,8 +1068,8 @@
           </div>
 
           <!-- Right Vertical Colorbar -->
-          <aside class="colorbar-rail" aria-label="温度色标">
-            <span class="colorbar-title">°C</span>
+          <aside class="colorbar-rail" aria-label="物理场色标">
+            <span id="colorbarUnit" class="colorbar-title">°C</span>
             <div class="colorbar-body">
               <canvas id="colorbarCanvas"></canvas>
               <div id="colorbarTicks" class="colorbar-ticks">
@@ -926,11 +1118,13 @@
             <div class="tab-list" role="tablist">
               <button type="button" class="tab-btn active" data-rtab="curves">温升曲线</button>
               <button type="button" class="tab-btn" data-rtab="hotspots">热点 Top-5 & 测点</button>
+              <button type="button" class="tab-btn" data-rtab="electrical">电热与过孔</button>
               <button type="button" class="tab-btn" data-rtab="mix">多器件试算</button>
               <button type="button" class="tab-btn" data-rtab="log">收敛与边界热流</button>
               <button type="button" class="tab-btn" data-rtab="verify">复核与导出</button>
             </div>
             <div class="row-bar">
+              <button id="btnExportElCsv" type="button" class="btn btn-xs" style="display:none;">导出电热 CSV</button>
               <button id="btnExportCsv" type="button" class="btn btn-xs">导出曲线 CSV</button>
               <button id="btnExportReport" type="button" class="btn btn-xs">导出计算报告 JSON</button>
               <button id="btnPrintReport" type="button" class="btn btn-xs">打印报告 / PDF</button>
@@ -966,6 +1160,12 @@
                     </table>
                   </div>
                 </div>
+              </div>
+            </div>
+
+            <div id="rpanel-electrical" class="res-panel">
+              <div id="electricalResultHost" class="el-result-host">
+                <div class="note-hint">在左侧「7. 铜皮/过孔电流注入与电热耦合」中勾选启用，配置入口 IN / 出口 OUT 后运行选网、冷态直流、电热耦合或载流反推。</div>
               </div>
             </div>
 

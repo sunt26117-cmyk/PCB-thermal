@@ -119,6 +119,11 @@ def board(d, meta=None, artwork=None):
         notes.extend(msg for msg in imp.warnings if 'routed slots' not in msg and 'cut-outs' not in msg)
         if artwork is not None:
             artwork.update(gerber_layers=layers, edge_outline=edge, board_box_mm=imp.box_mm)
+            artwork['non_plated'] = [
+                (hole.x-imp.box_mm[0], hole.y-imp.box_mm[1], hole.diameter)
+                for drill_file in drills for hole in drill_file.holes
+                if not hole.is_slot and not (drill_file.plated if hole.plated is None else hole.plated)
+            ]
         check(not any('blind' in n for n in notes), '不支持盲埋孔，请检查钻孔文件')
         p = imp.to_problem(thickness_mm=h)
         p.board.mesh_rings = _mesh_rings(edge, drills, imp.box_mm)
@@ -133,8 +138,14 @@ def board(d, meta=None, artwork=None):
             meta.update(origin=imp.box_mm[:2], flashes=flashes, linked=linked, silkscreen=silk, components=comps)
     else:
         width, height = vals([d['width'], d['height']], 1, 500)
-        p = Problem.new(width, height, L, h).add_full_copper()
-        notes.append('手动板采用整层满铜，无自动过孔。')
+        p = Problem.new(width, height, L, h)
+        electrical = d.get('electrical') or {}
+        if not electrical.get('enabled') or not electrical.get('rects'):
+            p.add_full_copper()
+            notes.append('手动板采用整层满铜。')
+        if electrical.get('enabled'):
+            from electrical.topology import configure_manual
+            configure_manual(p, electrical)
     b = p.board
     b.copper_thickness = list(cu * 1e-6)
     b.ambient, b.h_top, b.h_bottom, b.h_side, b.via_plating = map(
@@ -304,11 +315,12 @@ def check_budget(problem, d, layers, nx, ny, extra=0):
     return int(estimate)
 
 
-def prepare(d, preview=False):
+def prepare(d, preview=False, *, distributed=False):
     artwork = dict(gerber_layers=None, edge_outline=None, board_box_mm=None)
     cfg = d.get('nonlinear') or {}
     if not preview:
-        check(1 <= len(d.get('sources') or []) <= 24 and len(d.get('probes') or []) <= 24, '热源或测点数量无效')
+        check((0 if distributed else 1) <= len(d.get('sources') or []) <= 24
+              and len(d.get('probes') or []) <= 24, '热源或测点数量无效')
     if cfg.get('enabled'):
         vals([cfg.get('tolT', 0.02), cfg.get('tolP', 0.001)], 1e-14, 100)
         vals([cfg.get('relax', 0.5)], 1e-6, 1)
@@ -350,10 +362,14 @@ def prepare(d, preview=False):
     if preview:
         src = copper.resolve(None, p)
         cover = b.cover(nx, ny, b.width / nx, b.height / ny)
-        info['fill'] = [
-            np.where(cover > 0, np.rint(255 * src.fill(k, ny, nx, b.width, b.height)) if src else 255, -1).astype(int).tolist()
-            for k in range(b.layers)
-        ]
+        if src is None and (d.get('electrical') or {}).get('enabled'):
+            fill = copper.problem_fill(p, nx, ny, b.width / nx, b.height / ny)
+            info['fill'] = np.where(cover > 0, np.rint(255 * fill), -1).astype(int).tolist()
+        else:
+            info['fill'] = [
+                np.where(cover > 0, np.rint(255 * src.fill(k, ny, nx, b.width, b.height)) if src else 255, -1).astype(int).tolist()
+                for k in range(b.layers)
+            ]
         if src is not None:
             hi = []
             for k in range(b.layers):
@@ -371,7 +387,8 @@ def prepare(d, preview=False):
 
     src_rows = d.get('sources') or []
     prb_rows = d.get('probes') or []
-    check(1 <= len(src_rows) <= 24 and len(set(r[0] for r in src_rows)) == len(src_rows), '请至少配置 1 个热源（最多 24 个），且名称不可重复')
+    check((0 if distributed else 1) <= len(src_rows) <= 24 and len(set(r[0] for r in src_rows)) == len(src_rows),
+          '热源数量无效（最多 24 个），或名称重复')
     check(0 <= len(prb_rows) <= 24 and len(set(r[0] for r in prb_rows)) == len(prb_rows), '测点最多 24 个，且名称不可重复')
     for key, rows in (('sources', src_rows), ('probes', prb_rows)):
         for name, layer, x, y, a, c, *pw in rows:
@@ -511,6 +528,9 @@ def prepare(d, preview=False):
 def run(d, preview=False):
     global LAST_FIELD_BYTES
     LAST_FIELD_BYTES = None
+    if not preview and (d.get('electrical') or {}).get('enabled'):
+        from electrical.coupling import run_electrical
+        return run_electrical(d)
     context = prepare(d, preview)
     if preview:
         return context
@@ -528,7 +548,8 @@ def solve_prepared(d, context, observer=None):
     notes = info['notes']
     estimate = context['estimate']
     dx, dy = context['w'] / nx, context['h'] / ny
-    is_nl = has_nonlinear(d)
+    joule = context.get('joule')
+    is_nl = joule is not None or has_nonlinear(d)
     run_mode = d.get('runMode', 'pulse')
     size = net.K.shape[0]
     base_state = context['base_state']
@@ -598,6 +619,8 @@ def solve_prepared(d, context, observer=None):
         init_p = np.array([float(r[6]) for r in d['sources']], dtype=float)
         if observer is not None and observer.steady_override is not None:
             init_p = observer.steady_override.copy()
+        if joule is not None:
+            init_p = np.append(init_p, joule(theta0[:, 0], 1.)[1])
 
         def _global_picard_step(cur_theta, _it):
             nonlocal K, C, Q, ambient_g, aux, border, W, Q_ext_unit
@@ -616,9 +639,22 @@ def solve_prepared(d, context, observer=None):
                 powers[observer.indices] = observer.steady_override[observer.indices]
             saved_notes = len(info['notes'])
             K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board, powers)
+            if joule is not None:
+                heat, loss = joule(cur_theta[:, 0], 1.)
+                Q[:size, 0] += heat
+                powers = np.append(powers, loss)
             del info['notes'][saved_notes:]
 
-            theta_new = factor(K, border).solve(Q) if border else fvm.direct_solve(K, Q)
+            if joule is not None and run_mode == 'steady' and not border:
+                # Reuse only identical thermal operators within this electrical search.
+                cached = context.get('thermal_lu')
+                if cached is None or (cached[0] != K).nnz:
+                    context.pop('thermal_lu', None)
+                    cached = None
+                    cached = context['thermal_lu'] = (K.copy(), factor(K, border))
+                theta_new = cached[1].solve(Q)
+            else:
+                theta_new = factor(K, border).solve(Q) if border else fvm.direct_solve(K, Q)
             return dict(
                 theta_new=theta_new,
                 powers=powers,
@@ -648,6 +684,7 @@ def solve_prepared(d, context, observer=None):
 
         for fw in dict.fromkeys(fit_warns):
             notes.append(fw)
+        reference_start = len(notes)
         if status == 'extreme_temp_fuse':
             notes.append(f'触发极端高温熔断（峰值 {max_T_C:.1f} °C，第 {iter_used} 轮停止，请检查热源密度/边界/物性）。')
         elif status == 'thermal_runaway_risk':
@@ -658,6 +695,9 @@ def solve_prepared(d, context, observer=None):
             notes.append(f'求解正常收敛，但最高温度超过设定限值 {t_limit:.1f} °C（已按“超限”判定）。')
         elif not converged:
             notes.append(f'Picard 迭代 {iter_used} 轮后未达容差（末轮 ΔT = {last_dT:.4f} K），请检查温漂系数。')
+        if run_mode != 'steady':
+            for i in range(reference_start, len(notes)):
+                notes[i] = '持续稳态参考（不参与瞬态判定）' + notes[i].replace('（已按“超限”判定）', '')
         nl_log = dict(
             enabled=True,
             iterations=iter_used,
@@ -821,7 +861,10 @@ def solve_prepared(d, context, observer=None):
         steady_fuse = bool(nl_log and is_fuse_status(nl_log.get('status')))
         steady_conv = True if not nl_log else bool(nl_log.get('converged'))
         steady_reason = (nl_log['status'] if steady_fuse else ('completed' if steady_conv else 'not_converged')) if nl_log else 'completed'
-        peak_board_rise = float(np.max(steady[:size])) if steady.size else 0.0
+        full_steady = P @ steady if P is not None else steady
+        peak_board_rise = float(np.max(full_steady[:b.layers * nx * ny]))
+        if joule is not None:
+            joule.capture(steady[:, 0], None, aux_map, powered=True)
         info.update(_build_verdict_meta(peak_board_rise, info['aux_steady'], steady_conv, steady_reason, steady_fuse))
         info.update(
             t=[0.0, 1.0],
@@ -923,8 +966,20 @@ def solve_prepared(d, context, observer=None):
 
     stepper = None
     if is_nl:
-        stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map)
+        on_accept = joule.attach_tracker(aux_map) if joule is not None else None
+        stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept)
         nl_log['transient'] = stepper.log
+        nl_log['steady_reference'] = dict(status=nl_log['status'], converged=nl_log['converged'],
+                                          peak_C=nl_log['peak_C'])
+        nl_log.update(status='converged', converged=True)
+
+    def board_peak(state):
+        values = P @ state if P is not None else state
+        return float(np.max(values[:b.layers * nx * ny]))
+
+    peak_tr_rise = board_peak(x)
+    peak_time = 0.
+    peak_state = None
 
     def audit(before, after, out, src_col, dt_val):
         sink = ambient_g @ after
@@ -932,7 +987,7 @@ def solve_prepared(d, context, observer=None):
         return sink, float(np.max(abs(err)))
 
     def advance_segment(duration, Q_seg, n_steps, is_first_seg=False, seg_power_scale=None):
-        nonlocal x, loss, energy_error, snap_cursor
+        nonlocal x, loss, energy_error, snap_cursor, peak_tr_rise, peak_time, peak_state
         if duration <= 0:
             return
         count = (
@@ -980,6 +1035,13 @@ def solve_prepared(d, context, observer=None):
                     extra.append(x[aux].T.tolist())
                     time.append(t_curr)
                     z.append((W @ x).T.tolist())
+                    peak = board_peak(x)
+                    if peak > peak_tr_rise:
+                        peak_tr_rise, peak_time = peak, time[-1]
+                        if run_mode != 'pulse' and d.get('fields') is not False:
+                            peak_state = x.copy()
+                    if joule is not None:
+                        joule.capture(x[:, 0], time[-1], aux_map, powered=bool(seg_power_scale))
                     if observer is not None:
                         observer.step(t_curr, x[:, 0], applied if is_nl else None)
                     if snap_targets:
@@ -1028,9 +1090,7 @@ def solve_prepared(d, context, observer=None):
         else:
             sched = sched_pre
             base_p = np.array([max(float(s[6]), 1e-9) for s in d['sources']], dtype=float)
-            peak_state = None
-            peak_max = -1.0
-            peak_t = 0.0
+
             for seg_i in range(len(sched) - 1):
                 t0, pvec = sched[seg_i]
                 t1, _ = sched[seg_i + 1]
@@ -1040,11 +1100,8 @@ def solve_prepared(d, context, observer=None):
                     Q_seg = P.T @ Q_seg
                 seg_steps = max(4, min(steps, 12))
                 advance_segment(dur, Q_seg, seg_steps, is_first_seg=(seg_i == 0), seg_power_scale=(pvec / base_p))
-                cur_max = float(np.max(x))
-                if cur_max > peak_max:
-                    peak_max = cur_max
-                    peak_state = x.copy()
-                    peak_t = time[-1]
+            if peak_state is None:
+                peak_state = x
             if not snap_targets:
                 if peak_state is not None:
                     arr_p, flux_p = extract_all_layers(peak_state)
@@ -1052,7 +1109,7 @@ def solve_prepared(d, context, observer=None):
                         field_moments.append(arr_p)
                         flux_moments.append(flux_p)
                         moment_labels.append('峰值时刻')
-                        moment_times_s.append(float(peak_t))
+                        moment_times_s.append(float(peak_time))
                 arr_e, flux_e = extract_all_layers(x)
                 if arr_e is not None:
                     field_moments.append(arr_e)
@@ -1067,8 +1124,7 @@ def solve_prepared(d, context, observer=None):
             stepper.close()
 
     if is_nl:
-        nl_log['peak_C'] = max(nl_log['peak_C'], stepper.log['peak_C'])
-    if is_nl:
+        nl_log['peak_C'] = stepper.log['peak_C']
         t_stat = thermal_status(stepper.log['peak_C'], nl_cfg)
         if is_fuse_status(t_stat):
             notes.append(f"瞬态峰值 {stepper.log['peak_C']:.2f} °C 触发熔断条件 ({t_stat})。")
@@ -1084,15 +1140,11 @@ def solve_prepared(d, context, observer=None):
         notes.append(
             f"云图帧数按内存上限自动稀疏至 {snap_meta['count']} 帧（等效步进 {_fmt_moment_time(snap_meta['effective_step_s'])}，约 {snap_meta['est_mb']} MB）。"
         )
-
-    peak_tr_rise = float(np.max(steady[:size])) if steady.size else 0.0
-    for arr_m in field_moments:
-        if arr_m.size:
-            peak_tr_rise = max(peak_tr_rise, float(np.max(arr_m)))
+    info.update(transient_board_peak_C=amb+peak_tr_rise, transient_board_peak_s=peak_time)
     tr_fuse = bool(nl_log and is_fuse_status(nl_log.get('status')))
     tr_conv = True if not nl_log else bool(nl_log.get('converged'))
     tr_reason = (nl_log['status'] if tr_fuse else ('completed' if tr_conv else 'not_converged')) if nl_log else 'completed'
-    info.update(_build_verdict_meta(peak_tr_rise, [info['aux_steady'], *extra], tr_conv, tr_reason, tr_fuse))
+    info.update(_build_verdict_meta(peak_tr_rise, extra, tr_conv, tr_reason, tr_fuse))
 
     default_moment_idx = 0
     if len(field_moments) > 1:

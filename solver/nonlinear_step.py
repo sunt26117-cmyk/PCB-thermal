@@ -235,7 +235,9 @@ def advance_linear_cn_step(lu, C_vec, x_prev, Q_step, dt, startup=False,
 class PicardStepper:
     """One instance per transient pass. Internal retries preserve requested output times."""
 
-    def __init__(self, net, base, data, unit, aux, interior=None, boundary=None, master=None):
+    def __init__(self, net, base, data, unit, aux, interior=None, boundary=None, master=None, joule=None, on_accept=None):
+        self.joule = joule
+        self.on_accept = on_accept
         self.net = net
         self.base = base
         self.data = data
@@ -296,7 +298,12 @@ class PicardStepper:
             indices, values = forced
             power[indices] = values
         K, C, Q, ground, border, cross = self.system
-        return K, C, Q @ power, ground, border, power, cross
+        rhs = Q @ power
+        if self.joule is not None:
+            heat, watts = self.joule(state, scale)
+            rhs[:len(heat)] += heat
+            power = np.append(power, watts)
+        return K, C, rhs, ground, border, power, cross
 
     def _solve(self, matrix, rhs, border, factor_scale):
         # Reuse a nearby factor only as a preconditioner; fall back cleanly on failure.
@@ -321,6 +328,39 @@ class PicardStepper:
         if startup:
             return self._split(before, start, dt, scale, boundary_at, forced, 0, 1.)
         return self._step(before, start, dt, scale, boundary_at, forced, 0, 0.5)
+
+    def probe_step(self, before, start, dt, scale, weight=0.5, boundary_at=None, forced=None):
+        """Read-only trial advance for local rollback without mutating logs, factor cache, or Joule history."""
+        if dt <= 0.0:
+            return before.copy()
+        saved_log = self.log
+        saved_on_accept = self.on_accept
+        saved_factor = self.factor
+        saved_factor_scale = self.factor_scale
+        saved_system = self.system
+        saved_j_power = getattr(self.joule, 'last_power', None) if self.joule is not None else None
+        saved_j_drop = getattr(self.joule, 'last_drop', None) if self.joule is not None else None
+        try:
+            self.log = dict(steps=0, iterations=0, max_iterations=0, subdivisions=0,
+                            factorizations=0, factor_retries=0, peak_C=self.ambient, peak_time_s=0.0,
+                            max_dT_K=0., max_dP_pct=0., max_residual_W=0., max_balance_W=0.)
+            self.on_accept = None
+            self.factor = None
+            self.factor_scale = None
+            trial, _, _ = self._step(before, start, dt, scale, boundary_at, forced, 0, weight)
+            return trial
+        finally:
+            self.log = saved_log
+            self.on_accept = saved_on_accept
+            self.factor = saved_factor
+            self.factor_scale = saved_factor_scale
+            if not self.fixed_matrix:
+                self.system = saved_system
+            if self.joule is not None:
+                if saved_j_power is not None:
+                    self.joule.last_power = saved_j_power
+                if saved_j_drop is not None:
+                    self.joule.last_drop = saved_j_drop
 
     def _split(self, before, start, dt, scale, boundary_at, forced, depth, weight):
         mid, p1, first = self._step(before, start, dt/2, scale, boundary_at, forced, depth, weight)
@@ -379,6 +419,8 @@ class PicardStepper:
                     log['worst_step'] = dict(t_s=start + dt, **budget)
                 if peak > log['peak_C']:
                     log.update(peak_C=peak, peak_time_s=start + dt)
+                if self.on_accept is not None:
+                    self.on_accept(self, before, guess, start, dt, scale, weight, boundary_at, forced)
                 return guess, power, budget
             relax = float(cfg.get('relax', 0.5)) if delta > previous_delta else 1.
             guess[idx] += relax * (candidate - guess[idx])

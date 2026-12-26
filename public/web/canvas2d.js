@@ -10,9 +10,13 @@ import {
   extractFieldSlice,
   sampleActiveThermalAtMM,
 } from './physics-utils.js';
+import { sampleElectricalAtMM } from './electrical-utils.js';
 
 export class PCBEditor2D {
-  constructor(canvas, { onSelect, onSelectComponent, onAddRect, onMoveRect, onPickTemp, onHover }) {
+  constructor(
+    canvas,
+    { onSelect, onSelectComponent, onAddRect, onMoveRect, onPickTemp, onHover, onElectricalAction }
+  ) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onSelect = onSelect;
@@ -21,6 +25,7 @@ export class PCBEditor2D {
     this.onMoveRect = onMoveRect;
     this.onPickTemp = onPickTemp;
     this.onHover = onHover;
+    this.onElectricalAction = onElectricalAction;
 
     this.stateRef = null;
     this.dragState = null;
@@ -32,6 +37,8 @@ export class PCBEditor2D {
     this.heatOffscreen = document.createElement('canvas');
     this.subHeatOffscreen = document.createElement('canvas');
     this.copperOffscreen = document.createElement('canvas');
+    this.elFieldOffscreen = document.createElement('canvas');
+    this.elMaskOffscreen = document.createElement('canvas');
     this.lastTransform = { scale: 1, ox: 0, oy: 0, w: 100, h: 72, cssW: 640, cssH: 420 };
 
     this._bindEvents();
@@ -132,11 +139,36 @@ export class PCBEditor2D {
       return;
     }
     const tool = this.stateRef?.view?.tool2d || 'select';
-    if (tool === 'source' || tool === 'probe' || tool === 'pad' || tool === 'inspect') {
+    if (
+      tool === 'source' ||
+      tool === 'probe' ||
+      tool === 'pad' ||
+      tool === 'inspect' ||
+      tool === 'el_pick' ||
+      tool === 'el_in' ||
+      tool === 'el_out' ||
+      tool === 'el_rect'
+    ) {
       this.canvas.style.cursor = 'crosshair';
     } else {
       this.canvas.style.cursor = 'default';
     }
+  }
+
+  _findNearestVia(xMm, yMm, maxDistMm = 1.6) {
+    const vias = this.stateRef?.board?.vias || this.stateRef?.project?.vias || [];
+    let bestIdx = -1;
+    let bestDist = maxDistMm;
+    for (let i = 0; i < vias.length; i++) {
+      const v = vias[i];
+      const d = Math.hypot(v[0] - xMm, v[1] - yMm);
+      if (d <= bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) return null;
+    return { via_index: bestIdx, x_mm: vias[bestIdx][0], y_mm: vias[bestIdx][1], d_mm: vias[bestIdx][2] ?? 0.4 };
   }
 
   /**
@@ -263,7 +295,30 @@ export class PCBEditor2D {
         return;
       }
 
-      if (tool === 'source' || tool === 'probe' || tool === 'pad') {
+      if (tool === 'el_pick') {
+        const w = this.stateRef.board?.w || this.stateRef.project.w;
+        const h = this.stateRef.board?.h || this.stateRef.project.h;
+        if (xMm >= 0 && xMm <= w && yMm >= 0 && yMm <= h && this.onElectricalAction) {
+          const snapRadius = Math.max(0.8, 10 / Math.max(this.lastTransform.scale, 1));
+          const snapped = this._findNearestVia(xMm, yMm, snapRadius);
+          this.onElectricalAction('el_pick', {
+            layer: this.stateRef.view.activeLayer + 1,
+            x_mm: Math.round((snapped ? snapped.x_mm : xMm) * 100) / 100,
+            y_mm: Math.round((snapped ? snapped.y_mm : yMm) * 100) / 100,
+            via_index: snapped ? snapped.via_index : null,
+          });
+        }
+        return;
+      }
+
+      if (
+        tool === 'source' ||
+        tool === 'probe' ||
+        tool === 'pad' ||
+        tool === 'el_in' ||
+        tool === 'el_out' ||
+        tool === 'el_rect'
+      ) {
         this.dragState = { type: 'draw', kind: tool, x0: xMm, y0: yMm, x1: xMm, y1: yMm };
         this.canvas.setPointerCapture(e.pointerId);
         return;
@@ -384,6 +439,12 @@ export class PCBEditor2D {
               source = s.source;
             }
           }
+          const elSample = sampleElectricalAtMM(
+            this.stateRef.electricalRuntime?.decodedMaps,
+            this.stateRef.view.activeLayer,
+            xMm,
+            yMm
+          );
           this.onHover({
             xMm: Math.round(xMm * 100) / 100,
             yMm: Math.round(yMm * 100) / 100,
@@ -393,6 +454,7 @@ export class PCBEditor2D {
             cellTempC,
             cellMm,
             source,
+            elSample,
           });
         }
       }
@@ -427,7 +489,49 @@ export class PCBEditor2D {
         const y1 = Math.max(0, Math.min(h, ds.y1));
         const rw = Math.abs(x1 - x0);
         const rh = Math.abs(y1 - y0);
-        if (rw >= 0.6 && rh >= 0.6 && this.onAddRect) {
+        if (ds.kind === 'el_in' || ds.kind === 'el_out') {
+          if (this.onElectricalAction) {
+            if (rw >= 0.4 && rh >= 0.4) {
+              this.onElectricalAction(ds.kind, {
+                mode: 'rect',
+                layer: this.stateRef.view.activeLayer + 1,
+                x_mm: Math.round(((x0 + x1) / 2) * 100) / 100,
+                y_mm: Math.round(((y0 + y1) / 2) * 100) / 100,
+                w_mm: Math.round(rw * 100) / 100,
+                h_mm: Math.round(rh * 100) / 100,
+              });
+            } else {
+              const snapRadius = Math.max(0.8, 12 / Math.max(this.lastTransform.scale, 1));
+              const snapped = this._findNearestVia(x0, y0, snapRadius);
+              if (snapped) {
+                this.onElectricalAction(ds.kind, {
+                  mode: 'via',
+                  layer: this.stateRef.view.activeLayer + 1,
+                  x_mm: Math.round(snapped.x_mm * 100) / 100,
+                  y_mm: Math.round(snapped.y_mm * 100) / 100,
+                  via_index: snapped.via_index,
+                });
+              } else {
+                this.onElectricalAction(ds.kind, {
+                  mode: 'point',
+                  layer: this.stateRef.view.activeLayer + 1,
+                  x_mm: Math.round(x0 * 100) / 100,
+                  y_mm: Math.round(y0 * 100) / 100,
+                });
+              }
+            }
+          }
+        } else if (ds.kind === 'el_rect') {
+          if (rw >= 0.4 && rh >= 0.4 && this.onElectricalAction) {
+            this.onElectricalAction('el_rect', {
+              layer: this.stateRef.view.activeLayer + 1,
+              x_mm: Math.round(((x0 + x1) / 2) * 100) / 100,
+              y_mm: Math.round(((y0 + y1) / 2) * 100) / 100,
+              w_mm: Math.round(rw * 100) / 100,
+              h_mm: Math.round(rh * 100) / 100,
+            });
+          }
+        } else if (rw >= 0.6 && rh >= 0.6 && this.onAddRect) {
           this.onAddRect(ds.kind, {
             layer: this.stateRef.view.activeLayer + 1,
             x: Math.round(((x0 + x1) / 2) * 100) / 100,
@@ -629,10 +733,64 @@ export class PCBEditor2D {
       ctx.fillRect(ox, oy, w * scale, h * scale);
     }
 
-    // 2. Thermal field overlay (raw Float32Array slice for activeLayer — NEVER lost on layer switch!)
+    // 2. Active Physical Field Overlay: Temperature OR Current Density (J_A_mm2) OR Voltage Drop (drop_mV)
     const res = st.result;
     const localFields = localFieldMetadata(res?.data);
-    if (st.view.showThermalOverlay && res?.fieldData && res?.data?.fields_meta) {
+    const overlayMode = st.view.fieldOverlayMode || 'temperature';
+    const elMaps = st.electricalRuntime?.decodedMaps;
+    const elNetHighlight = st.electricalRuntime?.networkHighlight;
+
+    if (
+      st.view.showThermalOverlay &&
+      (overlayMode === 'J_A_mm2' || overlayMode === 'drop_mV') &&
+      elMaps &&
+      elMaps[overlayMode] &&
+      layerIdx < elMaps.layers
+    ) {
+      const fieldObj = elMaps[overlayMode];
+      const { nx: enx, ny: eny, pitch_mm: pitch, origin_mm: orig, mask } = elMaps;
+      const layerOffset = layerIdx * eny * enx;
+      const bounds =
+        st.view.scaleMode === 'layer' && fieldObj.layerBounds?.[layerIdx]
+          ? fieldObj.layerBounds[layerIdx]
+          : { min: fieldObj.min, max: fieldObj.max };
+      const minV = bounds.min;
+      const maxV = Math.max(minV + 1e-6, bounds.max);
+      const spanV = maxV - minV;
+      const lut = this._getLUT(st.view.colormap);
+
+      this.elFieldOffscreen.width = enx;
+      this.elFieldOffscreen.height = eny;
+      const ectx = this.elFieldOffscreen.getContext('2d');
+      const eimg = ectx.createImageData(enx, eny);
+      const ed = eimg.data;
+      for (let y = 0; y < eny; y++) {
+        const sy = eny - 1 - y;
+        const rowOff = layerOffset + sy * enx;
+        for (let x = 0; x < enx; x++) {
+          const flat = rowOff + x;
+          const o = (y * enx + x) * 4;
+          if (!mask[flat]) {
+            ed[o + 3] = 0;
+            continue;
+          }
+          const val = fieldObj.data[flat];
+          if (!Number.isFinite(val)) {
+            ed[o + 3] = 0;
+            continue;
+          }
+          const idx = Math.max(0, Math.min(255, Math.round(((val - minV) / spanV) * 255))) * 4;
+          ed[o] = lut[idx];
+          ed[o + 1] = lut[idx + 1];
+          ed[o + 2] = lut[idx + 2];
+          ed[o + 3] = 228;
+        }
+      }
+      ectx.putImageData(eimg, 0, 0);
+      const [ex0, ey0] = this.pcbToScreen(orig[0], orig[1] + eny * pitch);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(this.elFieldOffscreen, ex0, ey0, enx * pitch * scale, eny * pitch * scale);
+    } else if (st.view.showThermalOverlay && res?.fieldData && res?.data?.fields_meta) {
       const meta = res.data.fields_meta;
       const slice = extractFieldSlice(
         res.fieldData,
@@ -731,6 +889,44 @@ export class PCBEditor2D {
             ctx.drawImage(this.subHeatOffscreen, sx0, sy0, subMeta.w_mm * scale, subMeta.h_mm * scale);
           }
         }
+      }
+    }
+
+    // 2c. Electrical Connected Network Mask Highlight (cyan conductor tint; non-conductor transparent)
+    if (
+      elNetHighlight &&
+      layerIdx < elNetHighlight.layers &&
+      (overlayMode === 'temperature' || !elMaps?.[overlayMode])
+    ) {
+      const { nx: mnx, ny: mny, pitch_mm: mpitch, origin_mm: morig, mask: mmask } = elNetHighlight;
+      const mOff = layerIdx * mny * mnx;
+      this.elMaskOffscreen.width = mnx;
+      this.elMaskOffscreen.height = mny;
+      const mctx = this.elMaskOffscreen.getContext('2d');
+      const mimg = mctx.createImageData(mnx, mny);
+      const md = mimg.data;
+      let anySet = false;
+      for (let y = 0; y < mny; y++) {
+        const sy = mny - 1 - y;
+        const rowOff = mOff + sy * mnx;
+        for (let x = 0; x < mnx; x++) {
+          const o = (y * mnx + x) * 4;
+          if (mmask[rowOff + x]) {
+            md[o] = 34;
+            md[o + 1] = 211;
+            md[o + 2] = 238;
+            md[o + 3] = 88;
+            anySet = true;
+          } else {
+            md[o + 3] = 0;
+          }
+        }
+      }
+      if (anySet) {
+        mctx.putImageData(mimg, 0, 0);
+        const [mx0, my0] = this.pcbToScreen(morig[0], morig[1] + mny * mpitch);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(this.elMaskOffscreen, mx0, my0, mnx * mpitch * scale, mny * mpitch * scale);
       }
     }
 
@@ -921,6 +1117,131 @@ export class PCBEditor2D {
       ctx.font = '10px "IBM Plex Mono", monospace';
       ctx.fillText(name, sx + halfW + 4, sy + 3);
     });
+
+    // 7a. Manual Electrical Copper Rects, Via Arrays & Current Injection Ports
+    const elCfg = st.project.electrical;
+    if (elCfg) {
+      if (!(st.project.files && st.project.files.length > 0)) {
+        (elCfg.rects || []).forEach((r, idx) => {
+          const isHere = r.layer === activeL1;
+          const [sx, sy] = this.pcbToScreen(r.x_mm - r.w_mm / 2, r.y_mm + r.h_mm / 2);
+          ctx.fillStyle = isHere ? 'rgba(217, 119, 6, 0.30)' : 'rgba(217, 119, 6, 0.08)';
+          ctx.strokeStyle = isHere ? '#f59e0b' : 'rgba(245, 158, 11, 0.35)';
+          ctx.lineWidth = isHere ? 1.5 : 1;
+          ctx.setLineDash([4, 2]);
+          ctx.fillRect(sx, sy, r.w_mm * scale, r.h_mm * scale);
+          ctx.strokeRect(sx, sy, r.w_mm * scale, r.h_mm * scale);
+          ctx.setLineDash([]);
+          if (isHere) {
+            ctx.fillStyle = '#fde68a';
+            ctx.font = '10px "IBM Plex Mono", monospace';
+            ctx.fillText(`Cu${idx + 1}`, sx + 3, sy + 11);
+          }
+        });
+        (elCfg.via_arrays || []).forEach((va) => {
+          const [sx, sy] = this.pcbToScreen(va.x_mm - va.w_mm / 2, va.y_mm + va.h_mm / 2);
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([2, 2]);
+          ctx.strokeRect(sx, sy, va.w_mm * scale, va.h_mm * scale);
+          ctx.setLineDash([]);
+          const nx = Math.max(1, va.nx || 1);
+          const ny = Math.max(1, va.ny || 1);
+          ctx.fillStyle = '#fbbf24';
+          for (let ix = 0; ix < nx; ix++) {
+            for (let iy = 0; iy < ny; iy++) {
+              const vx = va.x_mm - va.w_mm / 2 + ((ix + 0.5) / nx) * va.w_mm;
+              const vy = va.y_mm - va.h_mm / 2 + ((iy + 0.5) / ny) * va.h_mm;
+              const [vsx, vsy] = this.pcbToScreen(vx, vy);
+              ctx.beginPath();
+              ctx.arc(vsx, vsy, Math.max(2, (va.diameter_mm || 0.4) * 0.5 * scale), 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        });
+      }
+
+      (elCfg.ports || []).forEach((port) => {
+        const isIn = port.role === 'in';
+        const isHere = port.layer === activeL1 || port.via_index != null;
+        const fillCol = isIn ? 'rgba(16, 185, 129, 0.30)' : 'rgba(56, 189, 248, 0.30)';
+        const strokeCol = isIn ? '#10b981' : '#38bdf8';
+        const textCol = isIn ? '#a7f3d0' : '#bae6fd';
+        if (port.via_index != null) {
+          const viaPt = vias[port.via_index];
+          const vx = viaPt ? viaPt[0] : port.x_mm;
+          const vy = viaPt ? viaPt[1] : port.y_mm;
+          const [sx, sy] = this.pcbToScreen(vx, vy);
+          ctx.strokeStyle = strokeCol;
+          ctx.fillStyle = fillCol;
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(6, 0.6 * scale), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = textCol;
+          ctx.font = '700 10.5px "IBM Plex Mono", monospace';
+          ctx.fillText(`${port.name}(V${port.via_index})`, sx + 8, sy - 4);
+        } else if (port.w_mm > 0 && port.h_mm > 0) {
+          const [sx, sy] = this.pcbToScreen(port.x_mm - port.w_mm / 2, port.y_mm + port.h_mm / 2);
+          ctx.fillStyle = isHere ? fillCol : 'rgba(148, 163, 184, 0.08)';
+          ctx.strokeStyle = isHere ? strokeCol : 'rgba(148, 163, 184, 0.4)';
+          ctx.lineWidth = isHere ? 2.0 : 1.0;
+          ctx.fillRect(sx, sy, port.w_mm * scale, port.h_mm * scale);
+          ctx.strokeRect(sx, sy, port.w_mm * scale, port.h_mm * scale);
+          if (isHere) {
+            ctx.fillStyle = textCol;
+            ctx.font = '700 10.5px "IBM Plex Mono", monospace';
+            ctx.fillText(port.name, sx + 3, sy - 4);
+          }
+        } else if (isHere) {
+          const [sx, sy] = this.pcbToScreen(port.x_mm, port.y_mm);
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([3, 2]);
+          ctx.beginPath();
+          ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#fde68a';
+          ctx.font = '700 10.5px "IBM Plex Mono", monospace';
+          ctx.fillText(`${port.name}(点预览)`, sx + 9, sy + 3);
+        }
+      });
+
+      // Highlighted Via from Via Top-10 click
+      const hlVia = st.electricalRuntime?.highlightViaIndex;
+      if (hlVia != null) {
+        let vx = null;
+        let vy = null;
+        if (vias[hlVia]) {
+          vx = vias[hlVia][0];
+          vy = vias[hlVia][1];
+        } else {
+          const found = (st.electricalRuntime?.data?.vias || []).find((v) => v.via_index === hlVia);
+          if (found) {
+            vx = found.x_mm;
+            vy = found.y_mm;
+          }
+        }
+        if (vx != null && vy != null) {
+          const [sx, sy] = this.pcbToScreen(vx, vy);
+          ctx.strokeStyle = '#f43f5e';
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 10, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = '#fde047';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 14, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.fillStyle = '#fef08a';
+          ctx.font = '700 11px "IBM Plex Mono", monospace';
+          ctx.fillText(`Via #${hlVia}`, sx + 16, sy - 4);
+        }
+      }
+    }
 
     // 7b. Adaptive Thermal Submodel Window Frame (cyan dashed = cut edge, solid = real PCB edge)
     const windows = res?.data?.submodel_windows || [res?.data?.submodel];

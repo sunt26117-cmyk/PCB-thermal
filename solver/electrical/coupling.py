@@ -1,0 +1,207 @@
+"""Public DC, network-pick, electrothermal and ampacity entry points."""
+import numpy as np
+
+from .ampacity import search
+from .dc import Circuit
+from .events import ExceedanceTracker
+from .topology import Topology, number, require
+
+
+class JouleLoad:
+    """One excitation trial. Only accepted time steps enter thermal limits."""
+
+    def __init__(self, circuit, ctx, data, current, event_refine=True):
+        self.circuit = circuit
+        self.net = ctx['net']
+        self.ambient = float(data['ambient'])
+        self.current = current
+        self.cfg = circuit.cfg
+        self.event_refine = bool(event_refine)
+        self.tracker = None
+        self.limit = float(data['nonlinear'].get('tLimitC', 175.))
+        if 'rise_limit_K' in self.cfg:
+            self.limit = min(self.limit, self.ambient + number(self.cfg['rise_limit_K'], 0, 2000, '温升限值'))
+        self.drop_limit = number(self.cfg.get('drop_limit_mV', 1e12), 0, 1e12, '压降上限')
+        self.tj_limits = {str(k): number(v, -100, 2000, '结温上限')
+                          for k, v in self.cfg.get('tj_limits_C', {}).items()}
+        require(not (self.tj_limits.keys() - data.get('packages', {}).keys()), '结温限值需要对应的 Cauer 封装')
+        self.peak = -np.inf
+        self.board_peak = -np.inf
+        self.drop = 0.
+        self.margin = np.inf
+        self.first = None
+        self.hotspot = None
+        self.powered_state = None
+        self.powered_time = None
+        self.last_drop = 0.
+        self.power_history = []
+        self.record = self.cfg.get('record_history', True) and data.get('fields') is not False
+
+    def __call__(self, theta, scale):
+        current = self.current * float(scale)
+        q, watts = self.circuit.load(current, theta, self.ambient)
+        if current:
+            voltage = self.circuit._last_voltage[self.circuit.terminals]
+            self.last_drop = float(np.max(abs(voltage[0]-voltage[1:]))*current*1000)
+        else:
+            self.last_drop = 0.
+        self.last_power = watts
+        return q, watts
+
+    def attach_tracker(self, aux_map):
+        cfg = self.cfg if self.event_refine else dict(self.cfg, event_locator='off')
+        self.tracker = ExceedanceTracker(self, aux_map, config=cfg)
+        return self.tracker.on_accept
+
+    def _record_substep_thermal(self, state, time, margin, info):
+        n = self.net
+        size = n.problem.board.layers * n.ny * n.nx
+        board_peak = float(np.max(state[:size]) + self.ambient)
+        self.board_peak = max(self.board_peak, board_peak)
+        self.peak = max(self.peak, board_peak, float(info['temperature_C']))
+        if margin < self.margin:
+            self.margin = float(margin)
+            if info['kind'] == 'board':
+                loc = self.tracker._board_location(info['node_idx'])
+            else:
+                loc = dict(kind='junction', name=info['name'])
+            self.hotspot = dict(**loc, time_s=float(time),
+                                temperature_C=float(info['temperature_C']), margin_K=float(margin))
+
+    def capture(self, state, time, aux, powered):
+        n = self.net
+        size = n.problem.board.layers*n.ny*n.nx
+        idx = int(np.argmax(state[:size]))
+        layer, row, col = np.unravel_index(idx, (n.problem.board.layers, n.ny, n.nx))
+        temperature = float(state[idx]+self.ambient)
+        self.board_peak = max(self.board_peak, temperature)
+        location = dict(kind='board', layer=int(layer)+1, x_mm=float((col+.5)*n.dx*1000),
+                        y_mm=float((row+.5)*n.dy*1000))
+        margin = self.limit-temperature
+        limit_used = self.limit
+        self.peak = max(self.peak, temperature)
+        for name, k in aux.items():
+            if not name.startswith('Tj_'):
+                continue
+            tj = float(state[k]+self.ambient)
+            self.peak = max(self.peak, tj)
+            tj_lim = self.tj_limits.get(name[3:], self.limit)
+            tj_margin = tj_lim - tj
+            if tj_margin < margin:
+                margin = tj_margin
+                limit_used = tj_lim
+                temperature = tj
+                location = dict(kind='junction', name=name[3:])
+        if location['kind'] == 'board' and (margin < self.margin or (margin < 0 and self.first is None)):
+            location['via_indices_in_cell'] = [
+                i for i, via, _ in self.circuit.barrels
+                if min(n.nx-1, int(via.x/n.dx)) == col and min(n.ny-1, int(via.y/n.dy)) == row
+            ]
+        if margin < self.margin:
+            self.margin = margin
+            self.hotspot = dict(**location, time_s=time, temperature_C=temperature, margin_K=margin)
+        if powered:
+            # Picard integrates midpoint power. Check voltage at the accepted endpoint.
+            self(state, 1.)
+            self.powered_state = state.copy()
+            self.powered_time = time
+            self.drop = max(self.drop, self.last_drop)
+        if self.first is None and margin < 0:
+            self.first = dict(**location, time_s=time, temperature_C=temperature, limit_C=limit_used,
+                              constraint='temperature', method='steady' if time is None else 'substep_sample')
+        elif self.first is None and powered and self.last_drop > self.drop_limit:
+            self.first = dict(time_s=time, drop_mV=self.last_drop, drop_limit_mV=self.drop_limit,
+                              constraint='drop', method='steady' if time is None else 'substep_sample')
+        if self.record:
+            self.power_history.append([time, self.last_power, self.last_drop])
+
+    def summary(self, result):
+        log = result['nonlinear_log']
+        resolved = bool(log['converged'] and log['status'] in ('converged', 'limit_exceeded'))
+        return dict(resolved=resolved, exceeded=(self.margin < 0 or self.drop > self.drop_limit)
+                    if resolved else None, peak_C=self.peak, limit_C=self.limit, board_peak_C=self.board_peak,
+                    margin_K=self.margin, max_drop_mV=self.drop, thermal_hotspot=self.hotspot,
+                    first_exceeded=self.first, status=log['status'],
+                    substeps_accepted=self.tracker.substeps_accepted if self.tracker is not None else 0)
+
+
+def run_electrical(project, fine=False):
+    import engine
+    cfg = dict(project['electrical'])
+    action = cfg.get('action', 'coupled')
+    require(action in ('pick', 'dc', 'coupled', 'ampacity'), '未知电气任务')
+    ports = cfg.get('ports') or []
+    require(1 <= len(ports) <= 64, '请选择电端口')
+    d = dict(project, electrical=cfg, sources=project.get('sources') or [],
+             probes=project.get('probes') or [], focus=0)
+    require(not (d.get('files') and (cfg.get('rects') or cfg.get('via_arrays'))),
+            '手动画铜与阵列仅适用于无 Gerber 模式')
+    if fine:
+        fine_cell = number((d.get('submodel') or {}).get('fine_cell_mm', .5), .1, 10, '细热网格')
+        d['cell'] = min(float(d['cell']), fine_cell)
+    cfg['pixel_mm'] = number(cfg.get('pixel_mm', min(.05, d['cell']/10)), .005, .2, '铜图像素')
+    if d.get('files'):
+        d['rasterMM'] = min(cfg['pixel_mm'], d['cell']/10, d.get('rasterMM') or .2)
+    artwork = {}
+    problem, notes = engine.board(d, artwork=artwork)
+    topo = Topology(problem, artwork, cfg)
+    if action == 'pick':
+        mask, _, selected = topo.select(ports, point=True)
+        return dict(electrical=dict(network=topo.describe(mask, selected)), notes=notes)
+
+    require(len(ports) >= 2, '需要一个入口和至少一个出口')
+    rated = number(cfg.get('current_A', 0), 1e-9, 1e6, '入口电流')
+    circuit = Circuit(topo, cfg)
+    maps = bool(cfg.get('maps', True)) and d.get('fields') is not False
+    if action == 'dc':
+        temperature = number(cfg.get('temperature_C', d['ambient']), -100, 2000, '铜温')
+        return dict(electrical=circuit.report(rated, temperature, maps), notes=notes)
+    require(d['mode'] == 'load' and d['runMode'] in ('steady', 'pulse'),
+            '电热耦合支持同时发热下的持续稳态或单脉冲')
+    require(not d.get('auditOnly'), '电热模式请执行完整求解')
+    # Disable inactive thermal options even when the project keeps their saved values.
+    if not (d.get('nonlinear') or {}).get('enabled'):
+        d['nonlinear'] = {k: v for k, v in (d.get('nonlinear') or {}).items()
+                          if k in ('tLimitC', 'runawayTempC', 'tolT', 'tolP', 'maxIter', 'relax')}
+    d['nonlinear'] = dict(d['nonlinear'], enabled=True)
+    ctx = engine.prepare(d, distributed=True)
+    engine.check_budget(ctx['prob'], d, ctx['net'].nl, ctx['nx'], ctx['ny'],
+                        extra=circuit.size*2400 + circuit.mask.size*24)
+    circuit.map_to_heat(ctx['net'])
+    if fine:
+        ctx['notes'].append('电热耦合使用整板细网格，保留完整电流路径和窗口外铜耗。')
+
+    def evaluate(current, report=False):
+        data = d if report else dict(d, fields=False)
+        load = JouleLoad(circuit, ctx, data, current, event_refine=report)
+        ctx['joule'] = load
+        engine.LAST_FIELD_BYTES = None
+        try:
+            result = engine.solve_prepared(data, ctx)
+        except ValueError as exc:
+            if report or not any(word in str(exc) for word in ('熔断', '未收敛')):
+                raise
+            return dict(resolved=False, exceeded=None, status=str(exc))
+        summary = load.summary(result)
+        if not report:
+            return summary
+        temperatures = circuit.mapping.T @ load.powered_state[:circuit.mapping.shape[0]] + load.ambient
+        electrical = circuit.report(current, temperatures, maps)
+        electrical.update(summary, sample_s=load.powered_time, history=load.power_history,
+                          thermal_mesh='full_fine' if fine else 'board', thermal_cell_mm=d['cell'])
+        result['electrical'] = electrical
+        if not summary['resolved']:
+            result.update(verdict='undetermined', verdict_label='无法判定')
+        elif summary['exceeded']:
+            result.update(verdict='exceeded', verdict_label='超限')
+        else:
+            result.update(verdict='pass', verdict_label='通过')
+        if summary['resolved']:
+            result['stop_reason'] = 'completed'
+        result.update(design_margin_K=load.margin, peak_ref_C=load.peak, t_limit_C=load.limit)
+        return result
+
+    if action == 'ampacity':
+        bounds = search(evaluate, cfg.get('search') or {}, rated)
+        return dict(electrical=dict(ampacity=bounds, thermal_cell_mm=d['cell']), notes=ctx['notes'])
+    return evaluate(rated, report=True)

@@ -47,6 +47,22 @@ import {
   verificationRequest,
   recommendStackup,
 } from './physics-utils.js';
+import {
+  createDefaultElectrical,
+  normalizeElectrical,
+  revalidateElectricalPorts,
+  buildElectricalPayload,
+  decodeElectricalMaps,
+  buildElectricalCsv,
+} from './electrical-utils.js';
+
+function ensureElectrical() {
+  const p = store.state.project;
+  if (!p.electrical || typeof p.electrical !== 'object') {
+    p.electrical = createDefaultElectrical();
+  }
+  return p.electrical;
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -475,13 +491,129 @@ async function refreshPreview({ resetCamera = false } = {}) {
   }
 }
 
+async function runElectricalAction(action, { portsOverride = null } = {}) {
+  if (store.state.busy) return;
+  const p = store.state.project;
+  const el = ensureElectrical();
+  if (action === 'coupled') {
+    el.enabled = true;
+    el.action = 'coupled';
+    syncFormFromState();
+    return runSimulation();
+  }
+  let elPayload;
+  try {
+    elPayload = buildElectricalPayload(p, action, portsOverride);
+  } catch (err) {
+    showToast(err.message, 5000);
+    return;
+  }
+
+  const labelMap = {
+    pick: '选网连通分析中',
+    dc: '冷态直流求解中',
+    ampacity: '载流能力反推中',
+  };
+  try {
+    setBusy(true, labelMap[action] || '电学求解中');
+    await waitForEngineReady();
+    const revision = store.state.projectRevision;
+    const payload = buildSolverPayload({ electrical: elPayload });
+
+    // Ensure board preview exists and matches current geometry
+    if (!store.state.board) {
+      const prevData = await apiJson('/preview', buildSolverPayload());
+      if (revision !== store.state.projectRevision) throw Error('计算期间工程已更改');
+      store.setBoardPreview(prevData);
+    }
+
+    setWorkStage(labelMap[action] || '电学求解中');
+    const res = await apiJson('/run', payload);
+    if (revision !== store.state.projectRevision) {
+      showToast('计算期间工程已修改，已丢弃过期电学结果', 4000);
+      return;
+    }
+
+    const elRes = res.electrical ? { ...res.electrical } : { ...res };
+    if (Array.isArray(res.notes) && res.notes.length && !elRes.notes) {
+      elRes.notes = res.notes;
+    }
+    const decoded = decodeElectricalMaps(elRes);
+    store.setElectricalRuntime(action, elRes, decoded);
+
+    if (action === 'pick') {
+      const pxCount = decoded?.pixel_count ?? elRes.network?.pixel_count ?? 0;
+      const viaCount = decoded?.via_indices?.length ?? elRes.network?.via_indices?.length ?? 0;
+      const hint = $('elPortHint');
+      if (hint) {
+        hint.style.display = 'block';
+        hint.className = 'closure-bar';
+        hint.textContent = `已高亮连通网络：${pxCount} 个导体像素 · ${viaCount} 个连通过孔（点选仅预览，求解前请确认物理接触区）`;
+      }
+      $('hoverBadge2D').textContent = `选网完成 · ${pxCount} 导体像素 · ${viaCount} 连通过孔`;
+      renderAllViews();
+      showToast(`选网高亮完成：${pxCount} 像素，${viaCount} 个连通过孔`);
+    } else if (action === 'dc') {
+      if (decoded?.J_A_mm2) {
+        store.updateView({ fieldOverlayMode: 'J_A_mm2', showThermalOverlay: true });
+      }
+      switchResultTab('electrical');
+      renderAllViews();
+      const rEq = elRes.effective_mOhm;
+      const pCu = elRes.copper_W;
+      const dropMv = elRes.max_drop_mV ?? elRes.drop_mV;
+      const rTxt = rEq != null ? `R_eq=${Number(rEq).toFixed(3)} mΩ` : '';
+      const pTxt = pCu != null ? `P_cu=${Number(pCu).toFixed(3)} W` : '';
+      const dTxt = dropMv != null ? `ΔV=${Number(dropMv).toFixed(2)} mV` : '';
+      $('workOutcome').textContent = `冷态直流完成 · ${[rTxt, pTxt, dTxt].filter(Boolean).join(' · ')}`;
+      showToast(`冷态直流完成：${[rTxt, pTxt, dTxt].filter(Boolean).join(' · ')}`);
+    } else if (action === 'ampacity') {
+      if (decoded?.J_A_mm2) {
+        store.updateView({ fieldOverlayMode: 'J_A_mm2', showThermalOverlay: true });
+      }
+      switchResultTab('electrical');
+      renderAllViews();
+      const amp = elRes.ampacity || {};
+      const statusTxt =
+        amp.status === 'bracketed' && amp.allowable_A != null
+          ? `允许电流 ≈ ${Number(amp.allowable_A).toFixed(2)} A（区间 [${Number(amp.lower_A).toFixed(2)}, ${Number(amp.upper_A).toFixed(2)}] A）`
+          : `状态：${amp.status || 'undetermined'}${amp.reason ? `（${amp.reason}）` : ''}，不报告单一允许电流`;
+      $('workOutcome').textContent = `载流反推完成 · ${statusTxt}`;
+      showToast(`载流反推完成：${statusTxt}`, 5000);
+    }
+  } catch (err) {
+    showToast('电学求解失败: ' + err.message, 6000);
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function runSimulation() {
   if (store.state.busy) return;
   const p = store.state.project;
-  if (!p.sources || p.sources.length === 0) {
-    showToast('当前无发热源，请先添加至少 1 个热源后再开始仿真', 4500);
+  const el = ensureElectrical();
+
+  // Route standalone electrical modes directly when electrical is enabled with dc/ampacity action
+  if (el.enabled && (el.action === 'dc' || el.action === 'ampacity')) {
+    return runElectricalAction(el.action);
+  }
+
+  const useElectricalCoupled = Boolean(el.enabled);
+  if (!useElectricalCoupled && (!p.sources || p.sources.length === 0)) {
+    showToast('当前无发热源，请先添加至少 1 个热源（或启用第 7 节铜皮电流注入）后再开始仿真', 4500);
     return;
   }
+
+  let elPayload = null;
+  if (useElectricalCoupled) {
+    try {
+      elPayload = buildElectricalPayload(p, 'coupled');
+    } catch (err) {
+      showToast(err.message, 5000);
+      return;
+    }
+  }
+
   try {
     const clearance = validateEnclosureClearance(p.environment, p.thick);
     if (!clearance.ok) {
@@ -495,24 +627,37 @@ async function runSimulation() {
     if ($('pickBadge3D')) $('pickBadge3D').textContent = '仿真计算中，已清除旧选点与曲线…';
     updatePickCurveButtons();
     await waitForEngineReady();
-    // Enforce strict physics rule: nonlinear / multistage / periodic / submodel must use simultaneous 'load' mode
+    // Enforce strict physics rule: nonlinear / multistage / periodic / submodel / electrical must use simultaneous 'load' mode
     const useSubmodel = Boolean(p.submodel?.enabled);
-    if ((p.nonlinear.enabled || p.runMode === 'multistage' || p.runMode === 'periodic' || useSubmodel) && p.mode === 'unit') {
+    if (
+      (p.nonlinear.enabled ||
+        p.runMode === 'multistage' ||
+        p.runMode === 'periodic' ||
+        useSubmodel ||
+        useElectricalCoupled) &&
+      p.mode === 'unit'
+    ) {
       p.mode = 'load';
       syncFormFromState();
       showToast('已自动切换至「同时发热」实际功耗直算模式');
     }
     setWorkStage('检查网格与材料');
     const revision = store.state.projectRevision;
-    const payload = buildSolverPayload();
+    const payload = buildSolverPayload(useElectricalCoupled ? { electrical: elPayload } : {});
 
     // Ensure board preview matches current board parameters before solving
-    const prevData = await apiJson('/preview', payload);
+    const prevData = await apiJson('/preview', buildSolverPayload());
     if (revision !== store.state.projectRevision) throw Error('计算期间工程已更改');
     store.setBoardPreview(prevData);
 
-    setWorkStage(useSubmodel ? '局部子模型求解中' : 'FVM 求解中',
-      lastSolve?.revision === revision ? lastSolve.duration : null);
+    setWorkStage(
+      useElectricalCoupled
+        ? '电热耦合 FVM 求解中'
+        : useSubmodel
+          ? '局部子模型求解中'
+          : 'FVM 求解中',
+      lastSolve?.revision === revision ? lastSolve.duration : null
+    );
     const res = await apiJson(useSubmodel ? '/submodel' : '/run', payload);
     if (revision !== store.state.projectRevision) throw Error('计算期间工程已更改');
     lastSolve = { revision, duration: performance.now() - workProgress.start };
@@ -523,8 +668,19 @@ async function runSimulation() {
     const { files, edge, drill, silkscreen, parts, ...modelInputs } = payload;
     const artifacts = { copper: files.map((file) => file.name), outline: edge?.name, drill: drill?.name };
     store.setResult(res, fieldData, summary, structuredClone({ ...modelInputs, artifacts }));
+    if (res.electrical) {
+      const elWithNotes = Array.isArray(res.notes) && res.notes.length && !res.electrical.notes
+        ? { ...res.electrical, notes: res.notes }
+        : res.electrical;
+      const decoded = decodeElectricalMaps(elWithNotes);
+      store.setElectricalRuntime('coupled', elWithNotes, decoded);
+    } else if (!useElectricalCoupled) {
+      store.clearElectricalRuntime({ clearHighlight: false });
+    }
     const rounds = res.nonlinear_log?.iterations;
-    $('workOutcome').textContent = `上次完成 · ${(lastSolve.duration / 1000).toFixed(1)} 秒${Number.isFinite(rounds) ? ` · 稳态 Picard ${rounds} 轮` : ''}`;
+    const cuW = res.electrical?.copper_W;
+    const cuTxt = cuW != null ? ` · 铜耗 ${Number(cuW).toFixed(2)} W` : '';
+    $('workOutcome').textContent = `上次完成 · ${(lastSolve.duration / 1000).toFixed(1)} 秒${Number.isFinite(rounds) ? ` · 稳态 Picard ${rounds} 轮` : ''}${cuTxt}`;
     $('hoverBadge2D').textContent = '仿真完成 · 点击热图读取温度，再点工具栏「生成曲线」';
     if ($('pickBadge3D')) $('pickBadge3D').textContent = '仿真完成 · 点击 3D 铜层测温，再点下方「生成曲线」';
 
@@ -533,11 +689,16 @@ async function runSimulation() {
       viewer3d.setThermalField(store.state.result, store.state.view);
     }
     syncMomentAndCaseSelectors();
+    if (res.electrical && (!p.probes || p.probes.length === 0) && (!p.sources || p.sources.length === 0)) {
+      switchResultTab('electrical');
+    }
     renderAllViews();
     const subTag = res.submodel ? `（子模型 ${res.submodel.mesh?.dx_f_mm}mm）` : '';
     const trCnt = getTransientMomentIndices(res).length;
     const frameTag = trCnt > 1 ? ` · 已生成 ${trCnt} 帧瞬态云图` : '';
-    showToast(`仿真完成${subTag}${frameTag} · 最高板温 ${summary.maxBoardC.toFixed(1)} °C`);
+    const feTime = res.electrical?.first_exceeded?.time_s;
+    const exceedTag = feTime != null ? ` · 首次越限 @ ${formatTimeLabel(feTime)}` : '';
+    showToast(`仿真完成${subTag}${frameTag} · 最高板温 ${summary.maxBoardC.toFixed(1)} °C${cuTxt}${exceedTag}`);
   } catch (err) {
     showToast('仿真失败: ' + err.message, 6000);
   } finally {
@@ -688,9 +849,11 @@ function computeResultSummary(res, fieldData, project) {
   });
 
   const nlPowers = res.nonlinear_log?.final_powers_W;
-  const totalP = nlPowers
+  const srcP = nlPowers
     ? nlPowers.reduce((a, b) => a + b, 0)
     : (res.power_W || []).reduce((a, b) => a + b, 0);
+  const copperP = Number(res.electrical?.copper_W || 0);
+  const totalP = srcP + copperP;
 
   return {
     maxBoardC,
@@ -924,6 +1087,257 @@ function syncFormFromState() {
   renderPackagesTable();
   renderMultistageEditor();
   renderLayerStrip();
+  syncElectricalForm();
+}
+
+function syncElectricalForm() {
+  const p = store.state.project;
+  const el = ensureElectrical();
+  if (!$('chkElectrical')) return;
+
+  $('chkElectrical').checked = Boolean(el.enabled);
+  $('electricalFields').style.opacity = el.enabled ? '1' : '0.66';
+  $('selElAction').value = ['coupled', 'dc', 'ampacity'].includes(el.action) ? el.action : 'coupled';
+  $('inElCurrent').value = el.current_A;
+  $('selElReturnMode').value = el.return_mode === 'split' ? 'split' : 'shared';
+  $('inElColdTemp').value = el.temperature_C ?? p.ambient ?? 25;
+  $('selElEventMode').value = el.event_mode || 'engineering';
+  $('inElRiseLimit').value = el.rise_limit_K != null ? el.rise_limit_K : '';
+  $('inElDropLimit').value = el.drop_limit_mV != null ? el.drop_limit_mV : '';
+  $('inElSearchMax').value = el.search?.max_A ?? 80;
+  $('inElSearchTol').value = el.search?.tolerance_A ?? 0.2;
+  $('inElSearchTrials').value = el.search?.max_trials ?? 16;
+  $('inElPixelMm').value = el.pixel_mm ?? 0.1;
+  $('inElCellMm').value = el.cell_mm ?? 0.2;
+  $('inElRho').value = Number(((el.rho_ohm_m ?? 1.724e-8) * 1e9).toFixed(3));
+  $('inElRefC').value = el.reference_C ?? 20;
+  $('inElAlpha').value = el.alpha_per_K ?? 0.00393;
+
+  $('wrapElColdTemp').style.display = el.action === 'dc' ? 'flex' : 'none';
+  $('wrapElEventMode').style.display = el.action === 'coupled' ? 'flex' : 'none';
+  $('elSearchBox').style.display = el.action === 'ampacity' ? 'flex' : 'none';
+  $('elManualGeomBox').style.display = !(p.files && p.files.length > 0) ? 'flex' : 'none';
+  $('thElShare').style.display = el.return_mode === 'split' ? '' : 'none';
+
+  const actLabels = { coupled: '耦合', dc: '直流', ampacity: '载流' };
+  $('sumElMeta').textContent = el.enabled
+    ? `${actLabels[el.action] || '耦合'} · ${el.current_A}A · ${el.ports.length}口`
+    : '未启用';
+
+  renderElectricalPortsTable();
+  renderElectricalManualGeomTables();
+}
+
+function renderElectricalPortsTable() {
+  const p = store.state.project;
+  const el = ensureElectrical();
+  const tbody = $('tbodyElPorts');
+  const hint = $('elPortHint');
+  if (!tbody) return;
+  const isSplit = el.return_mode === 'split';
+  const layerOpts = (cur) =>
+    Array.from({ length: p.layers }, (_, i) => `<option value="${i + 1}" ${i + 1 === cur ? 'selected' : ''}>L${i + 1}</option>`).join('');
+
+  if (!el.ports.length) {
+    tbody.innerHTML = `<tr><td colspan="${isSplit ? 7 : 6}" style="color:#64748b;">点击上方「+ 入口 / + 出口」或在 2D 使用「入口IN / 出口OUT」框选接触区或吸附过孔</td></tr>`;
+    if (hint && !store.state.electricalRuntime.networkHighlight) hint.style.display = 'none';
+    return;
+  }
+
+  let hasPointOnly = false;
+  let hasLargeElectrode = false;
+  const boardArea = Math.max(1, (p.w || 100) * (p.h || 72));
+
+  tbody.innerHTML = el.ports
+    .map((pt, idx) => {
+      const isVia = pt.via_index != null;
+      const isRect = !isVia && pt.w_mm > 0 && pt.h_mm > 0;
+      if (!isVia && !isRect) hasPointOnly = true;
+      if (isRect && pt.w_mm * pt.h_mm > boardArea * 0.25) hasLargeElectrode = true;
+      const posHtml = isVia
+        ? `<span class="mono">Via #${pt.via_index}</span>`
+        : `<div class="region-size">
+             <input type="number" class="el-pt-in" data-idx="${idx}" data-field="x_mm" step="0.5" value="${pt.x_mm}" title="X (mm)">
+             <input type="number" class="el-pt-in" data-idx="${idx}" data-field="y_mm" step="0.5" value="${pt.y_mm}" title="Y (mm)">
+           </div>`;
+      const sizeHtml = isVia
+        ? `<input type="number" class="el-pt-in" data-idx="${idx}" data-field="via_index" step="1" min="0" value="${pt.via_index}" style="width:46px;" title="过孔序号">`
+        : `<div class="region-size">
+             <input type="number" class="el-pt-in" data-idx="${idx}" data-field="w_mm" step="0.5" min="0" value="${pt.w_mm || 0}" title="接触区宽 (mm)">
+             <input type="number" class="el-pt-in" data-idx="${idx}" data-field="h_mm" step="0.5" min="0" value="${pt.h_mm || 0}" title="接触区高 (mm)">
+           </div>`;
+      const shareTd = isSplit
+        ? `<td>${
+            pt.role === 'out'
+              ? `<input type="number" class="el-pt-in" data-idx="${idx}" data-field="share" step="0.05" min="0.01" max="1" value="${pt.share ?? ''}" placeholder="0.5" style="width:44px;">`
+              : '<span class="mono">—</span>'
+          }</td>`
+        : '';
+      return `
+        <tr>
+          <td><input type="text" class="el-pt-in" data-idx="${idx}" data-field="name" value="${escapeHtml(pt.name)}" style="width:48px;"></td>
+          <td>
+            <select class="el-pt-in" data-idx="${idx}" data-field="role" style="width:48px;">
+              <option value="in" ${pt.role === 'in' ? 'selected' : ''}>IN</option>
+              <option value="out" ${pt.role !== 'in' ? 'selected' : ''}>OUT</option>
+            </select>
+          </td>
+          <td><select class="el-pt-in" data-idx="${idx}" data-field="layer" style="width:44px;">${layerOpts(pt.layer)}</select></td>
+          <td>${posHtml}</td>
+          <td>${sizeHtml}</td>
+          ${shareTd}
+          <td><button type="button" class="btn btn-xs el-pt-del" data-idx="${idx}" aria-label="删除端口">×</button></td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  tbody.querySelectorAll('.el-pt-in').forEach((inp) => {
+    inp.onchange = () => {
+      const idx = Number(inp.dataset.idx);
+      const field = inp.dataset.field;
+      const pt = el.ports[idx];
+      if (!pt) return;
+      store.pushUndo();
+      if (field === 'name' || field === 'role') {
+        pt[field] = inp.value;
+      } else if (field === 'layer') {
+        pt.layer = Math.max(1, Math.min(p.layers, Math.round(Number(inp.value) || 1)));
+      } else if (field === 'via_index') {
+        pt.via_index = Math.max(0, Math.round(Number(inp.value) || 0));
+        pt.mode = 'via';
+      } else if (field === 'share') {
+        const v = Number(inp.value);
+        pt.share = Number.isFinite(v) && v > 0 ? v : null;
+      } else {
+        pt[field] = Number(inp.value) || 0;
+        if (field === 'w_mm' || field === 'h_mm') {
+          pt.mode = pt.w_mm > 0 && pt.h_mm > 0 ? 'rect' : 'point';
+        }
+      }
+      store.markProjectDirty();
+      syncElectricalForm();
+      renderAllViews();
+    };
+  });
+
+  tbody.querySelectorAll('.el-pt-del').forEach((btn) => {
+    btn.onclick = () => {
+      store.pushUndo();
+      el.ports.splice(Number(btn.dataset.idx), 1);
+      store.markProjectDirty();
+      syncElectricalForm();
+      renderAllViews();
+    };
+  });
+
+  if (hint) {
+    if (hasPointOnly) {
+      hint.style.display = 'block';
+      hint.className = 'closure-bar warn';
+      hint.textContent = '存在点选预览端口（宽/高为 0）：仅可用于「选网高亮」，运行直流/电热/载流前请填写实际接触区 W×H 或吸附至过孔。';
+    } else if (hasLargeElectrode) {
+      hint.style.display = 'block';
+      hint.className = 'closure-bar warn';
+      hint.textContent = '警告：某端口接触区面积超过板面 25%。电极按理想等电位面处理，请确认仅覆盖实际端子/焊盘，避免覆盖整块铜皮。';
+    } else if (!store.state.electricalRuntime.networkHighlight) {
+      hint.style.display = 'none';
+    }
+  }
+}
+
+function renderElectricalManualGeomTables() {
+  const p = store.state.project;
+  const el = ensureElectrical();
+  const rBody = $('tbodyElRects');
+  const vBody = $('tbodyElViaArrays');
+  if (!rBody || !vBody) return;
+  const layerOpts = (cur) =>
+    Array.from({ length: p.layers }, (_, i) => `<option value="${i + 1}" ${i + 1 === cur ? 'selected' : ''}>L${i + 1}</option>`).join('');
+
+  rBody.innerHTML = (el.rects || []).length
+    ? el.rects
+        .map(
+          (r, i) => `
+          <tr>
+            <td><select class="el-rect-in" data-idx="${i}" data-field="layer" style="width:44px;">${layerOpts(r.layer)}</select></td>
+            <td><input type="number" class="el-rect-in" data-idx="${i}" data-field="x_mm" step="0.5" value="${r.x_mm}" style="width:42px;"></td>
+            <td><input type="number" class="el-rect-in" data-idx="${i}" data-field="y_mm" step="0.5" value="${r.y_mm}" style="width:42px;"></td>
+            <td><input type="number" class="el-rect-in" data-idx="${i}" data-field="w_mm" step="0.5" min="0.2" value="${r.w_mm}" style="width:42px;"></td>
+            <td><input type="number" class="el-rect-in" data-idx="${i}" data-field="h_mm" step="0.5" min="0.2" value="${r.h_mm}" style="width:42px;"></td>
+            <td><button type="button" class="btn btn-xs el-rect-del" data-idx="${i}">×</button></td>
+          </tr>`
+        )
+        .join('')
+    : '<tr><td colspan="6" style="color:#64748b;">未添加手动铜皮条（点击「+ 铜条」或在 2D 用「画铜皮」框画）</td></tr>';
+
+  rBody.querySelectorAll('.el-rect-in').forEach((inp) => {
+    inp.onchange = () => {
+      const r = el.rects[Number(inp.dataset.idx)];
+      if (!r) return;
+      store.pushUndo();
+      const f = inp.dataset.field;
+      r[f] = f === 'layer' ? Math.max(1, Math.min(p.layers, Math.round(Number(inp.value) || 1))) : Number(inp.value) || 0;
+      store.markProjectDirty();
+      renderAllViews();
+    };
+  });
+  rBody.querySelectorAll('.el-rect-del').forEach((btn) => {
+    btn.onclick = () => {
+      store.pushUndo();
+      el.rects.splice(Number(btn.dataset.idx), 1);
+      store.markProjectDirty();
+      renderElectricalManualGeomTables();
+      renderAllViews();
+    };
+  });
+
+  vBody.innerHTML = (el.via_arrays || []).length
+    ? el.via_arrays
+        .map(
+          (va, i) => `
+          <tr>
+            <td><input type="number" class="el-va-in" data-idx="${i}" data-field="x_mm" step="0.5" value="${va.x_mm}" style="width:40px;"></td>
+            <td><input type="number" class="el-va-in" data-idx="${i}" data-field="y_mm" step="0.5" value="${va.y_mm}" style="width:40px;"></td>
+            <td>
+              <div class="region-size">
+                <input type="number" class="el-va-in" data-idx="${i}" data-field="w_mm" step="0.5" min="0.2" value="${va.w_mm}">
+                <input type="number" class="el-va-in" data-idx="${i}" data-field="h_mm" step="0.5" min="0.2" value="${va.h_mm}">
+              </div>
+            </td>
+            <td>
+              <div class="region-size">
+                <input type="number" class="el-va-in" data-idx="${i}" data-field="nx" step="1" min="1" value="${va.nx}">
+                <input type="number" class="el-va-in" data-idx="${i}" data-field="ny" step="1" min="1" value="${va.ny}">
+              </div>
+            </td>
+            <td><input type="number" class="el-va-in" data-idx="${i}" data-field="diameter_mm" step="0.05" min="0.1" value="${va.diameter_mm}" style="width:42px;"></td>
+            <td><button type="button" class="btn btn-xs el-va-del" data-idx="${i}">×</button></td>
+          </tr>`
+        )
+        .join('')
+    : '<tr><td colspan="6" style="color:#64748b;">未配置手动过孔阵列（多层换层导通时点击「+ 过孔阵」）</td></tr>';
+
+  vBody.querySelectorAll('.el-va-in').forEach((inp) => {
+    inp.onchange = () => {
+      const va = el.via_arrays[Number(inp.dataset.idx)];
+      if (!va) return;
+      store.pushUndo();
+      const f = inp.dataset.field;
+      va[f] = f === 'nx' || f === 'ny' ? Math.max(1, Math.round(Number(inp.value) || 1)) : Number(inp.value) || 0;
+      store.markProjectDirty();
+      renderAllViews();
+    };
+  });
+  vBody.querySelectorAll('.el-va-del').forEach((btn) => {
+    btn.onclick = () => {
+      store.pushUndo();
+      el.via_arrays.splice(Number(btn.dataset.idx), 1);
+      store.markProjectDirty();
+      renderElectricalManualGeomTables();
+      renderAllViews();
+    };
+  });
 }
 
 function updateMeshCoverageDisplay() {
@@ -1629,16 +2043,48 @@ function renderAllViews() {
   const res = st.result;
 
   // Stale result banner
-  $('staleBanner').classList.toggle('visible', Boolean(res.data && res.stale));
+  $('staleBanner').classList.toggle(
+    'visible',
+    Boolean((res.data && res.stale) || (st.electricalRuntime.data && st.electricalRuntime.stale))
+  );
 
-  // Colorbar calculation
+  // Field Overlay Selector & Colorbar (Temperature / Current Density / Voltage Drop)
+  const overlaySel = $('selFieldOverlayMode');
+  const elMaps = st.electricalRuntime.decodedMaps;
+  const hasJ = Boolean(elMaps?.J_A_mm2);
+  const hasDrop = Boolean(elMaps?.drop_mV);
+  if (overlaySel) {
+    const optJ = overlaySel.querySelector('option[value="J_A_mm2"]');
+    const optD = overlaySel.querySelector('option[value="drop_mV"]');
+    if (optJ) optJ.disabled = !hasJ;
+    if (optD) optD.disabled = !hasDrop;
+    if ((st.view.fieldOverlayMode === 'J_A_mm2' && !hasJ) || (st.view.fieldOverlayMode === 'drop_mV' && !hasDrop)) {
+      st.view.fieldOverlayMode = 'temperature';
+    }
+    overlaySel.value = st.view.fieldOverlayMode || 'temperature';
+  }
+  if ($('btnExportElCsv')) {
+    $('btnExportElCsv').style.display = st.electricalRuntime.data ? 'inline-flex' : 'none';
+  }
+
+  const activeMode = st.view.fieldOverlayMode || 'temperature';
   const amb = res.snapshotAmbient ?? st.project.ambient;
-  let minC = amb;
-  let maxC = amb + 50;
-  if (res.fieldData && res.data?.fields_meta) {
+  let minVal = amb;
+  let maxVal = amb + 50;
+  let unitTxt = '°C';
+  if ((activeMode === 'J_A_mm2' || activeMode === 'drop_mV') && elMaps?.[activeMode]) {
+    const fObj = elMaps[activeMode];
+    const b =
+      st.view.scaleMode === 'layer' && fObj.layerBounds?.[st.view.activeLayer]
+        ? fObj.layerBounds[st.view.activeLayer]
+        : { min: fObj.min, max: fObj.max };
+    minVal = b.min;
+    maxVal = Math.max(minVal + 1e-4, b.max);
+    unitTxt = activeMode === 'J_A_mm2' ? 'A/mm²' : 'mV';
+  } else if (res.fieldData && res.data?.fields_meta) {
     if (st.view.scaleMode === 'locked') {
-      minC = st.view.lockMinC;
-      maxC = st.view.lockMaxC;
+      minVal = st.view.lockMinC;
+      maxVal = st.view.lockMaxC;
     } else {
       const scope = st.view.scaleMode === 'layer' ? st.view.activeLayer : 'all';
       const momentArg = st.view.scaleMode === 'timeline' ? 'timeline' : st.view.momentIdx;
@@ -1652,19 +2098,24 @@ function renderAllViews() {
         st.board?.fill,
         localFieldMetadata(res.data)
       );
-      minC = b.minC;
-      maxC = b.maxC;
+      minVal = b.minC;
+      maxVal = b.maxC;
     }
   }
-  renderColorbar($('colorbarCanvas'), $('colorbarTicks'), st.view.colormap, minC, maxC);
+  if ($('colorbarUnit')) $('colorbarUnit').textContent = unitTxt;
+  renderColorbar($('colorbarCanvas'), $('colorbarTicks'), st.view.colormap, minVal, maxVal);
   $('colorbarScope').textContent =
-    st.view.scaleMode === 'layer'
-      ? `L${st.view.activeLayer + 1}`
-      : st.view.scaleMode === 'timeline'
-        ? '全时程'
-        : st.view.scaleMode === 'locked'
-          ? '锁定'
-          : '统一';
+    activeMode !== 'temperature'
+      ? st.view.scaleMode === 'layer'
+        ? `L${st.view.activeLayer + 1}`
+        : '全网'
+      : st.view.scaleMode === 'layer'
+        ? `L${st.view.activeLayer + 1}`
+        : st.view.scaleMode === 'timeline'
+          ? '全时程'
+          : st.view.scaleMode === 'locked'
+            ? '锁定'
+            : '统一';
 
   // 2D view
   if (editor2d && st.view.viewportTab === '2d') {
@@ -2150,6 +2601,274 @@ function renderResultTabs() {
     }
     logHost.innerHTML = subHtml + fluxHtml + nlHtml;
   }
+
+  // Tab: Electrical, Vias Top-10, Ampacity & Precise Exceedance Event Locator
+  renderElectricalResults();
+}
+
+function renderElectricalResults() {
+  const host = $('electricalResultHost');
+  if (!host) return;
+  const st = store.state;
+  const rt = st.electricalRuntime;
+  const el = rt.data;
+
+  if (!el) {
+    host.innerHTML =
+      '<div class="note-hint">在左侧「7. 铜皮/过孔电流注入与电热耦合」中勾选启用，配置入口 IN / 出口 OUT 后运行选网、冷态直流、电热耦合或载流反推。</div>';
+    return;
+  }
+
+  const actionLabels = {
+    dc: '冷态直流 (DC)',
+    coupled: '电热耦合 (Coupled)',
+    ampacity: '载流能力反推 (Ampacity)',
+    pick: '选网高亮',
+  };
+  const portsArr = Array.isArray(el.ports) ? el.ports : [];
+  const inCurrentA = portsArr[0]?.current_A != null ? Math.abs(Number(portsArr[0].current_A)) : null;
+  const maxDropMv = el.max_drop_mV ?? el.drop_mV ?? null;
+  const peakJ = rt.decodedMaps?.J_A_mm2?.max ?? null;
+  const sortedVias = (Array.isArray(el.vias) ? el.vias : [])
+    .slice()
+    .sort((a, b) => Number(b.peak_A || 0) - Number(a.peak_A || 0));
+  const peakVia = sortedVias[0] || el.via_top10?.[0] || null;
+
+  const cards = [
+    { label: '分析模式', val: actionLabels[rt.action] || rt.action || '电热' },
+    inCurrentA != null ? { label: '注入总电流', val: `${inCurrentA.toFixed(2)} A` } : null,
+    el.copper_W != null ? { label: '铜皮+过孔总损耗', val: `${Number(el.copper_W).toFixed(3)} W` } : null,
+    el.effective_mOhm != null ? { label: '等效回路电阻 R_eq', val: `${Number(el.effective_mOhm).toFixed(3)} mΩ` } : null,
+    maxDropMv != null ? { label: '相对入口最大压降', val: `${Number(maxDropMv).toFixed(2)} mV` } : null,
+    peakJ != null ? { label: '峰值电流密度 J', val: `${Number(peakJ).toFixed(2)} A/mm²` } : null,
+    peakVia != null
+      ? {
+          label: '最大单孔电流 / J',
+          val: `${Number(peakVia.peak_A ?? 0).toFixed(2)} A${peakVia.peak_A_mm2 != null ? ` · ${Number(peakVia.peak_A_mm2).toFixed(1)} A/mm²` : ''}`,
+        }
+      : null,
+    el.peak_C != null
+      ? {
+          label: '电热峰值温度 / 裕量',
+          val: `${Number(el.peak_C).toFixed(2)} °C${el.margin_K != null ? ` (${Number(el.margin_K) >= 0 ? '+' : ''}${Number(el.margin_K).toFixed(1)} K)` : ''}`,
+        }
+      : null,
+    el.substeps_accepted != null ? { label: '有效瞬态子步', val: `${el.substeps_accepted} 步` } : null,
+  ].filter(Boolean);
+
+  const cardsHtml = `<div class="el-summary-grid">${cards
+    .map(
+      (c) => `<div class="el-stat-card"><span class="el-stat-label">${escapeHtml(c.label)}</span><span class="el-stat-val ${c.cls || ''}">${escapeHtml(c.val)}</span></div>`
+    )
+    .join('')}</div>`;
+
+  // Precise Exceedance Event Locator Card (Task A)
+  let eventHtml = '';
+  const fe = el.first_exceeded || el.ampacity?.first_exceeded || null;
+  if (fe && typeof fe === 'object') {
+    const constraintLabel =
+      fe.constraint === 'drop'
+        ? '端口压降 ΔV 限值'
+        : fe.kind === 'junction'
+          ? '器件结温 Tj 限值'
+          : '板面温度 / 温升限值';
+    const methodLabels = {
+      brentq_rollback: '电热耦合局部回退复算 (brentq)',
+      substep_sample: '有效子步精确命中',
+      step_start: '子步起点已越限',
+      steady: '稳态越限判定',
+    };
+    const locTxt =
+      fe.kind === 'junction' && fe.name
+        ? `器件 ${fe.name} (Tj)`
+        : fe.layer != null && fe.x_mm != null && fe.y_mm != null
+          ? `L${fe.layer} (${Number(fe.x_mm).toFixed(1)}, ${Number(fe.y_mm).toFixed(1)}) mm`
+          : fe.constraint === 'drop'
+            ? '端口压降'
+            : '全板热点';
+    const limitTxt =
+      fe.limit_C != null
+        ? `${Number(fe.limit_C).toFixed(2)} °C`
+        : fe.drop_limit_mV != null
+          ? `${Number(fe.drop_limit_mV).toFixed(2)} mV`
+          : '—';
+    const valTxt =
+      fe.temperature_C != null
+        ? `${Number(fe.temperature_C).toFixed(2)} °C`
+        : fe.drop_mV != null
+          ? `${Number(fe.drop_mV).toFixed(2)} mV`
+          : '—';
+    const bracketTxt =
+      Array.isArray(fe.bracket_s) && fe.bracket_s.length === 2
+        ? `[${formatTimeLabel(fe.bracket_s[0])} ～ ${formatTimeLabel(fe.bracket_s[1])}]`
+        : '—';
+    const evalCount = fe.evaluations ?? fe.evals ?? 0;
+    eventHtml = `
+      <div class="el-event-card">
+        <div>首次越限位置/器件：<strong>${escapeHtml(locTxt)}</strong></div>
+        <div>限制类型：<strong>${escapeHtml(constraintLabel)}</strong></div>
+        <div>允许限值 / 实测：<strong>${escapeHtml(limitTxt)} / ${escapeHtml(valTxt)}</strong></div>
+        <div>精确越限时间：<strong>${fe.time_s != null ? escapeHtml(formatTimeLabel(fe.time_s)) : '—'}</strong></div>
+        <div>时间包围区间：<strong>${escapeHtml(bracketTxt)}</strong></div>
+        <div>定位方式：<strong>${escapeHtml(methodLabels[fe.method] || fe.method || '事件检测')}${evalCount ? ` (${evalCount} 次复算)` : ''}</strong></div>
+      </div>
+    `;
+  } else if (rt.action === 'coupled' && el.substeps_accepted != null) {
+    eventHtml = `
+      <div class="el-event-card safe">
+        <div>瞬态越限检测：<strong>全程未越限</strong></div>
+        <div>已检查有效子步：<strong>${el.substeps_accepted} 步</strong></div>
+        ${el.peak_C != null ? `<div>瞬态峰值温度：<strong>${Number(el.peak_C).toFixed(2)} °C</strong></div>` : ''}
+        ${el.limit_C != null ? `<div>温度限值：<strong>${Number(el.limit_C).toFixed(1)} °C</strong></div>` : ''}
+      </div>
+    `;
+  }
+
+  // Pulse steady-vs-transient honest label
+  let pulseBannerHtml = '';
+  if (rt.action === 'coupled' && st.project.runMode === 'pulse' && st.result.data?.peak_ref_C != null) {
+    pulseBannerHtml = `<div class="el-banner info">脉冲工况判定采用瞬态峰值 <strong>${Number(st.result.data.peak_ref_C).toFixed(2)} °C</strong>；下拉框中的「持续发热稳态」温度场为独立对照帧，不会覆盖脉冲瞬态峰值判定。</div>`;
+  }
+
+  // Ampacity Bounds & Trials (ONLY report allowable_A when status === 'bracketed'!)
+  let ampHtml = '';
+  const amp = el.ampacity;
+  if (amp && typeof amp === 'object') {
+    const isBracketed = amp.status === 'bracketed' && amp.allowable_A != null;
+    const ampBannerCls = isBracketed ? 'info' : 'warn';
+    const elCfg = st.project.electrical || {};
+    const condParts = [
+      st.project.runMode ? `工况 ${st.project.runMode}` : null,
+      st.project.ambient != null ? `T_amb=${st.project.ambient}°C` : null,
+      elCfg.rise_limit_K != null ? `ΔT≤${elCfg.rise_limit_K}K` : null,
+      elCfg.drop_limit_mV != null ? `ΔV≤${elCfg.drop_limit_mV}mV` : null,
+      elCfg.return_mode ? `回流 ${elCfg.return_mode}` : null,
+    ].filter(Boolean);
+    const trials = Array.isArray(amp.trials) ? amp.trials : [];
+    ampHtml = `
+      <div class="el-banner ${ampBannerCls}">
+        ${
+          isBracketed
+            ? `<strong>载流能力已收敛 (bracketed)：允许电流 ${Number(amp.allowable_A).toFixed(2)} A</strong> · 安全下界 ${Number(amp.lower_A).toFixed(2)} A · 超限上界 ${Number(amp.upper_A).toFixed(2)} A${amp.margin_A != null ? ` · 当前裕量 ${Number(amp.margin_A) >= 0 ? '+' : ''}${Number(amp.margin_A).toFixed(2)} A` : ''}`
+            : `<strong>载流反推状态：${escapeHtml(amp.status || 'undetermined')}（未形成有效包围区间，不报告单一允许电流）</strong> · 下界 ${amp.lower_A != null ? Number(amp.lower_A).toFixed(2) + ' A' : '—'} · 上界 ${amp.upper_A != null ? Number(amp.upper_A).toFixed(2) + ' A' : '—'}`
+        }
+        ${amp.reason ? `<div style="margin-top:2px;">说明：${escapeHtml(amp.reason)}</div>` : ''}
+        ${condParts.length ? `<div style="margin-top:2px;opacity:0.9;">适用条件：${escapeHtml(condParts.join(' · '))}</div>` : ''}
+      </div>
+      ${
+        trials.length
+          ? `<div class="mini-table-wrap" style="max-height:115px;">
+              <table class="mini-table">
+                <thead><tr><th>#</th><th>试算 I (A)</th><th>峰值 (°C)</th><th>限值 (°C)</th><th>压降 (mV)</th><th>是否越限</th><th>状态</th></tr></thead>
+                <tbody>
+                  ${trials
+                    .map(
+                      (t, i) => `<tr>
+                        <td class="mono">${i + 1}</td>
+                        <td class="mono">${Number(t.current_A).toFixed(2)}</td>
+                        <td class="mono">${t.peak_C != null ? Number(t.peak_C).toFixed(2) : '—'}</td>
+                        <td class="mono">${t.limit_C != null ? Number(t.limit_C).toFixed(1) : '—'}</td>
+                        <td class="mono">${t.max_drop_mV != null ? Number(t.max_drop_mV).toFixed(2) : '—'}</td>
+                        <td class="mono" style="color:${t.exceeded ? '#b91c1c' : '#15803d'};">${t.resolved ? (t.exceeded ? '超限' : '通过') : '未收敛'}</td>
+                        <td>${escapeHtml(t.status || '')}</td>
+                      </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>`
+          : ''
+      }
+    `;
+  }
+
+  // Warnings / Errors
+  const warnings = [...(el.warnings || []), ...(el.notes || [])].filter(Boolean);
+  const warnHtml = warnings.length
+    ? `<div class="el-banner warn">${warnings.map(escapeHtml).join('<br>')}</div>`
+    : '';
+
+  // Ports Table
+  const ports = Array.isArray(el.ports) ? el.ports : [];
+  const portsTableHtml = `
+    <div>
+      <div style="font-weight:600;font-size:12px;margin-bottom:4px;">端口电流、电位与相对压降</div>
+      <div class="mini-table-wrap" style="max-height:135px;">
+        <table class="mini-table">
+          <thead><tr><th>端口</th><th>电流 (A)</th><th>电位 (mV)</th><th>相对入口压降 (mV)</th></tr></thead>
+          <tbody>
+            ${
+              ports.length
+                ? ports
+                    .map(
+                      (pt, idx) => `<tr>
+                        <td class="mono"><span class="el-port-tag ${idx === 0 ? 'in' : 'out'}">${idx === 0 ? 'IN' : 'OUT'}</span> ${escapeHtml(pt.name)}</td>
+                        <td class="mono">${Number(pt.current_A ?? 0).toFixed(3)}</td>
+                        <td class="mono">${Number(pt.potential_mV ?? 0).toFixed(3)}</td>
+                        <td class="mono">${Number(pt.drop_mV ?? 0).toFixed(3)}</td>
+                      </tr>`
+                    )
+                    .join('')
+                : '<tr><td colspan="4" style="color:#64748b;">暂无端口结果</td></tr>'
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  // Vias Top-10 Table (click row to focus & highlight in 2D!)
+  const vias = (Array.isArray(el.vias) ? el.vias : [])
+    .slice()
+    .sort((a, b) => Number(b.peak_A || 0) - Number(a.peak_A || 0))
+    .slice(0, 10);
+  const viasTableHtml = `
+    <div>
+      <div style="font-weight:600;font-size:12px;margin-bottom:4px;">过孔电流 Top-10（点击行在 2D 高亮定位）</div>
+      <div class="mini-table-wrap" style="max-height:135px;">
+        <table class="mini-table">
+          <thead><tr><th>孔#</th><th>坐标 (mm)</th><th>峰流 (A)</th><th>孔壁 J (A/mm²)</th><th>损耗 (W)</th><th>各段电流 (A)</th></tr></thead>
+          <tbody>
+            ${
+              vias.length
+                ? vias
+                    .map(
+                      (v) => `<tr class="el-via-row" data-via="${v.via_index}" data-x="${v.x_mm}" data-y="${v.y_mm}">
+                        <td class="mono">#${v.via_index}</td>
+                        <td class="mono">(${Number(v.x_mm).toFixed(1)}, ${Number(v.y_mm).toFixed(1)})</td>
+                        <td class="mono" style="font-weight:700;">${Number(v.peak_A ?? 0).toFixed(3)}</td>
+                        <td class="mono">${Number(v.peak_A_mm2 ?? 0).toFixed(1)}</td>
+                        <td class="mono">${Number(v.copper_W ?? 0).toFixed(4)}</td>
+                        <td class="mono" style="font-size:10.5px;">${(v.segments_A || []).map((x) => Number(x).toFixed(2)).join(' / ') || '—'}</td>
+                      </tr>`
+                    )
+                    .join('')
+                : '<tr><td colspan="6" style="color:#64748b;">当前网络无导通负载过孔</td></tr>'
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  host.innerHTML = `${cardsHtml}${eventHtml}${pulseBannerHtml}${ampHtml}${warnHtml}<div class="el-tables-grid">${portsTableHtml}${viasTableHtml}</div>`;
+
+  host.querySelectorAll('.el-via-row').forEach((row) => {
+    row.onclick = () => {
+      const viaIdx = Number(row.dataset.via);
+      const vx = Number(row.dataset.x);
+      const vy = Number(row.dataset.y);
+      store.state.electricalRuntime.highlightViaIndex = viaIdx;
+      if (store.state.view.viewportTab !== '2d') {
+        $('tabView2D')?.click();
+      }
+      if (editor2d && Number.isFinite(vx) && Number.isFinite(vy)) {
+        editor2d.focusOnPoint(vx, vy, 4, 4, { animate: true });
+      }
+      $('hoverBadge2D').textContent = `已定位负载过孔 #${viaIdx} (${vx.toFixed(1)}, ${vy.toFixed(1)}) mm`;
+      renderAllViews();
+    };
+  });
 }
 
 // =========================================================================
@@ -2395,12 +3114,13 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     p.gaps = newGaps;
     p.cell = recMesh.cellMm;
 
-    // Wipe previous board's manual vias, TIM pads, heatsinks, packages, and P(T) overrides
+    // Wipe previous board's manual vias, TIM pads, heatsinks, packages, P(T) overrides, and electrical ports
     p.vias = [];
     p.pads = [];
     p.heatsinkBlocks = [];
     p.nonlinear.powerModels = {};
     if (p.submodel) p.submodel.target_source = '';
+    revalidateElectricalPorts(ensureElectrical(), { clearAll: true });
 
     // Place clean starter sources/probes sized to the newly imported board (zero leftover demo items!)
     const starter = buildStarterBoardItems(newW, newH, prev.layers, isSample);
@@ -2584,8 +3304,26 @@ function bindEvents() {
     };
   };
 
-  bindNum('inBoardW', (v) => (store.state.project.w = Math.max(10, Math.min(200, v))), true);
-  bindNum('inBoardH', (v) => (store.state.project.h = Math.max(10, Math.min(200, v))), true);
+  bindNum(
+    'inBoardW',
+    (v) => {
+      const p = store.state.project;
+      p.w = Math.max(10, Math.min(200, v));
+      const rv = revalidateElectricalPorts(ensureElectrical(), { layers: p.layers, w: p.w, h: p.h });
+      if (rv.cleared) showToast(rv.reason, 4500);
+    },
+    true
+  );
+  bindNum(
+    'inBoardH',
+    (v) => {
+      const p = store.state.project;
+      p.h = Math.max(10, Math.min(200, v));
+      const rv = revalidateElectricalPorts(ensureElectrical(), { layers: p.layers, w: p.w, h: p.h });
+      if (rv.cleared) showToast(rv.reason, 4500);
+    },
+    true
+  );
   bindNum(
     'inBoardThick',
     (v) => {
@@ -2622,6 +3360,8 @@ function bindEvents() {
     // Keep sources/probes within layer count
     p.sources.forEach((s) => (s[1] = Math.min(L, s[1])));
     p.probes.forEach((pr) => (pr[1] = Math.min(L, pr[1])));
+    const rv = revalidateElectricalPorts(ensureElectrical(), { layers: L, w: p.w, h: p.h });
+    if (rv.cleared) showToast(rv.reason, 4500);
     syncFormFromState();
     refreshPreview({ resetCamera: true });
   };
@@ -3353,6 +4093,182 @@ function bindEvents() {
   $('tabView3D').onclick = () => switchViewportTab('3d');
   $('tabViewMatrix').onclick = () => switchViewportTab('matrix');
 
+  // Section 7: Electrical & Electrothermal Controls
+  if ($('chkElectrical')) {
+    const set2dTool = (tool) => {
+      document.querySelectorAll('.tool2d-btn').forEach((b) => b.classList.toggle('btn-active', b.dataset.tool === tool));
+      store.updateView({ tool2d: tool });
+      if (store.state.view.viewportTab !== '2d') $('tabView2D')?.click();
+    };
+    $('chkElectrical').onchange = () => {
+      const el = ensureElectrical();
+      el.enabled = $('chkElectrical').checked;
+      if (el.enabled && store.state.project.mode === 'unit') {
+        store.state.project.mode = 'load';
+      }
+      store.markProjectDirty();
+      syncFormFromState();
+      renderAllViews();
+    };
+    $('selElAction').onchange = () => {
+      ensureElectrical().action = $('selElAction').value;
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
+    bindNum('inElCurrent', (v) => (ensureElectrical().current_A = Math.max(0.001, v)));
+    $('selElReturnMode').onchange = () => {
+      ensureElectrical().return_mode = $('selElReturnMode').value === 'split' ? 'split' : 'shared';
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
+    bindNum('inElColdTemp', (v) => (ensureElectrical().temperature_C = v));
+    $('selElEventMode').onchange = () => {
+      ensureElectrical().event_mode = $('selElEventMode').value;
+      store.markProjectDirty();
+    };
+    const bindOptLimit = (id, field) => {
+      if (!$(id)) return;
+      $(id).onchange = () => {
+        const raw = $(id).value.trim();
+        const n = Number(raw);
+        ensureElectrical()[field] = raw !== '' && Number.isFinite(n) && n > 0 ? n : null;
+        store.markProjectDirty();
+      };
+    };
+    bindOptLimit('inElRiseLimit', 'rise_limit_K');
+    bindOptLimit('inElDropLimit', 'drop_limit_mV');
+    bindNum('inElSearchMax', (v) => (ensureElectrical().search.max_A = Math.max(0.1, v)));
+    bindNum('inElSearchTol', (v) => (ensureElectrical().search.tolerance_A = Math.max(0.001, v)));
+    bindNum('inElSearchTrials', (v) => (ensureElectrical().search.max_trials = Math.max(3, Math.min(64, Math.round(v)))));
+    bindNum('inElPixelMm', (v) => (ensureElectrical().pixel_mm = Math.max(0.005, Math.min(0.2, v))));
+    bindNum('inElCellMm', (v) => (ensureElectrical().cell_mm = Math.max(0.005, Math.min(2.0, v))));
+    bindNum('inElRho', (v) => (ensureElectrical().rho_ohm_m = Math.max(1e-10, v * 1e-9)));
+    bindNum('inElRefC', (v) => (ensureElectrical().reference_C = v));
+    bindNum('inElAlpha', (v) => (ensureElectrical().alpha_per_K = Math.max(0, Math.min(0.02, v))));
+
+    $('btnElPickTool').onclick = () => {
+      ensureElectrical().enabled = true;
+      set2dTool('el_pick');
+      syncElectricalForm();
+      showToast('请在 2D 铜皮或过孔上点击预览连通网络');
+    };
+    $('btnElAddIn').onclick = () => {
+      const p = store.state.project;
+      const el = ensureElectrical();
+      el.enabled = true;
+      store.pushUndo();
+      const firstRect = el.rects?.[0];
+      const cx = firstRect ? Number((firstRect.x_mm - firstRect.w_mm / 2 + 1).toFixed(2)) : Number((p.w * 0.15).toFixed(2));
+      const cy = firstRect ? firstRect.y_mm : Number((p.h * 0.5).toFixed(2));
+      const existingIn = el.ports.findIndex((pt) => pt.role === 'in');
+      const nextPort = {
+        name: 'IN',
+        role: 'in',
+        mode: 'rect',
+        layer: store.state.view.activeLayer + 1,
+        x_mm: cx,
+        y_mm: cy,
+        w_mm: 2,
+        h_mm: firstRect ? Math.min(firstRect.h_mm, 4) : 4,
+        via_index: null,
+        share: null,
+      };
+      if (existingIn >= 0) el.ports[existingIn] = nextPort;
+      else el.ports.unshift(nextPort);
+      store.markProjectDirty();
+      syncElectricalForm();
+      renderAllViews();
+    };
+    $('btnElAddOut').onclick = () => {
+      const p = store.state.project;
+      const el = ensureElectrical();
+      el.enabled = true;
+      store.pushUndo();
+      const firstRect = el.rects?.[0];
+      const outIdx = el.ports.filter((pt) => pt.role !== 'in').length + 1;
+      const cx = firstRect ? Number((firstRect.x_mm + firstRect.w_mm / 2 - 1).toFixed(2)) : Number((p.w * 0.85).toFixed(2));
+      const cy = firstRect ? firstRect.y_mm : Number((p.h * 0.5).toFixed(2));
+      el.ports.push({
+        name: `OUT${outIdx}`,
+        role: 'out',
+        mode: 'rect',
+        layer: store.state.view.activeLayer + 1,
+        x_mm: cx,
+        y_mm: cy,
+        w_mm: 2,
+        h_mm: firstRect ? Math.min(firstRect.h_mm, 4) : 4,
+        via_index: null,
+        share: null,
+      });
+      store.markProjectDirty();
+      syncElectricalForm();
+      renderAllViews();
+    };
+    $('btnElClearPorts').onclick = () => {
+      const el = ensureElectrical();
+      if (!el.ports.length) return;
+      store.pushUndo();
+      el.ports = [];
+      store.clearElectricalRuntime({ clearHighlight: true });
+      store.markProjectDirty();
+      syncElectricalForm();
+      renderAllViews();
+    };
+    $('btnElAddRect').onclick = () => {
+      const p = store.state.project;
+      const el = ensureElectrical();
+      el.enabled = true;
+      store.pushUndo();
+      el.rects.push({
+        layer: store.state.view.activeLayer + 1,
+        x_mm: Number((p.w * 0.5).toFixed(1)),
+        y_mm: Number((p.h * 0.5).toFixed(1)),
+        w_mm: Number(Math.min(50, p.w * 0.7).toFixed(1)),
+        h_mm: 4,
+      });
+      store.markProjectDirty();
+      syncElectricalForm();
+      renderAllViews();
+    };
+    $('btnElAddViaArr').onclick = () => {
+      const p = store.state.project;
+      const el = ensureElectrical();
+      el.enabled = true;
+      store.pushUndo();
+      el.via_arrays.push({
+        x_mm: Number((p.w * 0.5).toFixed(1)),
+        y_mm: Number((p.h * 0.5).toFixed(1)),
+        w_mm: 2,
+        h_mm: 4,
+        nx: 1,
+        ny: 2,
+        diameter_mm: Number(p.viaD || 0.4),
+      });
+      store.markProjectDirty();
+      syncElectricalForm();
+      renderAllViews();
+    };
+
+    $('btnRunElPick').onclick = () => runElectricalAction('pick');
+    $('btnRunElDc').onclick = () => runElectricalAction('dc');
+    $('btnRunElAmpacity').onclick = () => runElectricalAction('ampacity');
+    $('btnRunElCoupled').onclick = () => runElectricalAction('coupled');
+  }
+
+  if ($('selFieldOverlayMode')) {
+    $('selFieldOverlayMode').onchange = () => {
+      store.updateView({ fieldOverlayMode: $('selFieldOverlayMode').value });
+      renderAllViews();
+    };
+  }
+  if ($('btnExportElCsv')) {
+    $('btnExportElCsv').onclick = () => {
+      const elData = store.state.electricalRuntime.data;
+      if (!elData) return showToast('尚无电热计算结果可导出');
+      downloadResult(buildElectricalCsv(elData), 'text/csv;charset=utf-8', `electrothermal_${Date.now()}.csv`);
+    };
+  }
+
   // Moment, Case, Colormap, Scale Mode — Pure view mutations!
   $('selMoment').onchange = () => {
     stopTimelinePlayback();
@@ -3787,10 +4703,93 @@ function init() {
           : info.cellMm
             ? `整板 ${info.cellMm}mm`
             : '';
+      const elParts = [];
+      if (info.elSample?.inNet) {
+        if (Number.isFinite(info.elSample.J)) elParts.push(`J = ${info.elSample.J.toFixed(2)} A/mm²`);
+        if (Number.isFinite(info.elSample.drop_mV)) elParts.push(`ΔV = ${info.elSample.drop_mV.toFixed(2)} mV`);
+      }
+      const elTxt = elParts.length ? ` · ${elParts.join(' · ')}` : '';
       $('hoverBadge2D').textContent =
         info.tempC !== null
-          ? `L${info.layer} (${info.xMm}, ${info.yMm}) mm · T = ${info.tempC.toFixed(2)} °C (ΔT = +${info.riseK.toFixed(2)} K${resTag ? ` · ${resTag}` : ''})`
-          : `L${info.layer} (${info.xMm}, ${info.yMm}) mm · 移动鼠标定位，仿真后查看温度`;
+          ? `L${info.layer} (${info.xMm}, ${info.yMm}) mm · T = ${info.tempC.toFixed(2)} °C (ΔT = +${info.riseK.toFixed(2)} K${resTag ? ` · ${resTag}` : ''})${elTxt}`
+          : elTxt
+            ? `L${info.layer} (${info.xMm}, ${info.yMm}) mm${elTxt}`
+            : `L${info.layer} (${info.xMm}, ${info.yMm}) mm · 移动鼠标定位，仿真后查看温度`;
+    },
+    onElectricalAction: (kind, payload) => {
+      const p = store.state.project;
+      const el = ensureElectrical();
+      el.enabled = true;
+      if (kind === 'el_pick') {
+        const probePort = {
+          name: 'PICK',
+          role: 'in',
+          mode: payload.via_index != null ? 'via' : 'point',
+          layer: payload.layer,
+          x_mm: payload.x_mm,
+          y_mm: payload.y_mm,
+          w_mm: 0,
+          h_mm: 0,
+          via_index: payload.via_index ?? null,
+          share: null,
+        };
+        runElectricalAction('pick', { portsOverride: [probePort] });
+        return;
+      }
+      if (kind === 'el_rect') {
+        store.pushUndo();
+        el.rects.push({
+          layer: payload.layer,
+          x_mm: payload.x_mm,
+          y_mm: payload.y_mm,
+          w_mm: payload.w_mm,
+          h_mm: payload.h_mm,
+        });
+        store.markProjectDirty();
+        syncElectricalForm();
+        renderAllViews();
+        showToast(`已在 L${payload.layer} 添加铜皮条 (${payload.w_mm}×${payload.h_mm} mm)`);
+        return;
+      }
+      if (kind === 'el_in' || kind === 'el_out') {
+        const isIn = kind === 'el_in';
+        store.pushUndo();
+        const outCount = el.ports.filter((pt) => pt.role !== 'in').length;
+        const portObj = {
+          name: isIn ? 'IN' : `OUT${outCount + 1}`,
+          role: isIn ? 'in' : 'out',
+          mode: payload.mode || 'rect',
+          layer: payload.layer,
+          x_mm: payload.x_mm,
+          y_mm: payload.y_mm,
+          w_mm: payload.w_mm || 0,
+          h_mm: payload.h_mm || 0,
+          via_index: payload.via_index ?? null,
+          share: null,
+        };
+        if (isIn) {
+          const existingIn = el.ports.findIndex((pt) => pt.role === 'in');
+          if (existingIn >= 0) el.ports[existingIn] = portObj;
+          else el.ports.unshift(portObj);
+        } else {
+          el.ports.push(portObj);
+        }
+        store.markProjectDirty();
+        syncElectricalForm();
+        renderAllViews();
+        if (portObj.via_index != null) {
+          showToast(`已将 ${portObj.name} 吸附至过孔 #${portObj.via_index}`);
+        } else if (portObj.mode === 'point') {
+          showToast(`已添加点选预览 ${portObj.name}（求解前请框选实际物理接触区或修改 W×H）`, 4500);
+        } else {
+          const areaRatio = (portObj.w_mm * portObj.h_mm) / Math.max(1, (p.w || 100) * (p.h || 72));
+          showToast(
+            areaRatio > 0.25
+              ? `已添加 ${portObj.name}，警告：接触区面积较大，电极按理想等电位面处理`
+              : `已添加 ${portObj.name} (${portObj.w_mm}×${portObj.h_mm} mm · L${portObj.layer})`
+          );
+        }
+      }
     },
   });
 

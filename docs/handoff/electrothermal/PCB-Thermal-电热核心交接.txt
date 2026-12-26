@@ -1,0 +1,93 @@
+﻿PCB Thermal 电热求解核心交接
+2026-12-26    D:\Codex\PCB-Thermal    main 基线 a7627ab
+
+一、给接手 AI 的任务
+
+以此电脑当前工作区为准，新增文件尚未提交。其他电脑请先取 a7627ab，再在干净副本中合入随附增量源码包。不同基线请逐文件比较，保留已有修改。不要重置工作区，不要自行推送。
+
+本轮做完 Python 求解主链、真实板试算和自动回归。旧 EXE 不会自动出现入口。你负责界面、工程持久化、结果展示、前端验收和打包。无需重写电导网络或另外估算焦耳热。
+
+1. public/web/state.js 增加 project.electrical，旧工程缺字段按关闭处理。保存端口、材料和工况，不保存派生掩膜、热图。换板、改层、修改孔序后清空或重新验证端口。坐标系使用板框左下角，mm，层号从 1 开始。
+2. public/index.html、public/web/styles.css、public/web/app.js、canvas2d.js 增加入口、出口、点选、框选、吸附过孔、撤销和网络高亮。点选只预览，计算时要确认物理接触区尺寸。框选端口是理想等电位电极，框太大将短接框内铜，不能用整块铜皮作默认接触面。手动模式可绘矩形并集或输入过孔阵列。
+3. 在 app.js 内复用 buildSolverPayload 和 apiJson。示例
+   const payload = buildSolverPayload({mode:'load', electrical: structuredClone(store.state.project.electrical)});
+   const r = await apiJson('/run', payload);
+   const e = r.electrical;
+   预览板框和孔号用 /preview。选网、冷态直流、载流反推分别单独消费结果，不调用旧热场 computeResultSummary。仅 coupled 走完整热结果路径，兼容 sources=[]、probes=[]、无封装和空曲线。不要让前端“至少一个热源”的旧检查拦截纯铜损。异步响应检查工程版本，过期结果丢弃。不要伪造进度。
+4. 加温度、电流密度、入口相对压降三种视图，单位分别 °C、A/mm²、mV。非导体透明。提供端口分流表、过孔 Top10 和定位、异常说明、CSV 和报告。显示模型限值、试算上下界、条件及限制。脉冲时按 peak_ref_C 做判定，持续稳态场独立标注。不要拿稳态场覆盖瞬态峰值。
+5. 时间轴、步进、曲线联动可以先做已有快照和采样曲线。当前没有任意时刻完整云图。需要逐帧云图时，另做求解器采样、分块传输及内存预算。禁止把插值图标为实算帧。
+6. 界面接好后跑下文回归以及浏览器和桌面冒烟，验证工程保存重开、端口断路、热场与电场对齐、取消和大板内存提示，然后再构建 HTML 和 Windows x64 EXE。保留 desktop/BLDC_PCB_Thermal.spec 新增的 scipy.ndimage。
+
+二、已实现的入口与参数
+
+沿用现有完整工程 d，调用 engine.run(d)。d.electrical.enabled 为 true 才启用。以下为可直接粘贴到 20×10 mm、两层各 35 μm、无 Gerber 工程里的 electrical 对象。主工程设置 mode="load"，runMode="steady" 或 "pulse"，heat 和 cool 单位秒，cell 为热网格 mm。
+{
+  "enabled": true, "action": "coupled", "current_A": 5,
+  "pixel_mm": 0.1, "cell_mm": 0.2, "maps": true,
+  "rho_ohm_m": 1.724e-8, "reference_C": 20, "alpha_per_K": 0.00393,
+  "rects": [{"layer":1,"x_mm":10,"y_mm":5,"w_mm":20,"h_mm":2}],
+  "return_mode":"shared",
+  "ports":[
+    {"name":"IN","layer":1,"x_mm":0.05,"y_mm":5,"w_mm":0.1,"h_mm":2},
+    {"name":"OUT","layer":1,"x_mm":19.95,"y_mm":5,"w_mm":0.1,"h_mm":2}
+  ],
+  "rise_limit_K":20,
+  "search":{"max_A":40,"tolerance_A":0.1,"max_trials":16}
+}
+
+所有矩形 x_mm、y_mm 均为中心。Gerber 模式删除 rects 和 via_arrays。无文件且无 rects 时所有层满铜，指定 rects 后未画铜的层为空。手动阵列例子
+"via_arrays":[{"x_mm":10,"y_mm":5,"w_mm":2,"h_mm":4,"nx":1,"ny":2,"diameter_mm":0.4}]
+要让阵列跨层导流，必须在两侧画铜并把两个端口设在对应层。diameter_mm 指钻孔直径，主工程 plate 为向内生长的镀厚 μm。主工程 kcu 控制热导率，与电阻率独立。
+
+action 取值
+pick    至少一个端口，可仅传 {"layer":1,"x_mm":10,"y_mm":5}。直接在过孔中心点选可查网络。返回 electrical.network。多选时检查同网。
+dc      固定铜温，temperature_C 缺省为环境温度。至少两个端口。入口为 ports[0]，其余均为出口。current_A 为正数。过孔端口可传 {"layer":1,"via_index":0}，序号从 /preview 的 vias 数组取，必须在指定层有孔环铜。shared 为出口等电位自然分流。split 时每个出口提供正 share，和为 1，出口电位可不同。
+coupled 直流电流驱动，逐次更新铜电阻率和焦耳热，原有器件热源及 Cauer 节点可以同时启用。不要重复手加同一段铜损。脉冲从加热到冷却，普通热源和电流同步切换。非线性铜阻反馈由 alpha_per_K 控制，置零即固定电阻率。可叠加原有非线性散热。仅支持 load 下稳态与单脉冲。
+ampacity 在同一网络上改变入口电流。主工程 nonlinear.tLimitC 默认 175°C，若提供 rise_limit_K 则同时限制相对环境温升，取更严者。可选 tj_limits_C 如 {"Q1":150} 仅适用于已建封装，未指定的结温沿用有效温限。drop_limit_mV 限制最大的入口到出口绝对压降。current_A 也是计算裕量的额定电流。先验零电流背景和额定点，再用 I² 初估、扩界和二分复算，不保证 2 至 4 轮收敛。
+
+三、数据读取
+
+dc 和 coupled 读取 r.electrical，以下字段均在其中。
+ports 含 current_A（流入为正）、potential_mV、drop_mV。effective_mOhm = 1000 × 总铜耗 / I²，仅代表所选端口之间的铜路径。split 多出口时逐端显示，不存在统一 drop_mV。copper_W 为总损耗，projected_W 为耦合时映射总功率，kcl_error_A 和 power_error_W 为守恒残差。
+vias 与 via_top10 按 peak_A 降序。segments_A 依次表示 L1→L2、L2→L3 等有符号电流，各段可不同。peak_A_mm2 为孔壁最高段电流密度，copper_W 为竖直段损耗，layer_C 是热网格采样温度。
+network.shape = [层数,行数,列数]，origin_mm 是左下角外边界，pitch_mm 为实际像素。扁平编号 i=(k*行数+行)*列数+列，k 从 0 开始，行向上增加。像素中心 = origin_mm + (列+0.5,行+0.5) × pitch_mm。网络掩膜和场解码示例
+   const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+   const mask = bytes(e.network.mask_bits_le);
+   const buf = new DataView(bytes(e.fields.J_A_mm2).buffer);
+   const n = e.network.shape.reduce((a,b) => a*b,1);
+   for(let i=0,j=0;i<n;i++) if(mask[i>>3] & (1<<(i&7))) {
+     const value = buf.getFloat32(4*j++,true);
+     // 把 value 写入第 i 个物理像素，画布 Y 方向只翻转一次
+   }
+fields.J_A_mm2、drop_mV、copper_W 同一布局，小端 Float32，仅存置位像素。J 是铜箔平面分量合成，孔壁另见 vias。铜箔像素热量含接触边分摊，不能直接与孔壁竖直段求和替代总铜耗。maps=false 或主工程 fields=false 时不发电场。pick 只发掩膜。
+coupled 还包含 resolved、exceeded、peak_C、board_peak_C、margin_K、thermal_hotspot、first_exceeded、max_drop_mV。板热点给层和热单元中心及同格 via_indices_in_cell，结温给器件名。压降超限独立列出。history 每行 [秒,铜耗W,最大绝对压降mV]，稳态时间 null，脉冲电场是最后通电步 sample_s 的快照，冷却不带电。nonlinear_log.final_powers_W 最后一项为持续稳态参考铜耗。
+ampacity 读取 r.electrical.ampacity。仅 status=bracketed 时显示 allowable_A=lower_A、upper_A、margin_A 和上界 first_exceeded，trials 供查看每轮。ceiling_reached 只证明搜索到该电流仍未超限。background_exceeded 表示零电流背景已超限。undetermined 表示求解、单调性或次数条件不足。后三种禁止给出最大允许电流。需要电场图时可按下界另跑 coupled。
+
+四、数值边界及尚未完成的核心工作
+
+1. 铜图按覆盖率阈值 128 和四邻接识别，扣除钻孔、板内槽及切口，通过有铜的镀通孔孔环连接。断线、跨多网、重叠端口或错层会报错。请先核对钻孔镀属性、反焊盘、铜层顺序及 netlist。没有 CAD 网表自动对照，像素以下间隙可能造成误连或漏连。盲埋孔、镀槽纵向导电及器件内部电路未建模。
+2. pixel_mm 控制拓扑分辨率，cell_mm 是电单元允许合并的最大边长，完整铜区按 2 的幂次合并，端口和孔环保持细像素。先做 pixel_mm 减半复核连通性，再做 cell_mm 减半复核电阻、峰值与分流。钻孔至少跨两像素。热网格太粗仍会压低局部温峰，收敛前不要按热点报额定电流。
+3. 压降、温升是此模型和接触区假设下的结果。电阻支路按两端温度均值线性修正，焦耳热对半分给节点，再按铜像素占比投到热网格。孔壁沿厚度分段，未解析周向温差、焊料和接触电阻。热失控保护或不收敛只能判为无法确定。first_exceeded 是首次观察到超限的采样点，未内插精确越限时刻。同格过孔只是排查线索，未实现缩颈与过孔的自动根因归类。
+4. 电热模式 /submodel 目前选整板细热网格，cell 取原值与 submodel.fine_cell_mm 较小者，返回常规热结果，thermal_mesh=full_fine。避免截断电流回路及全局和局部重复加热。局部窗口内外双向功率交换、保持整网电势和窗口边界热通量的一致迭代尚未实现。大板可能触发内存保护，优先桌面环境。普通 Python 按默认内存预算进行该大板耦合试算时曾触发保护，未做浏览器端到端验证。
+5. 当前没有实测、独立商业软件对标或产品额定载流认证。不要把回归夹具的电流当作实际板推荐值。未编译新 EXE，未提交或推送。
+
+五、修改及实测明细
+
+solver/electrical/__init__.py、topology.py、dc.py、coupling.py、ampacity.py 新增电气模块。
+solver/engine.py 入口、手动铜区预览、分布热源、相同稳态矩阵复用、脉冲判定。
+solver/nonlinear_step.py 瞬态步内反馈。solver/submodel.py 细热网格入口和瞬态峰值处理。
+solver/verify_electrical.py 新增独立测试。desktop/BLDC_PCB_Thermal.spec 补依赖。public/thermal.zip 已按源码生成。
+
+从项目根目录执行
+python -B -X utf8 solver/verify_electrical.py
+desktop\.venv\Scripts\python.exe -B -X utf8 solver/verify_electrical.py
+python -B -X utf8 solver/verify_core.py
+python -B -X utf8 solver/verify_submodel.py
+python -B scripts/pack-thermal.py --check
+git diff --check
+
+本机普通 Python 与桌面虚拟环境的电热测试均 8/8 通过。覆盖直铜带解析电阻和 I² 标度、出口分流、四层对称孔阵列、Gerber 断线与 PTH/NPTH、冷热反馈与 Cauer、压降限值、稳态及脉冲载流、脉冲判定。verify_core 退出码 0，原有子模型回归 11/11 通过，压缩包 48 个文件校验一致。若改 Python 运行文件，重新运行 python -B scripts/pack-thermal.py。
+
+算例 A    20×10 mm 手动板，直铜带宽 2 mm，厚 35 μm，电极中心距 19.9 mm。固定电阻率 1.724e-8 Ω·m，10 A 算出 4.901086 mΩ，0.490109 W。四层对称双过孔独立测试时 10 A 分为每孔每段 5 A。
+算例 B    verify_electrical.thermal_bounds 的同一铜带，25°C 环境，h=12/10/8，温升上限 20 K，铜阻温度系数 0.00393/K，热网格 1 mm，电流容差 0.1 A。稳态通过/超限区间约 3.694 至 3.751 A，2 秒约 10.058 至 10.116 A，20 秒约 6.306 至 6.367 A。仅为算法回归。
+算例 C    本机 Gerber_PCB2_6_2026-12-25.zip，60×80 mm，四层 70/35/35/70 μm，介质 0.1968/0.9964/0.1968 mm，镀厚 20 μm，热导率 385 W/(m·K)。测试端口均在 L1，中心 (12,14.7) 和 (26.571,14.7) mm，3×3 mm，10 A。25°C 固定铜温、0.05 mm 铜图像素，电单元最大边长 0.2/0.1/0.05 mm 得 0.696140/0.698519/0.699722 mΩ，相差约 0.51%。这只检验电单元细化，尚未检验铜图像素误差。桌面 Python 调度 Intel MKL Pardiso，电单元 0.2 mm，热网格 1 mm，环境 25°C，h=12/10/8，无器件功耗。稳态端口压降 7.04036 mV，铜耗 0.070403623455275 W，热网格投影 0.070403623455275 W，板峰值约 28.198°C。不得拿来替代两颗 MOS 各 4 W 的实际工况。源码包不含用户 Gerber。

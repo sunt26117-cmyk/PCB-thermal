@@ -1,6 +1,8 @@
 // Pure engineering calculation utilities for BLDC PCB Thermal CAE (v1.0.0)
 // Zero DOM dependencies — shared across browser UI, 3D viewer, and Node unit tests.
 
+import { createDefaultElectrical, normalizeElectrical } from './electrical-utils.js';
+
 export const STACKUP_TEMPLATES = {
   1: { name: '单面板 (1L)', ratios: [], labels: [] },
   2: { name: '标准双面板 (2L)', ratios: [1.0], labels: ['Core (FR-4)'] },
@@ -1311,6 +1313,7 @@ export function createDefaultProject() {
       unit: 'ms',
     },
     timelineSyncBound: false,
+    electrical: createDefaultElectrical(),
   };
 }
 
@@ -1395,6 +1398,7 @@ export function migrateProjectV061(raw) {
     unit: snapUnit,
   };
   p.timelineSyncBound = Boolean(raw.timelineSyncBound);
+  p.electrical = normalizeElectrical(raw.electrical);
   delete p.savedSimulation;
   p.version = '1.0.0';
   return p;

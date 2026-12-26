@@ -1198,8 +1198,9 @@ def _build_submodel_snap_targets(d, g_ctx, windows):
     L = int(net_g.problem.board.layers)
     bytes_per_frame = L * net_g.ny * net_g.nx * 4
     for w in windows:
-        i0, i1, j0, j1 = w.info['inner_slice']
-        bytes_per_frame += L * max(1, i1 - i0) * max(1, j1 - j0) * 4
+        ny_i = max(1, int(w.info['ny_f']) - int(w.info['pad_b']) - int(w.info['pad_t']))
+        nx_i = max(1, int(w.info['nx_f']) - int(w.info['pad_l']) - int(w.info['pad_r']))
+        bytes_per_frame += L * ny_i * nx_i * 4
 
     max_frames = max(4, min(60, int(d.get('snapshotMaxFrames', 60))))
     max_bytes = 48 * 1024 * 1024
@@ -1377,6 +1378,8 @@ def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
     out.update(steady_probes=solved['steady'][0], t=[], probes_t=[], aux_t=[])
     if mode != 'steady':
         out.update(t=solved['t'], probes_t=[row[0] for row in solved['z']],
+                   transient_board_peak_C=solved['transient_board_peak_C'],
+                   transient_board_peak_s=solved['transient_board_peak_s'],
                    aux_t=[dict(zip(solved['aux_names'], row[0])) for row in solved['aux']],
                    transient=(solved['nonlinear_log'] or {}).get('transient'))
     for w, child in zip(windows, children):
@@ -1559,6 +1562,12 @@ def _run_local_submodel_pass(
                 x_full[lidx] = float(g_aux0[nm])
     x_full[idx_B] = recorder.sample_theta_B(0, 0.0)
 
+    def interior_peak():
+        board = x_full[:b_f.layers * net_f.ny * net_f.nx].reshape(b_f.layers, net_f.ny, net_f.nx)
+        return amb + float(board[:, win_info['pad_b']:net_f.ny-win_info['pad_t'],
+                                 win_info['pad_l']:net_f.nx-win_info['pad_r']].max())
+
+    out.update(transient_board_peak_C=interior_peak(), transient_board_peak_s=0.)
     t_now = 0.0
     t_hist = [0.0]
     p_hist = [(W_sys @ x_full).tolist()]
@@ -1637,6 +1646,9 @@ def _run_local_submodel_pass(
                             out['energy']['worst_step'] = dict(t_s=t_next, **budget)
                         max_cn_bal_W = max(max_cn_bal_W, bal_err)
                         t_now = t_next
+                        peak = interior_peak()
+                        if peak > out['transient_board_peak_C']:
+                            out.update(transient_board_peak_C=peak, transient_board_peak_s=t_now)
 
                         if snap_targets:
                             while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= t_next + 1e-9:
@@ -2259,6 +2271,9 @@ def run_submodel_ui(d):
 
     _eng.LAST_FIELD_BYTES = None
     sub_cfg = d.get('submodel') or {}
+    if (d.get('electrical') or {}).get('enabled'):
+        from electrical.coupling import run_electrical
+        return run_electrical(d, fine=True)
     margin_mm = float(sub_cfg.get('margin_mm', 15.0))
     fine_cell_mm = float(sub_cfg.get('fine_cell_mm', 0.5))
     bidirectional_power = bool(sub_cfg.get('bidirectional_power', True))
@@ -2487,12 +2502,14 @@ def _pack_window(d, raw, include_global=True):
         )
         if not converged:
             raw['notes'].append('稳态 Picard 或外层功耗反馈未达容差，请检查分项日志。')
-        peak = max(log['peak_C'] for log in logs)
+        peak = max(log['peak_C'] for log in logs) if run_mode == 'steady' else amb
+        if run_mode != 'steady' and not outer['enabled']:
+            converged = True  # Uncoupled transient steps check convergence separately.
         for key in ('global_transient', 'local_transient'):
             if raw[key]:
                 peak = max(peak, raw[key]['peak_C'])
         status = thermal_status(peak, d['nonlinear'])
-        if is_fuse_status(outer['status']):
+        if is_fuse_status(outer['status']) and (run_mode == 'steady' or outer['enabled']):
             status = outer['status']
             raw['notes'].append(f'触发熔断保护（{status}），已停止外层迭代。')
         elif is_fuse_status(status):
@@ -2515,10 +2532,15 @@ def _pack_window(d, raw, include_global=True):
 
     t_lim = float((d.get('nonlinear') or {}).get('tLimitC', 175.0))
     has_tj = any(nm.startswith('Tj_') for nm in aux_names)
-    peak_ref = max(float(raw.get('max_steady_board_C', amb)), float(raw.get('max_end_board_C', amb)))
+    peak_ref = float(raw.get('max_steady_board_C', amb))
+    if run_mode != 'steady':
+        hottest = max((global_res, local_res), key=lambda row: row['transient_board_peak_C'])
+        peak_ref = hottest['transient_board_peak_C']
+        raw['transient_board_peak_C'] = peak_ref
+        raw['transient_board_peak_s'] = hottest['transient_board_peak_s']
     if has_tj:
         tj_ids = [i for i, nm in enumerate(aux_names) if nm.startswith('Tj_')]
-        for row in [aux_steady_merged, *(r[0] for r in aux_merged)]:
+        for row in ([aux_steady_merged] if run_mode == 'steady' else [r[0] for r in aux_merged]):
             for idx in tj_ids:
                 if idx < len(row):
                     peak_ref = max(peak_ref, amb + float(row[idx]))

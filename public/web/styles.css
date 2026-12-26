@@ -1313,3 +1313,141 @@ dialog.cae-modal::backdrop {
 .gerber-report ul { max-height: 13rem; overflow: auto; margin: 6px 0; padding-left: 1.4rem; }
 .region-size { display: flex; gap: 2px; }
 .region-size input { min-width: 25px; width: 37px; }
+
+/* Electrical & Electrothermal UI */
+.el-action-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.el-tool-btn {
+  border-color: #2c4466;
+}
+
+.el-result-host {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.el-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 6px;
+}
+
+.el-stat-card {
+  background: #f8fafc;
+  border: 1px solid var(--border-light);
+  border-radius: 5px;
+  padding: 5px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.el-stat-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.el-stat-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.el-stat-val.ok { color: var(--ok); }
+.el-stat-val.warn { color: #b45309; }
+.el-stat-val.danger { color: var(--danger); }
+
+.el-event-card {
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  border-radius: 5px;
+  padding: 6px 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 4px 12px;
+  font-size: 11.5px;
+  color: #7f1d1d;
+}
+
+.el-event-card.safe {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #14532d;
+}
+
+.el-event-card strong {
+  font-family: var(--font-mono);
+}
+
+.el-banner {
+  border-radius: 5px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.el-banner.info {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+}
+
+.el-banner.warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.el-banner.error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.el-tables-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 10px;
+}
+
+@media (max-width: 980px) {
+  .el-tables-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.el-via-row {
+  cursor: pointer;
+}
+
+.el-via-row:hover {
+  background: #eff6ff;
+}
+
+.el-port-tag {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.el-port-tag.in {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.el-port-tag.out {
+  background: #e0f2fe;
+  color: #075985;
+}
+
