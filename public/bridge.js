@@ -1,4 +1,8 @@
 let w, seq = 0, fail = '', waiting = new Map();
+let nativeMode = false;
+let nativeToken = '';
+let nativeBackend = '';
+let activeAbort = null;
 
 function setEngineLabel(text, stateClass = '') {
   const el = document.getElementById('offline');
@@ -6,6 +10,12 @@ function setEngineLabel(text, stateClass = '') {
     el.textContent = text;
     el.dataset.state = stateClass;
   }
+}
+
+function hideServerOnlyElements() {
+  document.querySelectorAll('[data-server-only="true"]').forEach((el) => {
+    el.style.display = 'none';
+  });
 }
 
 function engineFail(reason) {
@@ -51,7 +61,103 @@ function bootOffline() {
   };
 }
 
+async function detectNativeBackend() {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 800);
+    const res = await fetch('/api/native-info', {
+      cache: 'no-store',
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return false;
+    const info = await res.json();
+    if (!info || !info.native || !info.token) return false;
+    nativeMode = true;
+    nativeToken = String(info.token);
+    nativeBackend = String(info.backend || 'SciPy 64-bit');
+    window.__NATIVE_DESKTOP__ = true;
+    setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
+    hideServerOnlyElements();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function nativeRequest(path, o) {
+  const endpoint = '/api/solve' + path;
+  const isBinary = path === '/archive';
+  const body = isBinary
+    ? o.body instanceof Uint8Array
+      ? o.body
+      : new Uint8Array(await o.body.arrayBuffer())
+    : o.body;
+
+  const ctrl = new AbortController();
+  activeAbort = ctrl;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': isBinary ? 'application/octet-stream' : 'application/json',
+        'X-Requested-With': 'BLDC-Thermal-Desktop',
+        'X-Desktop-Token': nativeToken,
+      },
+      body,
+      signal: ctrl.signal,
+    });
+
+    if (!res.ok) {
+      let msg = `原生求解器错误 (${res.status})`;
+      try {
+        const errData = await res.json();
+        if (errData && errData.error) msg = String(errData.error);
+      } catch (_) {}
+      throw Error(msg);
+    }
+
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/octet-stream')) {
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength < 4) throw Error('原生引擎返回数据不完整');
+      const view = new DataView(ab);
+      const jsonLen = view.getUint32(0, true);
+      if (4 + jsonLen > ab.byteLength) throw Error('原生引擎帧头长度异常');
+      const jsonStr = new TextDecoder('utf-8').decode(new Uint8Array(ab, 4, jsonLen));
+      const fieldByteLen = ab.byteLength - 4 - jsonLen;
+      // Copy into fresh aligned buffer so Float32Array never throws offset alignment error
+      const fieldAligned =
+        fieldByteLen >= 4 ? new Uint8Array(ab, 4 + jsonLen, fieldByteLen).slice().buffer : null;
+      return {
+        ok: true,
+        json: async () => {
+          const parsed = JSON.parse(jsonStr);
+          if (fieldAligned) {
+            parsed.fieldData = new Float32Array(fieldAligned);
+          }
+          return parsed;
+        },
+      };
+    }
+
+    const text = await res.text();
+    return {
+      ok: true,
+      json: async () => JSON.parse(text),
+    };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw Error('计算已停止，当前工程输入已保留。');
+    }
+    throw err;
+  } finally {
+    if (activeAbort === ctrl) activeAbort = null;
+  }
+}
+
 async function localRequest(path, o) {
+  if (nativeMode) return nativeRequest(path, o);
   if (fail) throw Error(fail);
   const raw =
     path === '/archive'
@@ -67,6 +173,14 @@ async function localRequest(path, o) {
 }
 
 function restartEngine() {
+  if (nativeMode) {
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
+    return;
+  }
   if (w) w.terminate();
   engineFail('计算已停止，当前工程输入已保留。');
   fail = '';
@@ -80,6 +194,10 @@ window.restartThermalEngine = restartEngine;
 document.addEventListener('DOMContentLoaded', () => {
   const cancelBtn = document.getElementById('cancelWork');
   if (cancelBtn) cancelBtn.onclick = restartEngine;
+  if (nativeMode) hideServerOnlyElements();
 });
 
-bootOffline();
+(async () => {
+  const isNative = await detectNativeBackend();
+  if (!isNative) bootOffline();
+})();

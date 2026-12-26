@@ -308,7 +308,7 @@ def run(d, preview=False):
     net = fvm.Network(p, nx, ny)
     dx, dy = w / nx, h / ny
     masks = {}
-    copper_only = d.get('copperOnly', False)
+    copper_only = bool(d.get('copperOnly', False))
 
     def weights(row):
         name, l, x, y, a, c, *_ = row
@@ -321,31 +321,37 @@ def run(d, preview=False):
         check(mat.sum() > 0, name + ' 区域未覆盖有效网格')
         frac = float((net.fill[int(l) - 1] * mat).sum() / mat.sum())
         actual = frac
-        if d.get('files'):
+        used_copper_overlap = False
+        if d.get('files') and net.copper is not None:
             key = int(l) - 1
-            if key not in masks:
-                masks[key] = net.copper.raster(key)
-            overlap = contact(masks[key], net.copper.pix * 1000, w, h, nx, ny, x, y, a, c) * net.active
-            actual = float(overlap.sum() / (a * c))
-            if copper_only:
-                check(actual > 0.01, name + ' 几乎未接触铜，请重新定位')
-                mat = overlap
-            if abs(actual - frac) > 0.1:
-                notes.append(f'{name} 铜图和网格覆盖差 {abs(actual - frac) * 100:.1f} 个百分点，建议加密')
+            if key in net.copper.layers:
+                if key not in masks:
+                    masks[key] = net.copper.raster(key)
+                overlap = contact(masks[key], net.copper.pix * 1000, w, h, nx, ny, x, y, a, c) * net.active * (net.fill[key] > 0)
+                actual = float(overlap.sum() / (a * c))
+                if copper_only and role == 'source':
+                    if actual > 0.01 and overlap.sum() > 0:
+                        mat = overlap
+                        used_copper_overlap = True
+                    else:
+                        notes.append(name + ' 下方未检测到有效铜焊盘，已回退为几何面积注热')
+                if abs(actual - frac) > 0.1:
+                    notes.append(f'{name} 铜图和网格覆盖差 {abs(actual - frac) * 100:.1f} 个百分点，建议加密')
         if actual < 0.5:
             notes.append(name + ' 区域铜覆盖率低于 50%')
         span = min(a / dx, c / dy)
-        info['ports'].append(dict(role=role, name=name, cells=span, fill=frac, raw=actual))
+        info['ports'].append(dict(role=role, name=name, cells=span, fill=frac, raw=actual, copperOnly=used_copper_overlap))
         if span < 3 and role == 'probe':
             notes.append(name + ' 测温区短边不足 3 格')
-        return mat.ravel() / mat.sum()
+        return mat.ravel() / mat.sum(), used_copper_overlap
 
     info['ports'] = []
     role = 'source'
     Q_unit_board = net.Qw_matrix.toarray()
     for i, row in enumerate(d['sources']):
-        vec = weights(row)
-        if copper_only:
+        vec, used_cu = weights(row)
+        if used_cu:
+            Q_unit_board[:, i] = 0.0
             j = (int(row[1]) - 1) * nx * ny
             Q_unit_board[j : j + nx * ny, i] = vec
 
@@ -353,7 +359,8 @@ def run(d, preview=False):
     W_board = sp.lil_matrix((len(d['probes']), net.K.shape[0]))
     for i, row in enumerate(d['probes']):
         j = (int(row[1]) - 1) * nx * ny
-        W_board[i, j : j + nx * ny] = weights(row)
+        vec, _ = weights(row)
+        W_board[i, j : j + nx * ny] = vec
     W_board = W_board.tocsr()
     masks.clear()
 

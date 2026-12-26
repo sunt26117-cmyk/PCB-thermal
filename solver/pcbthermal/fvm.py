@@ -22,6 +22,7 @@ equals the injected power to solver precision, which the results report.
 import contextlib
 import hashlib
 import logging
+import os
 import threading
 
 import numpy as np
@@ -35,6 +36,11 @@ from .geometry import (cover_centroids, part_weights, edge_length_on_board, near
 from .results import SteadyResult, TransientResult
 from .numfmt import num
 
+try:
+    from pypardiso import PyPardisoSolver as _PyPardisoSolver
+except Exception:
+    _PyPardisoSolver = None
+
 # Column ordering of the sparse LU: the thermal matrices are symmetric, and the symmetric minimum-degree ordering gives about half
 # the fill and 40 % less time than the default COLAMD (measured on the example board at 1 and 0.5 mm)
 ORDERING = "MMD_AT_PLUS_A"
@@ -43,8 +49,50 @@ ORDERING = "MMD_AT_PLUS_A"
 SYMMETRIC_LU_TOLERANCE = 1e-8
 # Set to False (tests, studies) to force SuperLU's default non-symmetric mode everywhere
 SYMMETRIC_LU = True
+# Set PCB_THERMAL_DISABLE_PARDISO=1 to force SciPy SuperLU even when pypardiso is installed
+USE_PARDISO = _PyPardisoSolver is not None and os.environ.get("PCB_THERMAL_DISABLE_PARDISO") != "1"
 
 log = logging.getLogger(__name__)
+
+
+def solver_backend_name():
+    """Return human-readable sparse direct solver backend identifier."""
+    if USE_PARDISO:
+        return "Intel MKL Pardiso (多核)"
+    return "SciPy SuperLU (64-bit)" if os.environ.get("PCB_THERMAL_NATIVE_64BIT") == "1" else "SciPy SuperLU (WASM)"
+
+
+class _PardisoFactor:
+    """Thin adapter around PyPardisoSolver exposing the same .solve(b) contract as SuperLU."""
+
+    def __init__(self, A_csr, mtype=2):
+        # mtype=2: real symmetric positive definite; mtype=11: real unsymmetric
+        self._A = A_csr.tocsr()
+        self._A.sum_duplicates()
+        self._A.sort_indices()
+        self._solver = _PyPardisoSolver(mtype=mtype)
+        self._solver.factorize(self._A)
+
+    def solve(self, b):
+        arr = np.asarray(b, dtype=np.float64)
+        if arr.ndim == 1:
+            return np.asarray(self._solver.solve(self._A, np.ascontiguousarray(arr)), dtype=np.float64)
+        if arr.ndim == 2:
+            if arr.shape[1] == 1:
+                out = self._solver.solve(self._A, np.ascontiguousarray(arr[:, 0]))
+                return np.asarray(out, dtype=np.float64).reshape(-1, 1)
+            cols = [np.asarray(self._solver.solve(self._A, np.ascontiguousarray(arr[:, j])), dtype=np.float64) for j in range(arr.shape[1])]
+            return np.column_stack(cols)
+        raise ValueError(f"Unsupported RHS ndim={arr.ndim}")
+
+    def __del__(self):
+        solver = getattr(self, "_solver", None)
+        if solver is not None:
+            try:
+                solver.free_memory(everything=True)
+            except Exception:
+                pass
+            self._solver = None
 
 # Blocks of the block SOR (unknowns of the merged footprints of vias that touch): the build of the dense inverse of a block of n unknowns takes about 75 n^2 bytes
 # (measured 66 to 75 n^2; 5 000 unknowns are about 1.9 GB, not the 200 MB an earlier comment said) and every inverse is kept, so the sum over the blocks is allowed
@@ -63,17 +111,14 @@ _REUSE = threading.local()
 
 def lu_factor(A):
     """!
-    @brief Sparse LU factorisation of a thermal matrix, in SuperLU's symmetric mode when the matrix allows it.
+    @brief Sparse direct factorisation of a thermal matrix (MKL Pardiso on native 64-bit if available, else SuperLU symmetric mode).
     @details The conductance matrices of the FVM, FDM and transient steps are symmetric and positive definite, so the diagonal is a good pivot:
              `diag_pivot_thresh=0` with `SymmetricMode` keeps the symmetric ordering (no row exchanges), which gives the same fill with far less work and
              workspace. The mode is used only after a cheap check (positive diagonal, symmetric values) and is kept only if a probe solve has a relative
              residual below SYMMETRIC_LU_TOLERANCE; if the check fails, the factorisation raises, or the residual is worse, the default mode is used
-             instead (never a silent wrong answer). The probe measures the backward error of the factor (a pivot that breaks down, as on an indefinite
-             matrix with a tiny diagonal, is caught: [[1e-14, 1], [1, 1e-14]] gives 7e-3); it does not measure the conditioning, so a nearly singular matrix
-             (a board almost without a path to ambient) is solved as badly as by the default mode, which has no such check either. The default mode
-             exchanged no row either on the boards measured (perm_r equal to perm_c): its extra time and memory are SuperLU's pivot search and workspace.
+             instead (never a silent wrong answer).
     @param A Square sparse matrix in W/K, any format.
-    @return scipy.sparse.linalg.SuperLU object with a solve(b) method.
+    @return Factor object with a solve(b) method.
     """
     A = A.tocsc()
     if SYMMETRIC_LU and A.shape[0] > 0:
@@ -81,7 +126,19 @@ def lu_factor(A):
         try:
             scale = float(abs(A).max())
             # Symmetry to rounding (the assembly builds both triangles from the same couplings) and a positive diagonal
-            if A.diagonal().min() > 0.0 and abs(A - A.T).max() <= 1e-12 * scale:
+            is_spd = scale > 0.0 and A.diagonal().min() > 0.0 and abs(A - A.T).max() <= 1e-12 * scale
+            if is_spd and USE_PARDISO and A.shape[0] >= 512:
+                try:
+                    pf = _PardisoFactor(A, mtype=2)
+                    x0 = 1.0 + np.arange(A.shape[0], dtype=float) / A.shape[0]
+                    b0 = A @ x0
+                    rel = float(np.linalg.norm(A @ pf.solve(b0) - b0)) / max(float(np.linalg.norm(b0)), 1e-300)
+                    if np.isfinite(rel) and rel <= SYMMETRIC_LU_TOLERANCE:
+                        return pf
+                    log.warning("Pardiso SPD residual %.2e too large; falling back to SuperLU", rel)
+                except Exception as exc:
+                    log.warning("Pardiso SPD failed (%s); falling back to SuperLU", exc)
+            if is_spd:
                 lu = spla.splu(A, permc_spec=ORDERING, diag_pivot_thresh=0.0, options={"SymmetricMode": True})
                 # The probe is a ramp, so that the residual tests the whole factor and not one eigenvector
                 x0 = 1.0 + np.arange(A.shape[0], dtype=float) / A.shape[0]

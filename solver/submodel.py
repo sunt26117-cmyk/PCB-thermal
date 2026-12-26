@@ -17,6 +17,7 @@ Implements:
   directional flux cancellation.
 """
 import math
+import os
 import time as _time
 import tracemalloc
 import numpy as np
@@ -47,10 +48,11 @@ from physics_nonlinear import (
     h_radiation,
 )
 
-# Pyodide 32-bit WASM safety guardrails
-MAX_SUBMODEL_RASTER_PIXELS = 4_000_000   # ~4 MB uint8 per layer
-MAX_SUBMODEL_CELLS = 120_000             # total local cells (L * nx_f * ny_f)
-MAX_SUBMODEL_TIMESTEPS = 400             # max internal transient steps
+# Safety guardrails: tighter in 32-bit browser WASM, expanded in native 64-bit desktop EXE
+_NATIVE_64 = os.environ.get("PCB_THERMAL_NATIVE_64BIT") == "1"
+MAX_SUBMODEL_RASTER_PIXELS = 16_000_000 if _NATIVE_64 else 4_000_000
+MAX_SUBMODEL_CELLS = 400_000 if _NATIVE_64 else 120_000
+MAX_SUBMODEL_TIMESTEPS = 1200 if _NATIVE_64 else 400
 
 COUPLING_MODE_LABEL = "单向热边界 + 双向功耗反馈"
 SHELL_BOUNDARY_LABEL = "单向外壳热边界（Air/Shell_in 温度取自全局粗模型）"
@@ -606,14 +608,17 @@ def _build_submodel_network(
             if s_col > 1e-15:
                 Q_unit_sub[:, col_i] /= s_col
     copper_only = bool(d.get('copperOnly', False))
-    if copper_only and gerber_layers:
+    if copper_only and gerber_layers and net_f.copper is not None:
         for i, row in enumerate(sub_sources):
             _, l, lx, ly, a, c, _ = row
-            rmask = net_f.copper.raster(int(l) - 1)
-            ov = contact(rmask, net_f.copper.pix * 1000.0, sub_w, sub_h, nx_f, ny_f, lx, ly, a, c) * net_f.active
-            if ov.sum() > 0:
-                j0 = (int(l) - 1) * nx_f * ny_f
-                Q_unit_sub[j0 : j0 + nx_f * ny_f, i] = ov.ravel() / ov.sum()
+            key = int(l) - 1
+            if key in net_f.copper.layers:
+                rmask = net_f.copper.raster(key)
+                ov = contact(rmask, net_f.copper.pix * 1000.0, sub_w, sub_h, nx_f, ny_f, lx, ly, a, c) * net_f.active * (net_f.fill[key] > 0)
+                if ov.sum() > 0 and (ov.sum() / max(a * c, 1e-9)) > 0.01:
+                    Q_unit_sub[:, i] = 0.0
+                    j0 = key * nx_f * ny_f
+                    Q_unit_sub[j0 : j0 + nx_f * ny_f, i] = ov.ravel() / ov.sum()
 
     W_sub_board = sp.lil_matrix((len(sub_probes), net_f.K.shape[0]))
     for i, row in enumerate(sub_probes):
@@ -1277,14 +1282,17 @@ def _prepare_global_network(d):
 
     Q_unit_g = net_g.Qw_matrix.toarray()
     copper_only = bool(d.get('copperOnly', False))
-    if copper_only and d.get('files'):
+    if copper_only and d.get('files') and net_g.copper is not None:
         for i, row in enumerate(d['sources']):
             _, l, x, y, a, c, _ = row
-            rmask = net_g.copper.raster(int(l) - 1)
-            ov = contact(rmask, net_g.copper.pix * 1000.0, w, h, nx_g, ny_g, x, y, a, c) * net_g.active
-            if ov.sum() > 0:
-                j0 = (int(l) - 1) * nx_g * ny_g
-                Q_unit_g[j0 : j0 + nx_g * ny_g, i] = ov.ravel() / ov.sum()
+            key = int(l) - 1
+            if key in net_g.copper.layers:
+                rmask = net_g.copper.raster(key)
+                ov = contact(rmask, net_g.copper.pix * 1000.0, w, h, nx_g, ny_g, x, y, a, c) * net_g.active * (net_g.fill[key] > 0)
+                if ov.sum() > 0 and (ov.sum() / max(a * c, 1e-9)) > 0.01:
+                    Q_unit_g[:, i] = 0.0
+                    j0 = key * nx_g * ny_g
+                    Q_unit_g[j0 : j0 + nx_g * ny_g, i] = ov.ravel() / ov.sum()
 
     W_board_g = sp.lil_matrix((len(d.get('probes') or []), net_g.K.shape[0]))
     for i, row in enumerate(d.get('probes') or []):

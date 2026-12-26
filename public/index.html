@@ -34,6 +34,7 @@
         <button id="btnLoadSampleZip" type="button" class="btn btn-dark">示例 Gerber</button>
         <button id="btnResetDemo" type="button" class="btn btn-dark">恢复默认</button>
         <a id="btnDownloadHtml" href="/download/BLDC_PCB_Thermal_v1.0.html" download="BLDC_PCB_Thermal_v1.0.html" class="btn btn-dark" data-server-only="true">下载单文件 HTML</a>
+        <a id="btnDownloadExeKit" href="/download/BLDC_PCB_Thermal_Windows_EXE_Kit.zip" download="BLDC_PCB_Thermal_Windows_EXE_Kit.zip" class="btn btn-dark" data-server-only="true" title="包含原生 64 位 Python 高速求解器与一键打包 .exe 脚本（5~15x 提速）">下载 Windows EXE 套件</a>
         <button id="btnGuide" type="button" class="btn btn-dark">工程指南</button>
       </div>
 
@@ -373,6 +374,10 @@
                 <button id="btnClearSources" type="button" class="btn btn-xs">清空</button>
               </div>
             </div>
+            <label class="inline-check" style="margin:2px 0 4px;" title="导入 Gerber 后，将器件功耗仅按框内实际铜焊盘面积分配，避免向封装下方无铜 FR-4 缝隙注热导致虚假高温热点">
+              <input id="chkCopperOnly" type="checkbox" checked>
+              <span style="font-size:11.5px;">热源仅注入铜焊盘（忽略封装下无铜 FR-4 缝隙）</span>
+            </label>
             <div class="mini-table-wrap">
               <table class="mini-table">
                 <thead>

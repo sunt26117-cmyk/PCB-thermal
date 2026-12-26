@@ -1196,7 +1196,7 @@ export function createDefaultProject() {
     mode: 'load', // 'load' (simultaneous) | 'unit' (1W matrix)
     runMode: 'pulse', // 'steady' | 'pulse' | 'multistage' | 'periodic'
     focus: 0,
-    copperOnly: false,
+    copperOnly: true,
     files: [],
     edge: null,
     drill: null,

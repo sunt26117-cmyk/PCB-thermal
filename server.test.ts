@@ -80,6 +80,19 @@ test('Express server serves HTML, worker assets, health check, and thermal bundl
     assert.ok(!dlHtml.includes('/web/styles.css'));
     assert.ok(!dlHtml.includes('/vendor/three'));
 
+    // Native 64-bit Windows Desktop & EXE Kit download
+    const kitRes = await fetch(`${baseUrl}/download/BLDC_PCB_Thermal_Windows_EXE_Kit.zip`);
+    assert.equal(kitRes.status, 200);
+    assert.ok(
+      (kitRes.headers.get('content-disposition') || '').includes(
+        'BLDC_PCB_Thermal_Windows_EXE_Kit.zip'
+      )
+    );
+    const kitBuf = Buffer.from(await kitRes.arrayBuffer());
+    assert.ok(kitBuf.length > 200_000, 'Windows EXE Kit ZIP should include solver, UI, and offline Three.js');
+    assert.equal(kitBuf[0], 0x50);
+    assert.equal(kitBuf[1], 0x4b);
+
     // Unknown route returns 404
     const notFound = await fetch(`${baseUrl}/does-not-exist`);
     assert.equal(notFound.status, 404);

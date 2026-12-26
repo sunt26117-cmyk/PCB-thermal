@@ -407,6 +407,7 @@ function syncFormFromState() {
   $('inSteps').value = p.steps;
   if ($('inFocusMm')) $('inFocusMm').value = Number(p.focus || 0);
   if ($('chkShowSilk2D')) $('chkShowSilk2D').checked = store.state.view.showSilkscreen !== false;
+  if ($('chkCopperOnly')) $('chkCopperOnly').checked = p.copperOnly !== false;
 
   // Submodeling settings
   const sub = p.submodel || { enabled: false, margin_mm: 15, fine_cell_mm: 0.5, bidirectional_power: true, target_source: '' };
@@ -2230,6 +2231,14 @@ function bindEvents() {
     refreshPreview();
     showToast(`已应用工程推荐网格 ${rec.cellMm} mm`);
   };
+
+  if ($('chkCopperOnly')) {
+    $('chkCopperOnly').onchange = () => {
+      store.state.project.copperOnly = $('chkCopperOnly').checked;
+      store.markProjectDirty();
+      syncFormFromState();
+    };
+  }
 
   // Adaptive Thermal Submodeling controls
   if ($('chkSubmodel')) {
