@@ -1088,3 +1088,21 @@ dialog.cae-modal::backdrop {
     min-height: 220px;
   }
 }
+
+.runtime-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  padding: 4px 12px;
+  background: #e9eef5;
+  color: #334155;
+  font-size: 11px;
+}
+.runtime-strip:has(> [hidden]):not(:has(#workProgress:not([hidden]), #nativeMemory:not([hidden]), #workOutcome:not(:empty))) {
+  display: none;
+}
+.runtime-strip progress { width: 6rem; vertical-align: middle; }
+.gerber-report { overflow-wrap: anywhere; font-size: 12px; color: #334155; }
+.gerber-report ul { max-height: 13rem; overflow: auto; margin: 6px 0; padding-left: 1.4rem; }
+.region-size { display: flex; gap: 2px; }
+.region-size input { min-width: 25px; width: 37px; }

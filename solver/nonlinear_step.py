@@ -30,6 +30,10 @@ class SteadyGuard:
 
     def check(self, iteration, delta, power, peak):
         status = thermal_status(peak, self.config)
+        # The first radiation estimate uses cold surfaces. A temperature
+        # overshoot alone does not establish positive power feedback.
+        if status == 'thermal_runaway_risk' and not np.any(power > self.base_power):
+            status = 'limit_exceeded'
         if iteration > 3 and delta > 1.15 * self.previous:
             self.growth += 1
             self.relax = max(0.15, 0.7 * self.relax)

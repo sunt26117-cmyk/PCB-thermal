@@ -13,6 +13,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   buildColormapLUT,
   computeFieldBounds,
+  localFieldMetadata,
   extractFieldSlice,
   sampleActiveThermalAtMM,
 } from './physics-utils.js';
@@ -129,6 +130,11 @@ const THERMAL_VERT = /* glsl */ `
 
 const THERMAL_FRAG = /* glsl */ `
   uniform sampler2D uTempTex;
+  uniform sampler2D uLocalTex;
+  uniform int uLocalCount;
+  uniform vec4 uRegion[24];
+  uniform vec4 uTile[24];
+  uniform vec2 uLocalTexel;
   uniform sampler2D uLutTex;
   uniform sampler2D uCopperTex;
   uniform float uMinRise;
@@ -147,6 +153,16 @@ const THERMAL_FRAG = /* glsl */ `
       return;
     }
     float rise = texture2D(uTempTex, vUv).r;
+    for (int i = 0; i < 24; i++) {
+      if (i >= uLocalCount) break;
+      vec4 region = uRegion[i];
+      if (vUv.x >= region.x && vUv.y >= region.y && vUv.x <= region.z && vUv.y <= region.w) {
+        vec2 p = (vUv - region.xy) / (region.zw - region.xy);
+        vec4 tile = uTile[i];
+        rise = texture2D(uLocalTex, clamp(mix(tile.xy - uLocalTexel * .5, tile.zw + uLocalTexel * .5, p), tile.xy, tile.zw)).r;
+        break;
+      }
+    }
     float norm = clamp((rise - uMinRise) / max(uMaxRise - uMinRise, 0.0001), 0.0, 1.0);
     vec3 heatCol = texture2D(uLutTex, vec2(norm, 0.5)).rgb;
 
@@ -438,6 +454,7 @@ export class PCBViewer3D {
     for (const e of this.layerEntries) {
       if (e.copperTex) e.copperTex.dispose();
       if (e.tempTex) e.tempTex.dispose();
+      if (e.localTex) e.localTex.dispose();
     }
     this.layerEntries = [];
     this.dielectricEntries = [];
@@ -518,6 +535,11 @@ export class PCBViewer3D {
       const shaderMat = new THREE.ShaderMaterial({
         uniforms: {
           uTempTex: { value: tempTex },
+          uLocalTex: { value: tempTex },
+          uLocalCount: { value: 0 },
+          uRegion: { value: Array.from({ length: 24 }, () => new THREE.Vector4()) },
+          uLocalTexel: { value: new THREE.Vector2() },
+          uTile: { value: Array.from({ length: 24 }, () => new THREE.Vector4()) },
           uLutTex: { value: this.lutTex },
           uCopperTex: { value: copperTex },
           uMinRise: { value: 0.0 },
@@ -953,15 +975,54 @@ export class PCBViewer3D {
           scope,
           amb,
           this.boardMeta?.fill,
-          resData?.submodel_fields_meta || null
+          localFieldMetadata(resData)
         );
         minRise = b.minRise;
         maxRise = b.maxRise;
       }
     }
 
+    const local = hasField ? localFieldMetadata(resData).slice(0, 24) : [];
+    // Each tile occupies its own rows. A half-texel clamp avoids bleeding at seams.
+    const limit = this.renderer.capabilities.maxTextureSize;
+    const tiles = [];
+    let width = 1;
+    let height = 0;
+    for (const sub of local) {
+      if (sub.nx > limit || height + sub.ny > limit) break;
+      tiles.push({ sub, y: height });
+      width = Math.max(width, sub.nx);
+      height += sub.ny;
+    }
     for (const entry of this.layerEntries) {
       const u = entry.shaderMat.uniforms;
+      u.uLocalCount.value = 0;
+      if (entry.localTex) {
+        entry.localTex.dispose();
+        entry.localTex = null;
+        u.uLocalTex.value = entry.tempTex;
+      }
+      if (tiles.length) {
+        const values = new Float32Array(width * height);
+        for (const { sub, y } of tiles) {
+          const slice = extractFieldSlice(fieldData, sub, mIdx, cIdx, entry.layerIdx);
+          if (!slice) continue;
+          const k = u.uLocalCount.value++;
+          u.uRegion.value[k].set(sub.x0_mm / resData.w, sub.y0_mm / resData.h,
+            (sub.x0_mm + sub.w_mm) / resData.w, (sub.y0_mm + sub.h_mm) / resData.h);
+          u.uTile.value[k].set(.5 / width, (y + .5) / height,
+            (sub.nx - .5) / width, (y + sub.ny - .5) / height);
+          for (let i = 0; i < sub.ny; i++) {
+            values.set(slice.subarray(i * sub.nx, (i + 1) * sub.nx), (y + i) * width);
+          }
+        }
+        const texture = new THREE.DataTexture(values, width, height, THREE.RedFormat, THREE.FloatType);
+        texture.minFilter = texture.magFilter = THREE.LinearFilter;
+        texture.needsUpdate = true;
+        entry.localTex = texture;
+        u.uLocalTex.value = texture;
+        u.uLocalTexel.value.set(1 / width, 1 / height);
+      }
       u.uHasField.value = hasField ? 1.0 : 0.0;
       u.uMinRise.value = minRise;
       u.uMaxRise.value = maxRise;
@@ -1149,6 +1210,7 @@ export class PCBViewer3D {
     for (const e of this.layerEntries) {
       if (e.copperTex) e.copperTex.dispose();
       if (e.tempTex) e.tempTex.dispose();
+      if (e.localTex) e.localTex.dispose();
     }
     if (this.lutTex) this.lutTex.dispose();
     if (this.envRT) this.envRT.dispose();

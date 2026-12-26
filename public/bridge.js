@@ -28,7 +28,8 @@ function engineFail(reason) {
 function bootOffline() {
   fail = '';
   setEngineLabel('引擎加载中…', 'loading');
-  w = new Worker('/worker.js');
+  const localRuntime = new URLSearchParams(location.search).get('runtime') === 'local';
+  w = new Worker(localRuntime ? '/worker.js?runtime=local' : '/worker.js');
   w.onerror = (e) =>
     engineFail(e.message || '浏览器无法加载计算引擎，请刷新重试');
   w.onmessage = ({ data }) => {
@@ -203,6 +204,17 @@ function restartEngine() {
   setEngineLabel('重启中…', 'loading');
   bootOffline();
 }
+
+window.readDesktopStatus = async (signal) => {
+  if (!nativeMode) return null;
+  const response = await fetch('/api/runtime-status', {
+    headers: { 'X-Desktop-Token': nativeToken },
+    cache: 'no-store',
+    signal,
+  });
+  if (!response.ok) throw Error('无法读取原生进程状态');
+  return response.json();
+};
 
 window.localRequest = localRequest;
 window.restartThermalEngine = restartEngine;

@@ -6,6 +6,7 @@ import { createDefaultProject, migrateProjectV061 } from './physics-utils.js';
 export function createInitialState() {
   return {
     project: createDefaultProject(),
+    projectRevision: 0,
     board: null,
     view: {
       viewportTab: '2d', // '2d' | '3d' | 'matrix'
@@ -85,6 +86,8 @@ export class StateStore {
       heatsinkBlocks: p.heatsinkBlocks,
       packages: p.packages,
       multistage: p.multistage,
+      powerModels: p.nonlinear?.powerModels,
+      submodelTarget: p.submodel?.target_source,
     });
     this.state.history.undo.push(snap);
     if (this.state.history.undo.length > 30) this.state.history.undo.shift();
@@ -103,6 +106,8 @@ export class StateStore {
         heatsinkBlocks: p.heatsinkBlocks,
         packages: p.packages,
         multistage: p.multistage,
+        powerModels: p.nonlinear?.powerModels,
+        submodelTarget: p.submodel?.target_source,
       })
     );
     const parsed = JSON.parse(prev);
@@ -112,6 +117,9 @@ export class StateStore {
     p.heatsinkBlocks = parsed.heatsinkBlocks || [];
     if (Array.isArray(parsed.packages)) p.packages = parsed.packages;
     if (Array.isArray(parsed.multistage)) p.multistage = parsed.multistage;
+    if (p.nonlinear && parsed.powerModels) p.nonlinear.powerModels = parsed.powerModels;
+    if (p.submodel && parsed.submodelTarget != null) p.submodel.target_source = parsed.submodelTarget;
+    this.state.view.selectedItem = null;
     this.markProjectDirty('geometry');
     return true;
   }
@@ -128,6 +136,8 @@ export class StateStore {
         heatsinkBlocks: p.heatsinkBlocks,
         packages: p.packages,
         multistage: p.multistage,
+        powerModels: p.nonlinear?.powerModels,
+        submodelTarget: p.submodel?.target_source,
       })
     );
     const parsed = JSON.parse(next);
@@ -137,6 +147,9 @@ export class StateStore {
     p.heatsinkBlocks = parsed.heatsinkBlocks || [];
     if (Array.isArray(parsed.packages)) p.packages = parsed.packages;
     if (Array.isArray(parsed.multistage)) p.multistage = parsed.multistage;
+    if (p.nonlinear && parsed.powerModels) p.nonlinear.powerModels = parsed.powerModels;
+    if (p.submodel && parsed.submodelTarget != null) p.submodel.target_source = parsed.submodelTarget;
+    this.state.view.selectedItem = null;
     this.markProjectDirty('geometry');
     return true;
   }
@@ -146,6 +159,7 @@ export class StateStore {
    * while PRESERVING previous simulation results for inspection & comparison.
    */
   markProjectDirty(reason = 'project') {
+    this.state.projectRevision++;
     if (this.state.result.data) {
       this.state.result.stale = true;
     }
@@ -174,14 +188,18 @@ export class StateStore {
     this.emit('board');
   }
 
-  setResult(data, fieldData, summary) {
+  setResult(data, fieldData, summary, inputs) {
     const prevSummary = this.state.result.snapshotSummary;
     this.state.result = {
       data,
       fieldData: fieldData || null,
       stale: false,
       solvedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      snapshotAmbient: Number(this.state.project.ambient || 25),
+      snapshotAmbient: Number(this.state.project.ambient ?? 25),
+      snapshotTime: new Date().toISOString(),
+      snapshotProbes: this.state.project.probes.map((row) => row[0]),
+      snapshotCases: this.state.project.mode === 'unit' ? this.state.project.sources.map((row) => row[0]) : ['同时发热'],
+      snapshotInputs: inputs,
       snapshotSummary: summary,
       previousSummary: prevSummary,
     };
@@ -202,7 +220,7 @@ export class StateStore {
       fieldData: null,
       stale: false,
       solvedAt: null,
-      snapshotAmbient: Number(this.state.project.ambient || 25),
+      snapshotAmbient: Number(this.state.project.ambient ?? 25),
       snapshotSummary: null,
       previousSummary: null,
     };
@@ -221,8 +239,12 @@ export class StateStore {
 
   loadProject(rawObj) {
     const migrated = migrateProjectV061(rawObj);
+    this.state.projectRevision++;
     this.state.project = migrated;
     this.state.board = null;
+    this.state.measuredCsv = null;
+    this.state.view.selectedItem = null;
+    this.state.view.selectedComponentRef = null;
     this.clearResult({ clearBoard: true });
     this.emit('project-loaded');
   }

@@ -47,7 +47,8 @@ test('Express server serves HTML, worker assets, health check, and thermal bundl
     const bridgeRes = await fetch(`${baseUrl}/bridge.js`);
     assert.equal(bridgeRes.status, 200);
     const bridgeJs = await bridgeRes.text();
-    assert.ok(bridgeJs.includes("new Worker('/worker.js')"));
+    assert.ok(bridgeJs.includes("'/worker.js'"));
+    assert.ok(bridgeJs.includes("'/worker.js?runtime=local'"));
 
     const workerRes = await fetch(`${baseUrl}/worker.js`);
     assert.equal(workerRes.status, 200);

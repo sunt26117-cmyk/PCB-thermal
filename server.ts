@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const LOCAL_RUNTIME = process.env.PCB_THERMAL_PYODIDE_DIR;
 const THREE_BUILD_DIR = path.join(__dirname, 'node_modules', 'three', 'build');
 const THREE_ADDONS_DIR = path.join(__dirname, 'node_modules', 'three', 'examples', 'jsm');
 
@@ -21,6 +22,10 @@ export function createApp(): Express {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ native: false });
   });
+
+  if (LOCAL_RUNTIME) {
+    app.use('/runtime/pyodide', express.static(path.resolve(LOCAL_RUNTIME)));
+  }
 
   // Serve Three.js and addons 100% locally (zero external CDN dependency)
   app.use('/vendor/three/addons', express.static(THREE_ADDONS_DIR));

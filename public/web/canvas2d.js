@@ -2,6 +2,7 @@
 // Never clears simulation results on layer switch; samples raw Float32Array on click/hover.
 
 import {
+  localFieldMetadata,
   buildColormapLUT,
   computeFieldBounds,
   computeFocusViewForPoint,
@@ -334,13 +335,15 @@ export class PCBEditor2D {
           return;
         }
         if (this.dragState.type === 'move') {
+          const firstMove = !this.dragState.moved;
           this.dragState.moved = true;
           if (this.onMoveRect) {
             this.onMoveRect(
               this.dragState.hit,
               xMm - this.dragState.offsetX,
               yMm - this.dragState.offsetY,
-              false
+              false,
+              firstMove
             );
           }
           this.render();
@@ -628,7 +631,7 @@ export class PCBEditor2D {
 
     // 2. Thermal field overlay (raw Float32Array slice for activeLayer — NEVER lost on layer switch!)
     const res = st.result;
-    const subMeta = res?.data?.submodel_fields_meta || null;
+    const localFields = localFieldMetadata(res?.data);
     if (st.view.showThermalOverlay && res?.fieldData && res?.data?.fields_meta) {
       const meta = res.data.fields_meta;
       const slice = extractFieldSlice(
@@ -654,7 +657,7 @@ export class PCBEditor2D {
             scope,
             amb,
             st.board?.fill,
-            subMeta
+            localFields
           );
           minRise = b.minRise;
           maxRise = b.maxRise;
@@ -690,7 +693,8 @@ export class PCBEditor2D {
         ctx.drawImage(this.heatOffscreen, ox, oy, w * scale, h * scale);
 
         // 2b. High-resolution Adaptive Submodel thermal patch (seamlessly drawn with same LUT/scale)
-        if (subMeta && subMeta.nx > 0 && subMeta.ny > 0) {
+        for (const subMeta of localFields) {
+          if (subMeta.nx <= 0 || subMeta.ny <= 0) continue;
           const subSlice = extractFieldSlice(
             res.fieldData,
             subMeta,
@@ -918,8 +922,10 @@ export class PCBEditor2D {
     });
 
     // 7b. Adaptive Thermal Submodel Window Frame (cyan dashed = cut edge, solid = real PCB edge)
-    const subWin = res?.data?.submodel?.window;
-    if (subMeta && subWin) {
+    const windows = res?.data?.submodel_windows || [res?.data?.submodel];
+    for (const [k, subMeta] of localFields.entries()) {
+      const subWin = windows[k]?.window;
+      if (!subWin) continue;
       const xL = subMeta.x0_mm;
       const xR = subMeta.x0_mm + subMeta.w_mm;
       const yB = subMeta.y0_mm;

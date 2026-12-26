@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BLDC PCB Thermal CAE v1.0 — Native 64-bit Desktop Launcher & Local Solver Server.
+"""BLDC PCB Thermal CAE v1.0.0 — Native 64-bit Desktop Launcher & Local Solver Server.
 
 Runs the full FVM + Adaptive Thermal Submodeling solver natively on 64-bit Python
 (NumPy / SciPy / optional Intel MKL Pardiso) and serves the existing 2D/3D web UI
@@ -25,12 +25,25 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+if __package__:
+    from .runtime_status import working_set_bytes
+else:
+    from runtime_status import working_set_bytes
+
 # Enable 64-bit native solver headroom before importing solver modules
 os.environ.setdefault("PCB_THERMAL_NATIVE_64BIT", "1")
 _default_threads = str(max(1, min(8, os.cpu_count() or 4)))
 os.environ.setdefault("OMP_NUM_THREADS", _default_threads)
 os.environ.setdefault("MKL_NUM_THREADS", _default_threads)
 os.environ.setdefault("OPENBLAS_NUM_THREADS", _default_threads)
+
+# MKL loads CPU-specific kernels at runtime, also in spawned solver workers.
+if sys.platform == "win32" and os.environ.get("PCB_THERMAL_DISABLE_PARDISO") != "1":
+    _mkl_dir = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(sys.prefix) / "Library" / "bin"
+    _runtime = next(_mkl_dir.glob("mkl_rt*.dll"), None)
+    if _runtime:
+        _mkl_dll_handle = os.add_dll_directory(str(_mkl_dir))
+        os.environ["PYPARDISO_MKL_RT"] = str(_runtime)
 
 MAX_BODY_BYTES = 128 * 1024 * 1024  # 128 MB cap for large Gerber ZIP uploads
 ALLOWED_SOLVE_PATHS = frozenset({"archive", "parts", "preview", "run", "submodel"})
@@ -340,6 +353,20 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 )
                 return
 
+            if route == "/api/runtime-status":
+                valid = self._is_allowed_loopback_request() and secrets.compare_digest(
+                    self.headers.get("X-Desktop-Token", ""), session_token)
+                if not valid:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid desktop session"})
+                    return
+                with runtime.state:
+                    pid = runtime.worker.pid if runtime.worker and runtime.worker.is_alive() else None
+                    active = bool(runtime.active)
+                self._send_json(HTTPStatus.OK, dict(
+                    launcher=working_set_bytes(os.getpid()), solver=working_set_bytes(pid),
+                    solver_pid=pid, busy=active))
+                return
+
             if route == "/api/native-info":
                 if not self._is_allowed_loopback_request():
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host/origin"})
@@ -348,6 +375,7 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                     HTTPStatus.OK,
                     {
                         "native": True,
+                        "version": "1.0.0",
                         "backend": runtime.backend_name,
                         "cpus": os.cpu_count() or 1,
                         "python": sys.version.split()[0],
@@ -501,7 +529,7 @@ def main() -> None:
             import webview
 
             webview.create_window(
-                "BLDC PCB Thermal CAE v1.0 — 原生 64 位高速求解版",
+                "BLDC PCB Thermal CAE v1.0.0 — 原生 64 位高速求解版",
                 url,
                 width=1480,
                 height=920,

@@ -1,31 +1,61 @@
-# BLDC PCB Thermal
+# BLDC PCB Thermal CAE 1.0.0
 
-面向 BLDC 三相桥与分流电阻的 PCB 瞬态热分析工具。支持导入 Gerber ZIP、手动框选发热焊盘与漏极边缘测点、外壳集中参数模型、Cauer 封装热网络和分段功耗。计算在本机完成。
+PCB 瞬态和稳态热分析工作台。支持 Gerber 与 Excellon 导入、热源与测点编辑、TIM 与散热器接触、Cauer 封装热网络、非线性功耗和局部细网格。仿真在当前设备上运行。
 
 ## 运行
 
-- 单文件版从 [Releases](../../releases) 下载 PCB_Thermal_v0.6.1.html，用桌面 Chrome 或 Edge 打开。
-- Windows x64 便携版解压后运行根目录 start.bat。
-- 源码版建议 Python 3.12，在项目目录执行以下命令，首次需联网安装依赖。
+| 方式 | 启动 | 依赖 |
+|---|---|---|
+| Web 源码 | 根目录执行 `npm install` 和 `npm run dev`，打开终端给出的地址 | Node.js 24，默认在线加载 Pyodide |
+| Windows 源码 | 根目录安装 `desktop/requirements.txt`，执行 `python desktop/app_desktop.py` | Windows x64，建议 Python 3.12 |
+| Windows EXE 套件 | 解压 `public/BLDC_PCB_Thermal_Windows_EXE_Kit.zip`，双击 `run_native.bat` 或 `build_exe.bat` | 初次安装依赖需要下载包或配置本地 wheel 目录 |
+| 单文件 HTML | 用 Chrome 或 Edge 打开 `public/BLDC_PCB_Thermal_v1.0.html` | 自带界面、示例和求解器，默认在线加载 Pyodide |
 
-```sh
-cd Thermal
-python -m pip install -r requirements.txt
-python app.py
+Windows EXE 支持离线求解。若电脑没有可用的 WebView2，可加 `--browser` 使用系统浏览器打开本机界面。运行器仅监听 `127.0.0.1`。示例文件为 [BLDC.zip](public/sample/BLDC.zip)。
+
+## Gerber 和结果
+
+- 导入检查列出铜层文件、板框、钻孔识别和预览提示。MOS 和分流电阻分类基于位号与标签，建立热源前需核对器件位置及实际功耗。
+- 工程 JSON 保存输入，兼容 0.6.1。编辑后会在当前浏览器的 IndexedDB 写入一份恢复副本。恢复副本与网址及浏览器配置绑定，长期保存请使用「保存工程」。
+- 曲线 CSV 导出当前选中工况，温度单位是 °C，可以用 Excel 打开。计算报告 JSON 保存输入参数、温升序列与诊断，打印报告支持浏览器的「保存为 PDF」。
+- 原生界面显示主进程及求解进程的工作集、求解进程峰值。计算阶段实时显示已用时，同参数重算用上次耗时估计剩余时间，Picard 轮次在求解结束后读取。
+- 局部窗口的热边界由全板粗解提供。能量收支记录环境散热、跨界导热、共享节点热流和储热。数值一致性通过仍需要实板数据校准。
+
+## 源码目录
+
+| 目录 | 内容 |
+|---|---|
+| `solver/` | Python 求解器和数值回归 |
+| `public/web/` | Workbench 前端、2D/3D 温度视图和导出 |
+| `desktop/` | 本地服务、Windows 打包和启动脚本 |
+| `scripts/` | 发布构建、Pyodide 离线准备和 EXE 启动检查 |
+| `.github/workflows/` | Linux 测试和 Windows x64 构建 |
+
+## 构建和复验
+
+```powershell
+npm run lint
+npm test
+npm run test:core
+npm run test:desktop
+npm run build:release
+npm run check:solver-bundle
 ```
 
-用 sample/BLDC.zip 练习。选择逐个激励，六 MOS 和一个分流电阻可得到 49 条响应曲线。矩阵的行对应测点，列对应热源。详见[使用指南](Thermal/使用指南.md)。
+`build:solver` 从 `solver/` 重新生成 `public/thermal.zip`。`build:html` 会先同步求解器，再用声明的 esbuild 依赖生成单文件 HTML。`build:desktop` 生成安装与打包套件。发布产物放在 `public/`。Windows 构建后可用 `python scripts/smoke-exe.py 路径\BLDC_PCB_Thermal_v1.0.exe` 检查启动、预览、求解和内存状态。
 
-## 开发和验证
+### Web 离线部署
 
-在仓库根目录安装 JavaScript 依赖（`npm install`），并为 Python 安装 NumPy、SciPy。使用以下命令执行回归。
+先在可联网环境准备固定版本的 Pyodide、NumPy、SciPy 和 OpenBLAS，再把运行时目录与项目移到脱机环境。项目的 Node 依赖需提前安装好。
 
-- `npm test` 依次运行 Web 与 Python 测试。任一阶段失败时返回非零退出码。
-- `npm run test:web` 检查 Express 服务和前端数值工具。
-- `python -B solver/verify_submodel.py` 输出逐项结果。添加 `--json` 可获取完整指标与各项阈值。
+```powershell
+python scripts/sync-pyodide.py D:\Runtime\pyodide-0.27.7
+$env:PCB_THERMAL_PYODIDE_DIR = 'D:\Runtime\pyodide-0.27.7'
+npm run dev
+```
 
-子模型能量审计只覆盖内部未知量。输入功率减去环境散热、截断面热流、共享节点热流及储热率得到差额，正向热流指流出内部区域。稳态 Picard 同时检查温度、功耗和能量差额（输入功率的 0.1%，绝对下限 1e-8 W）。非线性瞬态采用逐步 Picard 迭代。每段起始用两个后向欧拉半步，随后在隐式中点更新功耗、铜导热系数与换热系数。局部模型按局部温度及整板特征长度计算自然对流和辐射。迭代超限时内部时间步最多连续二分 3 层，保留原输出时刻与功率切换点。仍未收敛时停止并报告时刻、温度及迭代差额。温度超过设定值时标记超限，超过设定值 50 °C 时触发热失控风险保护。报告中的横向 Q_cut 曲线仅统计横向面导热，能量审计还计入跨界的其他连接。
+打开 `http://localhost:3000/?runtime=local` 使用 Web 工作台，或者打开 `http://localhost:3000/BLDC_PCB_Thermal_v1.0.html?runtime=local` 使用单文件构建。单文件 HTML 用本地 HTTP 服务访问时使用同源运行时。
 
-本项目对 [PCB Thermal Lab](https://github.com/silvapmm/pcb-thermal-lab) 2.9.0 的有限体积法模块进行集成，保留[上游 MIT 许可](Thermal/LICENSE)。运行库遵循各自的分发许可。
+## 许可证
 
-数值回归不代表实测精度。需复核铜厚、介质、过孔、接触和边界条件。槽孔和盲埋孔等结构有建模限制。不要将板面测点温度直接当作芯片结温。示例为合成板，不含实际产品设计。
+项目许可证见 [LICENSE](LICENSE)。有限体积模块来自 [PCB Thermal Lab](https://github.com/silvapmm/pcb-thermal-lab) 2.9.0，保留 [上游许可](solver/LICENSE)。Three.js 使用 MIT 许可，桌面套件内附 `vendor/three/LICENSE`。Pyodide 离线运行时保留其许可证和分发轮子的许可文件。NumPy、SciPy、PyInstaller、pywebview 和可选 Intel MKL 按各自许可分发。

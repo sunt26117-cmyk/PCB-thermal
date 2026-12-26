@@ -2144,6 +2144,9 @@ def _pack_window(d, raw, include_global=True):
             if raw[key]:
                 peak = max(peak, raw[key]['peak_C'])
         status = thermal_status(peak, d['nonlinear'])
+        if (run_mode == 'steady' and status == 'thermal_runaway_risk'
+                and converged and all(p <= float(s[6]) for p, s in zip(final_powers, d['sources']))):
+            status = 'limit_exceeded'
         if outer['status'] == 'thermal_runaway_risk':
             status = 'thermal_runaway_risk'
             raw['notes'].append('稳态正反馈存在热失控风险，已停止外层迭代。')

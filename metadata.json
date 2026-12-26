@@ -1,4 +1,5 @@
 {
+  "version": "1.0.0",
   "name": "PCB Thermal · 功率板热分析",
   "description": "面向 BLDC 三相桥与分流电阻的 PCB 瞬态热分析工具，支持 Gerber ZIP 导入、焊盘框选、外壳与封装热网络建模及分段功耗分析。",
   "requestFramePermissions": []

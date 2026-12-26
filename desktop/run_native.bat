@@ -2,31 +2,22 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-
-echo ============================================================
-echo   BLDC PCB Thermal CAE v1.0 - Native 64-bit Instant Run
-echo ============================================================
-
-where python >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] Python 3.10+ (64-bit) not found in PATH.
-    pause
-    exit /b 1
-)
-
-if not exist ".venv" (
-    echo Creating .venv and installing NumPy, SciPy, pywebview...
+python -c "import struct, sys; assert struct.calcsize('P') == 8 and sys.version_info >= (3, 10)"
+if errorlevel 1 goto fail
+if not exist ".venv\Scripts\python.exe" (
     python -m venv .venv
-    call ".venv\Scripts\activate.bat"
-    pip install numpy scipy pywebview -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
-    if errorlevel 1 (
-        pip install numpy scipy pywebview
-    )
-    pip install pypardiso -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn >nul 2>nul
-) else (
-    call ".venv\Scripts\activate.bat"
+    if errorlevel 1 goto fail
 )
+".venv\Scripts\python.exe" -c "import numpy, scipy, webview, pypardiso" >nul 2>nul
+if errorlevel 1 (
+    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+    if errorlevel 1 goto fail
+)
+".venv\Scripts\python.exe" app_desktop.py %*
+if errorlevel 1 goto fail
+exit /b 0
 
-echo Launching Native 64-bit BLDC PCB Thermal Workstation...
-python app_desktop.py
-if errorlevel 1 pause
+:fail
+echo Could not start PCB Thermal. Check that Python x64 and its dependencies are available.
+pause
+exit /b 1

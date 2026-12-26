@@ -1,4 +1,6 @@
-const PYODIDE_BASE = 'https://cdn.jsdelivr.net/pyodide/v0.27.7/full/';
+const localRuntime = new URL(location.href).searchParams.get('runtime') === 'local';
+const PYODIDE_BASE = localRuntime ? new URL('/runtime/pyodide/', location.origin).href
+  : 'https://cdn.jsdelivr.net/pyodide/v0.27.7/full/';
 let py;
 
 async function init() {

@@ -776,6 +776,11 @@ export function extractFieldSlice(fieldData, meta, momentIdx, caseIdx, layerIdx)
  * Compute min/max temperature (°C) and rise (K) across either a single layer or all layers,
  * optionally including a fine local submodel field so peak hotspots are never clipped.
  */
+export function localFieldMetadata(result) {
+  return result?.window_fields_meta?.length ? result.window_fields_meta
+    : result?.submodel_fields_meta ? [result.submodel_fields_meta] : [];
+}
+
 export function computeFieldBounds(
   fieldData,
   meta,
@@ -811,8 +816,9 @@ export function computeFieldBounds(
         if (v > maxRise) maxRise = v;
       }
     }
-    if (subMeta && l < subMeta.layers) {
-      const subSlice = extractFieldSlice(fieldData, subMeta, momentIdx, caseIdx, l);
+    for (const sub of (Array.isArray(subMeta) ? subMeta : subMeta ? [subMeta] : [])) {
+      if (l >= sub.layers) continue;
+      const subSlice = extractFieldSlice(fieldData, sub, momentIdx, caseIdx, l);
       if (subSlice) {
         for (let k = 0; k < subSlice.length; k++) {
           const v = subSlice[k];
@@ -899,16 +905,15 @@ export function sampleActiveThermalAtMM(
   ambientC = 25
 ) {
   if (!fieldData || !resultData) return null;
-  const subMeta = resultData.submodel_fields_meta;
-  if (
-    subMeta &&
+  for (const subMeta of localFieldMetadata(resultData)) {
+    if (!(
     subMeta.w_mm > 0 &&
     subMeta.h_mm > 0 &&
     xMm >= subMeta.x0_mm &&
     xMm <= subMeta.x0_mm + subMeta.w_mm &&
     yMm >= subMeta.y0_mm &&
     yMm <= subMeta.y0_mm + subMeta.h_mm
-  ) {
+    )) continue;
     const s = sampleFieldAtMM(
       fieldData,
       subMeta,

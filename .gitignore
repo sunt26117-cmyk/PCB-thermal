@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 node_modules/
 dist/
+/desktop/build/
 .playwright-cli/
 *.log
 PCB_Thermal_*.html

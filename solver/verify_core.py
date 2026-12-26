@@ -156,6 +156,46 @@ def imported_slot():
     return r['quality']
 
 
+def radiation_preserves_copper_faces():
+    d = v._base_payload(width=16, height=12, cell=2, cu=[35, 35], run_mode='steady')
+    d.update(
+        files=[
+            dict(name='top.gtl', text=v._wrap_gerber([
+                v._gerber_rect(0, 0, 16, 12), '%LPC*%', v._gerber_rect(7, 2, 9, 10)
+            ])),
+            dict(name='bottom.gbl', text=v._wrap_gerber([v._gerber_rect(0, 0, 16, 12)])),
+        ],
+        sources=[['Q', 1, 4, 6, 2, 2, 1]],
+        nonlinear=dict(enabled=True, convectionInputMode='conv_only', radiation=dict(enabled=True)),
+    )
+    ctx = engine.prepare(d)
+    net = ctx['net']
+    cold = np.full((net.problem.board.layers, net.ny, net.nx), 25.)
+    hot = cold + 100.
+    fixed_faces = net._lateral
+    cold_matrix = net.K.copy()
+    assert fixed_faces
+    engine.apply_nonlinear_state(net, ctx['base_state'], hot, d)
+    assert net._lateral is fixed_faces
+    hot_matrix = net.K.copy()
+    boundary_change = hot_matrix - cold_matrix
+    assert boundary_change.nnz and sp.triu(boundary_change, k=1).nnz == 0
+
+    # Force full face recomputation and compare against the cached assembly.
+    net._lateral = None
+    engine.apply_nonlinear_state(net, ctx['base_state'], hot, d)
+    assert (hot_matrix - net.K).nnz == 0
+
+    fixed_faces = net._lateral
+    variable_copper = dict(d, nonlinear=dict(d['nonlinear'], copperK=dict(enabled=True)))
+    engine.apply_nonlinear_state(net, ctx['base_state'], hot, variable_copper)
+    assert net._lateral is not fixed_faces
+    assert sp.triu(net.K - hot_matrix, k=1).nnz > 0
+    engine.apply_nonlinear_state(net, ctx['base_state'], hot, d)
+    assert (hot_matrix - net.K).nnz == 0
+    return True
+
+
 def guards():
     for matrix in (sp.csc_matrix([[1., -1.], [-1., 1.]]), sp.diags([np.nan, 1.])):
         try:
@@ -174,5 +214,6 @@ def guards():
 
 if __name__ == '__main__':
     report = dict(guards=guards(), geometry=geometry(), slot=imported_slot(), windows=windows(),
+                  radiation_faces=radiation_preserves_copper_faces(),
                   convergence=convergence(), benchmark=benchmark())
     print(json.dumps(report, indent=2, allow_nan=False))

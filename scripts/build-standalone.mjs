@@ -5,10 +5,11 @@
  *   - Bundles Three.js + OrbitControls + RoomEnvironment + all /public/web/*.js into a single IIFE
  *   - Embeds /public/thermal.zip (complete MIT FVM Python solver) & /public/sample/BLDC.zip as Base64
  *   - Uses inline Blob Web Worker with automatic Main-Thread Pyodide fallback for strict file:// browsers
- *   - Outputs to both /BLDC_PCB_Thermal_v1.0.html and /public/BLDC_PCB_Thermal_v1.0.html
+ *   - Writes public/BLDC_PCB_Thermal_v1.0.html from the current solver source
  */
 
-import { execFileSync } from 'node:child_process';
+import { buildSync } from 'esbuild';
+import { runPython } from './build-python.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,30 +24,23 @@ function escapeScriptContent(code) {
 }
 
 function bundleAppJs() {
-  const tmpOut = path.join(ROOT, '.tmp-standalone-app.js');
-  try {
-    execFileSync(
-      'bun',
-      [
-        'build',
-        path.join(PUBLIC_DIR, 'web', 'app.js'),
-        '--target=browser',
-        '--format=iife',
-        '--minify',
-        `--outfile=${tmpOut}`,
-      ],
-      { cwd: ROOT, stdio: 'pipe' }
-    );
-    return fs.readFileSync(tmpOut, 'utf8');
-  } finally {
-    if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
-  }
+  return buildSync({
+    entryPoints: [path.join(PUBLIC_DIR, 'web', 'app.js')],
+    platform: 'browser',
+    bundle: true,
+    format: 'iife',
+    minify: true,
+    write: false,
+  }).outputFiles[0].text;
 }
 
 function buildStandaloneBridge(thermalZipB64, sampleBldcB64) {
   return `
 (function () {
-  const PYODIDE_BASE = 'https://cdn.jsdelivr.net/pyodide/v0.27.7/full/';
+  const params = new URLSearchParams(location.search);
+  const PYODIDE_BASE = params.get('runtime') === 'local' && location.protocol !== 'file:'
+    ? new URL('/runtime/pyodide/', location.origin).href
+    : 'https://cdn.jsdelivr.net/pyodide/v0.27.7/full/';
   const THERMAL_ZIP_B64 = ${JSON.stringify(thermalZipB64)};
   window.__SAMPLE_BLDC_ZIP_B64__ = ${JSON.stringify(sampleBldcB64)};
   window.__STANDALONE_HTML__ = true;
@@ -353,6 +347,7 @@ onmessage = ({ data }) => {
 }
 
 function main() {
+  runPython(['scripts/pack-thermal.py'], { cwd: ROOT });
   const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
   const stylesCss = fs.readFileSync(path.join(PUBLIC_DIR, 'web', 'styles.css'), 'utf8');
   const thermalZipB64 = fs.readFileSync(path.join(PUBLIC_DIR, 'thermal.zip')).toString('base64');
@@ -390,13 +385,10 @@ function main() {
   }
 
   const outPublic = path.join(PUBLIC_DIR, 'BLDC_PCB_Thermal_v1.0.html');
-  const outRoot = path.join(ROOT, 'BLDC_PCB_Thermal_v1.0.html');
   fs.writeFileSync(outPublic, html, 'utf8');
-  fs.writeFileSync(outRoot, html, 'utf8');
 
   const sizeKb = (Buffer.byteLength(html, 'utf8') / 1024).toFixed(1);
   console.log(`Built standalone single-file HTML (${sizeKb} KB):`);
-  console.log(`  - ${outRoot}`);
   console.log(`  - ${outPublic}`);
 }
 

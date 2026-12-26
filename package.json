@@ -1,6 +1,6 @@
 {
   "name": "bldc-pcb-thermal",
-  "version": "0.6.1",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,8 +11,13 @@
     "start": "node server.ts",
     "lint": "tsc --noEmit",
     "test": "npm run test:web && npm run test:solver",
-    "test:web": "tsx --test server.test.ts public/web/physics-utils.test.ts",
-    "test:solver": "python -B solver/verify_submodel.py"
+    "test:web": "tsx --test server.test.ts public/web/*.test.ts",
+    "test:solver": "python -B solver/verify_submodel.py",
+    "build:solver": "node scripts/build-solver.mjs",
+    "check:solver-bundle": "node scripts/build-solver.mjs --check",
+    "build:release": "npm run build:html && npm run build:desktop",
+    "test:core": "python -B solver/verify_core.py",
+    "test:desktop": "python -B desktop/verify_runtime.py"
   },
   "dependencies": {
     "@types/express": "^5.0.6",
@@ -22,5 +27,8 @@
     "three": "^0.188.0",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

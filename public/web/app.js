@@ -2,6 +2,8 @@
 // Connects StateStore, Pyodide FVM Worker (/bridge.js), 2D Editor, Three.js 3D Viewer, and Charts.
 
 import { StateStore } from './state.js';
+import { validateProjectFile, saveRecovery, readRecovery, componentCategory, nextRegionName, fitRegion } from './project-tools.js';
+import { resultCsv, calculationReport, downloadResult } from './result-export.js';
 import { PCBEditor2D } from './canvas2d.js';
 import { PCBViewer3D } from './viewer3d.js';
 import { renderColorbar, renderCouplingMatrix, renderTransientChart } from './charts.js';
@@ -12,6 +14,7 @@ import {
   buildStarterBoardItems,
   checkThicknessClosure,
   computeFieldBounds,
+  localFieldMetadata,
   computeHeatsinkEquivalent,
   computeMeshPresetsAndStats,
   findTopHotspots,
@@ -39,6 +42,58 @@ let editor2d = null;
 let viewer3d = null;
 let toastTimer = 0;
 let previewSeq = 0;
+let workProgress = null;
+let lastSolve = null;
+let recoveryTimer = 0;
+
+function renderWorkProgress() {
+  if (!workProgress) return;
+  const seconds = (performance.now() - workProgress.start) / 1000;
+  const remaining = workProgress.previousMs == null ? null : workProgress.previousMs / 1000 - seconds;
+  const estimate = remaining == null ? '预计剩余时间暂无'
+    : remaining > 0 ? `预计剩余约 ${Math.ceil(remaining)} 秒（参考上次同参数）` : '已超过上次同参数用时';
+  $('workProgressText').textContent = `${workProgress.stage} · 已用 ${seconds.toFixed(1)} 秒 · ${estimate}`;
+}
+
+function setWorkStage(stage, previousMs = null) {
+  if (!workProgress) return;
+  workProgress.stage = stage;
+  workProgress.previousMs = previousMs;
+  renderWorkProgress();
+}
+
+function monitorDesktopMemory() {
+  const panel = $('nativeMemory');
+  let running = false;
+  const refresh = async () => {
+    if (running || document.hidden || !window.__NATIVE_DESKTOP__ || !window.readDesktopStatus) return;
+    running = true;
+    const miB = (value) => Number.isFinite(value) ? `${(value / 1048576).toFixed(0)} MiB` : '—';
+    try {
+      const info = await window.readDesktopStatus(AbortSignal.timeout(3000));
+      if (!info) return;
+      panel.hidden = false;
+      panel.textContent = `主进程 ${miB(info.launcher?.current)} · 求解进程 ${miB(info.solver?.current)} · 求解峰值 ${miB(info.solver?.peak)}`;
+    } catch {
+      panel.hidden = false;
+      panel.textContent = '暂时无法读取进程内存';
+    } finally {
+      running = false;
+    }
+  };
+  setInterval(refresh, 1500);
+  refresh();
+}
+
+async function updateRecoveryStatus() {
+  try {
+    const saved = await readRecovery();
+    $('btnRecoverProject').disabled = !saved;
+    $('btnRecoverProject').title = saved ? `恢复 ${new Date(saved.savedAt).toLocaleString('zh-CN')} 的本地副本` : '暂无本地恢复副本';
+  } catch {
+    $('btnRecoverProject').title = '此环境无法读取本地恢复副本';
+  }
+}
 
 function showToast(msg, ms = 3200) {
   const el = $('statusToast');
@@ -51,6 +106,17 @@ function showToast(msg, ms = 3200) {
 
 function setBusy(busy, label = '') {
   store.state.busy = busy;
+  $('workProgress').hidden = !busy;
+  if (busy) {
+    if (!workProgress) {
+      workProgress = { start: performance.now(), stage: label, previousMs: null };
+      workProgress.timer = setInterval(renderWorkProgress, 250);
+    }
+    setWorkStage(label);
+  } else if (workProgress) {
+    clearInterval(workProgress.timer);
+    workProgress = null;
+  }
   const runBtn = $('btnRunSolve');
   const cancelBtn = $('cancelWork');
   if (runBtn) {
@@ -148,6 +214,8 @@ function buildSolverPayload(overrides = {}) {
       margin_mm: Number(p.submodel?.margin_mm || 15),
       fine_cell_mm: Number(p.submodel?.fine_cell_mm || 0.5),
       bidirectional_power: p.submodel?.bidirectional_power !== false,
+      adaptive: Boolean(p.submodel?.adaptive),
+      multi_window: Boolean(p.submodel?.multi_window),
       target_names: p.submodel?.target_source ? [p.submodel.target_source] : [],
     },
     ...overrides,
@@ -196,6 +264,7 @@ async function runSimulation() {
     return;
   }
   try {
+    setBusy(true, '等待求解器');
     await waitForEngineReady();
     // Enforce strict physics rule: nonlinear / multistage / periodic / submodel must use simultaneous 'load' mode
     const useSubmodel = Boolean(p.submodel?.enabled);
@@ -204,17 +273,29 @@ async function runSimulation() {
       syncFormFromState();
       showToast('已自动切换至「同时发热」实际功耗直算模式');
     }
-    setBusy(true, useSubmodel ? '局部子模型求解中…' : 'FVM 求解中…');
+    setWorkStage('检查网格与材料');
+    const revision = store.state.projectRevision;
+    const payload = buildSolverPayload();
 
     // Ensure board preview matches current board parameters before solving
-    const prevData = await apiJson('/preview', buildSolverPayload());
+    const prevData = await apiJson('/preview', payload);
+    if (revision !== store.state.projectRevision) throw Error('计算期间工程已更改');
     store.setBoardPreview(prevData);
 
-    const res = await apiJson(useSubmodel ? '/submodel' : '/run', buildSolverPayload());
+    setWorkStage(useSubmodel ? '局部子模型求解中' : 'FVM 求解中',
+      lastSolve?.revision === revision ? lastSolve.duration : null);
+    const res = await apiJson(useSubmodel ? '/submodel' : '/run', payload);
+    if (revision !== store.state.projectRevision) throw Error('计算期间工程已更改');
+    lastSolve = { revision, duration: performance.now() - workProgress.start };
+    setWorkStage('整理结果');
     const fieldData = res.fieldData || null;
     const summary = computeResultSummary(res, fieldData, p);
     $('verifyHost').textContent = '';
-    store.setResult(res, fieldData, summary);
+    const { files, edge, drill, silkscreen, parts, ...modelInputs } = payload;
+    const artifacts = { copper: files.map((file) => file.name), outline: edge?.name, drill: drill?.name };
+    store.setResult(res, fieldData, summary, structuredClone({ ...modelInputs, artifacts }));
+    const rounds = res.nonlinear_log?.iterations;
+    $('workOutcome').textContent = `上次完成 · ${(lastSolve.duration / 1000).toFixed(1)} 秒${Number.isFinite(rounds) ? ` · 稳态 Picard ${rounds} 轮` : ''}`;
 
     if (viewer3d) {
       viewer3d.setBoard(prevData, store.state.project, store.state.view);
@@ -298,7 +379,7 @@ function getMaxTjForMoment(res, amb, momentIdx, caseIdx, project) {
 }
 
 function computeResultSummary(res, fieldData, project) {
-  const amb = Number(project.ambient || 25);
+  const amb = Number(project.ambient ?? 25);
   const meta = res.fields_meta;
   const mIdx = meta && meta.moments > 1 ? 1 : 0;
   let maxBoardC = amb;
@@ -311,7 +392,7 @@ function computeResultSummary(res, fieldData, project) {
       'all',
       amb,
       store.state.board?.fill,
-      res.submodel_fields_meta || null
+      localFieldMetadata(res)
     );
     maxBoardC = b.maxC;
   }
@@ -419,6 +500,9 @@ function syncFormFromState() {
     $('selSubMargin').value = String(sub.margin_mm ?? 15);
     $('selSubFineCell').value = String(sub.fine_cell_mm ?? 0.5);
     $('chkSubBidir').checked = sub.bidirectional_power !== false;
+    $('chkSubAdaptive').checked = Boolean(sub.adaptive);
+    $('chkSubMulti').checked = Boolean(sub.multi_window);
+    for (const input of $('submodelFields').querySelectorAll('input, select')) input.disabled = !sub.enabled;
     const tgtSel = $('selSubTarget');
     const curTgt = sub.target_source || '';
     tgtSel.innerHTML =
@@ -508,7 +592,19 @@ function focusComponentIn2D(comp) {
   $('hoverBadge2D').textContent = `已定位元件 ${comp.ref} (${sideLbl} · ${comp.x.toFixed(1)}, ${comp.y.toFixed(1)} mm · ${comp.w.toFixed(1)}×${comp.h.toFixed(1)} mm)`;
 }
 
-function convertComponentToSource(comp) {
+function largeMosPad(comp) {
+  if (componentCategory(comp) !== 'mos' || !Array.isArray(comp.pads)) return null;
+  const pads = comp.pads.filter(pad => Array.isArray(pad) && pad.length === 4 &&
+    pad.every(Number.isFinite) && pad[2] > 0 && pad[3] > 0);
+  const area = pad => pad[2] * pad[3];
+  pads.sort((a, b) => area(b) - area(a));
+  if (pads.length < 2 || area(pads[0]) < 2 * area(pads[1])) return null;
+  const [x, y, w, h] = pads[0];
+  if (Math.abs(x - comp.x) > comp.w / 2 || Math.abs(y - comp.y) > comp.h / 2) return null;
+  return { x, y, w, h };
+}
+
+function convertComponentToSource(comp, pad = null) {
   const p = store.state.project;
   const existingIdx = p.sources.findIndex((s) => s[0] === comp.ref);
   if (existingIdx < 0 && p.sources.length >= 24) {
@@ -516,10 +612,9 @@ function convertComponentToSource(comp) {
     return;
   }
   store.pushUndo();
-  const rw = Math.round(Math.max(1.0, comp.w) * 100) / 100;
-  const rh = Math.round(Math.max(1.0, comp.h) * 100) / 100;
-  const rx = Math.round(comp.x * 100) / 100;
-  const ry = Math.round(comp.y * 100) / 100;
+  const { x: rx, y: ry, a: rw, c: rh } = pad
+    ? fitRegion(pad.x, pad.y, pad.w, pad.h, p.w, p.h)
+    : fitRegion(comp.x, comp.y, Math.max(1, comp.w), Math.max(1, comp.h), p.w, p.h);
   if (existingIdx >= 0) {
     p.sources[existingIdx][1] = comp.layer;
     p.sources[existingIdx][2] = rx;
@@ -550,7 +645,8 @@ function convertComponentToProbe(comp) {
   store.pushUndo();
   const pw = Math.round(Math.min(2.0, Math.max(0.8, comp.w)) * 100) / 100;
   const ph = Math.round(Math.min(2.0, Math.max(0.8, comp.h)) * 100) / 100;
-  p.probes.push([name, comp.layer, Math.round(comp.x * 100) / 100, Math.round(comp.y * 100) / 100, pw, ph]);
+  const { x, y, a, c } = fitRegion(comp.x, comp.y, pw, ph, p.w, p.h);
+  p.probes.push([name, comp.layer, x, y, a, c]);
   store.markProjectDirty();
   syncFormFromState();
   focusComponentIn2D(comp);
@@ -573,16 +669,18 @@ function renderComponentsPanel() {
 
   box.style.display = 'flex';
   const query = (store.state.view.componentSearch || '').trim().toLowerCase();
+  const category = $('selComponentType').value;
+  const listed = category === 'all' ? allComps : allComps.filter((comp) => componentCategory(comp) === category);
   const filtered = query
-    ? allComps.filter(
+    ? listed.filter(
         (c) =>
           String(c.ref || '').toLowerCase().includes(query) ||
           String(c.label || '').toLowerCase().includes(query) ||
           String(c.source || '').toLowerCase().includes(query)
       )
-    : allComps;
+    : listed;
 
-  badge.textContent = query ? `${filtered.length}/${allComps.length} 项` : `${allComps.length} 项`;
+  badge.textContent = query || category !== 'all' ? `${filtered.length}/${allComps.length} 项` : `${allComps.length} 项`;
   const selRef = store.state.view.selectedComponentRef;
 
   if (!filtered.length) {
@@ -597,8 +695,9 @@ function renderComponentsPanel() {
       .map((c) => {
         const isSel = selRef === c.ref;
         const sideLbl = c.layer === 1 ? 'L1 顶' : `L${c.layer}`;
-        const metaTxt = `${c.label && c.label !== c.ref ? `${c.label} · ` : ''}${c.w.toFixed(1)}×${c.h.toFixed(1)}mm @ (${c.x.toFixed(1)},${c.y.toFixed(1)})`;
+        const metaTxt = `${c.label && c.label !== c.ref ? `${c.label} · ` : ''}${({ mos: 'MOS 候选 · ', shunt: '分流候选 · ', pad: '焊盘候选 · ' })[componentCategory(c)] || ''}${c.w.toFixed(1)}×${c.h.toFixed(1)}mm @ (${c.x.toFixed(1)},${c.y.toFixed(1)})`;
         const escRef = escapeHtml(c.ref);
+        const pad = largeMosPad(c);
         return `
           <div class="comp-item ${isSel ? 'active' : ''}" data-ref="${escRef}">
             <button type="button" class="comp-info comp-focus-btn" data-ref="${escRef}" aria-label="定位元件 ${escRef}" style="background:none;border:none;padding:0;text-align:left;cursor:pointer;color:inherit;">
@@ -609,6 +708,7 @@ function renderComponentsPanel() {
               <div class="comp-meta">${escapeHtml(metaTxt)}</div>
             </button>
             <div class="comp-actions">
+              ${pad ? `<button type="button" class="btn btn-xs comp-add-src" data-pad="large" data-ref="${escRef}" title="仅在最大焊盘注热 · ${pad.w}×${pad.h} mm · 请核对封装">+大焊盘</button>` : ''}
               <button type="button" class="btn btn-xs comp-add-src" data-ref="${escRef}" aria-label="将 ${escRef} 设为热源">+热源</button>
               <button type="button" class="btn btn-xs comp-add-prb" data-ref="${escRef}" aria-label="在 ${escRef} 添加测点">+测点</button>
             </div>
@@ -627,7 +727,7 @@ function renderComponentsPanel() {
   listEl.querySelectorAll('.comp-add-src').forEach((btn) => {
     btn.onclick = () => {
       const comp = byRef.get(btn.dataset.ref);
-      if (comp) convertComponentToSource(comp);
+      if (comp) convertComponentToSource(comp, btn.dataset.pad ? largeMosPad(comp) : null);
     };
   });
   listEl.querySelectorAll('.comp-add-prb').forEach((btn) => {
@@ -713,7 +813,7 @@ function renderHeatsinkList() {
     items.push(`
       <div class="row-between" style="padding:4px 0;border-bottom:1px solid #e2e8f0;font-size:11.5px;">
         <div>
-          <strong>${blk.name}</strong>
+          <strong>${escapeHtml(blk.name)}</strong>
           <span class="mono" style="color:#475569;">(${blk.dynamic ? `动态 C=${calc.cBlock} J/K` : `等效 h=${calc.hEq} W/m²K`} · R_tot=${calc.rTotal} K/W)</span>
         </div>
         <button type="button" class="btn btn-xs del-hs-btn" data-idx="${idx}">删除</button>
@@ -724,7 +824,9 @@ function renderHeatsinkList() {
   (p.pads || []).forEach((pad, idx) => {
     items.push(`
       <div class="row-between" style="padding:4px 0;border-bottom:1px solid #e2e8f0;font-size:11.5px;">
-        <span class="mono">TIM${idx + 1} · L${pad[0]} (${pad[1]},${pad[2]}) ${pad[3]}×${pad[4]}mm · h=${pad[5]}</span>
+        <span class="mono">TIM${idx + 1} · L${pad[0]} (${pad[1]},${pad[2]})</span>
+        <div class="region-size">${[[3, '宽度'], [4, '高度'], [5, '换热系数']].map(([col, label]) =>
+          `<input type="number" step="0.1" value="${pad[col]}" class="pad-dim" data-idx="${idx}" data-col="${col}" aria-label="TIM ${label}">`).join('')}</div>
         <button type="button" class="btn btn-xs del-pad-btn" data-idx="${idx}">删除</button>
       </div>
     `);
@@ -740,6 +842,24 @@ function renderHeatsinkList() {
       refreshPreview();
     };
   });
+  host.querySelectorAll('.pad-dim').forEach((input) => {
+    input.onchange = () => {
+      const pad = p.pads[Number(input.dataset.idx)];
+      const col = Number(input.dataset.col);
+      const value = Number(input.value);
+      const edge = col === 3
+        ? 2 * Math.min(pad[1], p.w - pad[1]) : 2 * Math.min(pad[2], p.h - pad[2]);
+      if (!input.value || !Number.isFinite(value) || (col === 5 ? value < 0 : value < .001 || value > edge)) {
+        input.value = pad[col];
+        return showToast('尺寸须位于板框内，换热系数须为非负值');
+      }
+      if (value === pad[col]) return;
+      store.pushUndo();
+      pad[col] = value;
+      store.markProjectDirty('geometry');
+      renderAllViews();
+    };
+  });
   host.querySelectorAll('.del-pad-btn').forEach((btn) => {
     btn.onclick = () => {
       store.pushUndo();
@@ -749,6 +869,44 @@ function renderHeatsinkList() {
       refreshPreview();
     };
   });
+}
+
+function applyRegionInput(kind, idx, col, input) {
+  const p = store.state.project;
+  const rows = kind === 'source' ? p.sources : p.probes;
+  const row = rows[idx];
+  const proposed = col === 0 ? input.value.trim() : Number(input.value);
+  const reject = (message) => {
+    input.value = row[col];
+    showToast(message);
+    return false;
+  };
+  if (col === 0) {
+    if (!/^[A-Za-z0-9_\u4e00-\u9fff]+$/.test(proposed) || rows.some((r, i) => i !== idx && r[0] === proposed)) {
+      return reject('名称须唯一，可用中英文、数字和下划线');
+    }
+  } else {
+    if (input.value === '' || !Number.isFinite(proposed)) return reject('请输入有效数值');
+    if (col === 1 && (!Number.isInteger(proposed) || proposed < 1 || proposed > p.layers)) return reject('层号超出叠层范围');
+    if (col === 6 && (proposed < 0 || proposed > 1000)) return reject('功耗须在 0–1000 W 范围内');
+    if (col >= 2 && col <= 5) {
+      const dimensions = row.slice(2, 6);
+      dimensions[col - 2] = proposed;
+      const [x, y, a, c] = dimensions;
+      if (a < 0.001 || c < 0.001 || x < a / 2 || y < c / 2 || x + a / 2 > p.w || y + c / 2 > p.h) {
+        return reject('区域尺寸须为正且完整位于板框范围内');
+      }
+    }
+  }
+  if (row[col] === proposed) return false;
+  store.pushUndo();
+  const previous = row[col];
+  row[col] = proposed;
+  if (col === 0 && kind === 'source') pruneOrphanedSourceBindings(p, { [previous]: proposed });
+  store.markProjectDirty('geometry');
+  syncFormFromState();
+  renderAllViews();
+  return true;
 }
 
 function renderSourcesTable() {
@@ -776,7 +934,10 @@ function renderSourcesTable() {
           <td><input type="number" class="src-f" data-col="1" min="1" max="${p.layers}" value="${l}" style="width:36px;"></td>
           <td><input type="number" class="src-f" data-col="2" step="0.5" value="${x}"></td>
           <td><input type="number" class="src-f" data-col="3" step="0.5" value="${y}"></td>
-          <td class="mono">${a}×${c}</td>
+          <td><div class="region-size">
+            <input type="number" class="src-f" data-col="4" min="0.001" step="0.1" value="${a}" aria-label="区域宽度">
+            <input type="number" class="src-f" data-col="5" min="0.001" step="0.1" value="${c}" aria-label="区域高度">
+          </div></td>
           <td><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}"></td>
           <td><button type="button" class="btn btn-xs edit-pm-btn" data-name="${escName}">${pmLabel}</button></td>
           <td><button type="button" class="btn btn-xs del-src-btn" data-idx="${idx}" aria-label="删除热源 ${escName}">×</button></td>
@@ -790,23 +951,7 @@ function renderSourcesTable() {
       const tr = inp.closest('tr');
       const idx = Number(tr.dataset.idx);
       const col = Number(inp.dataset.col);
-      store.pushUndo();
-      if (col === 0) {
-        const oldName = p.sources[idx][0];
-        const newName = inp.value.trim() || `U${idx + 1}`;
-        p.sources[idx][0] = newName;
-        if (oldName !== newName) {
-          pruneOrphanedSourceBindings(p, { [oldName]: newName });
-        }
-        store.markProjectDirty();
-        syncFormFromState();
-        renderAllViews();
-      } else {
-        p.sources[idx][col] = Number(inp.value);
-        store.markProjectDirty();
-        updateMeshCoverageDisplay();
-        renderAllViews();
-      }
+      applyRegionInput('source', idx, col, inp);
     };
   });
 
@@ -855,7 +1000,10 @@ function renderProbesTable() {
           <td><input type="number" class="prb-f" data-col="1" min="1" max="${p.layers}" value="${l}" style="width:36px;"></td>
           <td><input type="number" class="prb-f" data-col="2" step="0.5" value="${x}"></td>
           <td><input type="number" class="prb-f" data-col="3" step="0.5" value="${y}"></td>
-          <td class="mono">${a}×${c}</td>
+          <td><div class="region-size">
+            <input type="number" class="prb-f" data-col="4" min="0.001" step="0.1" value="${a}" aria-label="区域宽度">
+            <input type="number" class="prb-f" data-col="5" min="0.001" step="0.1" value="${c}" aria-label="区域高度">
+          </div></td>
           <td><button type="button" class="btn btn-xs del-prb-btn" data-idx="${idx}" aria-label="删除测点 ${escName}">×</button></td>
         </tr>
       `;
@@ -866,10 +1014,7 @@ function renderProbesTable() {
     inp.onchange = () => {
       const idx = Number(inp.closest('tr').dataset.idx);
       const col = Number(inp.dataset.col);
-      store.pushUndo();
-      p.probes[idx][col] = col === 0 ? inp.value.trim() || `P${idx + 1}` : Number(inp.value);
-      store.markProjectDirty();
-      renderAllViews();
+      applyRegionInput('probe', idx, col, inp);
     };
   });
 
@@ -1068,7 +1213,7 @@ function renderAllViews() {
         scope,
         amb,
         st.board?.fill,
-        res.data.submodel_fields_meta || null
+        localFieldMetadata(res.data)
       );
       minC = b.minC;
       maxC = b.maxC;
@@ -1124,7 +1269,7 @@ function renderKpiStrip() {
           'all',
           amb,
           st.board?.fill,
-          res.data.submodel_fields_meta || null
+          localFieldMetadata(res.data)
         )
       : { maxC: amb };
   const sum = res.snapshotSummary;
@@ -1328,10 +1473,17 @@ function renderResultTabs() {
           <div class="note-hint">${(res.data.notes || []).map(escapeHtml).join('<br>')}</div>
         </div>
       `
-        : `<div class="sub-box"><div class="sub-box-title">求解器记录</div><div class="note-hint">${(res.data.notes || []).join('<br>') || '无附加记录。'}</div></div>`;
+        : `<div class="sub-box"><div class="sub-box-title">求解器记录</div><div class="note-hint">${(res.data.notes || []).map(escapeHtml).join('<br>') || '无附加记录。'}</div></div>`;
     const sub = res.data.submodel;
     let subHtml = '';
     if (sub) {
+      const windows = res.data.submodel_windows || [sub];
+      const qualityRows = windows.filter((item) => item.quality).map((item, i) => {
+        const q = item.quality;
+        return `<li>窗口 ${i + 1} · ${escapeHtml(item.sources.join('、'))} ·
+          ${q.rating === 'pass' ? '一致性检查通过' : '需复核'} · 最大接缝温差
+          ${q.seam_max_K.toFixed(3)} K · 最大热流差 ${q.max_cut_delta_W.toPrecision(4)} W</li>`;
+      }).join('');
       const win = sub.window || {};
       const msh = sub.mesh || {};
       const perf = sub.perf || {};
@@ -1401,6 +1553,7 @@ function renderResultTabs() {
             <span class="mono" style="color:#0369a1;">${escapeHtml(sub.coupling_mode || '')}</span>
           </div>
           <div class="mono" style="font-size:11px;line-height:1.65;color:#1e293b;">
+            ${qualityRows ? `<ul>${qualityRows}</ul>` : ''}
             ${picardRows}
             ${sub.local_eff_h ? `局部稳态换热 · h_top=${sub.local_eff_h.h_top_eff.toFixed(2)} · h_bot=${sub.local_eff_h.h_bot_eff.toFixed(2)} W/(m²·K)<br>` : ''}
             ${transientRow('全局', sub.global_transient)}
@@ -1532,16 +1685,31 @@ function renderPmParamFields(baseP, pm) {
 // Gerber ZIP Import
 // =========================================================================
 
+function showGerberReport(lines, open = false) {
+  $('gerberReport').hidden = !lines.length;
+  $('gerberReport').open = open && lines.length > 0;
+  $('gerberReportItems').replaceChildren(...lines.map((line) => {
+    const li = document.createElement('li');
+    li.textContent = line;
+    return li;
+  }));
+}
+
 async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSample = false } = {}) {
+  if (store.state.busy) return showToast('当前任务完成后再导入 Gerber');
   const seq = ++previewSeq; // Invalidate any in-flight older preview immediately
+  showGerberReport([]);
   try {
+    setBusy(true, '等候 Gerber 解析');
     await waitForEngineReady();
-    setBusy(true, '解析 Gerber…');
+    setWorkStage('识别铜层、板框和钻孔');
 
     // 1. Parse ZIP archive in worker BEFORE mutating current project state
     const res = await window.localRequest('/archive', { body: fileOrUint8 });
     const parsed = await res.json();
     const parsedFiles = Array.isArray(parsed.files) ? parsed.files : [];
+    showGerberReport([...(parsed.report ?? [])]);
+    if (parsedFiles.length > 12) throw Error(`识别到 ${parsedFiles.length} 个铜层，求解器支持 2 至 12 层`);
     if (parsedFiles.length < 2) {
       throw new Error('压缩包中未识别到至少 2 个有效铜层 Gerber 文件');
     }
@@ -1571,6 +1739,7 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
       pads: [],
       heatsinkBlocks: [],
     });
+    setWorkStage('核对板框、层叠与网格');
     let prev = await apiJson('/preview', probePayload);
 
     const newW = Math.round(prev.w * 100) / 100;
@@ -1622,6 +1791,13 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
 
     // 4. Commit fresh board preview & sync 2D + 3D + UI selectors
     store.setBoardPreview(prev);
+    store.markProjectDirty('geometry');
+    showGerberReport([
+      `铜层 ${parsedFiles.length} 个 · ${parsedFiles.map((file) => file.name).join('、')}`,
+      parsed.edge ? `板框 · ${parsed.edge.name}` : '缺少独立板框，使用铜图包围框',
+      parsed.drill ? `钻孔 · ${parsed.drill.name}` : '未识别钻孔文件，请核对是否需要手动加过孔',
+      ...new Set([...(parsed.report ?? []), ...(prev.notes ?? [])]),
+    ], !parsed.edge || !parsed.drill);
     const compCnt = prev.components?.length || 0;
     $('gerberStatus').textContent = `已导入 ${displayName} (${p.w}×${p.h} mm · ${p.layers}L · ${prev.vias?.length || 0} 过孔${compCnt ? ` · ${compCnt} 元件` : ''})`;
     $('hoverBadge2D').textContent = `已加载 ${displayName} · 滚轮以指针居中缩放，右键/空白拖动平移`;
@@ -1639,6 +1815,7 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     const cleanNote = isSample ? '' : '，已自动清空热源与测点';
     showToast(`已替换为 ${displayName}（${p.w}×${p.h} mm，${p.layers} 层，${prev.vias?.length || 0} 过孔${compCnt ? `，识别 ${compCnt} 个元件` : ''}${cleanNote}）`);
   } catch (err) {
+    showGerberReport([`导入失败 · ${err.message}`, ...Array.from($('gerberReportItems').children, (li) => li.textContent)], true);
     showToast('Gerber 导入失败: ' + err.message, 6000);
   } finally {
     setBusy(false);
@@ -1654,16 +1831,34 @@ function bindEvents() {
   $('btnRunSolve').onclick = runSimulation;
   $('btnReRunStale').onclick = runSimulation;
 
+  const load = async (raw, label) => {
+    if (store.state.busy) throw Error('当前任务仍在运行');
+    validateProjectFile(raw);
+    store.loadProject(raw);
+    showGerberReport([]);
+    $('gerberStatus').textContent = raw.files?.length ? `工程含 ${raw.files.length} 个 Gerber 铜层` : '手动矩形板';
+    syncMomentAndCaseSelectors();
+    syncFormFromState();
+    await refreshPreview({ resetCamera: true });
+    showToast(label);
+  };
+  $('btnRecoverProject').onclick = async () => {
+    try {
+      const saved = await readRecovery();
+      if (!saved) throw Error('没有可恢复的副本');
+      if (!window.confirm(`恢复 ${new Date(saved.savedAt).toLocaleString('zh-CN')} 的本地工程？`)) return;
+      await load(JSON.parse(saved.project), '已恢复本地工程');
+    } catch (err) {
+      showToast('恢复失败 · ' + err.message, 5000);
+    }
+  };
   $('btnOpenProject').onclick = () => $('fileOpenProject').click();
   $('fileOpenProject').onchange = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     try {
       const obj = JSON.parse(await f.text());
-      store.loadProject(obj);
-      syncFormFromState();
-      await refreshPreview({ resetCamera: true });
-      showToast(`已打开工程 ${f.name}（兼容 v0.6.1 / v1.0.0）`);
+      await load(obj, `已打开工程 ${f.name}`);
     } catch (err) {
       showToast('打开工程失败: ' + err.message, 5000);
     }
@@ -1671,6 +1866,7 @@ function bindEvents() {
   };
 
   $('btnSaveProject').onclick = () => {
+    saveRecovery(store.serializeProject()).then(updateRecoveryStatus).catch(() => {});
     const blob = new Blob([store.serializeProject()], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -1699,7 +1895,9 @@ function bindEvents() {
   };
 
   $('btnResetDemo').onclick = async () => {
+    if (store.state.busy) return;
     store.loadProject(null);
+    showGerberReport([]);
     $('gerberStatus').textContent = '支持拖放 ZIP，免 BOM / STEP 即可建模';
     $('hoverBadge2D').textContent = '移动鼠标定位，仿真后显示精确浮点温度';
     $('pickBadge3D').textContent = '左键拖曳旋转 · 滚轮缩放 · 点击板面读取精确浮点温度';
@@ -1736,6 +1934,7 @@ function bindEvents() {
     if (f) importGerberZip(f, f.name);
   };
 
+  $('selComponentType').onchange = renderComponentsPanel;
   if ($('inCompSearch')) {
     $('inCompSearch').oninput = () => {
       store.updateView({ componentSearch: $('inCompSearch').value });
@@ -2001,8 +2200,8 @@ function bindEvents() {
     const p = store.state.project;
     if (p.sources.length >= 24) return showToast('热源数量已达 24 个上限');
     store.pushUndo();
-    const idx = p.sources.length + 1;
-    p.sources.push([`U${idx}`, store.state.view.activeLayer + 1, Math.round(p.w / 2), Math.round(p.h / 2), 6, 5, 3.0]);
+    const { x, y, a, c } = fitRegion(p.w / 2, p.h / 2, 6, 5, p.w, p.h);
+    p.sources.push([nextRegionName(p.sources, 'U'), store.state.view.activeLayer + 1, x, y, a, c, 3]);
     store.markProjectDirty();
     syncFormFromState();
     renderAllViews();
@@ -2031,8 +2230,8 @@ function bindEvents() {
     const p = store.state.project;
     if (p.probes.length >= 24) return showToast('测温点数量已达 24 个上限');
     store.pushUndo();
-    const idx = p.probes.length + 1;
-    p.probes.push([`P${idx}`, store.state.view.activeLayer + 1, Math.round(p.w / 2), Math.round(p.h / 2), 1.5, 1.5]);
+    const { x, y, a, c } = fitRegion(p.w / 2, p.h / 2, 1.5, 1.5, p.w, p.h);
+    p.probes.push([nextRegionName(p.probes, 'P'), store.state.view.activeLayer + 1, x, y, a, c]);
     store.markProjectDirty();
     syncFormFromState();
     renderAllViews();
@@ -2298,6 +2497,12 @@ function bindEvents() {
       store.state.project.submodel.target_source = $('selSubTarget').value;
       store.markProjectDirty();
     };
+    for (const [id, key] of [['chkSubAdaptive', 'adaptive'], ['chkSubMulti', 'multi_window']]) {
+      $(id).onchange = () => {
+        store.state.project.submodel[key] = $(id).checked;
+        store.markProjectDirty();
+      };
+    }
     $('chkSubBidir').onchange = () => {
       store.state.project.submodel.bidirectional_power = $('chkSubBidir').checked;
       store.markProjectDirty();
@@ -2354,6 +2559,15 @@ function bindEvents() {
       btn.classList.add('btn-active');
       store.updateView({ tool2d: btn.dataset.tool });
     };
+  });
+  document.addEventListener('keydown', (event) => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey ||
+        event.target.closest('input, textarea, select, [contenteditable]')) return;
+    const key = event.key.toLowerCase();
+    if (key === 'z' || key === 'y') {
+      event.preventDefault();
+      $(key === 'y' || event.shiftKey ? 'btnRedo' : 'btnUndo').click();
+    }
   });
   $('btnUndo').onclick = () => {
     if (store.undo()) {
@@ -2439,12 +2653,14 @@ function bindEvents() {
 
   // Verification & Export
   const peakRiseForVerify = (resObj, fieldObj, momentIdx = 0) => {
-    if (resObj.submodel_fields_meta && fieldObj) {
-      const meta = resObj.submodel_fields_meta;
-      const start = meta.offset_floats + momentIdx * meta.layers * meta.nx * meta.ny;
-      const end = start + meta.layers * meta.nx * meta.ny;
+    const locals = localFieldMetadata(resObj);
+    if (locals.length && fieldObj) {
       let peak = -Infinity;
-      for (let i = start; i < end; i++) peak = Math.max(peak, fieldObj[i]);
+      for (const meta of locals) {
+        const start = meta.offset_floats + momentIdx * meta.layers * meta.nx * meta.ny;
+        const end = start + meta.layers * meta.nx * meta.ny;
+        for (let i = start; i < end; i++) if (Number.isFinite(fieldObj[i])) peak = Math.max(peak, fieldObj[i]);
+      }
       if (!Number.isFinite(peak)) throw Error('局部温度场缺失');
       return { label: '局部板面峰值', val: peak };
     }
@@ -2516,44 +2732,50 @@ function bindEvents() {
     e.target.value = '';
   };
 
-  $('btnExportCsv').onclick = () => {
-    const res = store.state.result.data;
-    if (!res) return showToast('请先完成仿真');
-    const amb = store.state.result.snapshotAmbient;
-    const header = ['time_s', ...store.state.project.probes.map((p) => p[0] + '_C'), ...(res.aux_names || []).map((a) => a + '_C')];
-    const lines = [header.join(',')];
-    res.t.forEach((tv, ti) => {
-      const zRow = (res.z[ti]?.[0] || []).map((v) => (amb + v).toFixed(3));
-      const aRow = (res.aux?.[ti]?.[0] || []).map((v) => (amb + v).toFixed(3));
-      lines.push([tv.toFixed(4), ...zRow, ...aRow].join(','));
-    });
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `thermal_curves_${Date.now()}.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+  const exportSnapshot = (callback) => {
+    const snapshot = store.state.result;
+    if (!snapshot.data) return showToast('请先完成仿真');
+    if (snapshot.stale) showToast('正在导出上次仿真的结果快照');
+    callback(snapshot);
   };
-
-  $('btnExportReport').onclick = () => {
-    const res = store.state.result.data;
-    if (!res) return showToast('请先完成仿真');
-    const report = {
-      version: '1.0.0',
-      solvedAt: store.state.result.solvedAt,
-      summary: store.state.result.snapshotSummary,
-      nonlinear_log: res.nonlinear_log,
-      boundary_flux: res.boundary_flux,
-      submodel: res.submodel || null,
-      notes: res.notes,
+  $('btnExportCsv').onclick = () => exportSnapshot((snapshot) => {
+    downloadResult(resultCsv(snapshot, store.state.view.caseIdx), 'text/csv;charset=utf-8', `thermal_curves_${Date.now()}.csv`);
+  });
+  $('btnPrintReport').onclick = () => exportSnapshot((snapshot) => {
+    const win = window.open('', '_blank');
+    if (!win) return showToast('浏览器拦截了报告窗口');
+    const report = calculationReport(snapshot);
+    const doc = win.document;
+    doc.title = 'PCB Thermal 计算报告';
+    doc.documentElement.lang = 'zh-CN';
+    const add = (tag, value) => {
+      const node = doc.createElement(tag);
+      node.textContent = value;
+      doc.body.append(node);
+      return node;
     };
-    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `thermal_summary_${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-  };
+    add('h1', doc.title);
+    add('p', `计算时间 ${report.solvedAt} · 环境温度 ${report.ambient_C} °C`);
+    if (snapshot.stale) add('p', '本报告来自上次仿真快照，当前工程参数已更改。');
+    const inputs = report.inputs;
+    add('p', `板卡 ${inputs.width} × ${inputs.height} mm · ${inputs.layers} 层 · ${inputs.runMode} · 网格 ${inputs.cell} mm`);
+    add('p', `板面峰值 ${report.summary.maxBoardC.toFixed(2)} °C · 总功率 ${report.summary.totalP.toFixed(3)} W · 能量差额 ${report.summary.balanceW.toExponential(3)} W`);
+    const windows = report.submodel_windows || (report.submodel ? [report.submodel] : []);
+    windows.forEach((item, index) => {
+      const q = item.quality;
+      add('p', `局部窗口 ${index + 1} · ${item.sources.join('、')} · ${q?.rating === 'pass' ? '通过一致性检查' : '需复核'} · 接缝最大温差 ${q?.seam_max_K?.toFixed(3) ?? '—'} K`);
+    });
+    (report.notes ?? []).forEach((note) => add('p', note));
+    add('button', '打印 / 保存为 PDF').onclick = () => {
+      const rule = doc.createElement('style');
+      rule.textContent = '@media print { button { display:none } }';
+      doc.head.append(rule);
+      win.print();
+    };
+  });
+  $('btnExportReport').onclick = () => exportSnapshot((snapshot) => {
+    downloadResult(JSON.stringify(calculationReport(snapshot), null, 2), 'application/json', `thermal_report_${Date.now()}.json`);
+  });
 
   // Resizable left split pane
   const handle = $('splitHandle');
@@ -2616,11 +2838,16 @@ function init() {
     },
     onAddRect: (kind, rect) => {
       const p = store.state.project;
+      if ((kind === 'source' ? p.sources : kind === 'probe' ? p.probes : []).length >= 24) {
+        return showToast('区域数量已达 24 个上限');
+      }
+      const fitted = fitRegion(rect.x, rect.y, rect.a, rect.c, p.w, p.h);
+      rect = { ...rect, ...fitted };
       store.pushUndo();
       if (kind === 'source') {
-        p.sources.push([`U${p.sources.length + 1}`, rect.layer, rect.x, rect.y, rect.a, rect.c, 3.0]);
+        p.sources.push([nextRegionName(p.sources, 'U'), rect.layer, rect.x, rect.y, rect.a, rect.c, 3.0]);
       } else if (kind === 'probe') {
-        p.probes.push([`P${p.probes.length + 1}`, rect.layer, rect.x, rect.y, rect.a, rect.c]);
+        p.probes.push([nextRegionName(p.probes, 'P'), rect.layer, rect.x, rect.y, rect.a, rect.c]);
       } else if (kind === 'pad') {
         const layer = rect.layer === 1 ? 1 : p.layers;
         p.pads.push([layer, rect.x, rect.y, rect.a, rect.c, 800]);
@@ -2629,22 +2856,21 @@ function init() {
       syncFormFromState();
       renderAllViews();
     },
-    onMoveRect: (hit, nx, ny, finished) => {
+    onMoveRect: (hit, nx, ny, finished, firstMove = false) => {
       const p = store.state.project;
       const w = store.state.board?.w || p.w;
       const h = store.state.board?.h || p.h;
-      const rx = Math.round(Math.max(1, Math.min(w - 1, nx)) * 100) / 100;
-      const ry = Math.round(Math.max(1, Math.min(h - 1, ny)) * 100) / 100;
-      if (hit.kind === 'source') {
-        p.sources[hit.index][2] = rx;
-        p.sources[hit.index][3] = ry;
-      } else if (hit.kind === 'probe') {
-        p.probes[hit.index][2] = rx;
-        p.probes[hit.index][3] = ry;
-      } else if (hit.kind === 'pad') {
-        p.pads[hit.index][1] = rx;
-        p.pads[hit.index][2] = ry;
+      const isPad = hit.kind === 'pad';
+      const row = (isPad ? p.pads : hit.kind === 'source' ? p.sources : p.probes)[hit.index];
+      if (!row) return;
+      if (firstMove) {
+        store.pushUndo();
+        store.markProjectDirty('geometry');
       }
+      const xIndex = isPad ? 1 : 2;
+      const moved = fitRegion(nx, ny, row[xIndex + 2], row[xIndex + 3], w, h);
+      row[xIndex] = moved.x;
+      row[xIndex + 1] = moved.y;
       if (finished) {
         store.markProjectDirty();
         syncFormFromState();
@@ -2680,6 +2906,17 @@ function init() {
   });
 
   bindEvents();
+  monitorDesktopMemory();
+  updateRecoveryStatus();
+  store.subscribe((state, channel) => {
+    if (!['geometry', 'project'].includes(channel)) return;
+    clearTimeout(recoveryTimer);
+    recoveryTimer = setTimeout(() => {
+      saveRecovery(store.serializeProject()).then(updateRecoveryStatus).catch(() => {
+        $('btnRecoverProject').title = '本地自动保存失败，可使用「保存工程」导出副本';
+      });
+    }, 450);
+  });
   syncFormFromState();
   renderAllViews();
 

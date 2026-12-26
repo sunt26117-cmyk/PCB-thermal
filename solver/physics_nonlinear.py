@@ -211,8 +211,10 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
         net._lateral = None
     else:
         net.S[:L] = base_state['S_base']
-        net._face_context = base_state['face_context']
-        net._lateral = None
+        if net._face_context is not base_state['face_context']:
+            # Returning from k(T) changes the sheet used by the cached faces.
+            net._face_context = base_state['face_context']
+            net._lateral = None
 
     # 2. Convection & radiation update
     conv_mode = nl_cfg.get('convectionInputMode', 'combined')  # 'conv_only' | 'combined'

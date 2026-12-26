@@ -2,3 +2,5 @@ numpy>=1.26.0
 scipy>=1.11.0
 pywebview>=5.1
 pyinstaller>=6.6.0
+pypardiso==0.4.7
+mkl==2025.3.1

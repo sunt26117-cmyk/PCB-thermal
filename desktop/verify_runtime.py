@@ -17,6 +17,17 @@ def run():
     try:
         with urllib.request.urlopen(base + 'native-info', timeout=30) as res:
             token = json.load(res)['token']
+        req = urllib.request.Request(base + 'runtime-status', headers={'X-Desktop-Token': token})
+        with urllib.request.urlopen(req, timeout=15) as res:
+            metrics = json.load(res)
+        assert metrics['solver_pid'] == runtime.worker.pid
+        if metrics['solver'] is not None:
+            assert metrics['solver']['peak'] >= metrics['solver']['current'] > 0
+        try:
+            urllib.request.urlopen(base + 'runtime-status', timeout=15)
+            raise AssertionError('status endpoint accepted request without session token')
+        except HTTPError as exc:
+            assert exc.code == 403
 
         def post(action, job, payload):
             headers = {'X-Desktop-Token': token, 'X-Requested-With': 'BLDC-Thermal-Desktop',
