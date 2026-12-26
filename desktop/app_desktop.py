@@ -528,6 +528,10 @@ def main() -> None:
         try:
             import webview
 
+            # pywebview disables file downloads by default on Windows. The
+            # workbench's project/report exports use Blob downloads, so keep
+            # that setting enabled for the native window.
+            webview.settings['ALLOW_DOWNLOADS'] = True
             webview.create_window(
                 "BLDC PCB Thermal CAE v1.0.0 — 原生 64 位高速求解版",
                 url,
