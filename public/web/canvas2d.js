@@ -649,10 +649,11 @@ export class PCBEditor2D {
           maxRise = Math.max(minRise + 0.1, st.view.lockMaxC - amb);
         } else {
           const scope = st.view.scaleMode === 'layer' ? layerIdx : 'all';
+          const momentArg = st.view.scaleMode === 'timeline' ? 'timeline' : st.view.momentIdx;
           const b = computeFieldBounds(
             res.fieldData,
             meta,
-            st.view.momentIdx,
+            momentArg,
             st.view.caseIdx,
             scope,
             amb,

@@ -37,7 +37,16 @@ import {
   fosterToCauer,
   evalCauerImpedanceComplex,
   evalFosterImpedanceComplex,
+  recommendSnapshotStep,
+  computeProjectTotalDuration,
+  estimateSnapshotFrames,
+  formatTimeLabel,
+  findClosestTransientMoment,
+  extractPointTimeSeries,
+  encodeFloat32Base64,
+  decodeFloat32Base64,
 } from './physics-utils.js';
+import { StateStore } from './state.js';
 
 test('recommendStackup closes exact thickness for 2L, 4L, 6L, 8L, and 12L boards', () => {
   const cases = [
@@ -638,4 +647,110 @@ test('fosterToCauer reproduces 4-stage and 6-stage MOS Foster impedance across 5
   }
   assert.ok(CAUER_PRESETS[4].stages.length === 4 && CAUER_PRESETS[6].stages.length === 6);
 });
+
+test('recommendSnapshotStep and estimateSnapshotFrames match engineering targets (1s->100ms, 20s->1s) and enforce caps', () => {
+  const r1 = recommendSnapshotStep(1.0);
+  assert.equal(r1.stepSec, 0.1);
+  assert.equal(r1.unit, 'ms');
+  assert.equal(r1.displayVal, 100);
+
+  const r20 = recommendSnapshotStep(20.0);
+  assert.equal(r20.stepSec, 1);
+  assert.equal(r20.unit, 's');
+  assert.equal(r20.displayVal, 1);
+
+  const r4 = recommendSnapshotStep(4.0);
+  assert.equal(r4.stepSec, 0.2);
+  assert.equal(r4.unit, 'ms');
+
+  assert.equal(formatTimeLabel(null), '稳态');
+  assert.equal(formatTimeLabel(0), '0 s');
+  assert.equal(formatTimeLabel(0.1), '100 ms');
+  assert.equal(formatTimeLabel(1.5), '1.5 s');
+  assert.equal(formatTimeLabel(20), '20 s');
+
+  const e1 = estimateSnapshotFrames(1.0, 0.1, { layers: 4, nx: 60, ny: 40, cases: 1 });
+  assert.equal(e1.count, 11);
+  assert.equal(e1.capped, false);
+
+  const e20 = estimateSnapshotFrames(20.0, 1.0, { layers: 4, nx: 60, ny: 40, cases: 1 });
+  assert.equal(e20.count, 21);
+  assert.equal(e20.capped, false);
+
+  const eCapped = estimateSnapshotFrames(20.0, 0.01, { layers: 4, nx: 60, ny: 40, cases: 1, maxFrames: 60 });
+  assert.equal(eCapped.capped, true);
+  assert.equal(eCapped.count, 60);
+
+  const p = createDefaultProject();
+  assert.equal(computeProjectTotalDuration({ ...p, runMode: 'pulse', heat: 1, cool: 0 }), 1);
+  assert.equal(computeProjectTotalDuration({ ...p, runMode: 'steady' }), 0);
+  assert.equal(computeProjectTotalDuration({ ...p, runMode: 'multistage', multistage: [{ t: 0, powers: {} }, { t: 5, powers: {} }] }), 5);
+  assert.equal(computeProjectTotalDuration({ ...p, runMode: 'periodic', periodic: { period_s: 2, cycles: 3 } }), 6);
+});
+
+test('extractPointTimeSeries, findClosestTransientMoment, timeline bounds, and Float32 base64 roundtrip work accurately', () => {
+  // 4 moments: 0=steady(80K), 1=0s(0K), 2=0.5s(20K), 3=1.0s(50K); 1 case, 1 layer, 2x2
+  const meta = { moments: 4, cases: 1, layers: 1, ny: 2, nx: 2, offset_floats: 0 };
+  const buf = new Float32Array([
+    80, 80, 80, 80,
+    0, 0, 0, 0,
+    20, 20, 20, 20,
+    50, 50, 50, 50,
+  ]);
+  const res = {
+    fields_meta: meta,
+    moment_times_s: [null, 0.0, 0.5, 1.0],
+    moment_labels: ['持续发热稳态', '0 s', '500 ms', '1 s (加热结束)'],
+  };
+
+  const closest = findClosestTransientMoment(res.moment_times_s, 0.42);
+  assert.deepEqual(closest, { momentIdx: 2, timeSec: 0.5 });
+
+  // Timeline bounds scans transient frames (1..3) -> rise [0, 50], ignoring steady 80K
+  const tb = computeFieldBounds(buf, meta, 'timeline', 0, 'all', 25);
+  assert.equal(tb.minC, 25);
+  assert.equal(tb.maxC, 75);
+
+  const series = extractPointTimeSeries(buf, res, { layer: 1, xMm: 25, yMm: 25 }, { caseIdx: 0, ambientC: 25, wMm: 50, hMm: 50 });
+  assert.deepEqual(series.times, [0.0, 0.5, 1.0]);
+  assert.deepEqual(series.tempsC, [25, 45, 75]);
+  assert.equal(series.steadyC, 105);
+  assert.equal(series.peakC, 75);
+  assert.equal(series.peakT, 1.0);
+
+  // Base64 Float32 lossless roundtrip
+  const b64 = encodeFloat32Base64(buf);
+  const decoded = decodeFloat32Base64(b64);
+  assert.equal(decoded.length, buf.length);
+  for (let i = 0; i < buf.length; i++) assert.equal(decoded[i], buf[i]);
+
+  // StateStore: default scaleMode is 'timeline'; save with simulation + reload restores curves, visibility & fieldData; new setResult clears old state
+  const store = new StateStore();
+  assert.equal(store.state.view.scaleMode, 'timeline');
+  store.setResult(res, buf, { maxBoardC: 75, totalP: 10, balanceW: 0 }, {});
+  assert.equal(store.state.view.momentIdx, 3);
+  store.addPickedCurve(series);
+  store.setHideDefaultCurves(true);
+  store.toggleSeriesVisibility('P_Q1_edge');
+  assert.equal(store.state.view.pickedCurves.length, 1);
+
+  const savedJson = store.serializeProject({ includeSimulation: true });
+  const store2 = new StateStore();
+  store2.loadProject(JSON.parse(savedJson));
+  assert.equal(store2.state.view.pickedCurves.length, 1);
+  assert.equal(store2.state.view.hideDefaultCurves, true);
+  assert.deepEqual(store2.state.view.hiddenSeriesKeys, ['P_Q1_edge']);
+  assert.equal(store2.state.result.fieldData.length, buf.length);
+  assert.equal(store2.state.view.momentIdx, 3);
+  assert.equal(store2.state.view.timelineSyncBound, false);
+
+  // Running a new simulation clears old picked curves, lastPick, and visibility filters
+  store2.updateView({ lastPick: { layer: 1, xMm: 10, yMm: 10, tempC: 50, riseK: 25 } });
+  store2.setResult(res, buf, { maxBoardC: 75, totalP: 10, balanceW: 0 }, {});
+  assert.equal(store2.state.view.pickedCurves.length, 0);
+  assert.equal(store2.state.view.lastPick, null);
+  assert.equal(store2.state.view.hideDefaultCurves, false);
+  assert.deepEqual(store2.state.view.hiddenSeriesKeys, []);
+});
+
 

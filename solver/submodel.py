@@ -1155,10 +1155,104 @@ def _picard_log(iterations, delta_t, delta_p, tol_t, tol_p, error_W, power_W):
                 converged=bool(delta_t <= tol_t and delta_p <= tol_p and balance_ok))
 
 
+def _fmt_sub_time(sec):
+    v = float(sec)
+    if abs(v) < 1e-9:
+        return '0 s'
+    if abs(v) < 1.0:
+        return f'{round(v * 1000.0, 2):g} ms'
+    if abs(v) < 10.0:
+        return f'{round(v, 2):g} s'
+    return f'{round(v, 1):g} s'
+
+
+def _build_submodel_snap_targets(d, g_ctx, windows):
+    run_mode = d.get('runMode', 'pulse')
+    if run_mode == 'steady' or d.get('fields') is False or d.get('checkOnly'):
+        return None, None, {}
+    raw_step = d.get('snapshotStep')
+    if raw_step is None:
+        return None, None, {}
+    try:
+        req_step = float(raw_step)
+    except Exception:
+        return None, None, {}
+    if not np.isfinite(req_step) or req_step <= 0:
+        return None, None, {}
+    segs = _build_segment_schedule(d, [])
+    total_dur = sum(float(seg['duration']) for seg in segs)
+    if total_dur <= 0:
+        return None, None, {}
+    key_marks = {}
+    if run_mode == 'pulse':
+        heat = float(d.get('heat', 0.0))
+        cool = float(d.get('cool', 0.0))
+        if heat > 0:
+            key_marks[heat] = '加热结束'
+        if cool > 0:
+            key_marks[total_dur] = '冷却结束'
+    else:
+        key_marks[total_dur] = '工况结束'
+
+    net_g = g_ctx['net']
+    L = int(net_g.problem.board.layers)
+    bytes_per_frame = L * net_g.ny * net_g.nx * 4
+    for w in windows:
+        i0, i1, j0, j1 = w.info['inner_slice']
+        bytes_per_frame += L * max(1, i1 - i0) * max(1, j1 - j0) * 4
+
+    max_frames = max(4, min(60, int(d.get('snapshotMaxFrames', 60))))
+    max_bytes = 48 * 1024 * 1024
+    mem_cap = max(4, int(max_bytes // max(1, bytes_per_frame)) - 1)
+    cap = max(4, min(max_frames, mem_cap))
+
+    tol = max(1e-6, min(1e-4 * req_step, 1e-4 * total_dur))
+    n_full = int(np.floor(total_dur / req_step + 1e-6))
+    raw_times = [min(total_dur, i * req_step) for i in range(n_full + 1)]
+    if total_dur - raw_times[-1] > tol:
+        raw_times.append(float(total_dur))
+    for km_t in key_marks.keys():
+        if 0.0 <= km_t <= total_dur:
+            raw_times.append(float(km_t))
+    raw_times.sort()
+    dedup = []
+    for tv in raw_times:
+        if not dedup or abs(tv - dedup[-1]) > tol:
+            dedup.append(tv)
+        else:
+            for km_t in key_marks.keys():
+                if abs(tv - km_t) <= tol:
+                    dedup[-1] = float(km_t)
+                    break
+
+    truncated = False
+    eff_step = req_step
+    if len(dedup) > cap:
+        truncated = True
+        eff_step = total_dur / max(1, cap - 1)
+        must = {0, len(dedup) - 1}
+        for km_t in key_marks.keys():
+            must.add(min(range(len(dedup)), key=lambda idx: abs(dedup[idx] - km_t)))
+        rest = [i for i in range(len(dedup)) if i not in must]
+        keep_rest = max(0, cap - len(must))
+        picked_rest = {rest[min(len(rest) - 1, int(k * len(rest) / keep_rest))] for k in range(keep_rest)} if keep_rest > 0 and rest else set()
+        dedup = [dedup[i] for i in sorted(must | picked_rest)]
+
+    est_mb = round(((1 + len(dedup)) * bytes_per_frame) / (1024.0 * 1024.0), 2)
+    meta = dict(
+        requested_step_s=round(req_step, 6),
+        effective_step_s=round(eff_step, 6),
+        count=len(dedup),
+        truncated=truncated,
+        est_mb=est_mb,
+    )
+    return dedup, meta, key_marks
+
+
 class CoarseObserver:
     """Stream only strip temperatures and selected snapshots from the full solver."""
 
-    def __init__(self, net, window, recorder, steady_override, waveforms, initial):
+    def __init__(self, net, window, recorder, steady_override, waveforms, initial, snap_targets=None):
         self.net = net
         self.window = window
         self.indices = window['in_source_indices']
@@ -1166,7 +1260,11 @@ class CoarseObserver:
         self.steady_override = steady_override
         self.waveforms = waveforms or {}
         self.initial = initial
-        self.result = dict(step_powers=[])
+        self.snap_targets = list(snap_targets) if snap_targets else None
+        self.snap_cursor = 0
+        self.prev_t = 0.0
+        self.prev_state = None
+        self.result = dict(step_powers=[], snap_frames=[])
         self.segment = -1
 
     def flux(self, state):
@@ -1188,7 +1286,13 @@ class CoarseObserver:
 
     def start(self, time, state):
         self.segment += 1
+        self.prev_t = float(time)
+        self.prev_state = state.copy()
         self.recorder.start_segment(time, state, self.flux(state))
+        if self.snap_targets and self.segment == 0:
+            while self.snap_cursor < len(self.snap_targets) and self.snap_targets[self.snap_cursor] <= time + 1e-9:
+                self.result['snap_frames'].append((float(self.snap_targets[self.snap_cursor]), state.copy()))
+                self.snap_cursor += 1
 
     def forced(self, time):
         if self.segment in self.waveforms:
@@ -1199,12 +1303,34 @@ class CoarseObserver:
         self.recorder.append_step(time, state, self.flux(state))
         if powers is not None:
             self.result['step_powers'].append(powers[self.indices].copy())
+        if self.snap_targets:
+            t_curr = float(time)
+            t_prev = self.prev_t
+            while self.snap_cursor < len(self.snap_targets) and self.snap_targets[self.snap_cursor] <= t_curr + 1e-9:
+                t_cap = float(self.snap_targets[self.snap_cursor])
+                if self.prev_state is None or abs(t_cap - t_curr) <= 1e-9:
+                    cap_vec = state.copy()
+                elif abs(t_cap - t_prev) <= 1e-9:
+                    cap_vec = self.prev_state.copy()
+                else:
+                    alpha = max(0.0, min(1.0, (t_cap - t_prev) / max(1e-12, t_curr - t_prev)))
+                    cap_vec = self.prev_state + alpha * (state - self.prev_state)
+                self.result['snap_frames'].append((t_cap, cap_vec))
+                self.snap_cursor += 1
+            self.prev_t = t_curr
+            self.prev_state = state.copy()
 
     def finish(self, time, state):
         self.recorder.segments[-1]['times'][-1] = time
         self.result['end_full'] = state
         if self.segment == 0:
             self.result['heat_end_full'] = state
+        if self.snap_targets:
+            while self.snap_cursor < len(self.snap_targets) and self.snap_targets[self.snap_cursor] <= time + 1e-6:
+                self.result['snap_frames'].append((float(self.snap_targets[self.snap_cursor]), state.copy()))
+                self.snap_cursor += 1
+            self.prev_t = float(time)
+            self.prev_state = state.copy()
 
 
 class _JointObserver(CoarseObserver):
@@ -1232,7 +1358,7 @@ class _JointObserver(CoarseObserver):
 
 
 def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
-                            forced_seg_waveforms=None, theta_init_global=None):
+                            forced_seg_waveforms=None, theta_init_global=None, snap_targets=None):
     steps = int(d.get('steps', 12))
     mode = d.get('runMode', 'pulse')
     count = steps if mode == 'pulse' else min(steps, 12)
@@ -1244,7 +1370,7 @@ def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
     children = []
     for w in windows:
         w.recorder = SlimBoundaryStripRecorder(net, w.info, w.cut, w.sub['net'], w.aux, w.shared)
-        children.append(CoarseObserver(net, w.info, w.recorder, None, None, theta_init_global))
+        children.append(CoarseObserver(net, w.info, w.recorder, None, None, theta_init_global, snap_targets))
     observer = _JointObserver(children, forced_steady_powers, forced_seg_waveforms, theta_init_global)
     solved = solve_prepared(dict(d, focus=0, checkOnly=True, auditOnly=False), g_ctx, observer)
     out = {}
@@ -1265,6 +1391,7 @@ def _run_local_submodel_pass(
     recorder,
     global_res,
     base_state_f,
+    snap_targets=None,
 ):
     """Solve local fine submodel via exact Dirichlet block elimination (steady + transient CN)."""
     net_f = sub_ctx['net']
@@ -1437,6 +1564,12 @@ def _run_local_submodel_pass(
     p_hist = [(W_sys @ x_full).tolist()]
     a_hist = [{nm: float(x_full[idx]) for nm, idx in aux_map.items()}]
     seg_waveforms = {}
+    snap_frames = []
+    snap_cursor = 0
+    if snap_targets:
+        while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= 1e-9:
+            snap_frames.append((0.0, x_full.copy()))
+            snap_cursor += 1
     max_cn_bal_W = 0.0
     worst_error = -1.0
     stepper = None
@@ -1473,6 +1606,7 @@ def _run_local_submodel_pass(
                     for i in range(n_sub):
                         t_prev = t_now
                         t_next = t_now + dt
+                        x_prev = x_full.copy() if snap_targets else None
                         startup = stage == 0 and i == 0
                         if is_nl:
                             x_full, powers_sub, budget = stepper.advance(
@@ -1504,6 +1638,19 @@ def _run_local_submodel_pass(
                         max_cn_bal_W = max(max_cn_bal_W, bal_err)
                         t_now = t_next
 
+                        if snap_targets:
+                            while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= t_next + 1e-9:
+                                t_cap = float(snap_targets[snap_cursor])
+                                if x_prev is None or abs(t_cap - t_next) <= 1e-9:
+                                    cap_vec = x_full.copy()
+                                elif abs(t_cap - t_prev) <= 1e-9:
+                                    cap_vec = x_prev.copy()
+                                else:
+                                    alpha = max(0.0, min(1.0, (t_cap - t_prev) / max(1e-12, t_next - t_prev)))
+                                    cap_vec = x_prev + alpha * (x_full - x_prev)
+                                snap_frames.append((t_cap, cap_vec))
+                                snap_cursor += 1
+
                         q_local = compute_q_cut_local(net_f, x_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
                         q_global = recorder.segments[seg_i]['q_cut'][len(wf_t)]
                         out['cut_history'].append(dict(t_s=t_now, local_W=q_local['total_W'],
@@ -1522,6 +1669,10 @@ def _run_local_submodel_pass(
             t_now = seg_t0 + dur
             t_hist[-1] = t_now
             wf_t[-1] = t_now
+            if snap_targets:
+                while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= t_now + 1e-6:
+                    snap_frames.append((float(snap_targets[snap_cursor]), x_full.copy()))
+                    snap_cursor += 1
             seg_waveforms[seg_i] = (np.asarray(wf_t, dtype=float), np.asarray(wf_P, dtype=float))
             if run_mode == 'pulse' and seg_i == 0:
                 out['heat_end_full'] = x_full.copy()
@@ -1539,6 +1690,7 @@ def _run_local_submodel_pass(
         probes_t=p_hist,
         aux_t=a_hist,
         seg_waveforms=seg_waveforms,
+        snap_frames=snap_frames,
         end_full=x_full,
         q_cut_end=q_cut_end_local,
         max_transient_balance_W=max(0.0, worst_error),
@@ -1819,10 +1971,18 @@ def _solve_windows(
     local_res = None
     recorder = None
 
+    snap_targets, snap_meta, snap_key_marks = _build_submodel_snap_targets(d, g_ctx, windows)
+    if snap_meta and snap_meta.get('truncated'):
+        notes.append(
+            f"子模型云图帧数按内存上限自动稀疏至 {snap_meta['count']} 帧（等效步进 {_fmt_sub_time(snap_meta['effective_step_s'])}，约 {snap_meta['est_mb']} MB）。"
+        )
+
     for outer_it in range(1, n_outer + 1):
-        _run_global_coarse_pass(d, g_ctx, windows, forced_steady_p, forced_seg_wf, theta_init_global)
+        _run_global_coarse_pass(d, g_ctx, windows, forced_steady_p, forced_seg_wf, theta_init_global, snap_targets)
         for w in windows:
-            w.local = _run_local_submodel_pass(d, w.sub, b_g, w.info, w.recorder, w.coarse, w.base)
+            w.local = _run_local_submodel_pass(d, w.sub, b_g, w.info, w.recorder, w.coarse, w.base, snap_targets)
+            w.local['snapshot_meta'] = snap_meta
+            w.local['snap_key_marks'] = snap_key_marks
         global_res = dict(windows[0].coarse)
         local_res = dict(windows[0].local)
         if do_outer and len(windows) > 1:
@@ -2202,29 +2362,67 @@ def _pack_window(d, raw, include_global=True):
         return np.asarray(vec[:size_f], dtype=np.float32).reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1][None, ...]
 
     send_fields = d.get('fields') is not False and not d.get('checkOnly')
-    flux_moments, moment_labels = [], []
+    flux_moments, moment_labels, moment_times_s = [], [], []
+    default_moment_idx = 0
+    snap_meta = local_res.get('snapshot_meta')
     if send_fields:
         g_moments = [_g_field(global_res['steady_full'])]
         f_moments = [_f_field(local_res['steady_full'])]
         flux_moments = [[_eng._compute_boundary_flux(net_g, global_res['steady_full'][:size_g], b_g, amb)]]
         moment_labels = ['持续发热稳态']
+        moment_times_s = [None]
 
-        if run_mode != 'steady':
+        g_snaps = global_res.get('snap_frames') or []
+        f_snaps = local_res.get('snap_frames') or []
+        if run_mode != 'steady' and g_snaps and len(g_snaps) == len(f_snaps):
+            key_marks = local_res.get('snap_key_marks') or {}
+            total_s = float(g_snaps[-1][0]) if g_snaps else 0.0
+            heat_s = float(d.get('heat', 0.0))
+            best_idx = 1
+            best_peak = -1.0
+            heat_end_idx = None
+            for (tg, gv), (_, fv) in zip(g_snaps, f_snaps):
+                idx = len(g_moments)
+                g_arr = _g_field(gv)
+                f_arr = _f_field(fv)
+                g_moments.append(g_arr)
+                f_moments.append(f_arr)
+                flux_moments.append([_eng._compute_boundary_flux(net_g, gv[:size_g], b_g, amb)])
+                lbl = _fmt_sub_time(tg)
+                for km_t, km_name in key_marks.items():
+                    if abs(tg - km_t) <= max(1e-6, 1e-4 * max(1.0, total_s)):
+                        lbl = f'{lbl} ({km_name})'
+                        break
+                moment_labels.append(lbl)
+                moment_times_s.append(float(round(tg, 6)))
+                cur_mx = max(float(np.max(g_arr)) if g_arr.size else 0.0, float(np.max(f_arr)) if f_arr.size else 0.0)
+                if cur_mx > best_peak:
+                    best_peak = cur_mx
+                    best_idx = idx
+                if run_mode == 'pulse' and abs(tg - heat_s) <= max(1e-6, 1e-4 * max(1.0, total_s)):
+                    heat_end_idx = idx
+            default_moment_idx = heat_end_idx if heat_end_idx is not None else best_idx
+        elif run_mode != 'steady':
             if run_mode == 'pulse' and float(d.get('cool', 0.0)) > 0.0 and 'heat_end_full' in global_res and 'heat_end_full' in local_res:
                 g_moments.append(_g_field(global_res['heat_end_full']))
                 f_moments.append(_f_field(local_res['heat_end_full']))
                 flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['heat_end_full'][:size_g], b_g, amb)])
                 moment_labels.append('加热结束')
+                moment_times_s.append(float(d.get('heat', 0.0)))
                 g_moments.append(_g_field(global_res['end_full']))
                 f_moments.append(_f_field(local_res['end_full']))
                 flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
                 moment_labels.append('冷却结束')
+                moment_times_s.append(float(d.get('heat', 0.0)) + float(d.get('cool', 0.0)))
+                default_moment_idx = 1
             else:
                 lbl = '加热结束' if run_mode == 'pulse' else '工况结束'
                 g_moments.append(_g_field(global_res['end_full']))
                 f_moments.append(_f_field(local_res['end_full']))
                 flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
                 moment_labels.append(lbl)
+                moment_times_s.append(float(local_res['t'][-1]) if local_res.get('t') else float(d.get('heat', 0.0)))
+                default_moment_idx = 1
 
         g_stack = np.stack(g_moments, axis=0).astype(np.float32)  # (M, 1, L, ny_g, nx_g)
         f_stack = np.stack(f_moments, axis=0).astype(np.float32)  # (M, 1, L, ny_I, nx_I)
@@ -2352,6 +2550,9 @@ def _pack_window(d, raw, include_global=True):
         aux_steady=[aux_steady_merged],
         aux_names=aux_names,
         moment_labels=moment_labels,
+        moment_times_s=moment_times_s,
+        default_moment_idx=int(default_moment_idx),
+        snapshot_meta=snap_meta,
         boundary_flux=flux_moments,
         balance=float(raw['steady_energy_balance_W']),
         transient_balance_W=float(raw['max_transient_balance_W']) if local_res['t'] else None,

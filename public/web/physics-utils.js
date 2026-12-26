@@ -803,32 +803,44 @@ export function computeFieldBounds(
       ? Array.from({ length: meta.layers }, (_, i) => i)
       : [Math.max(0, Math.min(meta.layers - 1, layerIdxOrAll | 0))];
 
+  const momentsToScan =
+    momentIdx === 'timeline'
+      ? meta.moments > 1
+        ? Array.from({ length: meta.moments - 1 }, (_, i) => i + 1)
+        : [0]
+      : momentIdx === 'all'
+        ? Array.from({ length: meta.moments }, (_, i) => i)
+        : [momentIdx];
+
   let minRise = Infinity;
   let maxRise = -Infinity;
-  for (const l of layersToScan) {
-    const slice = extractFieldSlice(fieldData, meta, momentIdx, caseIdx, l);
-    if (!slice) continue;
-    const fill = fillLayers && fillLayers[l] ? fillLayers[l] : null;
-    for (let j = 0; j < meta.ny; j++) {
-      const fRow = fill ? fill[j] : null;
-      const base = j * meta.nx;
-      for (let i = 0; i < meta.nx; i++) {
-        if (fRow && fRow[i] < 0) continue;
-        const v = slice[base + i];
-        if (!Number.isFinite(v)) continue;
-        if (v < minRise) minRise = v;
-        if (v > maxRise) maxRise = v;
-      }
-    }
-    for (const sub of (Array.isArray(subMeta) ? subMeta : subMeta ? [subMeta] : [])) {
-      if (l >= sub.layers) continue;
-      const subSlice = extractFieldSlice(fieldData, sub, momentIdx, caseIdx, l);
-      if (subSlice) {
-        for (let k = 0; k < subSlice.length; k++) {
-          const v = subSlice[k];
+  const subList = Array.isArray(subMeta) ? subMeta : subMeta ? [subMeta] : [];
+  for (const m of momentsToScan) {
+    for (const l of layersToScan) {
+      const slice = extractFieldSlice(fieldData, meta, m, caseIdx, l);
+      if (!slice) continue;
+      const fill = fillLayers && fillLayers[l] ? fillLayers[l] : null;
+      for (let j = 0; j < meta.ny; j++) {
+        const fRow = fill ? fill[j] : null;
+        const base = j * meta.nx;
+        for (let i = 0; i < meta.nx; i++) {
+          if (fRow && fRow[i] < 0) continue;
+          const v = slice[base + i];
           if (!Number.isFinite(v)) continue;
           if (v < minRise) minRise = v;
           if (v > maxRise) maxRise = v;
+        }
+      }
+      for (const sub of subList) {
+        if (l >= sub.layers) continue;
+        const subSlice = extractFieldSlice(fieldData, sub, m, caseIdx, l);
+        if (subSlice) {
+          for (let k = 0; k < subSlice.length; k++) {
+            const v = subSlice[k];
+            if (!Number.isFinite(v)) continue;
+            if (v < minRise) minRise = v;
+            if (v > maxRise) maxRise = v;
+          }
         }
       }
     }
@@ -1293,6 +1305,12 @@ export function createDefaultProject() {
       max_margin_trials: 3,
       target_source: '',
     },
+    snapshot: {
+      auto: true,
+      stepSec: 0.2,
+      unit: 'ms',
+    },
+    timelineSyncBound: false,
   };
 }
 
@@ -1362,6 +1380,22 @@ export function migrateProjectV061(raw) {
       { t: Math.max(1, Number(p.heat || 2)), powers: zMap },
     ];
   }
+  const totalDur = computeProjectTotalDuration(p);
+  const autoRec = recommendSnapshotStep(totalDur);
+  const rawSnap = raw.snapshot && typeof raw.snapshot === 'object' ? raw.snapshot : {};
+  const snapAuto = rawSnap.auto !== false;
+  const rawStep = Number(rawSnap.stepSec);
+  const snapStep = !snapAuto && Number.isFinite(rawStep) && rawStep > 0 ? rawStep : autoRec.stepSec;
+  const snapUnit = rawSnap.unit === 'ms' || rawSnap.unit === 's'
+    ? (snapAuto ? autoRec.unit : rawSnap.unit)
+    : (snapStep < 1 ? 'ms' : 's');
+  p.snapshot = {
+    auto: snapAuto,
+    stepSec: snapStep,
+    unit: snapUnit,
+  };
+  p.timelineSyncBound = Boolean(raw.timelineSyncBound);
+  delete p.savedSimulation;
   p.version = '1.0.0';
   return p;
 }
@@ -1888,5 +1922,254 @@ export function evalFosterImpedanceComplex(fosterItems, omega) {
   }
   return { re, im };
 }
+
+// =========================================================================
+// Transient Heatmap Snapshot Scheduling, Point Time-Series & Serialization
+// =========================================================================
+
+const NICE_SNAPSHOT_STEPS_S = [
+  0.001, 0.002, 0.005, 0.01, 0.02, 0.05,
+  0.1, 0.2, 0.25, 0.5,
+  1, 2, 5, 10, 15, 20, 30, 60, 100, 120, 300, 600,
+];
+
+/**
+ * Recommend an engineering snapshot interval for transient heatmap playback:
+ * e.g. 1 s -> 100 ms (11 frames), 20 s -> 1 s (21 frames), 4 s -> 200 ms (21 frames).
+ */
+export function recommendSnapshotStep(totalSec) {
+  const dur = Number(totalSec);
+  if (!Number.isFinite(dur) || dur <= 0) {
+    return { stepSec: 0.2, unit: 'ms', displayVal: 200 };
+  }
+  const maxIntervals = dur <= 1.5 ? 12 : 20;
+  let chosen = NICE_SNAPSHOT_STEPS_S.find((s) => dur / s <= maxIntervals + 1e-9);
+  if (!chosen) {
+    chosen = Math.ceil(dur / maxIntervals / 60) * 60;
+  }
+  const unit = chosen < 1 ? 'ms' : 's';
+  const displayVal = unit === 'ms' ? round3(chosen * 1000) : round3(chosen);
+  return { stepSec: chosen, unit, displayVal };
+}
+
+/**
+ * Compute total transient simulation duration (seconds) for any operating mode.
+ */
+export function computeProjectTotalDuration(project) {
+  if (!project || project.runMode === 'steady') return 0;
+  if (project.runMode === 'multistage') {
+    const stages = Array.isArray(project.multistage) ? project.multistage : [];
+    let maxT = 0;
+    for (const s of stages) {
+      const t = Number(s?.t);
+      if (Number.isFinite(t) && t > maxT) maxT = t;
+    }
+    return maxT;
+  }
+  if (project.runMode === 'periodic') {
+    const per = project.periodic || {};
+    const periodS = Math.max(1e-5, Number(per.period_s || 2.0));
+    if (periodS < 0.005) return Math.max(0.01, Number(per.duration_s || 10.0));
+    const cycles = Math.max(1, Math.min(50, Math.round(Number(per.cycles || 4))));
+    return round5(periodS * cycles);
+  }
+  // Default: 'pulse'
+  return round5(Math.max(0, Number(project.heat || 0)) + Math.max(0, Number(project.cool || 0)));
+}
+
+/**
+ * Estimate transient snapshot frame count and Float32 memory footprint with browser safety cap.
+ */
+export function estimateSnapshotFrames(
+  totalSec,
+  stepSec,
+  { layers = 4, nx = 67, ny = 48, cases = 1, maxFrames = 120, maxBytesMb = 64 } = {}
+) {
+  const dur = Math.max(0, Number(totalSec) || 0);
+  const bytesPerFrame = Math.max(1, layers) * Math.max(1, nx) * Math.max(1, ny) * Math.max(1, cases) * 4;
+  if (dur <= 0) {
+    return {
+      count: 0,
+      totalMoments: 1,
+      estMb: round2(bytesPerFrame / (1024 * 1024)),
+      capped: false,
+      effectiveStepSec: 0,
+      maxAllowedFrames: maxFrames,
+    };
+  }
+  const safeStep = Math.max(1e-4, Number(stepSec) || recommendSnapshotStep(dur).stepSec);
+  const stepsExact = dur / safeStep;
+  const nFull = Math.floor(stepsExact + 1e-6);
+  const hasTail = dur - nFull * safeStep > 1e-5 * Math.max(1, dur);
+  const rawCount = nFull + 1 + (hasTail ? 1 : 0);
+
+  const memCapFrames = Math.max(4, Math.floor((maxBytesMb * 1024 * 1024) / bytesPerFrame) - 1);
+  const maxAllowedFrames = Math.max(4, Math.min(maxFrames, memCapFrames));
+  const capped = rawCount > maxAllowedFrames;
+  const count = capped ? maxAllowedFrames : rawCount;
+  const effectiveStepSec = capped ? dur / Math.max(1, maxAllowedFrames - 1) : safeStep;
+  const totalMoments = 1 + count;
+  const estMb = round2((totalMoments * bytesPerFrame) / (1024 * 1024));
+  return {
+    count,
+    totalMoments,
+    estMb,
+    capped,
+    effectiveStepSec: round5(effectiveStepSec),
+    maxAllowedFrames,
+  };
+}
+
+/**
+ * Format simulation time concisely in s or ms (e.g. 0 s, 100 ms, 1.5 s, 20 s).
+ */
+export function formatTimeLabel(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return '稳态';
+  const v = Number(sec);
+  if (Math.abs(v) < 1e-9) return '0 s';
+  if (Math.abs(v) < 1.0) {
+    const ms = round2(v * 1000);
+    return `${ms} ms`;
+  }
+  if (Math.abs(v) < 10.0) {
+    return `${Number(v.toFixed(2))} s`;
+  }
+  return `${Number(v.toFixed(1))} s`;
+}
+
+/**
+ * Find the closest transient moment index for a target time (ignoring steady-state null entries).
+ */
+export function findClosestTransientMoment(momentTimes, targetSec) {
+  if (!Array.isArray(momentTimes) || !Number.isFinite(Number(targetSec))) return null;
+  const target = Number(targetSec);
+  let bestIdx = -1;
+  let bestT = 0;
+  let bestDiff = Infinity;
+  for (let i = 0; i < momentTimes.length; i++) {
+    const t = momentTimes[i];
+    if (t === null || t === undefined || !Number.isFinite(Number(t))) continue;
+    const diff = Math.abs(Number(t) - target);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+      bestT = Number(t);
+    }
+  }
+  if (bestIdx < 0) return null;
+  return { momentIdx: bestIdx, timeSec: bestT };
+}
+
+/**
+ * Extract full transient temperature-vs-time series for any picked point (layer, xMm, yMm)
+ * directly from packed Float32 thermal fields (preferring fine submodel windows when present).
+ */
+export function extractPointTimeSeries(
+  fieldData,
+  resultData,
+  point,
+  { caseIdx = 0, ambientC = 25, wMm = 100, hMm = 72, label = '' } = {}
+) {
+  if (!fieldData || !resultData?.fields_meta || !point) return null;
+  const nMoments = Number(resultData.fields_meta.moments || 0);
+  const layer = Math.max(1, Math.round(Number(point.layer || 1)));
+  const layerIdx = layer - 1;
+  const xMm = Number(point.xMm);
+  const yMm = Number(point.yMm);
+  if (!Number.isFinite(xMm) || !Number.isFinite(yMm)) return null;
+
+  const momentTimes = Array.isArray(resultData.moment_times_s) ? resultData.moment_times_s : null;
+  const times = [];
+  const tempsC = [];
+  const riseKs = [];
+  let source = 'global';
+  let cellMm = null;
+  let peakC = -Infinity;
+  let peakT = 0;
+
+  for (let m = 0; m < nMoments; m++) {
+    const t = momentTimes ? momentTimes[m] : (m === 0 ? null : m);
+    if (t === null || t === undefined || !Number.isFinite(Number(t))) continue;
+    const s = sampleActiveThermalAtMM(
+      fieldData,
+      resultData,
+      m,
+      caseIdx,
+      layerIdx,
+      xMm,
+      yMm,
+      wMm,
+      hMm,
+      ambientC
+    );
+    if (!s) continue;
+    const tVal = Number(t);
+    const tempVal = Number.isFinite(s.bilinearTempC) ? s.bilinearTempC : s.tempC;
+    const riseVal = Number.isFinite(s.bilinearRiseK) ? s.bilinearRiseK : s.riseK;
+    times.push(tVal);
+    tempsC.push(round3(tempVal));
+    riseKs.push(round3(riseVal));
+    source = s.source || source;
+    cellMm = s.cellMm ?? cellMm;
+    if (tempVal > peakC) {
+      peakC = tempVal;
+      peakT = tVal;
+    }
+  }
+
+  let steadyC = null;
+  if (nMoments > 0) {
+    const s0 = sampleActiveThermalAtMM(fieldData, resultData, 0, caseIdx, layerIdx, xMm, yMm, wMm, hMm, ambientC);
+    if (s0) {
+      steadyC = round3(Number.isFinite(s0.bilinearTempC) ? s0.bilinearTempC : s0.tempC);
+      source = s0.source || source;
+      cellMm = s0.cellMm ?? cellMm;
+    }
+  }
+
+  if (!times.length && steadyC === null) return null;
+  const rx = round2(xMm);
+  const ry = round2(yMm);
+  const id = `L${layer}_${rx.toFixed(1)}_${ry.toFixed(1)}`;
+  return {
+    id,
+    label: label || `点 L${layer}(${rx.toFixed(1)},${ry.toFixed(1)})`,
+    layer,
+    xMm: rx,
+    yMm: ry,
+    source,
+    cellMm,
+    times,
+    tempsC,
+    riseKs,
+    steadyC,
+    peakC: Number.isFinite(peakC) ? round3(peakC) : steadyC,
+    peakT,
+  };
+}
+
+/**
+ * Lossless pure-JS base64 encoder/decoder for Float32Array thermal field persistence in project JSON.
+ */
+export function encodeFloat32Base64(f32) {
+  if (!(f32 instanceof Float32Array) || f32.length === 0) return '';
+  const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+  const chunkSize = 0x8000;
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
+
+export function decodeFloat32Base64(b64) {
+  if (typeof b64 !== 'string' || !b64.length) return null;
+  const bin = atob(b64);
+  if (bin.length % 4 !== 0) return null;
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Float32Array(bytes.buffer);
+}
+
 
 

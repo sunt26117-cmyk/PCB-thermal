@@ -1,7 +1,12 @@
 // Decoupled state store: project (physical inputs) | board (preview geometry) | view (UI/3D/2D camera) | result (immutable solver snapshot)
 // Guarantee: mutating `view` (switching layers, 2D/3D, colormap, moment) NEVER clears or invalidates `result`.
 
-import { createDefaultProject, migrateProjectV061 } from './physics-utils.js';
+import {
+  createDefaultProject,
+  migrateProjectV061,
+  encodeFloat32Base64,
+  decodeFloat32Base64,
+} from './physics-utils.js';
 
 export function createInitialState() {
   return {
@@ -14,7 +19,7 @@ export function createInitialState() {
       momentIdx: 0,
       caseIdx: 0,
       colormap: 'turbo', // 'turbo' | 'inferno' | 'viridis' | 'engineering'
-      scaleMode: 'unified', // 'unified' | 'layer' | 'locked'
+      scaleMode: 'timeline', // 'timeline' | 'unified' | 'layer' | 'locked'
       lockMinC: 25,
       lockMaxC: 125,
       showThermalOverlay: true,
@@ -27,6 +32,11 @@ export function createInitialState() {
       pan2d: [0, 0],
       resultTab: 'curves', // 'curves' | 'hotspots' | 'mix' | 'log' | 'verify'
       lastPick: null,
+      pickedCurves: [],
+      hideDefaultCurves: false,
+      hiddenSeriesKeys: [],
+      timelineSyncBound: false,
+      chartCursorT: null,
       view3d: {
         displayMode: 'hybrid', // 'solid' | 'thermal' | 'hybrid'
         zScale: 3.0,
@@ -57,6 +67,21 @@ export function createInitialState() {
     progressText: '',
     measuredCsv: null,
   };
+}
+
+function pickDefaultMomentIndex(data) {
+  const nMoments = data?.fields_meta?.moments || 1;
+  if (nMoments <= 1) return 0;
+  const explicit = Number(data?.default_moment_idx);
+  if (Number.isInteger(explicit) && explicit >= 0 && explicit < nMoments) {
+    return explicit;
+  }
+  const labels = data?.moment_labels || [];
+  const heatIdx = labels.findIndex((lb) => typeof lb === 'string' && lb.includes('加热结束'));
+  if (heatIdx >= 0 && heatIdx < nMoments) return heatIdx;
+  const peakIdx = labels.findIndex((lb) => typeof lb === 'string' && lb.includes('峰值'));
+  if (peakIdx >= 0 && peakIdx < nMoments) return peakIdx;
+  return nMoments - 1;
 }
 
 export class StateStore {
@@ -180,6 +205,50 @@ export class StateStore {
     this.emit('view3d');
   }
 
+  addPickedCurve(curve) {
+    if (!curve || !curve.id) return false;
+    const list = this.state.view.pickedCurves || [];
+    const idx = list.findIndex((c) => c.id === curve.id);
+    if (idx >= 0) {
+      list[idx] = curve;
+    } else {
+      list.push(curve);
+    }
+    this.state.view.pickedCurves = list;
+    this.emit('view');
+    return true;
+  }
+
+  removePickedCurve(id) {
+    this.state.view.pickedCurves = (this.state.view.pickedCurves || []).filter((c) => c.id !== id);
+    this.emit('view');
+  }
+
+  clearPickedCurves() {
+    this.state.view.pickedCurves = [];
+    this.emit('view');
+  }
+
+  setHideDefaultCurves(hidden) {
+    this.state.view.hideDefaultCurves = Boolean(hidden);
+    this.emit('view');
+  }
+
+  toggleSeriesVisibility(key) {
+    if (!key) return;
+    const set = new Set(this.state.view.hiddenSeriesKeys || []);
+    if (set.has(key)) set.delete(key);
+    else set.add(key);
+    this.state.view.hiddenSeriesKeys = Array.from(set);
+    this.emit('view');
+  }
+
+  showAllSeries() {
+    this.state.view.hideDefaultCurves = false;
+    this.state.view.hiddenSeriesKeys = [];
+    this.emit('view');
+  }
+
   setBoardPreview(board) {
     this.state.board = board;
     if (board && this.state.view.activeLayer >= board.layers) {
@@ -203,11 +272,13 @@ export class StateStore {
       snapshotSummary: summary,
       previousSummary: prevSummary,
     };
-    // Default moment: heating end (index 1) if available, otherwise steady (index 0)
-    const nMoments = data?.fields_meta?.moments || 1;
-    this.state.view.momentIdx = nMoments > 1 ? 1 : 0;
+    this.state.view.momentIdx = pickDefaultMomentIndex(data);
     this.state.view.caseIdx = 0;
     this.state.view.lastPick = null;
+    this.state.view.pickedCurves = [];
+    this.state.view.hideDefaultCurves = false;
+    this.state.view.hiddenSeriesKeys = [];
+    this.state.view.chartCursorT = null;
     this.emit('result');
   }
 
@@ -230,6 +301,10 @@ export class StateStore {
     this.state.view.selectedItem = null;
     this.state.view.selectedComponentRef = null;
     this.state.view.lastPick = null;
+    this.state.view.pickedCurves = [];
+    this.state.view.hideDefaultCurves = false;
+    this.state.view.hiddenSeriesKeys = [];
+    this.state.view.chartCursorT = null;
     this.state.view.zoom2d = 1;
     this.state.view.pan2d = [0, 0];
     this.state.view.view3d.soloLayer = -1;
@@ -238,6 +313,7 @@ export class StateStore {
   }
 
   loadProject(rawObj) {
+    const savedSim = rawObj && typeof rawObj === 'object' ? rawObj.savedSimulation : null;
     const migrated = migrateProjectV061(rawObj);
     this.state.projectRevision++;
     this.state.project = migrated;
@@ -246,10 +322,90 @@ export class StateStore {
     this.state.view.selectedItem = null;
     this.state.view.selectedComponentRef = null;
     this.clearResult({ clearBoard: true });
+    this.state.view.timelineSyncBound = Boolean(migrated.timelineSyncBound);
+    if (savedSim && typeof savedSim === 'object' && savedSim.data) {
+      this.restoreSavedSimulation(savedSim);
+    }
     this.emit('project-loaded');
   }
 
-  serializeProject() {
-    return JSON.stringify(this.state.project, null, 2);
+  restoreSavedSimulation(savedSim) {
+    if (!savedSim || !savedSim.data) return false;
+    let fieldData = null;
+    if (typeof savedSim.fieldDataB64 === 'string' && savedSim.fieldDataB64.length > 0) {
+      try {
+        fieldData = decodeFloat32Base64(savedSim.fieldDataB64);
+      } catch {
+        fieldData = null;
+      }
+    }
+    const cleanData = { ...savedSim.data };
+    delete cleanData.fieldData;
+    this.state.result = {
+      data: cleanData,
+      fieldData,
+      stale: Boolean(savedSim.stale),
+      solvedAt: savedSim.solvedAt || '已加载',
+      snapshotAmbient: Number(savedSim.snapshotAmbient ?? this.state.project.ambient ?? 25),
+      snapshotTime: savedSim.snapshotTime || new Date().toISOString(),
+      snapshotProbes: Array.isArray(savedSim.snapshotProbes)
+        ? savedSim.snapshotProbes
+        : this.state.project.probes.map((row) => row[0]),
+      snapshotCases: Array.isArray(savedSim.snapshotCases) ? savedSim.snapshotCases : ['同时发热'],
+      snapshotInputs: savedSim.snapshotInputs || null,
+      snapshotSummary: savedSim.snapshotSummary || null,
+      previousSummary: null,
+    };
+    const nMoments = cleanData?.fields_meta?.moments || 1;
+    const savedMoment = Number(savedSim.momentIdx);
+    this.state.view.momentIdx =
+      Number.isInteger(savedMoment) && savedMoment >= 0 && savedMoment < nMoments
+        ? savedMoment
+        : pickDefaultMomentIndex(cleanData);
+    this.state.view.caseIdx = 0;
+    if (['unified', 'layer', 'timeline', 'locked'].includes(savedSim.scaleMode)) {
+      this.state.view.scaleMode = savedSim.scaleMode;
+    }
+    this.state.view.pickedCurves = Array.isArray(savedSim.pickedCurves) ? savedSim.pickedCurves.slice() : [];
+    this.state.view.hideDefaultCurves = Boolean(savedSim.hideDefaultCurves);
+    this.state.view.hiddenSeriesKeys = Array.isArray(savedSim.hiddenSeriesKeys)
+      ? savedSim.hiddenSeriesKeys.slice()
+      : [];
+    this.state.view.chartCursorT = null;
+    return true;
+  }
+
+  serializeProject({ includeSimulation = false, maxFieldBytes = 24 * 1024 * 1024 } = {}) {
+    const out = {
+      ...this.state.project,
+      timelineSyncBound: Boolean(this.state.view.timelineSyncBound),
+    };
+    if (includeSimulation && this.state.result.data) {
+      const res = this.state.result;
+      const cleanData = { ...res.data };
+      delete cleanData.fieldData;
+      const f32 = res.fieldData;
+      const includeField = f32 instanceof Float32Array && f32.byteLength > 0 && f32.byteLength <= maxFieldBytes;
+      out.savedSimulation = {
+        savedAt: new Date().toISOString(),
+        solvedAt: res.solvedAt,
+        stale: Boolean(res.stale),
+        snapshotAmbient: res.snapshotAmbient,
+        snapshotTime: res.snapshotTime,
+        snapshotProbes: res.snapshotProbes,
+        snapshotCases: res.snapshotCases,
+        snapshotInputs: res.snapshotInputs,
+        snapshotSummary: res.snapshotSummary,
+        momentIdx: this.state.view.momentIdx,
+        scaleMode: this.state.view.scaleMode,
+        pickedCurves: this.state.view.pickedCurves || [],
+        hideDefaultCurves: Boolean(this.state.view.hideDefaultCurves),
+        hiddenSeriesKeys: Array.isArray(this.state.view.hiddenSeriesKeys) ? this.state.view.hiddenSeriesKeys : [],
+        fieldOmittedReason: !includeField && f32 ? 'exceeded_size_cap' : null,
+        data: cleanData,
+        fieldDataB64: includeField ? encodeFloat32Base64(f32) : '',
+      };
+    }
+    return JSON.stringify(out, null, 2);
   }
 }

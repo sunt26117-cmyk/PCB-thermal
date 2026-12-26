@@ -969,10 +969,11 @@ export class PCBViewer3D {
             : view?.scaleMode === 'layer'
               ? view.activeLayer ?? 0
               : 'all';
+        const momentArg = view?.scaleMode === 'timeline' ? 'timeline' : mIdx;
         const b = computeFieldBounds(
           fieldData,
           meta,
-          mIdx,
+          momentArg,
           cIdx,
           scope,
           amb,

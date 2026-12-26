@@ -593,6 +593,30 @@
               <p class="note-hint">周期 &lt; 5 ms（如 20 kHz PWM）自动按平均等效功耗推进，避免无意义微步爆炸。</p>
             </div>
 
+            <!-- Transient Heatmap Snapshot Step Config -->
+            <div id="snapshotConfigBox" class="sub-box">
+              <div class="sub-box-title">
+                <span>瞬态云图采样步进</span>
+                <label class="check-label" style="font-size:11.5px;font-weight:500;">
+                  <input id="chkSnapAuto" type="checkbox" checked> 自动推荐
+                </label>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="inSnapStep">采样间隔 Δt</label>
+                  <input id="inSnapStep" type="number" step="10" min="0.1" max="100000" value="200">
+                </div>
+                <div class="field">
+                  <label for="selSnapUnit">单位</label>
+                  <select id="selSnapUnit">
+                    <option value="ms" selected>毫秒 (ms)</option>
+                    <option value="s">秒 (s)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="snapEstimateBar" class="closure-bar">预计 21 帧 · 约 1.1 MB</div>
+            </div>
+
             <div class="sub-box">
               <div class="sub-box-title">
                 <span>网格尺度与局部聚焦</span>
@@ -737,10 +761,33 @@
             </select>
 
             <select id="selScaleMode" aria-label="色标范围">
+              <option value="timeline">全时程峰值色标</option>
               <option value="unified">全层统一色标</option>
               <option value="layer">当前层自适应</option>
               <option value="locked">锁定上下限</option>
             </select>
+          </div>
+        </div>
+
+        <!-- Transient Heatmap Timeline Bar (visible when transient frames > 1; NO speed dropdown) -->
+        <div id="timelineBar" class="timeline-bar" style="display:none;" aria-label="瞬态云图时间轴">
+          <div class="timeline-group">
+            <button id="btnFramePrev" type="button" class="btn btn-xs btn-dark" title="切换到上一时刻云图">上一帧</button>
+            <button id="btnFramePlay" type="button" class="btn btn-xs btn-dark" title="播放或暂停瞬态云图">播放</button>
+            <button id="btnFrameNext" type="button" class="btn btn-xs btn-dark" title="切换到下一时刻云图">下一帧</button>
+          </div>
+          <div class="timeline-scrub">
+            <input id="rngTimeline" type="range" min="1" max="2" step="1" value="1" aria-label="瞬态时刻滑块">
+            <span id="lblTimelineTime" class="timeline-readout mono">0 s (1/1)</span>
+          </div>
+          <div class="timeline-group">
+            <input id="inJumpTime" type="number" step="0.1" min="0" placeholder="时刻" aria-label="目标时刻数值" class="timeline-jump-in">
+            <select id="selJumpUnit" aria-label="目标时刻单位" class="timeline-jump-unit">
+              <option value="ms">ms</option>
+              <option value="s">s</option>
+            </select>
+            <button id="btnJumpTime" type="button" class="btn btn-xs btn-dark">跳转</button>
+            <button id="btnBindSync" type="button" class="btn btn-xs btn-bind-sync" aria-pressed="false" title="绑定后点击或拖动温升曲线将同步 2D/3D 云图与指标">绑定联动：关</button>
           </div>
         </div>
 
@@ -757,6 +804,7 @@
                 <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="inspect">点选测温</button>
                 <button id="btnUndo" type="button" class="btn btn-xs btn-dark">撤销</button>
                 <button id="btnRedo" type="button" class="btn btn-xs btn-dark">重做</button>
+                <button id="btnPickCurve2D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 2D 热图点选发热点，再点击生成该点的完整温升曲线">生成曲线</button>
               </div>
               <div class="row-bar">
                 <label class="check-label" style="color:#cbd5e1;font-size:11.5px;">
@@ -770,7 +818,9 @@
             </div>
             <div class="canvas-wrap">
               <canvas id="canvas2d" data-testid="pcb-2d-canvas"></canvas>
-              <div id="hoverBadge2D" class="pick-badge">滚轮指针缩放 · 右键/空白拖动平移 · 仿真后点击读取温度</div>
+              <div class="pick-hud">
+                <div id="hoverBadge2D" class="pick-badge">滚轮指针缩放 · 右键/空白拖动平移 · 仿真后点击读取温度</div>
+              </div>
             </div>
           </div>
 
@@ -785,7 +835,9 @@
                 <span class="legend-item"><span class="swatch" style="background:#f472b6;"></span>TIM/散热片</span>
                 <span class="legend-item"><span class="swatch" style="background:#f43f5e;"></span>热源</span>
               </div>
-              <div id="pickBadge3D" class="pick-badge">左键旋转 · 右键平移 · 滚轮缩放 · 点击铜层表面读取精确温度</div>
+              <div class="pick-hud">
+                <div id="pickBadge3D" class="pick-badge">左键旋转 · 右键平移 · 滚轮缩放 · 点击铜层表面读取精确温度</div>
+              </div>
             </div>
 
             <!-- Compact 3D Control Dock -->
@@ -796,6 +848,7 @@
                 <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="bottom">底视</button>
                 <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="front">前视</button>
                 <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="side">侧视</button>
+                <button id="btnPickCurve3D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 3D 热图点击发热点，再点击生成该点的完整温升曲线">生成曲线</button>
                 <select id="sel3dMode" aria-label="3D 显示模式" style="background:#0b1220;color:#f1f5f9;border:1px solid #334155;border-radius:4px;padding:2px 6px;">
                   <option value="hybrid">铜皮+热图混合</option>
                   <option value="thermal">纯温度云图</option>
@@ -896,7 +949,7 @@
                   <div class="mini-table-wrap" style="max-height:145px;">
                     <table class="mini-table">
                       <thead>
-                        <tr><th>#</th><th>层</th><th>X (mm)</th><th>Y (mm)</th><th>温度 (°C)</th><th>温升 (K)</th><th>来源</th></tr>
+                        <tr><th>#</th><th>层</th><th>X (mm)</th><th>Y (mm)</th><th>温度 (°C)</th><th>温升 (K)</th><th>来源</th><th>曲线</th></tr>
                       </thead>
                       <tbody id="tbodyHotspots"></tbody>
                     </table>

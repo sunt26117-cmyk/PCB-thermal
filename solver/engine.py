@@ -696,15 +696,103 @@ def solve_prepared(d, context, observer=None):
         fluxes = [_compute_boundary_flux(net, full[:size, j], b, amb) for j in range(full.shape[1])]
         return arr, fluxes
 
+    def _fmt_moment_time(sec):
+        v = float(sec)
+        if abs(v) < 1e-9:
+            return '0 s'
+        if abs(v) < 1.0:
+            ms = round(v * 1000.0, 2)
+            return f'{ms:g} ms'
+        if abs(v) < 10.0:
+            return f'{round(v, 2):g} s'
+        return f'{round(v, 1):g} s'
+
+    def _build_snapshot_targets(total_dur, key_marks, bytes_per_frame):
+        raw_step = d.get('snapshotStep')
+        if raw_step is None or total_dur <= 0:
+            return None, None
+        try:
+            req_step = float(raw_step)
+        except Exception:
+            return None, None
+        if not np.isfinite(req_step) or req_step <= 0:
+            return None, None
+        max_frames = max(4, min(200, int(d.get('snapshotMaxFrames', 120))))
+        max_bytes = 64 * 1024 * 1024
+        mem_cap = max(4, int(max_bytes // max(1, bytes_per_frame)) - 1)
+        cap = max(4, min(max_frames, mem_cap))
+
+        tol = max(1e-6, min(1e-4 * req_step, 1e-4 * total_dur))
+        n_full = int(np.floor(total_dur / req_step + 1e-6))
+        raw_times = [min(total_dur, i * req_step) for i in range(n_full + 1)]
+        if total_dur - raw_times[-1] > tol:
+            raw_times.append(float(total_dur))
+        for km_t in key_marks.keys():
+            if 0.0 <= km_t <= total_dur:
+                raw_times.append(float(km_t))
+        raw_times.sort()
+        dedup = []
+        for tv in raw_times:
+            if not dedup or abs(tv - dedup[-1]) > tol:
+                dedup.append(tv)
+            else:
+                # Prefer exact key mark timestamp when colliding within tol
+                for km_t in key_marks.keys():
+                    if abs(tv - km_t) <= tol:
+                        dedup[-1] = float(km_t)
+                        break
+
+        truncated = False
+        eff_step = req_step
+        if len(dedup) > cap:
+            truncated = True
+            eff_step = total_dur / max(1, cap - 1)
+            # Evenly sample cap points while preserving endpoints & key marks
+            chosen = {0, len(dedup) - 1}
+            for km_t in key_marks.keys():
+                best_i = min(range(len(dedup)), key=lambda idx: abs(dedup[idx] - km_t))
+                chosen.add(best_i)
+            for k in range(cap):
+                idx = int(round(k * (len(dedup) - 1) / max(1, cap - 1)))
+                chosen.add(idx)
+            # Trim back to cap if extra key marks pushed slightly over
+            sorted_idx = sorted(chosen)
+            if len(sorted_idx) > cap:
+                # Keep endpoints & key marks first
+                must = {0, len(dedup) - 1}
+                for km_t in key_marks.keys():
+                    must.add(min(range(len(dedup)), key=lambda idx: abs(dedup[idx] - km_t)))
+                rest = [i for i in sorted_idx if i not in must]
+                keep_rest = max(0, cap - len(must))
+                if keep_rest > 0 and rest:
+                    step_r = len(rest) / keep_rest
+                    picked_rest = {rest[min(len(rest) - 1, int(k * step_r))] for k in range(keep_rest)}
+                else:
+                    picked_rest = set()
+                sorted_idx = sorted(must | picked_rest)
+            dedup = [dedup[i] for i in sorted_idx]
+
+        est_mb = round(((1 + len(dedup)) * bytes_per_frame) / (1024.0 * 1024.0), 2)
+        meta = dict(
+            requested_step_s=round(req_step, 6),
+            effective_step_s=round(eff_step, 6),
+            count=len(dedup),
+            truncated=truncated,
+            est_mb=est_mb,
+        )
+        return dedup, meta
+
     field_moments = []
     flux_moments = []
     moment_labels = []
+    moment_times_s = []
 
     arr0, flux0 = extract_all_layers(steady)
     if arr0 is not None:
         field_moments.append(arr0)
         flux_moments.append(flux0)
         moment_labels.append('持续发热稳态')
+        moment_times_s.append(None)
 
     def _build_verdict_meta(peak_rise_board, aux_matrix=None, converged_flag=True, stop_reason_val='completed', fuse_flag=False):
         t_lim = float(nl_cfg.get('tLimitC', 175.0))
@@ -741,6 +829,9 @@ def solve_prepared(d, context, observer=None):
             aux=[[[0.0] * len(aux) for _ in range(Q.shape[1])], info['aux_steady']],
             transient_balance_W=info['balance'],
             moment_labels=moment_labels,
+            moment_times_s=moment_times_s,
+            default_moment_idx=0,
+            snapshot_meta=None,
             boundary_flux=flux_moments,
             maps=[],
         )
@@ -770,6 +861,66 @@ def solve_prepared(d, context, observer=None):
     loss = ambient_g @ x
     energy_error = 0.0
 
+    # Prepare transient snapshot schedule when fields are requested (non-observer direct solve)
+    can_emit_fields = (observer is None) and (not d.get('checkOnly')) and (d.get('fields') is not False)
+    bytes_per_frame = int(Q.shape[1] * b.layers * ny * nx * 4)
+    snap_targets = None
+    snap_meta = None
+    key_marks = {}
+    sched_pre = None
+    if run_mode == 'pulse':
+        vals([d['heat']], 0.001, 1e6)
+        vals([d['cool']], 0, 1e6)
+        total_dur_s = float(d['heat']) + float(d['cool'])
+        if float(d['heat']) > 0:
+            key_marks[float(d['heat'])] = '加热结束'
+        if float(d['cool']) > 0:
+            key_marks[total_dur_s] = '冷却结束'
+    else:
+        if run_mode == 'multistage':
+            sched_pre = _parse_multistage_events(d)
+        else:
+            sched_pre, _ = _build_periodic_schedule(d, notes)
+        total_dur_s = float(sched_pre[-1][0]) if sched_pre else 0.0
+        if total_dur_s > 0:
+            key_marks[total_dur_s] = '工况结束'
+
+    if can_emit_fields:
+        snap_targets, snap_meta = _build_snapshot_targets(total_dur_s, key_marks, bytes_per_frame)
+    snap_cursor = 0
+    snap_peak_idx = None
+    snap_peak_val = -1.0
+    snap_heat_end_idx = None
+
+    def _label_for_time(t_val):
+        base_lbl = _fmt_moment_time(t_val)
+        for km_t, km_name in key_marks.items():
+            if abs(t_val - km_t) <= max(1e-6, 1e-4 * max(1.0, total_dur_s)):
+                return f'{base_lbl} ({km_name})'
+        return base_lbl
+
+    def _record_snap_frame(t_val, state_vec):
+        nonlocal snap_peak_idx, snap_peak_val, snap_heat_end_idx
+        arr_s, flux_s = extract_all_layers(state_vec)
+        if arr_s is None:
+            return
+        idx = len(field_moments)
+        field_moments.append(arr_s)
+        flux_moments.append(flux_s)
+        moment_labels.append(_label_for_time(t_val))
+        moment_times_s.append(float(round(t_val, 6)))
+        cur_mx = float(np.max(arr_s)) if arr_s.size else 0.0
+        if cur_mx > snap_peak_val:
+            snap_peak_val = cur_mx
+            snap_peak_idx = idx
+        if run_mode == 'pulse' and abs(t_val - float(d['heat'])) <= max(1e-6, 1e-4 * max(1.0, total_dur_s)):
+            snap_heat_end_idx = idx
+
+    if snap_targets:
+        while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= 1e-9:
+            _record_snap_frame(0.0, x)
+            snap_cursor += 1
+
     stepper = None
     if is_nl:
         stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map)
@@ -781,7 +932,7 @@ def solve_prepared(d, context, observer=None):
         return sink, float(np.max(abs(err)))
 
     def advance_segment(duration, Q_seg, n_steps, is_first_seg=False, seg_power_scale=None):
-        nonlocal x, loss, energy_error
+        nonlocal x, loss, energy_error, snap_cursor
         if duration <= 0:
             return
         count = (
@@ -792,8 +943,13 @@ def solve_prepared(d, context, observer=None):
         start = time[-1]
         if observer is not None:
             observer.start(start, x[:, 0])
+        snap_dt_cap = snap_meta['effective_step_s'] if snap_meta else None
         for stage in range(count):
-            dt = duration * (2 ** stage) / (((2 ** count) - 1) * n_steps)
+            stage_dur = duration * (2 ** stage) / ((2 ** count) - 1)
+            stage_steps = n_steps
+            if snap_dt_cap is not None and observer is None and (stage_dur / n_steps) > snap_dt_cap * 1.05:
+                stage_steps = min(400, max(n_steps, int(np.ceil(stage_dur / snap_dt_cap))))
+            dt = stage_dur / stage_steps
             lu = None
             B = None
             if not is_nl:
@@ -801,12 +957,13 @@ def solve_prepared(d, context, observer=None):
                 lu = factor((D + 0.5 * K).tocsc(), border)
                 B = (D - 0.5 * K).tocsr()
             try:
-                for i in range(n_steps):
+                for i in range(stage_steps):
+                    t_prev = time[-1]
                     before = x
                     startup = stage == 0 and i == 0
                     if is_nl:
-                        forced = observer.forced(time[-1] + 0.5 * dt) if observer is not None else None
-                        state, applied, _ = stepper.advance(x[:, 0], time[-1], dt, seg_power_scale, startup, forced=forced)
+                        forced = observer.forced(t_prev + 0.5 * dt) if observer is not None else None
+                        state, applied, _ = stepper.advance(x[:, 0], t_prev, dt, seg_power_scale, startup, forced=forced)
                         x = state[:, None]
                         err = stepper.log['max_balance_W']
                         nl_log['transient_end_powers_W'] = applied.tolist()
@@ -819,44 +976,61 @@ def solve_prepared(d, context, observer=None):
                         out_loss = ambient_g @ audit_state if startup else loss
                         loss, err = audit(before, x, out_loss, Q_seg, dt)
                     energy_error = max(energy_error, err)
+                    t_curr = t_prev + dt
                     extra.append(x[aux].T.tolist())
-                    time.append(time[-1] + dt)
+                    time.append(t_curr)
                     z.append((W @ x).T.tolist())
                     if observer is not None:
-                        observer.step(time[-1], x[:, 0], applied if is_nl else None)
+                        observer.step(t_curr, x[:, 0], applied if is_nl else None)
+                    if snap_targets:
+                        while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= t_curr + 1e-9:
+                            t_cap = snap_targets[snap_cursor]
+                            if abs(t_cap - t_curr) <= 1e-9:
+                                x_cap = x
+                            elif abs(t_cap - t_prev) <= 1e-9:
+                                x_cap = before
+                            else:
+                                alpha = max(0.0, min(1.0, (t_cap - t_prev) / max(1e-12, t_curr - t_prev)))
+                                x_cap = before + alpha * (x - before)
+                            _record_snap_frame(t_cap, x_cap)
+                            snap_cursor += 1
             finally:
                 lu = None
                 B = None
         time[-1] = start + duration
+        if snap_targets:
+            while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= time[-1] + 1e-6:
+                _record_snap_frame(snap_targets[snap_cursor], x)
+                snap_cursor += 1
         if observer is not None:
             observer.finish(time[-1], x[:, 0])
 
     try:
         if run_mode == 'pulse':
-            vals([d['heat']], 0.001, 1e6)
-            vals([d['cool']], 0, 1e6)
             if d['heat'] > 0:
                 advance_segment(float(d['heat']), Q, steps, is_first_seg=True, seg_power_scale=1.0)
-                arr_h, flux_h = extract_all_layers(x)
-                if arr_h is not None:
-                    field_moments.append(arr_h)
-                    flux_moments.append(flux_h)
-                    moment_labels.append('加热结束')
+                if not snap_targets:
+                    arr_h, flux_h = extract_all_layers(x)
+                    if arr_h is not None:
+                        field_moments.append(arr_h)
+                        flux_moments.append(flux_h)
+                        moment_labels.append('加热结束')
+                        moment_times_s.append(float(d['heat']))
             if d['cool'] > 0:
                 advance_segment(float(d['cool']), np.zeros_like(Q), steps, is_first_seg=True, seg_power_scale=0.0)
-                arr_c, flux_c = extract_all_layers(x)
-                if arr_c is not None:
-                    field_moments.append(arr_c)
-                    flux_moments.append(flux_c)
-                    moment_labels.append('冷却结束')
+                if not snap_targets:
+                    arr_c, flux_c = extract_all_layers(x)
+                    if arr_c is not None:
+                        field_moments.append(arr_c)
+                        flux_moments.append(flux_c)
+                        moment_labels.append('冷却结束')
+                        moment_times_s.append(float(d['heat']) + float(d['cool']))
         else:
-            if run_mode == 'multistage':
-                sched = _parse_multistage_events(d)
-            else:
-                sched, _ = _build_periodic_schedule(d, notes)
+            sched = sched_pre
             base_p = np.array([max(float(s[6]), 1e-9) for s in d['sources']], dtype=float)
             peak_state = None
             peak_max = -1.0
+            peak_t = 0.0
             for seg_i in range(len(sched) - 1):
                 t0, pvec = sched[seg_i]
                 t1, _ = sched[seg_i + 1]
@@ -870,17 +1044,21 @@ def solve_prepared(d, context, observer=None):
                 if cur_max > peak_max:
                     peak_max = cur_max
                     peak_state = x.copy()
-            if peak_state is not None:
-                arr_p, flux_p = extract_all_layers(peak_state)
-                if arr_p is not None:
-                    field_moments.append(arr_p)
-                    flux_moments.append(flux_p)
-                    moment_labels.append('峰值时刻')
-            arr_e, flux_e = extract_all_layers(x)
-            if arr_e is not None:
-                field_moments.append(arr_e)
-                flux_moments.append(flux_e)
-                moment_labels.append('工况结束')
+                    peak_t = time[-1]
+            if not snap_targets:
+                if peak_state is not None:
+                    arr_p, flux_p = extract_all_layers(peak_state)
+                    if arr_p is not None:
+                        field_moments.append(arr_p)
+                        flux_moments.append(flux_p)
+                        moment_labels.append('峰值时刻')
+                        moment_times_s.append(float(peak_t))
+                arr_e, flux_e = extract_all_layers(x)
+                if arr_e is not None:
+                    field_moments.append(arr_e)
+                    flux_moments.append(flux_e)
+                    moment_labels.append('工况结束')
+                    moment_times_s.append(float(time[-1]))
     except Exception:
         LAST_FIELD_BYTES = None
         raise
@@ -902,6 +1080,11 @@ def solve_prepared(d, context, observer=None):
     if len(d.get('probes') or []) > 0 and np.min(z) < -1e-6:
         notes.append('出现负温升，请关闭局部降阶并加倍时间步数复核，勿直接用于设计。')
 
+    if snap_meta and snap_meta.get('truncated'):
+        notes.append(
+            f"云图帧数按内存上限自动稀疏至 {snap_meta['count']} 帧（等效步进 {_fmt_moment_time(snap_meta['effective_step_s'])}，约 {snap_meta['est_mb']} MB）。"
+        )
+
     peak_tr_rise = float(np.max(steady[:size])) if steady.size else 0.0
     for arr_m in field_moments:
         if arr_m.size:
@@ -911,12 +1094,24 @@ def solve_prepared(d, context, observer=None):
     tr_reason = (nl_log['status'] if tr_fuse else ('completed' if tr_conv else 'not_converged')) if nl_log else 'completed'
     info.update(_build_verdict_meta(peak_tr_rise, [info['aux_steady'], *extra], tr_conv, tr_reason, tr_fuse))
 
+    default_moment_idx = 0
+    if len(field_moments) > 1:
+        if snap_heat_end_idx is not None:
+            default_moment_idx = snap_heat_end_idx
+        elif snap_peak_idx is not None:
+            default_moment_idx = snap_peak_idx
+        else:
+            default_moment_idx = 1
+
     info.update(
         t=time,
         z=z,
         aux=extra,
         transient_balance_W=energy_error,
         moment_labels=moment_labels,
+        moment_times_s=moment_times_s,
+        default_moment_idx=int(default_moment_idx),
+        snapshot_meta=snap_meta,
         boundary_flux=flux_moments,
         maps=[],
     )

@@ -35,6 +35,12 @@ import {
   pruneOrphanedSourceBindings,
   rebalanceGaps,
   recommendMeshForBoard,
+  recommendSnapshotStep,
+  computeProjectTotalDuration,
+  estimateSnapshotFrames,
+  formatTimeLabel,
+  findClosestTransientMoment,
+  extractPointTimeSeries,
   summarizeCauerStages,
   validateEnclosureClearance,
   validateEnvironmentCombo,
@@ -60,6 +66,195 @@ let previewSeq = 0;
 let workProgress = null;
 let lastSolve = null;
 let recoveryTimer = 0;
+let playTimer = 0;
+
+function stopTimelinePlayback() {
+  if (playTimer) {
+    clearInterval(playTimer);
+    playTimer = 0;
+  }
+  const btn = $('btnFramePlay');
+  if (btn) btn.textContent = '播放';
+}
+
+function getTransientMomentIndices(resData) {
+  const n = Number(resData?.fields_meta?.moments || 0);
+  if (n <= 1) return [];
+  const mt = Array.isArray(resData.moment_times_s) ? resData.moment_times_s : null;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (mt) {
+      if (mt[i] !== null && mt[i] !== undefined && Number.isFinite(Number(mt[i]))) out.push(i);
+    } else if (i > 0) {
+      out.push(i);
+    }
+  }
+  return out;
+}
+
+function setActiveMoment(nextIdx) {
+  const res = store.state.result.data;
+  const n = Number(res?.fields_meta?.moments || 1);
+  const clamped = Math.max(0, Math.min(n - 1, Math.round(Number(nextIdx) || 0)));
+  if (store.state.view.momentIdx === clamped) return;
+  store.updateView({ momentIdx: clamped });
+  if ($('selMoment')) $('selMoment').value = String(clamped);
+  renderAllViews();
+}
+
+function stepTimeline(delta) {
+  stopTimelinePlayback();
+  const res = store.state.result.data;
+  const tr = getTransientMomentIndices(res);
+  if (!tr.length) return;
+  const cur = store.state.view.momentIdx;
+  const pos = tr.indexOf(cur);
+  let nextPos;
+  if (pos < 0) {
+    nextPos = delta > 0 ? 0 : tr.length - 1;
+  } else {
+    nextPos = Math.max(0, Math.min(tr.length - 1, pos + delta));
+  }
+  setActiveMoment(tr[nextPos]);
+}
+
+function toggleTimelinePlayback() {
+  if (playTimer) {
+    stopTimelinePlayback();
+    return;
+  }
+  const res = store.state.result.data;
+  const tr = getTransientMomentIndices(res);
+  if (tr.length < 2) return;
+  const btn = $('btnFramePlay');
+  if (btn) btn.textContent = '暂停';
+  // If currently on steady state or last frame, start from first transient frame
+  if (!tr.includes(store.state.view.momentIdx) || store.state.view.momentIdx === tr[tr.length - 1]) {
+    setActiveMoment(tr[0]);
+  }
+  playTimer = setInterval(() => {
+    const curRes = store.state.result.data;
+    const curTr = getTransientMomentIndices(curRes);
+    if (curTr.length < 2) {
+      stopTimelinePlayback();
+      return;
+    }
+    const pos = curTr.indexOf(store.state.view.momentIdx);
+    const nextPos = pos < 0 || pos >= curTr.length - 1 ? 0 : pos + 1;
+    setActiveMoment(curTr[nextPos]);
+  }, 450);
+}
+
+function syncTimelineBar() {
+  const bar = $('timelineBar');
+  if (!bar) return;
+  const res = store.state.result.data;
+  const tr = getTransientMomentIndices(res);
+  const hasTimeline = Boolean(store.state.result.fieldData && tr.length >= 2);
+  bar.style.display = hasTimeline ? 'flex' : 'none';
+  if (!hasTimeline) {
+    stopTimelinePlayback();
+    return;
+  }
+  const rng = $('rngTimeline');
+  const lbl = $('lblTimelineTime');
+  const prevBtn = $('btnFramePrev');
+  const nextBtn = $('btnFrameNext');
+  const bindBtn = $('btnBindSync');
+  const curIdx = store.state.view.momentIdx;
+  const pos = tr.indexOf(curIdx);
+  rng.min = '0';
+  rng.max = String(tr.length - 1);
+  rng.value = String(pos >= 0 ? pos : 0);
+
+  const mt = Array.isArray(res.moment_times_s) ? res.moment_times_s : null;
+  if (pos >= 0) {
+    const tSec = mt ? mt[curIdx] : null;
+    const tTxt = tSec != null ? formatTimeLabel(tSec) : (res.moment_labels?.[curIdx] || `帧 ${pos + 1}`);
+    lbl.textContent = `${tTxt} (${pos + 1}/${tr.length})`;
+  } else {
+    lbl.textContent = `${res.moment_labels?.[curIdx] || '稳态'} (稳态)`;
+  }
+  if (prevBtn) prevBtn.disabled = pos === 0;
+  if (nextBtn) nextBtn.disabled = pos === tr.length - 1;
+  if (bindBtn) {
+    const bound = Boolean(store.state.view.timelineSyncBound);
+    bindBtn.classList.toggle('bound', bound);
+    bindBtn.setAttribute('aria-pressed', String(bound));
+    bindBtn.textContent = bound ? '已绑定联动' : '绑定联动：关';
+  }
+}
+
+function updatePickCurveButtons() {
+  const st = store.state;
+  const hasField = Boolean(st.result.fieldData && st.result.data?.fields_meta);
+  const tr = getTransientMomentIndices(st.result.data);
+  const canGen = Boolean(
+    hasField &&
+      tr.length >= 2 &&
+      st.view.lastPick &&
+      Number.isFinite(Number(st.view.lastPick.xMm)) &&
+      Number.isFinite(Number(st.view.lastPick.yMm))
+  );
+  for (const id of ['btnPickCurve2D', 'btnPickCurve3D']) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.disabled = !canGen;
+    if (canGen) {
+      const lp = st.view.lastPick;
+      btn.title = `生成点 L${lp.layer} (${Number(lp.xMm).toFixed(1)}, ${Number(lp.yMm).toFixed(1)}) mm 的完整瞬态温升曲线`;
+    } else if (!hasField) {
+      btn.title = '请先完成瞬态仿真，并在热图上点击需要查看的发热点';
+    } else if (tr.length < 2) {
+      btn.title = '当前为纯稳态结果，请使用瞬态工况仿真后生成温升曲线';
+    } else {
+      btn.title = '请先在 2D/3D 热图上点击一个发热点，再点击此按钮生成温升曲线';
+    }
+  }
+}
+
+function switchResultTab(rtab) {
+  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.rtab === rtab));
+  document.querySelectorAll('.res-panel').forEach((p) => p.classList.toggle('active', p.id === `rpanel-${rtab}`));
+  store.updateView({ resultTab: rtab });
+  renderResultTabs();
+}
+
+function generatePickedPointCurve(pointOverride = null, customLabel = '') {
+  const st = store.state;
+  const res = st.result;
+  if (!res.fieldData || !res.data?.fields_meta) {
+    showToast('请先完成仿真再生成选点温升曲线');
+    return;
+  }
+  const tr = getTransientMomentIndices(res.data);
+  if (tr.length < 2) {
+    showToast('当前为稳态结果，无瞬态时间序列；请切换脉冲/多段/周期工况后仿真');
+    return;
+  }
+  const pt = pointOverride || st.view.lastPick;
+  if (!pt || !Number.isFinite(Number(pt.xMm)) || !Number.isFinite(Number(pt.yMm))) {
+    showToast('请先在 2D 或 3D 热图上点击一个发热点');
+    return;
+  }
+  const wMm = st.board?.w || st.project.w;
+  const hMm = st.board?.h || st.project.h;
+  const amb = res.snapshotAmbient ?? st.project.ambient;
+  const curve = extractPointTimeSeries(res.fieldData, res.data, pt, {
+    caseIdx: st.view.caseIdx,
+    ambientC: amb,
+    wMm,
+    hMm,
+    label: customLabel,
+  });
+  if (!curve || curve.times.length < 2) {
+    showToast('无法从当前云图提取该点的瞬态温升曲线');
+    return;
+  }
+  store.addPickedCurve(curve);
+  switchResultTab('curves');
+  showToast(`已生成 ${curve.label} 温升曲线（峰 ${curve.peakC.toFixed(1)} °C @ ${formatTimeLabel(curve.peakT)}）`);
+}
 
 function renderWorkProgress() {
   if (!workProgress) return;
@@ -233,6 +428,15 @@ function buildSolverPayload(overrides = {}) {
       max_margin_trials: Math.max(1, Math.min(5, Math.round(Number(p.submodel?.max_margin_trials ?? 3)))),
       target_names: p.submodel?.target_source ? [p.submodel.target_source] : [],
     },
+    ...(p.runMode !== 'steady'
+      ? {
+          snapshotStep:
+            p.snapshot?.auto !== false
+              ? recommendSnapshotStep(computeProjectTotalDuration(p)).stepSec
+              : Math.max(1e-4, Number(p.snapshot?.stepSec || recommendSnapshotStep(computeProjectTotalDuration(p)).stepSec)),
+          snapshotMaxFrames: p.submodel?.enabled ? 60 : 120,
+        }
+      : {}),
     ...overrides,
   };
 }
@@ -285,6 +489,11 @@ async function runSimulation() {
       return;
     }
     setBusy(true, '等待求解器');
+    stopTimelinePlayback();
+    store.updateView({ lastPick: null, pickedCurves: [], chartCursorT: null });
+    $('hoverBadge2D').textContent = '仿真计算中，已清除旧选点与曲线…';
+    if ($('pickBadge3D')) $('pickBadge3D').textContent = '仿真计算中，已清除旧选点与曲线…';
+    updatePickCurveButtons();
     await waitForEngineReady();
     // Enforce strict physics rule: nonlinear / multistage / periodic / submodel must use simultaneous 'load' mode
     const useSubmodel = Boolean(p.submodel?.enabled);
@@ -316,6 +525,8 @@ async function runSimulation() {
     store.setResult(res, fieldData, summary, structuredClone({ ...modelInputs, artifacts }));
     const rounds = res.nonlinear_log?.iterations;
     $('workOutcome').textContent = `上次完成 · ${(lastSolve.duration / 1000).toFixed(1)} 秒${Number.isFinite(rounds) ? ` · 稳态 Picard ${rounds} 轮` : ''}`;
+    $('hoverBadge2D').textContent = '仿真完成 · 点击热图读取温度，再点工具栏「生成曲线」';
+    if ($('pickBadge3D')) $('pickBadge3D').textContent = '仿真完成 · 点击 3D 铜层测温，再点下方「生成曲线」';
 
     if (viewer3d) {
       viewer3d.setBoard(prevData, store.state.project, store.state.view);
@@ -324,7 +535,9 @@ async function runSimulation() {
     syncMomentAndCaseSelectors();
     renderAllViews();
     const subTag = res.submodel ? `（子模型 ${res.submodel.mesh?.dx_f_mm}mm）` : '';
-    showToast(`仿真完成${subTag} · 最高板温 ${summary.maxBoardC.toFixed(1)} °C`);
+    const trCnt = getTransientMomentIndices(res).length;
+    const frameTag = trCnt > 1 ? ` · 已生成 ${trCnt} 帧瞬态云图` : '';
+    showToast(`仿真完成${subTag}${frameTag} · 最高板温 ${summary.maxBoardC.toFixed(1)} °C`);
   } catch (err) {
     showToast('仿真失败: ' + err.message, 6000);
   } finally {
@@ -354,7 +567,13 @@ function getMaxTjForMoment(res, amb, momentIdx, caseIdx, project) {
     return mx;
   };
 
-  if (momentIdx === 0 || label.includes('稳态')) {
+  const momentTimes = Array.isArray(res.moment_times_s) ? res.moment_times_s : null;
+  const targetMomentT =
+    momentTimes && momentTimes[momentIdx] !== null && momentTimes[momentIdx] !== undefined && Number.isFinite(Number(momentTimes[momentIdx]))
+      ? Number(momentTimes[momentIdx])
+      : null;
+
+  if (momentIdx === 0 || (targetMomentT === null && label.includes('稳态'))) {
     const steadyRow = res.aux_steady?.[cIdx] || res.aux_steady?.[0];
     const v = pickFromRow(steadyRow);
     if (v !== null) return v;
@@ -363,6 +582,35 @@ function getMaxTjForMoment(res, amb, momentIdx, caseIdx, project) {
   const auxSeries = res.aux || [];
   if (!auxSeries.length) {
     return pickFromRow(res.aux_steady?.[cIdx] || res.aux_steady?.[0]);
+  }
+
+  if (targetMomentT !== null && Array.isArray(res.t) && res.t.length === auxSeries.length) {
+    const tArr = res.t;
+    let lo = 0;
+    let hi = tArr.length - 1;
+    if (targetMomentT <= tArr[0]) {
+      return pickFromRow(auxSeries[0]?.[cIdx] || auxSeries[0]?.[0]);
+    }
+    if (targetMomentT >= tArr[hi]) {
+      return pickFromRow(auxSeries[hi]?.[cIdx] || auxSeries[hi]?.[0]);
+    }
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (tArr[mid] <= targetMomentT) lo = mid;
+      else hi = mid;
+    }
+    const rowLo = auxSeries[lo]?.[cIdx] || auxSeries[lo]?.[0];
+    const rowHi = auxSeries[hi]?.[cIdx] || auxSeries[hi]?.[0];
+    const dt = tArr[hi] - tArr[lo];
+    const f = dt > 1e-12 ? (targetMomentT - tArr[lo]) / dt : 1;
+    let mx = null;
+    for (const idx of tjIndices) {
+      const v0 = Number(rowLo?.[idx] || 0);
+      const v1 = Number(rowHi?.[idx] || 0);
+      const val = amb + v0 + f * (v1 - v0);
+      if (mx === null || val > mx) mx = val;
+    }
+    if (mx !== null) return mx;
   }
 
   if (label.includes('冷却结束') || label.includes('末尾')) {
@@ -401,7 +649,13 @@ function getMaxTjForMoment(res, amb, momentIdx, caseIdx, project) {
 function computeResultSummary(res, fieldData, project) {
   const amb = Number(project.ambient ?? 25);
   const meta = res.fields_meta;
-  const mIdx = meta && meta.moments > 1 ? 1 : 0;
+  const nMoments = meta?.moments || 1;
+  const mIdx =
+    Number.isInteger(res.default_moment_idx) && res.default_moment_idx >= 0 && res.default_moment_idx < nMoments
+      ? res.default_moment_idx
+      : nMoments > 1
+        ? nMoments - 1
+        : 0;
   let maxBoardC = amb;
   if (fieldData && meta) {
     const b = computeFieldBounds(
@@ -461,6 +715,54 @@ function computeResultSummary(res, fieldData, project) {
 // =========================================================================
 // Sync Left Parameter Tree UI <-> State
 // =========================================================================
+
+function syncSnapshotControls() {
+  const box = $('snapshotConfigBox');
+  if (!box) return;
+  const p = store.state.project;
+  const isSteady = p.runMode === 'steady';
+  box.style.display = isSteady ? 'none' : 'flex';
+  if (isSteady) return;
+
+  if (!p.snapshot || typeof p.snapshot !== 'object') {
+    p.snapshot = { auto: true, stepSec: 0.2, unit: 'ms' };
+  }
+  const totalDur = computeProjectTotalDuration(p);
+  const rec = recommendSnapshotStep(totalDur);
+  if (p.snapshot.auto !== false) {
+    p.snapshot.stepSec = rec.stepSec;
+    p.snapshot.unit = rec.unit;
+  }
+  const unit = p.snapshot.unit === 's' ? 's' : 'ms';
+  const stepSec = Math.max(1e-4, Number(p.snapshot.stepSec) || rec.stepSec);
+  const displayVal = unit === 'ms' ? Math.round(stepSec * 100000) / 100 : Math.round(stepSec * 1000) / 1000;
+
+  if ($('chkSnapAuto')) $('chkSnapAuto').checked = p.snapshot.auto !== false;
+  if ($('inSnapStep')) {
+    $('inSnapStep').value = String(displayVal);
+    $('inSnapStep').step = unit === 'ms' ? '10' : '0.1';
+  }
+  if ($('selSnapUnit')) $('selSnapUnit').value = unit;
+
+  const nx = Math.max(2, Math.round((p.w || 100) / Math.max(0.1, p.cell || 1.5)));
+  const ny = Math.max(2, Math.round((p.h || 72) / Math.max(0.1, p.cell || 1.5)));
+  const cases = p.mode === 'unit' ? Math.max(1, (p.sources || []).length) : 1;
+  const maxFrames = p.submodel?.enabled ? 60 : 120;
+  const est = estimateSnapshotFrames(totalDur, stepSec, {
+    layers: p.layers || 4,
+    nx,
+    ny,
+    cases,
+    maxFrames,
+  });
+  const bar = $('snapEstimateBar');
+  if (bar) {
+    bar.classList.toggle('warn', est.capped);
+    bar.textContent = est.capped
+      ? `总时长 ${formatTimeLabel(totalDur)} · 超出帧数/内存上限，将自动稀疏为 ${est.count} 帧（约 ${formatTimeLabel(est.effectiveStepSec)} · ${est.estMb} MB）`
+      : `总时长 ${formatTimeLabel(totalDur)} · 预计 ${est.count} 帧瞬态云图 · 约 ${est.estMb} MB`;
+  }
+}
 
 function syncFormFromState() {
   const p = store.state.project;
@@ -554,6 +856,8 @@ function syncFormFromState() {
   if ($('inFocusMm')) $('inFocusMm').value = Number(p.focus || 0);
   if ($('chkShowSilk2D')) $('chkShowSilk2D').checked = store.state.view.showSilkscreen !== false;
   if ($('chkCopperOnly')) $('chkCopperOnly').checked = p.copperOnly !== false;
+  if ($('selScaleMode')) $('selScaleMode').value = store.state.view.scaleMode || 'timeline';
+  syncSnapshotControls();
 
   // Submodeling settings
   const sub = p.submodel || {
@@ -1242,6 +1546,7 @@ function renderMultistageEditor() {
     inp.onchange = () => {
       p.multistage[Number(inp.dataset.idx)].t = Math.max(0, Number(inp.value) || 0);
       store.markProjectDirty();
+      syncSnapshotControls();
     };
   });
   host.querySelectorAll('.ms-scale').forEach((inp) => {
@@ -1261,6 +1566,7 @@ function renderMultistageEditor() {
       p.multistage.splice(Number(btn.dataset.idx), 1);
       store.markProjectDirty();
       renderMultistageEditor();
+      syncSnapshotControls();
     };
   });
 }
@@ -1335,10 +1641,11 @@ function renderAllViews() {
       maxC = st.view.lockMaxC;
     } else {
       const scope = st.view.scaleMode === 'layer' ? st.view.activeLayer : 'all';
+      const momentArg = st.view.scaleMode === 'timeline' ? 'timeline' : st.view.momentIdx;
       const b = computeFieldBounds(
         res.fieldData,
         res.data.fields_meta,
-        st.view.momentIdx,
+        momentArg,
         st.view.caseIdx,
         scope,
         amb,
@@ -1351,7 +1658,13 @@ function renderAllViews() {
   }
   renderColorbar($('colorbarCanvas'), $('colorbarTicks'), st.view.colormap, minC, maxC);
   $('colorbarScope').textContent =
-    st.view.scaleMode === 'layer' ? `L${st.view.activeLayer + 1}` : st.view.scaleMode === 'locked' ? '锁定' : '统一';
+    st.view.scaleMode === 'layer'
+      ? `L${st.view.activeLayer + 1}`
+      : st.view.scaleMode === 'timeline'
+        ? '全时程'
+        : st.view.scaleMode === 'locked'
+          ? '锁定'
+          : '统一';
 
   // 2D view
   if (editor2d && st.view.viewportTab === '2d') {
@@ -1369,6 +1682,8 @@ function renderAllViews() {
     renderCouplingMatrix($('matrixHost'), res.data, st.project);
   }
 
+  syncTimelineBar();
+  updatePickCurveButtons();
   renderKpiStrip();
   renderResultTabs();
   renderSourceAuditSummary();
@@ -1452,8 +1767,41 @@ function renderResultTabs() {
   const st = store.state;
   const res = st.result;
 
-  // Tab 1: Transient Curves
-  renderTransientChart($('chartHost'), res.data, st.project, st.view, st.measuredCsv);
+  // Tab 1: Transient Curves (interactive cursor; syncs 2D/3D/KPI ONLY when timelineSyncBound is ON)
+  renderTransientChart($('chartHost'), res.data, st.project, st.view, st.measuredCsv, {
+    onInspectTime: (tSec) => {
+      store.updateView({ chartCursorT: tSec });
+      renderResultTabs();
+    },
+    onScrubTime: (tSec) => {
+      if (!store.state.view.timelineSyncBound) return;
+      stopTimelinePlayback();
+      const match = findClosestTransientMoment(res.data?.moment_times_s, tSec);
+      if (!match) return;
+      store.updateView({ chartCursorT: match.timeSec });
+      if (store.state.view.momentIdx !== match.momentIdx) {
+        setActiveMoment(match.momentIdx);
+      } else {
+        renderResultTabs();
+      }
+    },
+    onRemovePickedCurve: (id) => {
+      store.removePickedCurve(id);
+      renderResultTabs();
+    },
+    onClearPickedCurves: () => {
+      store.clearPickedCurves();
+      renderResultTabs();
+    },
+    onToggleDefaultCurves: () => {
+      store.setHideDefaultCurves(!store.state.view.hideDefaultCurves);
+      renderResultTabs();
+    },
+    onToggleSeries: (key) => {
+      store.toggleSeriesVisibility(key);
+      renderResultTabs();
+    },
+  });
 
   // Tab 2: Top-5 Spaced Hotspots & Probe Table
   const hsBody = $('tbodyHotspots');
@@ -1461,6 +1809,7 @@ function renderResultTabs() {
   if (res.fieldData && res.data?.fields_meta) {
     const w = st.board?.w || st.project.w;
     const h = st.board?.h || st.project.h;
+    const hasTr = getTransientMomentIndices(res.data).length >= 2;
     const hotspots = findActiveTopHotspots(
       res.fieldData,
       res.data,
@@ -1477,7 +1826,7 @@ function renderResultTabs() {
       ? hotspots
           .map(
             (hs) => `
-          <tr class="hotspot-row" data-layer="${hs.layer - 1}" data-x="${hs.xMm}" data-y="${hs.yMm}" style="cursor:pointer;">
+          <tr class="hotspot-row" data-layer="${hs.layer - 1}" data-x="${hs.xMm}" data-y="${hs.yMm}" data-temp="${hs.tempC}" data-rise="${hs.riseK}" style="cursor:pointer;">
             <td class="mono">#${hs.rank}</td>
             <td class="mono">L${hs.layer}</td>
             <td class="mono">${hs.xMm.toFixed(1)}</td>
@@ -1485,21 +1834,25 @@ function renderResultTabs() {
             <td class="mono" style="font-weight:700;color:#b91c1c;">${hs.tempC.toFixed(2)}</td>
             <td class="mono">+${hs.riseK.toFixed(2)}</td>
             <td class="mono" style="font-size:10.5px;color:${hs.source === 'submodel' ? '#0369a1' : '#64748b'};">${hs.source === 'submodel' ? `细 ${hs.cellMm}mm` : `粗 ${hs.cellMm}mm`}</td>
+            <td><button type="button" class="btn btn-xs hs-curve-btn" data-layer="${hs.layer}" data-x="${hs.xMm}" data-y="${hs.yMm}" data-rank="${hs.rank}" ${hasTr ? '' : 'disabled'} title="生成该热点的瞬态温升曲线">+ 曲线</button></td>
           </tr>
         `
           )
           .join('')
-      : '<tr><td colspan="7" style="color:#64748b;">当前层无显著热点</td></tr>';
+      : '<tr><td colspan="8" style="color:#64748b;">当前层无显著热点</td></tr>';
 
     hsBody.querySelectorAll('.hotspot-row').forEach((tr) => {
       tr.onclick = () => {
         const lIdx = Number(tr.dataset.layer);
         const xMm = Number(tr.dataset.x);
         const yMm = Number(tr.dataset.y);
+        const tempC = Number(tr.dataset.temp);
+        const riseK = Number(tr.dataset.rise);
         store.updateView({
           activeLayer: lIdx,
-          lastPick: { layer: lIdx + 1, xMm, yMm, tempC: null, riseK: null },
+          lastPick: { layer: lIdx + 1, xMm, yMm, tempC, riseK },
         });
+        $('hoverBadge2D').textContent = `热点定位 · L${lIdx + 1} (${xMm.toFixed(1)}, ${yMm.toFixed(1)}) mm · T = ${tempC.toFixed(2)} °C (+${riseK.toFixed(2)} K)`;
         if (viewer3d && st.view.viewportTab === '3d') {
           viewer3d.focusPoint(lIdx, xMm, yMm);
         }
@@ -1507,8 +1860,18 @@ function renderResultTabs() {
         renderAllViews();
       };
     });
+    hsBody.querySelectorAll('.hs-curve-btn').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const layer = Number(btn.dataset.layer);
+        const xMm = Number(btn.dataset.x);
+        const yMm = Number(btn.dataset.y);
+        const rank = btn.dataset.rank;
+        generatePickedPointCurve({ layer, xMm, yMm }, `热点#${rank} L${layer}(${xMm.toFixed(1)},${yMm.toFixed(1)})`);
+      };
+    });
   } else {
-    hsBody.innerHTML = '<tr><td colspan="7" style="color:#64748b;">仿真后自动列出 Top-5 热点</td></tr>';
+    hsBody.innerHTML = '<tr><td colspan="8" style="color:#64748b;">仿真后自动列出 Top-5 热点</td></tr>';
   }
 
   if (res.data) {
@@ -2094,14 +2457,16 @@ function bindEvents() {
 
   const load = async (raw, label) => {
     if (store.state.busy) throw Error('当前任务仍在运行');
+    stopTimelinePlayback();
     validateProjectFile(raw);
+    const hasSavedSim = Boolean(raw.savedSimulation && raw.savedSimulation.data);
     store.loadProject(raw);
     showGerberReport([]);
     $('gerberStatus').textContent = raw.files?.length ? `工程含 ${raw.files.length} 个 Gerber 铜层` : '手动矩形板';
     syncMomentAndCaseSelectors();
     syncFormFromState();
     await refreshPreview({ resetCamera: true });
-    showToast(label);
+    showToast(hasSavedSim ? `${label}（已恢复保存的仿真云图与选点曲线）` : label);
   };
   $('btnRecoverProject').onclick = async () => {
     try {
@@ -2127,14 +2492,16 @@ function bindEvents() {
   };
 
   $('btnSaveProject').onclick = () => {
-    saveRecovery(store.serializeProject()).then(updateRecoveryStatus).catch(() => {});
-    const blob = new Blob([store.serializeProject()], { type: 'application/json' });
+    saveRecovery(store.serializeProject({ includeSimulation: false })).then(updateRecoveryStatus).catch(() => {});
+    const hasResult = Boolean(store.state.result.data);
+    const payloadStr = store.serializeProject({ includeSimulation: true });
+    const blob = new Blob([payloadStr], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = `bldc_thermal_v1_${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(a.href);
-    showToast('工程文件已导出');
+    showToast(hasResult ? '工程配置与仿真结果已保存导出' : '工程文件已导出');
   };
 
   $('btnLoadSampleZip').onclick = async () => {
@@ -2157,6 +2524,7 @@ function bindEvents() {
 
   $('btnResetDemo').onclick = async () => {
     if (store.state.busy) return;
+    stopTimelinePlayback();
     store.loadProject(null);
     showGerberReport([]);
     $('gerberStatus').textContent = '支持拖放 ZIP，免 BOM / STEP 即可建模';
@@ -2791,18 +3159,57 @@ function bindEvents() {
     };
   });
 
-  bindNum('inHeatS', (v) => (store.state.project.heat = Math.max(0.01, v)));
-  bindNum('inCoolS', (v) => (store.state.project.cool = Math.max(0, v)));
-  bindNum('inPerPeriod', (v) => (store.state.project.periodic.period_s = v));
+  bindNum('inHeatS', (v) => { store.state.project.heat = Math.max(0.01, v); syncSnapshotControls(); });
+  bindNum('inCoolS', (v) => { store.state.project.cool = Math.max(0, v); syncSnapshotControls(); });
+  bindNum('inPerPeriod', (v) => { store.state.project.periodic.period_s = v; syncSnapshotControls(); });
   bindNum('inPerDuty', (v) => (store.state.project.periodic.duty_pct = v));
   bindNum('inPerPeak', (v) => (store.state.project.periodic.peak_scale = v));
   bindNum('inPerValley', (v) => (store.state.project.periodic.valley_scale = v));
-  bindNum('inPerCycles', (v) => (store.state.project.periodic.cycles = Math.round(v)));
-  bindNum('inPerDur', (v) => (store.state.project.periodic.duration_s = v));
-  bindNum('inCellMm', (v) => (store.state.project.cell = Math.max(0.25, v)), true);
+  bindNum('inPerCycles', (v) => { store.state.project.periodic.cycles = Math.round(v); syncSnapshotControls(); });
+  bindNum('inPerDur', (v) => { store.state.project.periodic.duration_s = v; syncSnapshotControls(); });
+  bindNum('inCellMm', (v) => { store.state.project.cell = Math.max(0.25, v); syncSnapshotControls(); }, true);
   bindNum('inSteps', (v) => (store.state.project.steps = Math.max(4, Math.min(60, Math.round(v)))));
   if ($('inFocusMm')) {
     bindNum('inFocusMm', (v) => (store.state.project.focus = Math.max(0, Math.min(200, v))));
+  }
+
+  // Transient snapshot step controls (auto-recommended + manual override)
+  if ($('chkSnapAuto')) {
+    $('chkSnapAuto').onchange = () => {
+      const p = store.state.project;
+      if (!p.snapshot) p.snapshot = { auto: true, stepSec: 0.2, unit: 'ms' };
+      p.snapshot.auto = $('chkSnapAuto').checked;
+      store.markProjectDirty();
+      syncSnapshotControls();
+    };
+  }
+  const applyManualSnapStep = () => {
+    const p = store.state.project;
+    if (!p.snapshot) p.snapshot = { auto: false, stepSec: 0.2, unit: 'ms' };
+    const unit = $('selSnapUnit')?.value === 's' ? 's' : 'ms';
+    const raw = Number($('inSnapStep')?.value);
+    if (!Number.isFinite(raw) || raw <= 0) return;
+    p.snapshot.auto = false;
+    p.snapshot.unit = unit;
+    p.snapshot.stepSec = Math.max(1e-4, unit === 'ms' ? raw / 1000 : raw);
+    store.markProjectDirty();
+    syncSnapshotControls();
+  };
+  if ($('inSnapStep')) $('inSnapStep').onchange = applyManualSnapStep;
+  if ($('selSnapUnit')) {
+    $('selSnapUnit').onchange = () => {
+      const p = store.state.project;
+      if (!p.snapshot) p.snapshot = { auto: false, stepSec: 0.2, unit: 'ms' };
+      const unit = $('selSnapUnit').value === 's' ? 's' : 'ms';
+      p.snapshot.auto = false;
+      p.snapshot.unit = unit;
+      const raw = Number($('inSnapStep')?.value);
+      if (Number.isFinite(raw) && raw > 0) {
+        p.snapshot.stepSec = Math.max(1e-4, unit === 'ms' ? raw / 1000 : raw);
+      }
+      store.markProjectDirty();
+      syncSnapshotControls();
+    };
   }
 
   document.querySelectorAll('.mesh-preset-btn').forEach((btn) => {
@@ -2828,6 +3235,7 @@ function bindEvents() {
     p.multistage.push({ t: lastT + 2.0, powers });
     store.markProjectDirty();
     renderMultistageEditor();
+    syncSnapshotControls();
   };
 
   $('btnApplyMeshRec').onclick = () => {
@@ -2947,6 +3355,7 @@ function bindEvents() {
 
   // Moment, Case, Colormap, Scale Mode — Pure view mutations!
   $('selMoment').onchange = () => {
+    stopTimelinePlayback();
     store.updateView({ momentIdx: Number($('selMoment').value) });
     renderAllViews();
   };
@@ -2962,6 +3371,53 @@ function bindEvents() {
     store.updateView({ scaleMode: $('selScaleMode').value });
     renderAllViews();
   };
+
+  // Timeline bar controls (Prev / Play / Next / Scrubber / Jump / Opt-in Bind Sync — NO speed control)
+  if ($('btnFramePrev')) $('btnFramePrev').onclick = () => stepTimeline(-1);
+  if ($('btnFrameNext')) $('btnFrameNext').onclick = () => stepTimeline(1);
+  if ($('btnFramePlay')) $('btnFramePlay').onclick = toggleTimelinePlayback;
+  if ($('rngTimeline')) {
+    $('rngTimeline').oninput = () => {
+      stopTimelinePlayback();
+      const tr = getTransientMomentIndices(store.state.result.data);
+      const pos = Math.max(0, Math.min(tr.length - 1, Number($('rngTimeline').value)));
+      if (tr[pos] != null) setActiveMoment(tr[pos]);
+    };
+  }
+  if ($('btnJumpTime')) {
+    const jumpToInputTime = () => {
+      stopTimelinePlayback();
+      const raw = Number($('inJumpTime')?.value);
+      if (!Number.isFinite(raw) || raw < 0) return showToast('请输入有效的目标时刻');
+      const unit = $('selJumpUnit')?.value === 's' ? 's' : 'ms';
+      const targetSec = unit === 'ms' ? raw / 1000 : raw;
+      const match = findClosestTransientMoment(store.state.result.data?.moment_times_s, targetSec);
+      if (!match) return showToast('当前结果无瞬态时间帧');
+      setActiveMoment(match.momentIdx);
+      showToast(`已跳转至最接近帧 ${formatTimeLabel(match.timeSec)}`);
+    };
+    $('btnJumpTime').onclick = jumpToInputTime;
+    if ($('inJumpTime')) {
+      $('inJumpTime').onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          jumpToInputTime();
+        }
+      };
+    }
+  }
+  if ($('btnBindSync')) {
+    $('btnBindSync').onclick = () => {
+      const next = !store.state.view.timelineSyncBound;
+      store.state.project.timelineSyncBound = next;
+      store.updateView({ timelineSyncBound: next });
+      syncTimelineBar();
+      renderResultTabs();
+      showToast(next ? '已绑定曲线与云图双向联动' : '已解除联动（点击曲线仅移动局部游标）');
+    };
+  }
+  if ($('btnPickCurve2D')) $('btnPickCurve2D').onclick = () => generatePickedPointCurve();
+  if ($('btnPickCurve3D')) $('btnPickCurve3D').onclick = () => generatePickedPointCurve();
 
   // 2D CAD tools
   document.querySelectorAll('.tool2d-btn').forEach((btn) => {
@@ -3245,6 +3701,7 @@ function ensureViewer3D() {
         info.tempC !== null
           ? `3D 测温 · L${info.layer} (${info.xMm}, ${info.yMm}) mm · ${info.momentLabel} · T = ${info.tempC.toFixed(2)} °C (ΔT = +${info.riseK.toFixed(2)} K${resTag ? ` · ${resTag}` : ''})`
           : `3D 坐标 · L${info.layer} (${info.xMm}, ${info.yMm}) mm · 尚未仿真`;
+      updatePickCurveButtons();
     },
   });
   return viewer3d;
@@ -3319,6 +3776,7 @@ function init() {
         info.tempC !== null
           ? `点选 · L${info.layer} (${info.xMm}, ${info.yMm}) mm · T = ${info.tempC.toFixed(2)} °C (ΔT = +${info.riseK.toFixed(2)} K${resTag ? ` · ${resTag}` : ''})`
           : `坐标 · L${info.layer} (${info.xMm}, ${info.yMm}) mm`;
+      updatePickCurveButtons();
       editor2d.render(store.state);
     },
     onHover: (info) => {
