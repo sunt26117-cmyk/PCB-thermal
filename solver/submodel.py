@@ -23,30 +23,14 @@ import tracemalloc
 import numpy as np
 import scipy.sparse as sp
 
-from engine import board as build_global_board, _build_base_state, _parse_multistage_events, _build_periodic_schedule
-from intake import combined_drills
+from engine import check_budget, prepare, solve_prepared, _build_base_state, _parse_multistage_events, _build_periodic_schedule
 from port_area import contact
-from thermal_ports import extend, Bordered, positive
+from thermal_ports import extend
 from pcbthermal import fvm, gerber, copper
-from pcbthermal.geometry import (
-    part_weights,
-    exact_coverage,
-    coverage_fraction,
-    points_in_polygon,
-    edge_length_on_board,
-    signed_distance_to_outline,
-)
+from pcbthermal.geometry import part_weights
 from pcbthermal.model import Problem, Dielectric, ImportedCopper
-from physics_nonlinear import (
-    apply_nonlinear_state,
-    build_tim_occlusion_masks,
-    eval_component_powers,
-    has_nonlinear,
-    copper_k_at_temp,
-    h_natural_horizontal,
-    h_natural_vertical,
-    h_radiation,
-)
+from physics_nonlinear import apply_nonlinear_state, eval_component_powers, has_nonlinear
+from nonlinear_step import PicardStepper, SteadyGuard, _energy_meter, thermal_status
 
 # Safety guardrails: tighter in 32-bit browser WASM, expanded in native 64-bit desktop EXE
 _NATIVE_64 = os.environ.get("PCB_THERMAL_NATIVE_64BIT") == "1"
@@ -105,6 +89,9 @@ def plan_submodel_window(
     fine_cell_mm=0.5,
     target_names=None,
     max_cells=MAX_SUBMODEL_CELLS,
+    vias=(),
+    pads=(),
+    required_probes=(),
 ):
     """Plan a coarse-face-aligned submodel window with integer refinement ratios.
 
@@ -115,7 +102,15 @@ def plan_submodel_window(
     """
     dx_g = board_w_mm / float(nx_g)
     dy_g = board_h_mm / float(ny_g)
-    bx0, by0, bx1, by1 = _extract_source_bbox(sources, target_names)
+    if target_names and set(target_names) - {row[0] for row in sources}:
+        raise ValueError('子模型目标热源不存在')
+    if not (np.isfinite(margin_mm) and margin_mm >= 0 and np.isfinite(fine_cell_mm) and fine_cell_mm > 0):
+        raise ValueError('外扩距离或局部网格尺寸无效')
+    chosen = [row for row in sources if not target_names or row[0] in target_names]
+    required = [row for row in probes if row[0] in required_probes]
+    if len(required) != len(set(required_probes)):
+        raise ValueError('必须纳入的测点不存在')
+    bx0, by0, bx1, by1 = _extract_source_bbox(chosen + required)
 
     # Boundary exclusion guard: ensure no target source touches the artificial cut layer B
     eff_margin = max(float(margin_mm), 2.0 * float(fine_cell_mm), 0.5 * max(dx_g, dy_g))
@@ -158,7 +153,13 @@ def plan_submodel_window(
     warnings = []
     # Auto-expand coarse window if any neighboring heat source straddles a cut boundary B
     auto_absorbed = []
-    for _ in range(len(sources) + 2):
+    features = list(sources) + list(probes)
+    for i, (_, x, y, w, h, _) in enumerate(pads):
+        features.append([f'TIM{i}', 0, x, y, w, h])
+    for i, via in enumerate(vias):
+        diameter = via.diameter * 1000
+        features.append([f'V{i}', 0, via.x * 1000, via.y * 1000, diameter, diameter])
+    for _ in range(min(len(features) + 2, nx_g + ny_g + 1)):
         cut_l = c_left > 0
         cut_r = c_right < nx_g
         cut_b = r_bot > 0
@@ -176,7 +177,7 @@ def plan_submodel_window(
         gy_b = dy_est if cut_b else 0.0
         gy_t = dy_est if cut_t else 0.0
         changed = False
-        for s in sources:
+        for s in features:
             s0x, s1x = float(s[2]) - 0.5 * float(s[4]), float(s[2]) + 0.5 * float(s[4])
             s0y, s1y = float(s[3]) - 0.5 * float(s[5]), float(s[3]) + 0.5 * float(s[5])
             inside_i = (
@@ -213,7 +214,7 @@ def plan_submodel_window(
             break
     if auto_absorbed:
         warnings.append(
-            f"检测到相邻热源（{', '.join(auto_absorbed)}）跨截断边，已自动微调子模型边界将其完整纳入内部区 I。"
+            f"检测到热源、测点或导热结构（{', '.join(auto_absorbed[:10])}）跨截断边，已自动微调子模型边界将其完整纳入内部区 I。"
         )
 
     cut_left = c_left > 0
@@ -346,46 +347,6 @@ def plan_submodel_window(
     )
 
 
-def _sample_master_cover_and_real_edge(master_board, sub_x0_m, sub_y0_m, nx_f, ny_f, dx_f_m, dy_f_m, cut_edges, samples=8):
-    """Compute exact per-cell board cover and real-PCB edge length on the fine sub-grid.
-
-    Directly queries master_board.outline (handles concave notches/L-shapes cleanly without
-    Sutherland-Hodgman artifacts) and guarantees zero real-edge length on artificial cut faces.
-    """
-    outline = np.asarray(master_board.outline, dtype=float)
-    # 1. Exact cell cover via samples x samples sub-grid inside each fine cell
-    s_off = (np.arange(samples) + 0.5) / float(samples)
-    xs = sub_x0_m + (np.arange(nx_f)[:, None] + s_off[None, :]).ravel() * dx_f_m
-    ys = sub_y0_m + (np.arange(ny_f)[:, None] + s_off[None, :]).ravel() * dy_f_m
-    gx, gy = np.meshgrid(xs, ys)
-    inside = points_in_polygon(gx, gy, outline)
-    cover_f = inside.reshape(ny_f, samples, nx_f, samples).mean(axis=(1, 3))
-    active_f = cover_f > 0.0
-
-    # 2. Real PCB edge length per fine cell from master outline segments (strictly real border only!)
-    # Shift outline to sub-local coordinates and evaluate edge_length_on_board
-    shifted_outline = outline - np.array([sub_x0_m, sub_y0_m], dtype=float)
-    real_edge_len = edge_length_on_board(shifted_outline, nx_f, ny_f, dx_f_m, dy_f_m, active_f)
-    # Zero out artificial cut-boundary cells (outside master segments must never clamp spurious h_side onto cut faces!)
-    if cut_edges['left']:
-        real_edge_len[:, 0] = 0.0
-    if cut_edges['right']:
-        real_edge_len[:, -1] = 0.0
-    if cut_edges['bottom']:
-        real_edge_len[0, :] = 0.0
-    if cut_edges['top']:
-        real_edge_len[-1, :] = 0.0
-    # Compute signed distance to real master outline for cut-edge film resistance
-    cx = (np.arange(nx_f) + 0.5) * dx_f_m
-    cy = (np.arange(ny_f) + 0.5) * dy_f_m
-    GX, GY = np.meshgrid(cx, cy)
-    dist_real = np.maximum(
-        signed_distance_to_outline(shifted_outline, GX.ravel(), GY.ravel()).reshape(ny_f, nx_f),
-        0.0,
-    )
-    return cover_f, active_f, real_edge_len, dist_real
-
-
 def _build_submodel_gerber_copper(gerber_layers, edge_outline, board_box_mm, win_info, fine_cell_mm, notes):
     """Re-rasterize raw Gerber layers directly on the local submodel window.
 
@@ -403,10 +364,10 @@ def _build_submodel_gerber_copper(gerber_layers, edge_outline, board_box_mm, win
     pix_mm = max(pix_mm, 0.01)
 
     rows, cols = gerber.pixel_counts(win, pix_mm)
-    while rows * cols > MAX_SUBMODEL_RASTER_PIXELS:
+    while rows * cols * len(gerber_layers) > MAX_SUBMODEL_RASTER_PIXELS:
         pix_mm *= 1.25
         rows, cols = gerber.pixel_counts(win, pix_mm)
-    if rows * cols > MAX_SUBMODEL_RASTER_PIXELS:
+    if rows * cols * len(gerber_layers) > MAX_SUBMODEL_RASTER_PIXELS:
         raise ValueError("子域 Gerber 栅格像素数超出内存安全上限")
 
     inside = None
@@ -455,6 +416,7 @@ def _build_submodel_network(
     edge_outline=None,
     board_box_mm=None,
     notes=None,
+    retained=0,
 ):
     """Construct the local fine FVM Network and shifted sub-problem."""
     notes = notes if notes is not None else []
@@ -473,6 +435,10 @@ def _build_submodel_network(
 
     sub_p = Problem.new(sub_w, sub_h, L, mb.total_thickness() * 1000.0)
     _copy_board_physics(mb, sub_p.board)
+    if mb.mesh_rings or mb.has_outline():
+        rings = mb.mesh_rings or (mb.outline,)
+        shift = np.array([sub_x0, sub_y0]) * 1e-3
+        sub_p.board.mesh_rings = tuple(ring - shift for ring in rings)
 
     # Copper geometry: raw Gerber re-rasterization OR shifted drawn zones / full copper
     sub_pix_mm = 0.0
@@ -505,21 +471,20 @@ def _build_submodel_network(
     else:
         sub_p.add_full_copper()
 
-    # Via filtering using (radius + guard) intersection (Rule #5: never slice vias by center only!)
-    guard_mm = 0.5 * max(dx_f, dy_f)
     n_vias_sub = 0
-    for v in master_prob.vias:
-        vx = v.x * 1000.0
-        vy = v.y * 1000.0
-        vd = v.diameter * 1000.0
-        r = 0.5 * vd
-        if (sub_x0 - r - guard_mm <= vx <= sub_x1 + r + guard_mm) and (
-            sub_y0 - r - guard_mm <= vy <= sub_y1 + r + guard_mm
-        ):
-            lx = min(max(vx - sub_x0, 1e-4), sub_w - 1e-4)
-            ly = min(max(vy - sub_y0, 1e-4), sub_h - 1e-4)
-            sub_p.add_via(lx, ly, diameter=vd)
-            n_vias_sub += 1
+    for via in master_prob.vias:
+        lx = via.x * 1000 - sub_x0
+        ly = via.y * 1000 - sub_y0
+        radius = via.diameter * 500
+        if not (0 <= lx <= sub_w and 0 <= ly <= sub_h):
+            continue
+        cuts = win_info['cut_edges']
+        if any(cuts[side] and gap < radius for side, gap in
+               [('left', lx), ('right', sub_w - lx), ('bottom', ly), ('top', sub_h - ly)]):
+            raise ValueError('过孔跨越子域外边界，请增大窗口')
+        sub_p.add_via(lx, ly, diameter=2 * radius, filled=via.filled, name=via.name,
+                      fill_k=via.fill_k, fill=via.fill)
+        n_vias_sub += 1
 
     # Add shifted in-submodel heaters (sources)
     sub_sources = []
@@ -550,57 +515,26 @@ def _build_submodel_network(
             sub_p.add_heatsink(int(l), float(extra), rect=(cx - ca / 2.0, cy - cc / 2.0, cx + ca / 2.0, cy + cc / 2.0))
 
     # Build local Network on exact (nx_f, ny_f)
+    check_budget(sub_p, d, sub_p.board.layers, nx_f, ny_f, extra=retained)
+    _, dense_layers, _, _ = fvm.unknowns(sub_p, min(dx_f, dy_f), grid=(nx_f, ny_f))
+    steps = int(d.get('steps', 12))
+    mode = d.get('runMode', 'pulse')
+    count = steps if mode == 'pulse' else min(steps, 12)
+    total = sum(len(_stage_dts_for_segment(seg['duration'], count, seg['is_first'], mode)) * count
+                for seg in _build_segment_schedule(d, []))
+    strip = 2 * (nx_f + ny_f) * dense_layers
+    estimate = check_budget(sub_p, d, dense_layers, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
     net_f = fvm.Network(sub_p, nx_f, ny_f)
+    if net_f.nl > dense_layers:
+        estimate = check_budget(sub_p, d, net_f.nl, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
+    if net_f.nl * nx_f * ny_f > MAX_SUBMODEL_CELLS:
+        raise ValueError('包含介质节点后局部矩阵超限，请调粗细网格或缩小窗口')
 
-    # Non-rectangular / concave / hole board outline handling via exact master-board geometry (Rule #5)
-    is_real_edge_cell = np.zeros((ny_f, nx_f), dtype=bool)
-    if mb.has_outline():
-        cover_f, active_f, real_edge_len, dist_real = _sample_master_cover_and_real_edge(
-            mb, sub_x0 * 1e-3, sub_y0 * 1e-3, nx_f, ny_f, dx_f * 1e-3, dy_f * 1e-3, win_info['cut_edges']
-        )
-        # Re-scale per-cell arrays cleanly with exact master cover & real-edge h_side only
-        old_cover = np.where(net_f.cover > 0, net_f.cover, 1.0)
-        ratio_c = np.where(active_f, cover_f / old_cover, 0.0)
-        net_f.cover = cover_f
-        net_f.active = active_f
-        net_f.S = net_f.S * ratio_c[None]
-        net_f.C = net_f.C * ratio_c[None]
-        net_f.gz = net_f.gz * ratio_c[None]
-        net_f.g_top = net_f.g_top * ratio_c[None]
-        net_f.g_bottom = net_f.g_bottom * ratio_c[None]
-        net_f.g_heatsink = net_f.g_heatsink * ratio_c[None]
-        # Replace g_side strictly with real PCB outline edge lengths (ZERO on artificial cut edges!)
-        net_f.g_side[:] = 0.0
-        slab = sub_p.board.slab_thicknesses()
-        if mb.h_side > 0:
-            sp_phys = net_f._physical_sheet()
-            H_side = mb.h_side * slab[:, None, None]
-            with np.errstate(divide='ignore', invalid='ignore'):
-                fac = np.where(sp_phys[:L] > 0, 1.0 + H_side * dist_real[None] / sp_phys[:L], 1.0)
-            fac = np.maximum(fac, 0.25)
-            net_f.g_side[:L] = np.where(real_edge_len[None] > 0, H_side * real_edge_len[None] / fac, 0.0)
-        is_real_edge_cell = (real_edge_len > 1e-9) & active_f
-        net_f.g_pin = np.zeros_like(net_f.g_amb)
-        net_f.g_pin[:, ~active_f] = 1.0
-        if net_f.drop is not None:
-            net_f.g_pin[L:] = np.maximum(net_f.g_pin[L:], (net_f.drop[L:] | ~active_f[None]).astype(float))
-        net_f.g_amb = net_f.g_top + net_f.g_bottom + net_f.g_heatsink + net_f.g_side + net_f.g_block + net_f.g_pin
-        net_f._lateral = None
-        net_f.K = net_f._assemble()
-    else:
-        ce = win_info['cut_edges']
-        if not ce['left']:
-            is_real_edge_cell[:, 0] = True
-        if not ce['right']:
-            is_real_edge_cell[:, -1] = True
-        if not ce['bottom']:
-            is_real_edge_cell[0, :] = True
-        if not ce['top']:
-            is_real_edge_cell[-1, :] = True
+    is_real_edge_cell = net_f._edge_lengths() > 0
 
     # Build unit Q_board and probe weight matrix W_board for local fine grid
     Q_unit_sub = net_f.Qw_matrix.toarray()
-    if mb.has_outline():
+    if mb.has_outline() or mb.mesh_rings:
         act_mask_flat = np.broadcast_to(net_f.active[None, :, :], (net_f.nl, ny_f, nx_f)).ravel()
         for col_i in range(Q_unit_sub.shape[1]):
             Q_unit_sub[:, col_i] *= act_mask_flat
@@ -624,7 +558,8 @@ def _build_submodel_network(
     for i, row in enumerate(sub_probes):
         _, l, lx, ly, a, c = row
         poly = np.array([[lx - a / 2, ly - c / 2], [lx + a / 2, ly - c / 2], [lx + a / 2, ly + c / 2], [lx - a / 2, ly + c / 2]]) * 1e-3
-        mat = exact_coverage(poly, nx_f, ny_f, dx_f * 1e-3, dy_f * 1e-3) * net_f.cover * net_f.active
+        mat = part_weights(poly, net_f.mesh_polygon, nx_f, ny_f, dx_f * 1e-3, dy_f * 1e-3,
+                           cover=net_f.cover) * net_f.active
         if mat.sum() > 0:
             j0 = (int(l) - 1) * nx_f * ny_f
             W_sub_board[i, j0 : j0 + nx_f * ny_f] = mat.ravel() / mat.sum()
@@ -676,6 +611,7 @@ def _build_submodel_network(
     sub_d['files'] = []  # Already built on net_f
 
     return dict(
+        estimated_bytes=estimate,
         prob=sub_p,
         net=net_f,
         d=sub_d,
@@ -765,6 +701,39 @@ def _copper_sheet_shares(net):
     return shares
 
 
+def _cut_links(net, T, bounds, sides):
+    """Horizontal faces plus all signed off-diagonal via terms crossing I to B.
+
+    Vertical point links stay in one column. A via uses the same footprint
+    on both layers, so its net can cancel even when individual terms are large.
+    """
+    i0, i1, j0, j1 = bounds
+    cache = getattr(net, '_cut_via_cache', None)
+    if cache is None or cache[0] != bounds:
+        from pcbthermal import viawell
+        crossing = []
+        for block in net.via_blocks:
+            i, j = block[:2]
+            keep = (i >= i0) & (i < i1) & (j >= j0) & (j < j1)
+            if keep.any() and not keep.all():
+                crossing.append(block)
+        links = None
+        if crossing:
+            inside = np.zeros_like(T, dtype=bool)
+            inside[:, i0:i1, j0:j1] = True
+            r, c, v = map(np.concatenate, viawell.matrix_entries(crossing, np.arange(T.size).reshape(T.shape)))
+            mask = inside.ravel()[r] & ~inside.ravel()[c]
+            links = (r[mask], c[mask], v[mask])
+        net._cut_via_cache = bounds, links
+    links = net._cut_via_cache[1]
+    net_W = gross_W = 0.
+    if links is not None:
+        r, c, v = links
+        q = v * (T.ravel()[c] - T.ravel()[r])
+        net_W, gross_W = float(q.sum()), float(np.abs(q).sum())
+    return dict(total_W=float(sum(sides.values())) + net_W, via_W=net_W, via_abs_terms_W=gross_W)
+
+
 def compute_q_cut_global(net_g, theta_board_g, win_info, gx_g=None, gy_g=None, cu_shares_g=None):
     """Compute exact global coarse I-B interface conductive heat flux (positive = leaving I).
 
@@ -820,7 +789,7 @@ def compute_q_cut_global(net_g, theta_board_g, win_info, gx_g=None, gy_g=None, c
         accum(q, sh, 'top')
 
     return dict(
-        total_W=float(sum(sides.values())),
+        **_cut_links(net_g, T, (rb, rt, cl, cr), sides),
         sides=sides,
         by_node_layer=dict(copper_layers_W=cu_layers_W, laminate_layers_W=lam_layers_W),
         by_medium=dict(copper_W=cu_sheet_W, dielectric_W=diel_sheet_W),
@@ -879,7 +848,7 @@ def compute_q_cut_local(net_f, theta_board_f, win_info, gx_f=None, gy_f=None, cu
         accum(q, sh, 'top')
 
     return dict(
-        total_W=float(sum(sides.values())),
+        **_cut_links(net_f, T, (i0, i1, j0, j1), sides),
         sides=sides,
         by_node_layer=dict(copper_layers_W=cu_layers_W, laminate_layers_W=lam_layers_W),
         by_medium=dict(copper_W=cu_sheet_W, dielectric_W=diel_sheet_W),
@@ -898,6 +867,8 @@ def compare_q_cut(q_local, q_global, power_in_sub_W):
         for k in ('copper_W', 'dielectric_W')
     }
     return dict(
+        via_W=[q.get('via_W', 0.) for q in (q_local, q_global)],
+        via_abs_terms_W=[q.get('via_abs_terms_W', 0.) for q in (q_local, q_global)],
         local_total_W=round(q_local['total_W'], 5),
         global_total_W=round(q_global['total_W'], 5),
         net_diff_W=round(net_diff, 5),
@@ -1065,23 +1036,21 @@ class SlimBoundaryStripRecorder:
         vals = _eval_bilinear_on_3d(field_g, self.stencil_all, self.layer_map)
         return vals.reshape(self.nl_f, self.ny_f, self.nx_f)
 
-    def start_segment(self, t0, theta_global_full, q_cut_g, eff_h_global):
+    def start_segment(self, t0, theta_global_full, q_cut_g):
         if self.theta_init_fine is None:
             self.theta_init_fine = self.extract_init_fine(theta_global_full)
         seg = dict(
             times=[float(t0)],
             theta_B=[self.extract_theta_B_vector(theta_global_full)],
             q_cut=[q_cut_g],
-            eff_h=[eff_h_global],
         )
         self.segments.append(seg)
 
-    def append_step(self, t_val, theta_global_full, q_cut_g, eff_h_global):
+    def append_step(self, t_val, theta_global_full, q_cut_g):
         seg = self.segments[-1]
         seg['times'].append(float(t_val))
         seg['theta_B'].append(self.extract_theta_B_vector(theta_global_full))
         seg['q_cut'].append(q_cut_g)
-        seg['eff_h'].append(eff_h_global)
 
     def sample_theta_B(self, seg_idx, t_val):
         """Linearly interpolate theta_B strictly inside segment seg_idx (never crossing breakpoints)."""
@@ -1097,12 +1066,6 @@ class SlimBoundaryStripRecorder:
         frac = (t_val - ts[lo]) / max(ts[hi] - ts[lo], 1e-15)
         return (1.0 - frac) * seg['theta_B'][lo] + frac * seg['theta_B'][hi]
 
-    def sample_eff_h(self, seg_idx, t_val):
-        seg = self.segments[seg_idx]
-        ts = seg['times']
-        idx = int(np.clip(np.searchsorted(ts, t_val, side='left'), 0, len(ts) - 1))
-        return seg['eff_h'][idx]
-
     def memory_bytes(self):
         total = 0
         if self.theta_init_fine is not None:
@@ -1111,121 +1074,6 @@ class SlimBoundaryStripRecorder:
             for arr in seg['theta_B']:
                 total += arr.nbytes
         return total
-
-
-def _apply_submodel_nonlinear_consistent(net_f, base_state_f, T_layers_f_C, sub_d, master_board, eff_h_global=None, shell_in_C=None):
-    """Apply nonlinear state to the local fine network reusing physics_nonlinear.py identically.
-
-    Crucially:
-    1. Copper k_Cu(T) calls physics_nonlinear.copper_k_at_temp directly on local fine T_layers_f_C.
-    2. Natural convection and Stefan-Boltzmann radiation reuse physics_nonlinear.h_natural_*
-       and physics_nonlinear.h_radiation with WHOLE-BOARD characteristic length (area_m2, perim_m)
-       and matching linearization so global and local convection/radiation formulas are 100% identical!
-    """
-    b_f = net_f.problem.board
-    L = b_f.layers
-    ny_f, nx_f = net_f.ny, net_f.nx
-    nl_cfg = sub_d.get('nonlinear') or {}
-    amb = float(sub_d['ambient'])
-    env_mode = (sub_d.get('environment') or {}).get('mode', 'bare')
-
-    # 1. Copper k_Cu(T) — exact same formula as physics_nonlinear.apply_nonlinear_state
-    cu_cfg = nl_cfg.get('copperK') or {}
-    if cu_cfg.get('enabled'):
-        k_ref = float(cu_cfg.get('kRef', 398.0))
-        a_k = float(cu_cfg.get('aK', -0.13))
-        t_ref = float(cu_cfg.get('tRef', 25.0))
-        level = int(cu_cfg.get('level', 1))
-        if level == 2:
-            k_grid = copper_k_at_temp(T_layers_f_C, k_ref, a_k, t_ref)
-        else:
-            layer_means = np.array([
-                float(T_layers_f_C[k][net_f.active].mean()) if net_f.active.any() else amb
-                for k in range(L)
-            ])
-            k_grid = copper_k_at_temp(layer_means, k_ref, a_k, t_ref)[:, None, None] * np.ones((1, ny_f, nx_f))
-        f = net_f.fill[:L]
-        tc = base_state_f['tc']
-        diel_t = base_state_f['diel_t']
-        k_lam = base_state_f['k_lam']
-        net_f.S[:L] = (f * k_grid * tc + k_lam[:, None, None] * diel_t) * net_f.cover[None]
-        if base_state_f['face_context'] is not None:
-            k0 = float(base_state_f['k_cu_base'])
-            ratio = np.array([float(k_grid[k][net_f.active].mean()) / k0 if net_f.active.any() else 1.0 for k in range(L)])
-            _, cu_sheet_old, bare_sheet = base_state_f['face_context']
-            cu_only = cu_sheet_old - bare_sheet
-            net_f._face_context = (net_f.S[:L].copy(), bare_sheet + cu_only * ratio, bare_sheet)
-        net_f._lateral = None
-    else:
-        net_f.S[:L] = base_state_f['S_base']
-        net_f._face_context = base_state_f['face_context']
-        net_f._lateral = None
-
-    # 2. Convection & radiation — strictly reuse physics_nonlinear.py linearization with whole-board L_char
-    conv_mode = nl_cfg.get('convectionInputMode', 'combined')
-    auto_nat = bool(nl_cfg.get('autoNaturalConv', False))
-    rad_cfg = nl_cfg.get('radiation') or {}
-    rad_on = bool(rad_cfg.get('enabled', False)) and (conv_mode == 'conv_only')
-    emissivity = float(rad_cfg.get('emissivity', 0.9))
-    orient = nl_cfg.get('orientation', 'horizontal')
-    deduct_tim = bool(nl_cfg.get('deductTimOcclusion', True))
-
-    if eff_h_global is not None and (auto_nat or rad_on):
-        # Use whole-board global mean film coefficients from physics_nonlinear.apply_nonlinear_state
-        # so sub-window boundary faces never suffer artificial L_char shrinkage bias!
-        h_top_conv = float(eff_h_global['h_top_eff']) - float(eff_h_global.get('h_rad_top', 0.0))
-        h_bot_conv = float(eff_h_global['h_bot_eff']) - float(eff_h_global.get('h_rad_bot', 0.0))
-        h_rad_top = float(eff_h_global.get('h_rad_top', 0.0))
-        h_rad_bot = float(eff_h_global.get('h_rad_bot', 0.0))
-        h_side_tot = float(eff_h_global['h_side_eff'])
-    else:
-        T_top_mean = float(T_layers_f_C[0][net_f.active].mean()) if net_f.active.any() else amb
-        T_bot_mean = float(T_layers_f_C[L - 1][net_f.active].mean()) if net_f.active.any() else amb
-        T_side_mean = 0.5 * (T_top_mean + T_bot_mean)
-        T_rad_ref = float(shell_in_C) if (env_mode != 'bare' and shell_in_C is not None) else amb
-        area_m2 = master_board.width * master_board.height
-        perim_m = 2.0 * (master_board.width + master_board.height)
-        if auto_nat:
-            if orient == 'vertical':
-                h_top_conv = h_natural_vertical(T_top_mean, amb, master_board.height)
-                h_bot_conv = h_natural_vertical(T_bot_mean, amb, master_board.height)
-            else:
-                h_top_conv = h_natural_horizontal(T_top_mean, amb, area_m2, perim_m, face='top')
-                h_bot_conv = h_natural_horizontal(T_bot_mean, amb, area_m2, perim_m, face='bottom')
-            h_side_conv = h_natural_vertical(T_side_mean, amb, max(master_board.total_thickness(), 0.005))
-        else:
-            h_top_conv = float(b_f.h_top)
-            h_bot_conv = float(b_f.h_bottom)
-            h_side_conv = float(b_f.h_side)
-        h_rad_top = h_radiation(T_top_mean, T_rad_ref, emissivity) if rad_on else 0.0
-        h_rad_bot = h_radiation(T_bot_mean, T_rad_ref, emissivity) if rad_on else 0.0
-        h_rad_side = h_radiation(T_side_mean, T_rad_ref, emissivity) if rad_on else 0.0
-        h_side_tot = h_side_conv + h_rad_side
-
-    cell_area = net_f.cover * (net_f.dx * net_f.dy) * net_f.active
-    top_open = (1.0 - base_state_f['top_occ']) if deduct_tim else np.ones((ny_f, nx_f))
-    bot_open = (1.0 - base_state_f['bot_occ']) if deduct_tim else np.ones((ny_f, nx_f))
-
-    net_f.g_top[:] = 0.0
-    net_f.g_bottom[:] = 0.0
-    g_rad_shell = np.zeros_like(net_f.g_top)
-    if env_mode == 'bare':
-        net_f.g_top[0] = (h_top_conv + h_rad_top) * cell_area * top_open
-        net_f.g_bottom[L - 1] = (h_bot_conv + h_rad_bot) * cell_area * bot_open
-    else:
-        net_f.g_top[0] = h_top_conv * cell_area * top_open
-        net_f.g_bottom[L - 1] = h_bot_conv * cell_area * bot_open
-        if rad_on:
-            g_rad_shell[0] = h_rad_top * cell_area * top_open
-            g_rad_shell[L - 1] = h_rad_bot * cell_area * bot_open
-
-    h_side_base = float(base_state_f['h_side_base'])
-    if h_side_base > 1e-12:
-        net_f.g_side = base_state_f['g_side_base'] * (h_side_tot / h_side_base)
-
-    net_f.g_rad_shell = g_rad_shell
-    net_f.g_amb = net_f.g_top + net_f.g_bottom + net_f.g_heatsink + net_f.g_side + net_f.g_block + g_rad_shell + net_f.g_pin
-    net_f.K = net_f._assemble()
 
 
 def _eval_waveform_at(t_grid, p_vals, t_val):
@@ -1243,84 +1091,9 @@ def _eval_waveform_at(t_grid, p_vals, t_val):
 
 def _prepare_global_network(d):
     """Build global coarse problem, Network, Q_unit_board, W_board, and parsed Gerber objects."""
-    meta = {}
-    gerber_layers = None
-    edge_outline = None
-    board_box_mm = None
-    if d.get('files'):
-        gerber_layers = [gerber.parse_layer(a['text'], a['name']) for a in d['files']]
-        edge_outline = gerber.read_outline(d['edge']['text']) if d.get('edge') else None
-    p_g, notes = build_global_board(d, meta)
-    if d.get('files'):
-        boxes = [lay.bbox() for lay in gerber_layers if lay.bbox() is not None]
-        if edge_outline is not None:
-            board_box_mm = edge_outline.bbox
-        else:
-            board_box_mm = (
-                min(b[0] for b in boxes),
-                min(b[1] for b in boxes),
-                max(b[2] for b in boxes),
-                max(b[3] for b in boxes),
-            )
-    b = p_g.board
-    w, h = b.width * 1000.0, b.height * 1000.0
-    cell = float(d['cell'])
-    _, L, nx_g, ny_g = fvm.unknowns(p_g, cell)
-
-    # Add heaters and static pads
-    for name, layer, x, y, a, c, pw in d['sources']:
-        p_g.add_heater(int(layer), 1.0, rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2), name=name)
-    static_pads = list(d.get('pads', []))
-    for blk in d.get('heatsinkBlocks', []):
-        if not blk.get('dynamic') and blk.get('pads'):
-            static_pads.extend(blk['pads'])
-    for l, x, y, a, c, extra in static_pads:
-        p_g.add_heatsink(int(l), float(extra), rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2))
-
-    net_g = fvm.Network(p_g, nx_g, ny_g)
-    dx_g, dy_g = w / nx_g, h / ny_g
-
-    Q_unit_g = net_g.Qw_matrix.toarray()
-    copper_only = bool(d.get('copperOnly', False))
-    if copper_only and d.get('files') and net_g.copper is not None:
-        for i, row in enumerate(d['sources']):
-            _, l, x, y, a, c, _ = row
-            key = int(l) - 1
-            if key in net_g.copper.layers:
-                rmask = net_g.copper.raster(key)
-                ov = contact(rmask, net_g.copper.pix * 1000.0, w, h, nx_g, ny_g, x, y, a, c) * net_g.active * (net_g.fill[key] > 0)
-                if ov.sum() > 0 and (ov.sum() / max(a * c, 1e-9)) > 0.01:
-                    Q_unit_g[:, i] = 0.0
-                    j0 = key * nx_g * ny_g
-                    Q_unit_g[j0 : j0 + nx_g * ny_g, i] = ov.ravel() / ov.sum()
-
-    W_board_g = sp.lil_matrix((len(d.get('probes') or []), net_g.K.shape[0]))
-    for i, row in enumerate(d.get('probes') or []):
-        _, l, x, y, a, c = row
-        poly = np.array([[x - a / 2, y - c / 2], [x + a / 2, y - c / 2], [x + a / 2, y + c / 2], [x - a / 2, y + c / 2]]) * 1e-3
-        if b.outline is None:
-            mat = exact_coverage(poly, nx_g, ny_g, dx_g * 1e-3, dy_g * 1e-3) * net_g.active
-        else:
-            mat = part_weights(poly, b.outline, nx_g, ny_g, dx_g * 1e-3, dy_g * 1e-3, cover=net_g.cover) * net_g.active
-        if mat.sum() > 0:
-            j0 = (int(l) - 1) * nx_g * ny_g
-            W_board_g[i, j0 : j0 + nx_g * ny_g] = mat.ravel() / mat.sum()
-    W_board_g = W_board_g.tocsr()
-
-    return dict(
-        prob=p_g,
-        net=net_g,
-        Q_unit_board=Q_unit_g,
-        W_board=W_board_g,
-        gerber_layers=gerber_layers,
-        edge_outline=edge_outline,
-        board_box_mm=board_box_mm,
-        notes=notes,
-        w=w,
-        h=h,
-        nx=nx_g,
-        ny=ny_g,
-    )
+    if d.get('mode') != 'load':
+        raise ValueError('子模型仅支持同时发热模式')
+    return prepare(d)
 
 
 def _build_segment_schedule(d, notes):
@@ -1365,195 +1138,114 @@ def _stage_dts_for_segment(duration, n_steps, is_first, run_mode):
     return out
 
 
-def _run_global_coarse_pass(
-    d,
-    g_ctx,
-    win_info,
-    recorder,
-    base_state_g,
-    forced_steady_powers=None,
-    forced_seg_waveforms=None,
-    theta_init_global=None,
-):
-    """Run global coarse steady + transient pass while streaming ONLY slim boundary strips into recorder."""
-    net_g = g_ctx['net']
-    b = net_g.problem.board
-    size_g = net_g.K.shape[0]
-    amb = float(d['ambient'])
-    nl_cfg = d.get('nonlinear') or {}
-    is_nl = has_nonlinear(d)
-    run_mode = d.get('runMode', 'pulse')
+def _picard_log(iterations, delta_t, delta_p, tol_t, tol_p, error_W, power_W):
+    # Absolute floor for an unpowered window heated through its boundary.
+    balance_ok = abs(error_W) <= max(1e-8, 0.001 * abs(power_W))
+    return dict(iterations=iterations, max_dT_K=delta_t, rel_dP_pct=100 * delta_p,
+                balance_error_W=float(error_W), balance_ok=bool(balance_ok),
+                converged=bool(delta_t <= tol_t and delta_p <= tol_p and balance_ok))
 
-    if nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion'):
-        T0_layers = np.full((b.layers, net_g.ny, net_g.nx), amb, dtype=float)
-        apply_nonlinear_state(net_g, base_state_g, T0_layers, d)
 
-    def build_sys(pvec):
-        info_tmp = dict(w=g_ctx['w'], h=g_ctx['h'], notes=[])
-        K_sys, C_sys, Q_sys, amb_g, aux_idx, bdr = extend(net_g, d, g_ctx['Q_unit_board'].copy(), info_tmp)
-        Q_col = Q_sys @ pvec.reshape(-1, 1)
-        W_sys = sp.hstack([g_ctx['W_board'], sp.csr_matrix((g_ctx['W_board'].shape[0], len(C_sys) - size_g))], format='csr')
-        aux_map = {nm: idx for nm, idx in zip(info_tmp['aux_names'], aux_idx)}
-        return K_sys, C_sys, Q_col, amb_g, aux_idx, bdr, W_sys, Q_sys, aux_map
+class CoarseObserver:
+    """Stream only strip temperatures and selected snapshots from the full solver."""
 
-    def factor(A, bdr):
-        return Bordered(A, bdr) if bdr else fvm.lu_factor(A)
+    def __init__(self, net, window, recorder, steady_override, waveforms, initial):
+        self.net = net
+        self.window = window
+        self.indices = window['in_source_indices']
+        self.recorder = recorder
+        self.steady_override = steady_override
+        self.waveforms = waveforms or {}
+        self.initial = initial
+        self.result = dict(step_powers=[])
+        self.segment = -1
 
-    base_p = np.array([float(s[6]) for s in d['sources']], dtype=float)
-    init_p = forced_steady_powers.copy() if forced_steady_powers is not None else base_p.copy()
-    K, C, Q, ambient_g, aux, border, W, Q_ext_unit, aux_map = build_sys(init_p)
+    def flux(self, state):
+        return compute_q_cut_global(self.net, state[:self.net.K.shape[0]], self.window)
 
-    # 1. Steady solve
-    eff_h_steady = dict(h_top_eff=float(b.h_top), h_bot_eff=float(b.h_bottom), h_side_eff=float(b.h_side), h_rad_top=0.0, h_rad_bot=0.0)
-    if is_nl:
-        tol_T = float(nl_cfg.get('tolT', 0.02))
-        tol_P = float(nl_cfg.get('tolP', 0.001))
-        max_iter = int(nl_cfg.get('maxIter', 50))
-        relax = float(nl_cfg.get('relax', 0.5))
-        p_models = nl_cfg.get('powerModels') or {}
-        theta = np.zeros((len(C), 1), dtype=float)
-        prev_p = init_p.copy()
-        for it in range(1, max_iter + 1):
-            T_vec_C = theta[:, 0] + amb
-            T_layers_C = T_vec_C[:size_g].reshape(net_g.nl, net_g.ny, net_g.nx)[:b.layers]
-            shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
-            eff_h_steady = apply_nonlinear_state(net_g, base_state_g, T_layers_C, d, shell_in_C=shell_in_C)
-            powers, _, _ = eval_component_powers(d['sources'], p_models, T_vec_C, g_ctx['Q_unit_board'], aux_map, amb)
-            # Enforce forced powers from local submodel for in-submodel sources (Rule #2!)
-            if forced_steady_powers is not None:
-                for idx in win_info['in_source_indices']:
-                    powers[idx] = forced_steady_powers[idx]
-            K, C, Q, ambient_g, aux, border, W, Q_ext_unit, aux_map = build_sys(powers)
-            theta_new = factor(K, border).solve(Q)
-            dT = float(np.max(np.abs(theta_new - theta)))
-            dP = float(np.max(np.abs(powers - prev_p)) / max(float(np.max(np.abs(powers))), 1e-6))
-            theta = relax * theta_new + (1.0 - relax) * theta
-            prev_p = powers
-            if dT <= tol_T and dP <= tol_P:
-                break
-        steady = theta
-        steady_powers = prev_p
-    else:
-        steady = factor(K, border).solve(Q)
-        steady_powers = init_p
+    def steady(self, state, aux_map, powers, log):
+        picard = None
+        if log:
+            error = log['balance_pct'] * powers.sum() / 100
+            picard = dict(iterations=log['iterations'], max_dT_K=log['max_dT_K'],
+                          rel_dP_pct=log['rel_dP_pct'], converged=log['converged'],
+                          balance_error_W=float(error), balance_ok=bool(error <= max(1e-8, 0.001 * powers.sum())),
+                          peak_C=log['peak_C'], thermal_status=log['status'] if log['status'] in
+                          ('limit_exceeded', 'thermal_runaway_risk') else None)
+        self.result.update(steady_full=state, end_full=state, aux_map=aux_map, picard=picard,
+                           steady_powers=powers, steady_aux={k: float(state[i]) for k, i in aux_map.items()},
+                           theta_B_steady=self.recorder.extract_theta_B_vector(state),
+                           q_cut_steady=self.flux(state), eff_h_steady=log['eff_h'] if log else {})
 
-    gx_g, gy_g = net_g._lateral_links()
-    cu_shares_g = _copper_sheet_shares(net_g)
-    q_cut_steady_g = compute_q_cut_global(net_g, steady[:size_g, 0], win_info, gx_g, gy_g, cu_shares_g)
-    theta_B_steady = recorder.extract_theta_B_vector(steady[:, 0])
+    def start(self, time, state):
+        self.segment += 1
+        self.recorder.start_segment(time, state, self.flux(state))
 
-    out = dict(
-        steady_full=steady[:, 0],
-        steady_probes=(W @ steady)[:, 0].tolist(),
-        steady_aux={nm: float(steady[idx, 0]) for nm, idx in aux_map.items()},
-        steady_powers=steady_powers,
-        theta_B_steady=theta_B_steady,
-        q_cut_steady=q_cut_steady_g,
-        eff_h_steady=eff_h_steady,
-        aux_map=aux_map,
-        t=[],
-        probes_t=[],
-        aux_t=[],
-        end_full=steady[:, 0],
-    )
+    def forced(self, time):
+        if self.segment in self.waveforms:
+            grid, values = self.waveforms[self.segment]
+            return self.indices, [_eval_waveform_at(grid, col, time) for col in values.T]
 
-    if run_mode == 'steady':
-        return out
+    def step(self, time, state, powers):
+        self.recorder.append_step(time, state, self.flux(state))
+        if powers is not None:
+            self.result['step_powers'].append(powers[self.indices].copy())
 
-    # 2. Transient solve with slim boundary strip streaming
+    def finish(self, time, state):
+        self.recorder.segments[-1]['times'][-1] = time
+        self.result['end_full'] = state
+        if self.segment == 0:
+            self.result['heat_end_full'] = state
+
+
+class _JointObserver(CoarseObserver):
+    def __init__(self, children, *args):
+        self.children = children
+        indices = [i for child in children for i in child.indices]
+        super().__init__(children[0].net, dict(in_source_indices=indices), None, *args)
+
+    def steady(self, *args):
+        for child in self.children:
+            child.steady(*args)
+
+    def start(self, *args):
+        self.segment += 1
+        for child in self.children:
+            child.start(*args)
+
+    def step(self, *args):
+        for child in self.children:
+            child.step(*args)
+
+    def finish(self, *args):
+        for child in self.children:
+            child.finish(*args)
+
+
+def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
+                            forced_seg_waveforms=None, theta_init_global=None):
     steps = int(d.get('steps', 12))
-    segs = _build_segment_schedule(d, [])
-    total_steps = sum(len(_stage_dts_for_segment(sg['duration'], steps, sg['is_first'], run_mode)) * steps for sg in segs)
-    if total_steps > MAX_SUBMODEL_TIMESTEPS:
-        raise ValueError(f"瞬态总时间步数 {total_steps} 超过 WASM 上限 {MAX_SUBMODEL_TIMESTEPS}，请减小每段步数")
-
-    x = np.zeros((len(C), 1), dtype=float)
-    if theta_init_global is not None:
-        arr0 = np.asarray(theta_init_global, dtype=float).ravel()
-        n_copy = min(len(arr0), len(C))
-        x[:n_copy, 0] = arr0[:n_copy]
-    t_now = 0.0
-    t_hist = [0.0]
-    p_hist = [(W @ x)[:, 0].tolist()]
-    a_hist = [{nm: float(x[idx, 0]) for nm, idx in aux_map.items()}]
-    eff_h_cur = eff_h_steady
-
-    for seg_i, seg in enumerate(segs):
-        dur = seg['duration']
-        if dur <= 0:
-            continue
-        seg_steps = steps if run_mode == 'pulse' else max(4, min(steps, 12))
-        stages = _stage_dts_for_segment(dur, seg_steps, seg['is_first'], run_mode)
-
-        # Record segment start (hard breakpoint!)
-        q_cut_start = compute_q_cut_global(net_g, x[:size_g, 0], win_info, gx_g, gy_g, cu_shares_g)
-        recorder.start_segment(t_now, x[:, 0], q_cut_start, eff_h_cur)
-        seg_t0 = t_now
-
-        for stage, dt, n_sub in stages:
-            if is_nl:
-                T_vec_C = x[:, 0] + amb
-                T_layers_C = T_vec_C[:size_g].reshape(net_g.nl, net_g.ny, net_g.nx)[:b.layers]
-                shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
-                eff_h_cur = apply_nonlinear_state(net_g, base_state_g, T_layers_C, d, shell_in_C=shell_in_C)
-                gx_g, gy_g = net_g._lateral_links()
-                p_models = nl_cfg.get('powerModels') or {}
-                powers, _, _ = eval_component_powers(d['sources'], p_models, T_vec_C, g_ctx['Q_unit_board'], aux_map, amb)
-                powers = powers * seg['scale']
-                if forced_seg_waveforms is not None and seg_i in forced_seg_waveforms:
-                    t_mid_stage = t_now + 0.5 * n_sub * dt
-                    wf_t, wf_P = forced_seg_waveforms[seg_i]
-                    for loc_k, glob_k in enumerate(win_info['in_source_indices']):
-                        powers[glob_k] = _eval_waveform_at(wf_t, wf_P[:, loc_k], t_mid_stage)
-                K, C, src_col, ambient_g, aux, border, W, Q_ext_unit, aux_map = build_sys(powers)
-            else:
-                src_col = Q_ext_unit @ seg['pvec'].reshape(-1, 1)
-
-            D = sp.diags(C / dt)
-            lu = factor((D + 0.5 * K).tocsc(), border)
-            B_mat = (D - 0.5 * K).tocsr()
-
-            for i in range(n_sub):
-                if is_nl:
-                    if i > 0:
-                        T_vec_step = x[:, 0] + amb
-                        p_models = nl_cfg.get('powerModels') or {}
-                        step_powers, _, _ = eval_component_powers(
-                            d['sources'], p_models, T_vec_step, g_ctx['Q_unit_board'], aux_map, amb
-                        )
-                        step_powers = step_powers * seg['scale']
-                    else:
-                        step_powers = powers.copy()
-                    if forced_seg_waveforms is not None and seg_i in forced_seg_waveforms:
-                        # Inject exact time-varying forced P_local_k(t) waveform at step midpoint!
-                        t_mid = t_now + 0.5 * dt
-                        wf_t, wf_P = forced_seg_waveforms[seg_i]
-                        for loc_k, glob_k in enumerate(win_info['in_source_indices']):
-                            step_powers[glob_k] = _eval_waveform_at(wf_t, wf_P[:, loc_k], t_mid)
-                    src_step = Q_ext_unit @ step_powers.reshape(-1, 1)
-                else:
-                    src_step = src_col
-
-                if stage == 0 and i == 0:
-                    mid = lu.solve((C / dt)[:, None] * x + 0.5 * src_step)
-                    x = lu.solve((C / dt)[:, None] * mid + 0.5 * src_step)
-                else:
-                    x = lu.solve(B_mat @ x + src_step)
-                t_now += dt
-                q_cut_step = compute_q_cut_global(net_g, x[:size_g, 0], win_info, gx_g, gy_g, cu_shares_g)
-                recorder.append_step(t_now, x[:, 0], q_cut_step, eff_h_cur)
-                t_hist.append(t_now)
-                p_hist.append((W @ x)[:, 0].tolist())
-                a_hist.append({nm: float(x[idx, 0]) for nm, idx in aux_map.items()})
-            del lu
-        t_now = seg_t0 + dur
-        t_hist[-1] = t_now
-        recorder.segments[-1]['times'][-1] = t_now
-        if run_mode == 'pulse' and seg_i == 0:
-            out['heat_end_full'] = x[:, 0].copy()
-
-    out.update(t=t_hist, probes_t=p_hist, aux_t=a_hist, end_full=x[:, 0])
-    return out
+    mode = d.get('runMode', 'pulse')
+    count = steps if mode == 'pulse' else min(steps, 12)
+    total = sum(len(_stage_dts_for_segment(seg['duration'], count, seg['is_first'], mode)) * count
+                for seg in _build_segment_schedule(d, []))
+    if total > MAX_SUBMODEL_TIMESTEPS:
+        raise ValueError(f'瞬态总时间步数 {total} 超过上限 {MAX_SUBMODEL_TIMESTEPS}')
+    net = g_ctx['net']
+    children = []
+    for w in windows:
+        w.recorder = SlimBoundaryStripRecorder(net, w.info, w.cut, w.sub['net'], w.aux, w.shared)
+        children.append(CoarseObserver(net, w.info, w.recorder, None, None, theta_init_global))
+    observer = _JointObserver(children, forced_steady_powers, forced_seg_waveforms, theta_init_global)
+    solved = solve_prepared(dict(d, focus=0, checkOnly=True, auditOnly=False), g_ctx, observer)
+    out = {}
+    out.update(steady_probes=solved['steady'][0], t=[], probes_t=[], aux_t=[])
+    if mode != 'steady':
+        out.update(t=solved['t'], probes_t=[row[0] for row in solved['z']],
+                   aux_t=[dict(zip(solved['aux_names'], row[0])) for row in solved['aux']],
+                   transient=(solved['nonlinear_log'] or {}).get('transient'))
+    for w, child in zip(windows, children):
+        w.coarse = dict(child.result, **out)
 
 
 def _run_local_submodel_pass(
@@ -1579,7 +1271,7 @@ def _run_local_submodel_pass(
 
     if nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion'):
         T0_layers = np.full((b_f.layers, net_f.ny, net_f.nx), amb, dtype=float)
-        _apply_submodel_nonlinear_consistent(net_f, base_state_f, T0_layers, sub_d, master_board, eff_h_global=global_res['eff_h_steady'])
+        apply_nonlinear_state(net_f, base_state_f, T0_layers, sub_d, master_board=master_board)
 
     def assemble_blocks():
         K_sys, C_sys, Q_sys, amb_g, aux_map = _extend_submodel_system(
@@ -1605,8 +1297,8 @@ def _run_local_submodel_pass(
     if is_nl:
         tol_T = float(nl_cfg.get('tolT', 0.02))
         tol_P = float(nl_cfg.get('tolP', 0.001))
-        max_iter = int(nl_cfg.get('maxIter', 50))
-        relax = float(nl_cfg.get('relax', 0.5))
+        max_iter = max(1, int(nl_cfg.get('maxIter', 50)))
+        guard = SteadyGuard(nl_cfg, base_p_sub)
         p_models = nl_cfg.get('powerModels') or {}
         theta_full = np.zeros(n_tot, dtype=float)
         theta_full[idx_B] = theta_B_steady
@@ -1616,26 +1308,36 @@ def _run_local_submodel_pass(
             if 'Shell_in' in global_res['steady_aux']
             else None
         )
-        for it in range(1, max_iter + 1):
-            T_vec_C = theta_full + amb
-            T_layers_C = T_vec_C[:size_f].reshape(net_f.nl, net_f.ny, net_f.nx)[:b_f.layers]
-            _apply_submodel_nonlinear_consistent(
-                net_f, base_state_f, T_layers_C, sub_d, master_board,
-                eff_h_global=global_res['eff_h_steady'], shell_in_C=shell_in_steady_C
-            )
-            powers_sub, _, _ = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
-            # Re-assemble and re-factorize K_II on every Picard iteration (Rule #1!)
-            K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
-            Q_I = (Q_sys @ powers_sub)[idx_I]
-            rhs = Q_I - K_IB @ theta_B_steady
-            theta_I_new = fvm.lu_factor(K_II).solve(rhs)
-            dT = float(np.max(np.abs(theta_I_new - theta_full[idx_I])))
-            dP = float(np.max(np.abs(powers_sub - prev_p)) / max(float(np.max(np.abs(powers_sub))), 1e-6))
-            theta_full[idx_I] = relax * theta_I_new + (1.0 - relax) * theta_full[idx_I]
-            theta_full[idx_B] = theta_B_steady
-            prev_p = powers_sub
-            if dT <= tol_T and dP <= tol_P:
-                break
+        with fvm.factor_reuse():
+            for it in range(1, max_iter + 1):
+                T_vec_C = theta_full + amb
+                T_layers_C = T_vec_C[:size_f].reshape(net_f.nl, net_f.ny, net_f.nx)[:b_f.layers]
+                local_film = apply_nonlinear_state(
+                    net_f, base_state_f, T_layers_C, sub_d, master_board=master_board,
+                    shell_in_C=shell_in_steady_C, air_C=amb + global_res['steady_aux'].get('Air', 0.0)
+                )
+                powers_sub, _, _ = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
+                # Re-assemble and re-factorize K_II on every Picard iteration (Rule #1!)
+                K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
+                Q_I = (Q_sys @ powers_sub)[idx_I]
+                rhs = Q_I - K_IB @ theta_B_steady
+                theta_I_new = fvm.direct_solve(K_II, rhs)
+                dT = float(np.max(np.abs(theta_I_new - theta_full[idx_I])))
+                dP = float(np.max(np.abs(powers_sub - prev_p)) / max(float(np.max(np.abs(powers_sub))), 1e-6))
+                risk = guard.check(it, dT, powers_sub, float(np.max(theta_I_new) + amb))
+                theta_full[idx_I] = guard.relax * theta_I_new + (1.0 - guard.relax) * theta_full[idx_I]
+                theta_full[idx_B] = theta_B_steady
+                prev_p = powers_sub
+                meter = _energy_meter(amb_g, idx_I, idx_B, K_IB, size_f)
+                budget = meter(Q_I, theta_full[idx_I], theta_B_steady)
+                picard = _picard_log(it, dT, dP, tol_T, tol_P, budget['error_W'], budget['input_W'])
+                picard['peak_C'] = float(np.max(theta_I_new) + amb)
+                picard['thermal_status'] = risk
+                if picard['thermal_status'] == 'thermal_runaway_risk':
+                    picard['converged'] = False
+                    break
+                if picard['converged']:
+                    break
         steady_full = theta_full
         steady_powers_sub = prev_p
     else:
@@ -1653,11 +1355,15 @@ def _run_local_submodel_pass(
     gx_f, gy_f = net_f._lateral_links()
     cu_shares_f = _copper_sheet_shares(net_f)
     q_cut_steady_local = compute_q_cut_local(net_f, steady_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
-    # Verify global energy balance over I: Q_in_I - Q_amb_I - Q_shared_I - Q_cut_local_total == 0
-    # Sum of row equations over I equals: 1^T (K_II theta_I + K_IB theta_B - Q_I) = 0
-    steady_energy_balance_W = float(abs(np.sum(K_II @ steady_full[idx_I] + K_IB @ steady_full[idx_B] - Q_I_final)))
+    measure = _energy_meter(amb_g, idx_I, idx_B, K_IB, size_f)
+    steady_budget = measure(Q_I_final, steady_full[idx_I], steady_full[idx_B])
+    steady_energy_balance_W = abs(steady_budget['error_W'])
 
     out = dict(
+        picard=picard if is_nl else None,
+        eff_h_steady=local_film if is_nl else None,
+        energy=dict(steady=steady_budget, worst_step=None),
+        cut_history=[],
         steady_full=steady_full,
         steady_probes=(W_sys @ steady_full).tolist(),
         steady_aux={nm: float(steady_full[idx]) for nm, idx in aux_map.items()},
@@ -1672,7 +1378,7 @@ def _run_local_submodel_pass(
         seg_waveforms={},
         end_full=steady_full,
         q_cut_end=q_cut_steady_local,
-        max_transient_balance_W=steady_energy_balance_W,
+        max_transient_balance_W=0.0,
     )
 
     if run_mode == 'steady':
@@ -1700,6 +1406,10 @@ def _run_local_submodel_pass(
     a_hist = [{nm: float(x_full[idx]) for nm, idx in aux_map.items()}]
     seg_waveforms = {}
     max_cn_bal_W = 0.0
+    worst_error = -1.0
+    if is_nl:
+        stepper = PicardStepper(net_f, base_state_f, sub_d, Q_unit_f, aux_map, idx_I, idx_B, master_board)
+        out['transient'] = stepper.log
 
     for seg_i, seg in enumerate(segs):
         dur = seg['duration']
@@ -1713,74 +1423,69 @@ def _run_local_submodel_pass(
         wf_P = [seg['pvec'].copy()]
 
         for stage, dt, n_sub in stages:
-            if is_nl:
-                T_vec_C = x_full + amb
-                T_layers_C = T_vec_C[:size_f].reshape(net_f.nl, net_f.ny, net_f.nx)[:b_f.layers]
-                eff_h_g = recorder.sample_eff_h(seg_i, t_now + 0.5 * n_sub * dt)
-                shell_in_C = (float(x_full[aux_map['Shell_in']]) + amb) if 'Shell_in' in aux_map else None
-                _apply_submodel_nonlinear_consistent(
-                    net_f, base_state_f, T_layers_C, sub_d, master_board,
-                    eff_h_global=eff_h_g, shell_in_C=shell_in_C
-                )
-                gx_f, gy_f = net_f._lateral_links()
-                p_models = nl_cfg.get('powerModels') or {}
-                powers_sub, _, _ = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
-                powers_sub = powers_sub * seg['scale']
-                # Re-assemble and re-factorize CN matrix (Rule #1!)
-                K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
-                Q_I_step = (Q_sys @ powers_sub)[idx_I]
-                if len(wf_P) == 1 and stage == 0:
-                    wf_P[0] = powers_sub.copy()
-            else:
+            if not is_nl:
                 powers_sub = seg['pvec']
                 Q_I_step = (Q_sys @ powers_sub)[idx_I]
-
-            # Exact CN internal matrices: A_II = diag(C_I/dt) + 0.5*K_II (C_IB == 0 verified!)
-            D_I = sp.diags(C_I / dt)
-            A_II = (D_I + 0.5 * K_II).tocsc()
-            B_II = (D_I - 0.5 * K_II).tocsr()
-            lu_II = fvm.lu_factor(A_II)
+                D_I = sp.diags(C_I / dt)
+                A_II = (D_I + 0.5 * K_II).tocsc()
+                B_II = (D_I - 0.5 * K_II).tocsr()
+                lu_II = fvm.lu_factor(A_II)
 
             for i in range(n_sub):
                 t_prev = t_now
                 t_next = t_now + dt
-                theta_B_prev = recorder.sample_theta_B(seg_i, t_prev)
-                theta_B_next = recorder.sample_theta_B(seg_i, t_next)
-                theta_I_prev = x_full[idx_I].copy()
-
-                if is_nl and i > 0:
-                    # Update P(T) smoothly inside stage so P_local_k(t) captures transient heating drift
-                    T_vec_C = x_full + amb
-                    p_models = nl_cfg.get('powerModels') or {}
-                    powers_sub, _, _ = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
-                    powers_sub = powers_sub * seg['scale']
-                    Q_I_step = (Q_sys @ powers_sub)[idx_I]
-
-                if stage == 0 and i == 0:
-                    # Two half-step Backward Euler (Rannacher) using exact same A_II = C_I/dt + 0.5*K_II
-                    theta_B_mid = recorder.sample_theta_B(seg_i, 0.5 * (t_prev + t_next))
-                    rhs_mid = (C_I / dt) * theta_I_prev + 0.5 * Q_I_step - 0.5 * (K_IB @ theta_B_mid)
-                    theta_I_mid = lu_II.solve(rhs_mid)
-                    rhs_end = (C_I / dt) * theta_I_mid + 0.5 * Q_I_step - 0.5 * (K_IB @ theta_B_next)
-                    theta_I_next = lu_II.solve(rhs_end)
-                    # Residual check on second half-step
-                    bal_err = float(np.max(np.abs(A_II @ theta_I_next - rhs_end)))
+                if is_nl:
+                    x_full, powers_sub, budget = stepper.advance(
+                        x_full, t_now, dt, seg['scale'], stage == 0 and i == 0,
+                        boundary_at=lambda t: recorder.sample_theta_B(seg_i, t))
+                    if len(wf_P) == 1:
+                        wf_P[0] = powers_sub.copy()
+                    gx_f, gy_f = net_f._lateral_links()
+                    bal_err = stepper.log['max_residual_W']
                 else:
-                    rhs = B_II @ theta_I_prev + Q_I_step - 0.5 * (K_IB @ (theta_B_prev + theta_B_next))
-                    theta_I_next = lu_II.solve(rhs)
-                    bal_err = float(np.max(np.abs(A_II @ theta_I_next - rhs)))
+                    theta_B_prev = recorder.sample_theta_B(seg_i, t_prev)
+                    theta_B_next = recorder.sample_theta_B(seg_i, t_next)
+                    theta_I_prev = x_full[idx_I].copy()
+                    if stage == 0 and i == 0:
+                        # Two half-step Backward Euler (Rannacher) using exact same A_II = C_I/dt + 0.5*K_II
+                        theta_B_mid = recorder.sample_theta_B(seg_i, 0.5 * (t_prev + t_next))
+                        rhs_mid = (C_I / dt) * theta_I_prev + 0.5 * Q_I_step - 0.5 * (K_IB @ theta_B_mid)
+                        theta_I_mid = lu_II.solve(rhs_mid)
+                        rhs_end = (C_I / dt) * theta_I_mid + 0.5 * Q_I_step - 0.5 * (K_IB @ theta_B_next)
+                        theta_I_next = lu_II.solve(rhs_end)
+                        # Two implicit half steps use the midpoint and final fluxes.
+                        audit_I, audit_B = theta_I_mid, theta_B_mid
+                        bal_err = max(float(np.max(np.abs(A_II @ theta_I_mid - rhs_mid))),
+                                      float(np.max(np.abs(A_II @ theta_I_next - rhs_end))))
+                    else:
+                        audit_I, audit_B = theta_I_prev, theta_B_prev
+                        rhs = B_II @ theta_I_prev + Q_I_step - 0.5 * (K_IB @ (theta_B_prev + theta_B_next))
+                        theta_I_next = lu_II.solve(rhs)
+                        bal_err = float(np.max(np.abs(A_II @ theta_I_next - rhs)))
 
+                    budget = measure(Q_I_step, 0.5 * (audit_I + theta_I_next),
+                                     0.5 * (audit_B + theta_B_next),
+                                     C_I @ (theta_I_next - theta_I_prev) / dt)
+                    x_full[idx_I] = theta_I_next
+                    x_full[idx_B] = theta_B_next
+                if abs(budget['error_W']) > worst_error:
+                    worst_error = abs(budget['error_W'])
+                    out['energy']['worst_step'] = dict(t_s=t_next, **budget)
                 max_cn_bal_W = max(max_cn_bal_W, bal_err)
-                x_full[idx_I] = theta_I_next
-                x_full[idx_B] = theta_B_next
                 t_now = t_next
 
+                q_local = compute_q_cut_local(net_f, x_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
+                q_global = recorder.segments[seg_i]['q_cut'][len(wf_t)]
+                out['cut_history'].append(dict(t_s=t_now, local_W=q_local['total_W'],
+                                               global_W=q_global['total_W'],
+                                               delta_W=q_local['total_W'] - q_global['total_W']))
                 wf_t.append(t_now)
                 wf_P.append(powers_sub.copy())
                 t_hist.append(t_now)
                 p_hist.append((W_sys @ x_full).tolist())
                 a_hist.append({nm: float(x_full[idx]) for nm, idx in aux_map.items()})
-            del lu_II
+            if not is_nl:
+                del lu_II
 
         t_now = seg_t0 + dur
         t_hist[-1] = t_now
@@ -1788,7 +1493,11 @@ def _run_local_submodel_pass(
         seg_waveforms[seg_i] = (np.asarray(wf_t, dtype=float), np.asarray(wf_P, dtype=float))
         if run_mode == 'pulse' and seg_i == 0:
             out['heat_end_full'] = x_full.copy()
+            out['q_cut_heat_end'] = q_local
 
+    if is_nl and stepper.log['steps']:
+        worst_error = stepper.log['max_balance_W']
+        out['energy']['worst_step'] = stepper.log['worst_step']
     q_cut_end_local = compute_q_cut_local(net_f, x_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
     out.update(
         t=t_hist,
@@ -1797,13 +1506,141 @@ def _run_local_submodel_pass(
         seg_waveforms=seg_waveforms,
         end_full=x_full,
         q_cut_end=q_cut_end_local,
-        max_transient_balance_W=max_cn_bal_W,
+        max_transient_balance_W=max(0.0, worst_error),
+        max_linear_residual_W=max_cn_bal_W,
     )
     return out
 
 
-def run_submodel(
-    d,
+def _trace_memory(solve):
+    from functools import wraps
+
+    @wraps(solve)
+    def traced(*args, **kwargs):
+        owned = not tracemalloc.is_tracing()
+        if owned:
+            tracemalloc.start()
+        try:
+            return solve(*args, **kwargs)
+        finally:
+            if owned:
+                tracemalloc.stop()
+
+    return traced
+
+
+def _plan(d, g_ctx, margin_mm, fine_cell_mm, target_names):
+    b_g = g_ctx['prob'].board
+    return plan_submodel_window(
+        g_ctx['w'],
+        g_ctx['h'],
+        b_g.layers,
+        g_ctx['nx'],
+        g_ctx['ny'],
+        d['sources'],
+        d.get('probes') or [],
+        margin_mm=margin_mm,
+        fine_cell_mm=fine_cell_mm,
+        target_names=target_names,
+        vias=g_ctx['prob'].vias,
+        pads=list(d.get('pads', [])) + [pad for blk in d.get('heatsinkBlocks', [])
+                                        for pad in blk.get('pads', []) if not blk.get('dynamic')
+                                        or max(pad[3:5]) <= 2 * margin_mm],
+        required_probes=(d.get('submodel') or {}).get('required_probes', []),
+    )
+
+
+def _plans(d, ctx, margin, cell, targets):
+    if not (d.get('submodel') or {}).get('multi_window'):
+        return [_plan(d, ctx, margin, cell, targets)]
+    groups = []
+    for row in d['sources']:
+        if targets and row[0] not in targets:
+            continue
+        names = {row[0]}
+        while True:
+            a = _plan(d, ctx, margin, cell, names)
+            for k, (other, b) in enumerate(groups):
+                if (a['c_right'] < b['c_left'] or b['c_right'] < a['c_left'] or
+                        a['r_top'] < b['r_bot'] or b['r_top'] < a['r_bot']):
+                    continue
+                names.update(other)
+                groups.pop(k)
+                break
+            else:
+                groups.append((names, a))
+                break
+    if not groups or (targets and set(targets) - {row[0] for row in d['sources']}):
+        raise ValueError('Unknown or empty source selection')
+    return [info for _, info in groups]
+
+
+def _setup_window(d, g_ctx, win_info, notes, retained):
+    from types import SimpleNamespace
+    net_g = g_ctx['net']
+    notes.extend(win_info['warnings'])
+    copper_seam_jump = _check_copper_seam_warning(net_g, win_info, notes)
+
+    # Build local fine submodel once (reused across outer power feedback iterations!)
+    sub_ctx = _build_submodel_network(
+        d,
+        g_ctx['prob'],
+        win_info,
+        gerber_layers=g_ctx['gerber_layers'],
+        edge_outline=g_ctx['edge_outline'],
+        board_box_mm=g_ctx['board_box_mm'],
+        retained=retained,
+        notes=notes,
+    )
+    net_f = sub_ctx['net']
+
+    base_state_f = _build_base_state(net_f, sub_ctx['d'])
+
+    # Pre-probe aux_map & partition to initialize slim boundary recorder
+    _, C_f_init, _, _, aux_map_f_init = _extend_submodel_system(
+        net_f, sub_ctx['d'], sub_ctx['Q_unit_board'], sub_ctx['cross_hs_names']
+    )
+    info_g_tmp = dict(w=g_ctx['w'], h=g_ctx['h'], notes=[])
+    _, C_g_tmp, _, _, aux_g_tmp, _ = extend(net_g, d, g_ctx['Q_unit_board'].copy(), info_g_tmp)
+    aux_map_g_init = {nm: idx for nm, idx in zip(info_g_tmp['aux_names'], aux_g_tmp)}
+    _, _, idx_B_cut, _, shared_names, _ = _partition_submodel_indices(
+        net_f, win_info, aux_map_f_init, sub_ctx['cross_hs_names'], len(C_f_init)
+    )
+
+    return SimpleNamespace(info=win_info, sub=sub_ctx, base=base_state_f, cut=idx_B_cut,
+                           aux=aux_map_g_init, shared=shared_names, jump=copper_seam_jump)
+
+
+@_trace_memory
+def run_submodel(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirectional_power=True,
+                 outer_max_iter=6, outer_relax=.6, outer_tol_pct=.25, theta_init_global=None):
+    cfg = d.get('submodel') or {}
+    if not all(np.isfinite(float(x)) and float(x) >= 0 for x in
+               (margin_mm, cfg.get('flux_tol_pct', 5), cfg.get('seam_tol_K', 1))):
+        raise ValueError('Invalid window margin or consistency tolerances')
+    count = min(5, max(1, int(cfg.get('max_margin_trials', 3)))) if cfg.get('adaptive') else 1
+    ctx = _prepare_global_network(d)
+    trials = []
+    for attempt in range(count):
+        results = _solve_windows(d, ctx, margin_mm, fine_cell_mm, target_names, bidirectional_power,
+                                 outer_max_iter, outer_relax, outer_tol_pct, theta_init_global)
+        trials.append(dict(margin_mm=margin_mm, quality=[r['quality'] for r in results]))
+        issues = {x for r in results for x in r['quality']['reasons']}
+        seam_issues = {'cut_flux', 'seam_temperature'}
+        if (attempt + 1 == count or not issues.intersection(seam_issues)
+                or issues - seam_issues - {'source_resolution'}):
+            break
+        margin_mm = max(margin_mm * 1.6, margin_mm + float(d['cell']))
+        del results
+    for r in results:
+        r['margin_trials'] = trials
+    if len(results) > 1:
+        results[0]['_additional_windows'] = results[1:]
+    return results[0]
+
+
+def _solve_windows(
+    d, g_ctx,
     margin_mm=20.0,
     fine_cell_mm=0.5,
     target_names=None,
@@ -1823,58 +1660,22 @@ def run_submodel(
       is active).
     """
     t_start = _time.perf_counter()
-    was_tracing = tracemalloc.is_tracing()
-    if not was_tracing:
-        tracemalloc.start()
-    mem_before, _ = tracemalloc.get_traced_memory()
     peak_local_bytes = 0
 
     notes = []
-    g_ctx = _prepare_global_network(d)
     notes.extend(g_ctx['notes'])
     net_g = g_ctx['net']
     b_g = net_g.problem.board
 
-    win_info = plan_submodel_window(
-        g_ctx['w'],
-        g_ctx['h'],
-        b_g.layers,
-        g_ctx['nx'],
-        g_ctx['ny'],
-        d['sources'],
-        d.get('probes') or [],
-        margin_mm=margin_mm,
-        fine_cell_mm=fine_cell_mm,
-        target_names=target_names,
-    )
-    notes.extend(win_info['warnings'])
-    copper_seam_jump = _check_copper_seam_warning(net_g, win_info, notes)
-
-    # Build local fine submodel once (reused across outer power feedback iterations!)
-    sub_ctx = _build_submodel_network(
-        d,
-        g_ctx['prob'],
-        win_info,
-        gerber_layers=g_ctx['gerber_layers'],
-        edge_outline=g_ctx['edge_outline'],
-        board_box_mm=g_ctx['board_box_mm'],
-        notes=notes,
-    )
-    net_f = sub_ctx['net']
-
-    base_state_g = _build_base_state(net_g, d)
-    base_state_f = _build_base_state(net_f, sub_ctx['d'])
-
-    # Pre-probe aux_map & partition to initialize slim boundary recorder
-    _, C_f_init, _, _, aux_map_f_init = _extend_submodel_system(
-        net_f, sub_ctx['d'], sub_ctx['Q_unit_board'], sub_ctx['cross_hs_names']
-    )
-    info_g_tmp = dict(w=g_ctx['w'], h=g_ctx['h'], notes=[])
-    _, C_g_tmp, _, _, aux_g_tmp, _ = extend(net_g, d, g_ctx['Q_unit_board'].copy(), info_g_tmp)
-    aux_map_g_init = {nm: idx for nm, idx in zip(info_g_tmp['aux_names'], aux_g_tmp)}
-    _, _, idx_B_cut, _, shared_names, _ = _partition_submodel_indices(
-        net_f, win_info, aux_map_f_init, sub_ctx['cross_hs_names'], len(C_f_init)
-    )
+    infos = _plans(d, g_ctx, margin_mm, fine_cell_mm, target_names)
+    windows = []
+    retained = 0
+    for info in infos:
+        if windows:
+            check_budget(g_ctx['prob'], d, net_g.nl, net_g.nx, net_g.ny, extra=retained)
+        windows.append(_setup_window(d, g_ctx, info, notes, retained))
+        retained += windows[-1].sub['estimated_bytes']
+    indices = [i for info in infos for i in info['in_source_indices']]
 
     is_nl = has_nonlinear(d)
     has_p_models = is_nl and any(
@@ -1896,64 +1697,67 @@ def run_submodel(
     recorder = None
 
     for outer_it in range(1, n_outer + 1):
-        recorder = SlimBoundaryStripRecorder(net_g, win_info, idx_B_cut, net_f, aux_map_g_init, shared_names)
-        global_res = _run_global_coarse_pass(
-            d,
-            g_ctx,
-            win_info,
-            recorder,
-            base_state_g,
-            forced_steady_powers=forced_steady_p,
-            forced_seg_waveforms=forced_seg_wf,
-            theta_init_global=theta_init_global,
-        )
-        local_res = _run_local_submodel_pass(
-            d,
-            sub_ctx,
-            b_g,
-            win_info,
-            recorder,
-            global_res,
-            base_state_f,
-        )
+        _run_global_coarse_pass(d, g_ctx, windows, forced_steady_p, forced_seg_wf, theta_init_global)
+        for w in windows:
+            w.local = _run_local_submodel_pass(d, w.sub, b_g, w.info, w.recorder, w.coarse, w.base)
+        global_res = dict(windows[0].coarse)
+        local_res = dict(windows[0].local)
+        if do_outer and len(windows) > 1:
+            local_res['steady_powers_sub'] = np.concatenate([w.local['steady_powers_sub'] for w in windows])
+            local_res['picard'] = max((w.local['picard'] for w in windows),
+                                      key=lambda p: (p['thermal_status'] == 'thermal_runaway_risk',
+                                                     not p['converged'], p['max_dT_K']))
+            local_res['seg_waveforms'] = {
+                k: (grid, np.column_stack([w.local['seg_waveforms'][k][1] for w in windows]))
+                for k, (grid, _) in local_res['seg_waveforms'].items()}
+            if local_res['seg_waveforms']:
+                global_res['step_powers'] = np.column_stack([w.coarse['step_powers'] for w in windows])
 
-        cur_mem, peak_mem = tracemalloc.get_traced_memory()
+        _, peak_mem = tracemalloc.get_traced_memory()
         peak_local_bytes = max(peak_local_bytes, peak_mem)
 
+        if is_nl and any(r['picard']['thermal_status'] == 'thermal_runaway_risk' for r in (global_res, local_res)):
+            outer_status = 'thermal_runaway_risk'
+            break
         if not do_outer:
             outer_status = 'one_way'
             break
 
         # Compare new local powers (both steady AND full transient waveforms P_local_k(t))
         prev_steady_sub = (
-            np.array([forced_steady_p[i] for i in win_info['in_source_indices']], dtype=float)
+            np.array([forced_steady_p[i] for i in indices], dtype=float)
             if forced_steady_p is not None
-            else np.array([global_res['steady_powers'][i] for i in win_info['in_source_indices']], dtype=float)
+            else np.array([global_res['steady_powers'][i] for i in indices], dtype=float)
         )
         new_steady_sub = local_res['steady_powers_sub']
         rel_dp_steady = float(np.max(np.abs(new_steady_sub - prev_steady_sub)) / max(float(np.max(np.abs(new_steady_sub))), 1e-6))
 
         rel_dp_trans = 0.0
-        if local_res['seg_waveforms'] and forced_seg_wf is not None:
-            for seg_i, (wt, wP) in local_res['seg_waveforms'].items():
-                if seg_i in forced_seg_wf:
-                    _, prev_wP = forced_seg_wf[seg_i]
-                    if prev_wP.shape == wP.shape:
-                        r = float(np.max(np.abs(wP - prev_wP)) / max(float(np.max(np.abs(wP))), 1e-6))
-                        rel_dp_trans = max(rel_dp_trans, r)
-        elif local_res['seg_waveforms'] and forced_seg_wf is None:
-            rel_dp_trans = rel_dp_steady
+        if local_res['seg_waveforms']:
+            # Compare the actual applied inputs, including the first unforced coarse pass.
+            local_steps = np.vstack([values[1:] for _, values in local_res['seg_waveforms'].values()])
+            global_steps = np.asarray(global_res['step_powers'])
+            scale = np.maximum(np.max(np.abs(local_steps), axis=0), 1e-6)
+            rel_dp_trans = float(np.max(np.abs(local_steps - global_steps) / scale))
 
         rel_dp_pct = 100.0 * max(rel_dp_steady, rel_dp_trans)
         outer_log.append(
             dict(
                 iter=outer_it,
                 rel_dP_pct=round(rel_dp_pct, 4),
+                transient_dP_pct=100 * rel_dp_trans,
+                steady_dP_pct=100 * rel_dp_steady,
+                global_picard=global_res['picard'],
+                local_picard=local_res['picard'],
                 omega=round(omega, 3),
                 local_steady_powers_W=[round(float(x), 4) for x in new_steady_sub],
             )
         )
 
+        if not all(result['picard']['converged'] for result in (global_res, local_res)):
+            outer_status = 'inner_not_converged'
+            notes.append('全局或局部稳态 Picard 未达容差，停止功耗反馈。')
+            break
         if rel_dp_pct <= float(outer_tol_pct):
             outer_status = 'converged'
             break
@@ -1974,7 +1778,7 @@ def run_submodel(
 
         # Relax full steady power vector AND full transient waveforms P_local_k(t)
         next_steady = global_res['steady_powers'].copy()
-        for loc_k, glob_k in enumerate(win_info['in_source_indices']):
+        for loc_k, glob_k in enumerate(indices):
             next_steady[glob_k] = (1.0 - omega) * prev_steady_sub[loc_k] + omega * new_steady_sub[loc_k]
         forced_steady_p = next_steady
 
@@ -1985,16 +1789,26 @@ def run_submodel(
                     blended = (1.0 - omega) * forced_seg_wf[seg_i][1] + omega * wP
                 else:
                     blended = wP.copy()
-                next_wf[seg_i] = (wt.copy(), blended)
+                # Values at indices 1..N were applied over whole intervals.
+                # Align them with the coarse solver's midpoint sampling.
+                midpoints = wt.copy()
+                midpoints[1:] = 0.5 * (wt[:-1] + wt[1:])
+                next_wf[seg_i] = (midpoints, blended)
             forced_seg_wf = next_wf
     else:
         if do_outer and outer_status not in ('converged', 'divergence_guard_stopped'):
             outer_status = 'max_iter_reached'
 
     elapsed_ms = (_time.perf_counter() - t_start) * 1000.0
-    if not was_tracing:
-        tracemalloc.stop()
 
+    return [_describe_window(d, g_ctx, w, notes.copy(), elapsed_ms, peak_local_bytes, do_outer,
+                             outer_status, outer_log) for w in windows]
+
+
+def _describe_window(d, g_ctx, w, notes, elapsed_ms, peak_local_bytes, do_outer, outer_status, outer_log):
+    sub_ctx, win_info, recorder, copper_seam_jump = w.sub, w.info, w.recorder, w.jump
+    local_res, global_res = w.local, w.coarse
+    net_f, b_g = sub_ctx['net'], g_ctx['prob'].board
     # Build Q_cut diagnostics (steady + end-of-transient, 4 sides + copper/dielectric)
     p_in_sub = float(np.sum(local_res['steady_powers_sub']))
     q_cut_steady_cmp = compare_q_cut(local_res['q_cut_steady'], global_res['q_cut_steady'], p_in_sub)
@@ -2029,14 +1843,47 @@ def run_submodel(
         for k in range(len(sub_src_names))
     }
 
+    seam = np.zeros_like(act_I)
+    if i0: seam[0] = True
+    if j0: seam[:, 0] = True
+    if i1 < ny_f: seam[-1] = True
+    if j1 < nx_f: seam[:, -1] = True
+    seam &= act_I
+    delta_K = 0.
+    for key, fine in [('steady_full', steady_board_f), ('end_full', end_board_f)]:
+        if seam.any():
+            coarse = recorder.extract_init_fine(global_res[key])[:L, i0:i1, j0:j1]
+            delta_K = max(delta_K, float(np.max(np.abs((fine - coarse)[:, seam]))))
+    differences = [abs(local_res['q_cut_steady']['total_W'] - global_res['q_cut_steady']['total_W'])]
+    differences.extend(abs(row['delta_W']) for row in local_res['cut_history'])
+    mismatch = 100 * max(differences) / max(abs(p_in_sub), 1e-6)
+    cfg = d.get('submodel') or {}
+    issues = []
+    if mismatch > float(cfg.get('flux_tol_pct', 5.)): issues.append('cut_flux')
+    if delta_K > float(cfg.get('seam_tol_K', 1.)): issues.append('seam_temperature')
+    if do_outer and outer_status != 'converged': issues.append('power_feedback')
+    if any(min(row[4:6]) < 3 * max(win_info['dx_f'], win_info['dy_f'])
+           for row in sub_ctx['d']['sources']):
+        issues.append('source_resolution')
+    for result in (global_res, local_res):
+        for key in ('picard', 'transient'):
+            log = result.get(key) or {}
+            if not log.get('converged', True) or log.get('thermal_status') or log.get('status') in ('thermal_runaway_risk', 'limit_exceeded'):
+                issues.append(key)
+    if max(abs(local_res['steady_energy_balance_W']), abs(local_res['max_transient_balance_W'] or 0)) > max(1e-7, abs(p_in_sub)*.001):
+        issues.append('energy')
     return dict(
-        coupling_mode=COUPLING_MODE_LABEL if do_outer else "单向热边界（线性/无 P(T) 反馈）",
+        quality=dict(rating='review' if issues else 'pass', reasons=sorted(set(issues)),
+                     seam_max_K=delta_K, max_cut_delta_W=max(differences), cut_pct_of_steady_power=mismatch),
+        coupling_mode=COUPLING_MODE_LABEL if do_outer else "单向热边界（无外层功耗反馈）",
         shell_boundary_note=SHELL_BOUNDARY_LABEL if sub_ctx['env_mode'] != 'bare' else "裸板对流边界",
         window=win_info,
         mesh=dict(
             global_nx=g_ctx['nx'],
             global_ny=g_ctx['ny'],
             global_cells=b_g.layers * g_ctx['nx'] * g_ctx['ny'],
+            local_matrix_nodes=len(local_res['steady_full']),
+            estimated_bytes=sub_ctx['estimated_bytes'],
             local_nx=nx_f,
             local_ny=ny_f,
             local_cells=L * nx_f * ny_f,
@@ -2063,11 +1910,21 @@ def run_submodel(
         max_end_board_C=round(amb + max_end_board_rise, 4),
         max_steady_board_rise_K=round(max_steady_board_rise, 4),
         max_end_board_rise_K=round(max_end_board_rise, 4),
+        energy=local_res['energy'],
+        q_cut_history=local_res['cut_history'],
+        global_transient=global_res.get('transient'),
+        local_transient=local_res.get('transient'),
+        local_eff_h=local_res['eff_h_steady'],
+        global_picard=global_res['picard'],
+        local_picard=local_res['picard'],
+        max_linear_residual_W=local_res.get('max_linear_residual_W'),
         steady_residual_W=local_res['steady_residual_W'],
         steady_energy_balance_W=local_res['steady_energy_balance_W'],
         max_transient_balance_W=local_res['max_transient_balance_W'],
         q_cut_steady=q_cut_steady_cmp,
         q_cut_end=q_cut_end_cmp,
+        q_cut_heat_end=(compare_q_cut(local_res['q_cut_heat_end'], recorder.segments[0]['q_cut'][-1], p_in_sub)
+                        if 'q_cut_heat_end' in local_res else None),
         copper_seam_max_jump=round(copper_seam_jump, 4),
         outer_feedback=dict(
             enabled=do_outer,
@@ -2115,6 +1972,56 @@ def run_submodel_ui(d):
         target_names=target_names,
         bidirectional_power=bidirectional_power,
     )
+    others = raw.pop('_additional_windows', [])
+    main = _pack_window(d, raw)
+    if not others:
+        return main
+    frames = [_eng.LAST_FIELD_BYTES] if _eng.LAST_FIELD_BYTES else []
+    offset = len(frames[0]) // 4 if frames else 0
+    main['submodel_windows'] = [raw]
+    metas = [main['submodel_fields_meta']] if frames else []
+    for other in others:
+        part = _pack_window(d, other, include_global=False)
+        main['submodel_windows'].append(other)
+        if frames:
+            meta = part['submodel_fields_meta']
+            meta['offset_floats'] = offset
+            frames.append(_eng.LAST_FIELD_BYTES)
+            offset += len(frames[-1]) // 4
+            metas.append(meta)
+        for i in other['window']['in_source_indices']:
+            main['power_W'][i] = part['power_W'][i]
+        for key, series, names, selected in (
+                ('steady', 'z', [p[0] for p in d['probes']], other['probes']),
+                ('aux_steady', 'aux', main['aux_names'], other['aux_steady_rise_K'])):
+            for i, name in enumerate(names):
+                if name in selected:
+                    j = part['aux_names'].index(name) if series == 'aux' else i
+                    main[key][0][i] = part[key][0][j]
+                    for dst, src in zip(main[series], part[series]):
+                        dst[0][i] = src[0][j]
+        main['nodes'] += part['nodes']
+        main['balance'] = max(main['balance'], part['balance'])
+        if part['transient_balance_W'] is not None:
+            main['transient_balance_W'] = max(main['transient_balance_W'], part['transient_balance_W'])
+        main['notes'].extend(x for x in part['notes'] if x not in main['notes'])
+        log = main['nonlinear_log']
+        if log:
+            extra = part['nonlinear_log']
+            for key in ('peak_C', 'iterations', 'max_dT_K', 'rel_dP_pct', 'balance_pct'):
+                log[key] = max(log[key], extra[key])
+            log['converged'] &= extra['converged']
+            if extra['status'] != 'converged' and log['status'] != 'thermal_runaway_risk':
+                log['status'] = extra['status']
+            log['final_powers_W'] = main['power_W']
+    if frames:
+        main['window_fields_meta'] = metas
+        _eng.LAST_FIELD_BYTES = b''.join(frames)
+    return main
+
+
+def _pack_window(d, raw, include_global=True):
+    import engine as _eng
     local_res = raw.pop('_local_res')
     global_res = raw.pop('_global_res')
     sub_ctx = raw.pop('_sub_ctx')
@@ -2144,33 +2051,36 @@ def run_submodel_ui(d):
     def _f_field(vec):
         return np.asarray(vec[:size_f], dtype=np.float32).reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1][None, ...]
 
-    g_moments = [_g_field(global_res['steady_full'])]
-    f_moments = [_f_field(local_res['steady_full'])]
-    flux_moments = [[_eng._compute_boundary_flux(net_g, global_res['steady_full'][:size_g], b_g, amb)]]
-    moment_labels = ['持续发热稳态']
+    send_fields = d.get('fields') is not False and not d.get('checkOnly')
+    flux_moments, moment_labels = [], []
+    if send_fields:
+        g_moments = [_g_field(global_res['steady_full'])]
+        f_moments = [_f_field(local_res['steady_full'])]
+        flux_moments = [[_eng._compute_boundary_flux(net_g, global_res['steady_full'][:size_g], b_g, amb)]]
+        moment_labels = ['持续发热稳态']
 
-    if run_mode != 'steady':
-        if run_mode == 'pulse' and float(d.get('cool', 0.0)) > 0.0 and 'heat_end_full' in global_res and 'heat_end_full' in local_res:
-            g_moments.append(_g_field(global_res['heat_end_full']))
-            f_moments.append(_f_field(local_res['heat_end_full']))
-            flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['heat_end_full'][:size_g], b_g, amb)])
-            moment_labels.append('加热结束')
-            g_moments.append(_g_field(global_res['end_full']))
-            f_moments.append(_f_field(local_res['end_full']))
-            flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
-            moment_labels.append('冷却结束')
-        else:
-            lbl = '加热结束' if run_mode == 'pulse' else '工况结束'
-            g_moments.append(_g_field(global_res['end_full']))
-            f_moments.append(_f_field(local_res['end_full']))
-            flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
-            moment_labels.append(lbl)
+        if run_mode != 'steady':
+            if run_mode == 'pulse' and float(d.get('cool', 0.0)) > 0.0 and 'heat_end_full' in global_res and 'heat_end_full' in local_res:
+                g_moments.append(_g_field(global_res['heat_end_full']))
+                f_moments.append(_f_field(local_res['heat_end_full']))
+                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['heat_end_full'][:size_g], b_g, amb)])
+                moment_labels.append('加热结束')
+                g_moments.append(_g_field(global_res['end_full']))
+                f_moments.append(_f_field(local_res['end_full']))
+                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
+                moment_labels.append('冷却结束')
+            else:
+                lbl = '加热结束' if run_mode == 'pulse' else '工况结束'
+                g_moments.append(_g_field(global_res['end_full']))
+                f_moments.append(_f_field(local_res['end_full']))
+                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
+                moment_labels.append(lbl)
 
-    g_stack = np.stack(g_moments, axis=0).astype(np.float32)  # (M, 1, L, ny_g, nx_g)
-    f_stack = np.stack(f_moments, axis=0).astype(np.float32)  # (M, 1, L, ny_I, nx_I)
-    g_flat = g_stack.ravel()
-    f_flat = f_stack.ravel()
-    _eng.LAST_FIELD_BYTES = np.concatenate([g_flat, f_flat]).tobytes()
+        g_stack = np.stack(g_moments, axis=0).astype(np.float32)  # (M, 1, L, ny_g, nx_g)
+        f_stack = np.stack(f_moments, axis=0).astype(np.float32)  # (M, 1, L, ny_I, nx_I)
+        g_flat = g_stack.ravel()
+        f_flat = f_stack.ravel()
+        _eng.LAST_FIELD_BYTES = g_flat.tobytes() + f_flat.tobytes() if include_global else f_flat.tobytes()
 
     # Merge probe & aux outputs: local fine inside submodel, global coarse outside
     all_probes = d.get('probes') or []
@@ -2223,28 +2133,43 @@ def run_submodel_ui(d):
     nl_log = None
     if is_nl:
         outer = raw['outer_feedback']
-        last_dp = outer['history'][-1]['rel_dP_pct'] if outer['history'] else 0.0
+        logs = (raw['global_picard'], raw['local_picard'])
+        converged = all(log['converged'] for log in logs) and (
+            not outer['enabled'] or outer['status'] == 'converged'
+        )
+        if not converged:
+            raw['notes'].append('稳态 Picard 或外层功耗反馈未达容差，请检查分项日志。')
+        peak = max(log['peak_C'] for log in logs)
+        for key in ('global_transient', 'local_transient'):
+            if raw[key]:
+                peak = max(peak, raw[key]['peak_C'])
+        status = thermal_status(peak, d['nonlinear'])
+        if outer['status'] == 'thermal_runaway_risk':
+            status = 'thermal_runaway_risk'
+            raw['notes'].append('稳态正反馈存在热失控风险，已停止外层迭代。')
+        elif status:
+            raw['notes'].append(f'全局或局部峰值 {peak:.2f} °C 超过设定温度限值。')
+        budget = raw['energy']['steady']
         nl_log = dict(
             enabled=True,
-            status='converged' if outer['status'] in ('converged', 'one_way') else outer['status'],
-            iterations=max(1, outer['iterations']),
-            max_dT_K=0.0,
-            rel_dP_pct=round(float(last_dp), 3),
-            balance_pct=round(
-                100.0 * abs(float(raw['steady_energy_balance_W'])) / max(sum(final_powers), 1e-6),
-                4,
-            ),
+            converged=converged,
+            status=status or ('converged' if converged else 'not_converged'),
+            peak_C=peak,
+            iterations=max(log['iterations'] for log in logs),
+            max_dT_K=max(log['max_dT_K'] for log in logs),
+            rel_dP_pct=max(log['rel_dP_pct'] for log in logs),
+            balance_pct=100 * abs(budget['error_W']) / max(abs(budget['input_W']), 1e-6),
             eff_h=global_res.get('eff_h_steady') or {},
             final_powers_W=[round(v, 4) for v in final_powers],
         )
 
-    return dict(
+    result = dict(
         w=g_ctx['w'],
         h=g_ctx['h'],
         nx=nx_g,
         ny=ny_g,
         layers=L,
-        nodes=int(raw['mesh']['local_cells']),
+        nodes=raw['mesh']['local_matrix_nodes'],
         t=t_list,
         z=z_merged,
         steady=[steady_probes_merged],
@@ -2254,11 +2179,16 @@ def run_submodel_ui(d):
         moment_labels=moment_labels,
         boundary_flux=flux_moments,
         balance=float(raw['steady_energy_balance_W']),
-        transient_balance_W=float(raw['max_transient_balance_W']),
+        transient_balance_W=float(raw['max_transient_balance_W']) if local_res['t'] else None,
         power_W=[round(v, 4) for v in final_powers],
         nonlinearMode=bool(is_nl),
         nonlinear_log=nl_log,
         notes=raw['notes'],
+        submodel=raw,
+    )
+    if not send_fields:
+        return result
+    result.update(
         fields_meta=dict(
             moments=int(g_stack.shape[0]),
             cases=1,
@@ -2283,5 +2213,5 @@ def run_submodel_ui(d):
             dy_mm=round(float(win_info['dy_f']), 4),
             dtype='float32',
         ),
-        submodel=raw,
     )
+    return result

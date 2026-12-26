@@ -202,7 +202,7 @@ def ram_bytes() -> Optional[int]:
     return phys if phys else cg
 
 
-def available_bytes() -> Optional[int]:
+def available_bytes(*, include_commit=False) -> Optional[int]:
     """!
     @brief Memory that can be used now without paging, read without a dependency; None if it cannot be read.
     @details Linux: MemAvailable of /proc/meminfo. macOS: free + inactive + speculative + purgeable pages of `vm_stat`. Windows: ullAvailPhys of GlobalMemoryStatusEx.
@@ -240,6 +240,10 @@ def available_bytes() -> Optional[int]:
             st = _Status()
             st.dwLength = ctypes.sizeof(_Status)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                if include_commit:
+                    # Windows may page out inactive processes. Still cap by both
+                    # available commit and a bounded multiple of free RAM.
+                    return min(int(st.ullAvailPageFile), int(1.5 * st.ullAvailPhys))
                 return int(st.ullAvailPhys)
         except (OSError, AttributeError, ImportError):
             return None

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  verificationRequest,
   recommendStackup,
   rebalanceGaps,
   checkThicknessClosure,
@@ -373,3 +374,22 @@ test('sampleActiveThermalAtMM & computeFieldBounds support packed global+submode
   assert.ok(Math.abs(leftOfBorder.bilinearTempC - rightOfBorder.bilinearTempC) < 0.5);
 });
 
+
+
+test('verification refines the active model and rejects ineffective time refinements', () => {
+  const payload = { cell: 2, steps: 8, runMode: 'pulse', submodel: { enabled: true, margin_mm: 15, fine_cell_mm: 0.5 } };
+  const result = { submodel: { mesh: { dx_f_mm: 0.5, dy_f_mm: 0.5 } } };
+  const mesh = verificationRequest(payload, result, 'mesh');
+  assert.equal(mesh.path, '/submodel');
+  assert.equal(mesh.body.cell, 2);
+  assert.equal(mesh.body.submodel.margin_mm, 15);
+  assert.ok(mesh.body.submodel.fine_cell_mm < 0.5);
+  const steps = verificationRequest(payload, result, 'steps');
+  assert.equal(steps.path, '/submodel');
+  assert.equal(steps.body.steps, 16);
+  assert.equal(steps.body.submodel.fine_cell_mm, 0.5);
+  assert.throws(() => verificationRequest({ ...payload, runMode: 'steady' }, result, 'steps'));
+  assert.throws(() => verificationRequest({ ...payload, runMode: 'periodic', steps: 12 }, result, 'steps'));
+  assert.throws(() => verificationRequest(payload, {}, 'mesh'));
+  assert.equal(verificationRequest({ ...payload, submodel: { enabled: false } }, {}, 'mesh').path, '/run');
+});

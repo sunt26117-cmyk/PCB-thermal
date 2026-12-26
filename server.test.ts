@@ -35,10 +35,13 @@ test('Express server serves HTML, worker assets, health check, and thermal bundl
     // Local Three.js ESM bundle & addons (zero CDN)
     const threeRes = await fetch(`${baseUrl}/vendor/three/three.module.js`);
     assert.equal(threeRes.status, 200);
+    await threeRes.arrayBuffer();
     const orbitRes = await fetch(`${baseUrl}/vendor/three/addons/controls/OrbitControls.js`);
     assert.equal(orbitRes.status, 200);
+    await orbitRes.arrayBuffer();
     const roomEnvRes = await fetch(`${baseUrl}/vendor/three/addons/environments/RoomEnvironment.js`);
     assert.equal(roomEnvRes.status, 200);
+    await roomEnvRes.arrayBuffer();
 
     // Worker and bridge JS files
     const bridgeRes = await fetch(`${baseUrl}/bridge.js`);
@@ -96,7 +99,9 @@ test('Express server serves HTML, worker assets, health check, and thermal bundl
     // Unknown route returns 404
     const notFound = await fetch(`${baseUrl}/does-not-exist`);
     assert.equal(notFound.status, 404);
+    await notFound.arrayBuffer();
   } finally {
+    server.closeAllConnections();
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve()))
     );

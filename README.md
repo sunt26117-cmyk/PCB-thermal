@@ -18,7 +18,13 @@ python app.py
 
 ## 开发和验证
 
-在 Thermal 目录运行 python verify.py、python verify_v3.py、python verify_v4.py、python verify_v5.py 和 python test_import.py。项目根目录执行 python build.py html 或 python build.py win 可在线获取固定版本依赖并构建离线版。请在干净的源码目录构建，避免混入私人设计文件。
+在仓库根目录安装 JavaScript 依赖（`npm install`），并为 Python 安装 NumPy、SciPy。使用以下命令执行回归。
+
+- `npm test` 依次运行 Web 与 Python 测试。任一阶段失败时返回非零退出码。
+- `npm run test:web` 检查 Express 服务和前端数值工具。
+- `python -B solver/verify_submodel.py` 输出逐项结果。添加 `--json` 可获取完整指标与各项阈值。
+
+子模型能量审计只覆盖内部未知量。输入功率减去环境散热、截断面热流、共享节点热流及储热率得到差额，正向热流指流出内部区域。稳态 Picard 同时检查温度、功耗和能量差额（输入功率的 0.1%，绝对下限 1e-8 W）。非线性瞬态采用逐步 Picard 迭代。每段起始用两个后向欧拉半步，随后在隐式中点更新功耗、铜导热系数与换热系数。局部模型按局部温度及整板特征长度计算自然对流和辐射。迭代超限时内部时间步最多连续二分 3 层，保留原输出时刻与功率切换点。仍未收敛时停止并报告时刻、温度及迭代差额。温度超过设定值时标记超限，超过设定值 50 °C 时触发热失控风险保护。报告中的横向 Q_cut 曲线仅统计横向面导热，能量审计还计入跨界的其他连接。
 
 本项目对 [PCB Thermal Lab](https://github.com/silvapmm/pcb-thermal-lab) 2.9.0 的有限体积法模块进行集成，保留[上游 MIT 许可](Thermal/LICENSE)。运行库遵循各自的分发许可。
 

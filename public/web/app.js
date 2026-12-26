@@ -20,6 +20,7 @@ import {
   pruneOrphanedSourceBindings,
   rebalanceGaps,
   recommendMeshForBoard,
+  verificationRequest,
   recommendStackup,
 } from './physics-utils.js';
 
@@ -212,6 +213,7 @@ async function runSimulation() {
     const res = await apiJson(useSubmodel ? '/submodel' : '/run', buildSolverPayload());
     const fieldData = res.fieldData || null;
     const summary = computeResultSummary(res, fieldData, p);
+    $('verifyHost').textContent = '';
     store.setResult(res, fieldData, summary);
 
     if (viewer3d) {
@@ -326,7 +328,7 @@ function computeResultSummary(res, fieldData, project) {
     maxTjC,
     totalP,
     ambient: amb,
-    balanceW: Number(res.transient_balance_W ?? res.balance ?? 0),
+    balanceW: Math.max(Math.abs(res.balance ?? 0), Math.abs(res.transient_balance_W ?? 0)),
     nlStatus: res.nonlinear_log?.status || 'linear',
     nlIters: res.nonlinear_log?.iterations || 0,
   };
@@ -1136,6 +1138,7 @@ function renderKpiStrip() {
   $('kpiTotalP').textContent = `${sum.totalP.toFixed(2)} W`;
   $('kpiMargin').textContent = `${amb}°C / ${margin >= 0 ? '+' : ''}${margin.toFixed(1)} K`;
   $('kpiMargin').className = margin < 0 ? 'kpi-val danger' : margin < 15 ? 'kpi-val warn' : 'kpi-val ok';
+  $('kpiBalance').title = '稳态与瞬态中最大的绝对能量收支差额，子模型模式仅统计局部内部区域';
   $('kpiBalance').textContent = `${sum.balanceW.toExponential(1)} W`;
 
   const nl = res.data.nonlinear_log;
@@ -1283,6 +1286,7 @@ function renderResultTabs() {
   }
 
   // Tab 4: Convergence & Boundary Heat Flux Log
+  if (!res.data || res.stale) $('verifyHost').textContent = '请先按当前参数完成仿真。';
   const logHost = $('logHost');
   if (!res.data) {
     logHost.innerHTML = '<p class="note-hint">仿真后此处显示 Picard 迭代日志、各边界散热量分配与物理核查提示。</p>';
@@ -1292,7 +1296,7 @@ function renderResultTabs() {
     const fluxHtml = flux
       ? `
         <div class="sub-box">
-          <div class="sub-box-title">当前时刻各边界散热量 Q = h·A·(T_s - T_∞)</div>
+          <div class="sub-box-title">板面散热估算（相对环境温度，子模型模式取粗板）</div>
           <div class="mono" style="font-size:11.5px;line-height:1.7;">
             顶面散热 Q_top: <strong>${flux.top_W.toFixed(3)} W</strong> (T_mean=${flux.T_top_mean_C}°C)<br>
             底面散热 Q_bot: <strong>${flux.bottom_W.toFixed(3)} W</strong> (T_mean=${flux.T_bot_mean_C}°C)<br>
@@ -1302,26 +1306,39 @@ function renderResultTabs() {
         </div>
       `
       : '';
+    function transientRow(label, log) {
+      if (!log) return '';
+      return `<div class="mono" style="font-size:11.5px;line-height:1.7;">
+        ${label}瞬态 Picard · ${log.steps} 个内部步 · 共 ${log.iterations} 轮 · 单步最多 ${log.max_iterations} 轮<br>
+        最大末轮 ΔT ${log.max_dT_K.toPrecision(4)} K · ΔP ${log.max_dP_pct.toPrecision(4)}% · 收支误差 ${log.max_balance_W.toExponential(2)} W<br>
+        峰值 ${log.peak_C.toFixed(2)} °C（${log.peak_time_s.toPrecision(5)} s）· 二分重试 ${log.subdivisions} 次 · 矩阵分解 ${log.factorizations} 次
+      </div>`;
+    }
     const nlHtml =
       nl && nl.enabled
         ? `
         <div class="sub-box">
-          <div class="sub-box-title">Picard 电热迭代收敛日志 (${nl.status})</div>
+          <div class="sub-box-title">电热求解状态 (${nl.status})</div>
           <div class="mono" style="font-size:11.5px;line-height:1.7;">
-            迭代轮次: ${nl.iterations} · 末轮 ΔT=${nl.max_dT_K} K · ΔP=${nl.rel_dP_pct}% · 守恒误差=${nl.balance_pct}%<br>
-            等效换热: h_top=${nl.eff_h?.h_top_eff?.toFixed(2) ?? '—'}, h_bot=${nl.eff_h?.h_bot_eff?.toFixed(2) ?? '—'} W/(m²·K)<br>
-            终态功耗 (W): [${(nl.final_powers_W || []).map((v, i) => `${st.project.sources[i]?.[0]}:${v.toFixed(2)}`).join(', ')}]
+            稳态 Picard · ${res.data.submodel ? '粗板与局部各项最大值 · ' : ''}轮次 ${nl.iterations} · 末轮 ΔT=${nl.max_dT_K.toPrecision(4)} K · ΔP=${nl.rel_dP_pct.toPrecision(4)}% · 稳态收支误差=${nl.balance_pct.toPrecision(4)}%<br>
+            ${res.data.submodel ? '粗板' : '整板'}稳态换热 · h_top=${nl.eff_h?.h_top_eff?.toFixed(2) ?? '—'}, h_bot=${nl.eff_h?.h_bot_eff?.toFixed(2) ?? '—'} W/(m²·K)<br>
+            稳态功耗 (W): [${(nl.final_powers_W || []).map((v, i) => `${st.project.sources[i]?.[0]}:${v.toFixed(2)}`).join(', ')}]
           </div>
+          ${transientRow('整板', nl.transient)}
+          <div class="note-hint">${(res.data.notes || []).map(escapeHtml).join('<br>')}</div>
         </div>
       `
-        : `<div class="sub-box"><div class="sub-box-title">求解器记录</div><div class="note-hint">${(res.data.notes || []).join('<br>') || '无异常警告，能量守恒正常。'}</div></div>`;
+        : `<div class="sub-box"><div class="sub-box-title">求解器记录</div><div class="note-hint">${(res.data.notes || []).join('<br>') || '无附加记录。'}</div></div>`;
     const sub = res.data.submodel;
     let subHtml = '';
     if (sub) {
       const win = sub.window || {};
       const msh = sub.mesh || {};
       const perf = sub.perf || {};
-      const qc = st.view.momentIdx > 0 && sub.q_cut_end ? sub.q_cut_end : sub.q_cut_steady;
+      const cuts = [sub.q_cut_steady];
+      if (res.data.moment_labels.length === 3) cuts.push(sub.q_cut_heat_end);
+      cuts.push(sub.q_cut_end);
+      const qc = cuts[st.view.momentIdx];
       const sideRows = [
         ['left', '左边 (Left)'],
         ['right', '右边 (Right)'],
@@ -1351,10 +1368,18 @@ function renderResultTabs() {
         Number(sub.copper_seam_max_jump || 0) > 0.55
           ? `<div class="closure-bar warn" style="margin-top:6px;">截断边存在明显铜皮覆盖率跳变（Δfill = ${(Number(sub.copper_seam_max_jump) * 100).toFixed(0)}%），建议加大外扩距离以降低插值偏差。</div>`
           : '';
+      const picardRows = [['全局', sub.global_picard], ['局部', sub.local_picard]]
+        .filter(([, log]) => log)
+        .map(([label, log]) => `${label}稳态 Picard · ${log.converged ? '达标' : '未达容差'} · ${log.iterations} 轮 · ΔT ${log.max_dT_K.toPrecision(4)} K · ΔP ${log.rel_dP_pct.toPrecision(4)}% · 收支差额 ${log.balance_error_W.toExponential(3)} W<br>`)
+        .join('');
+      const energyRows = [sub.energy?.steady, sub.energy?.worst_step].filter(Boolean).map((row) => {
+        const label = row.t_s == null ? '稳态' : `瞬态最大绝对误差所在步（止于 ${row.t_s.toPrecision(5)} s）`;
+        return `${label} · 输入 ${row.input_W.toPrecision(4)} · 环境 ${row.ambient_W.toPrecision(4)} · 截断面 ${row.cut_W.toPrecision(4)} · 共享节点 ${row.shared_W.toPrecision(4)} · 储热 ${row.storage_W.toPrecision(4)} · 差额 ${row.error_W.toExponential(3)} W<br>`;
+      }).join('');
       const outer = sub.outer_feedback || {};
       const outerTxt = outer.enabled
         ? `双向功耗反馈：${escapeHtml(outer.status)}（外层 ${outer.iterations} 轮）`
-        : '外层反馈：未启用（线性或无 P(T) 温漂模型）';
+        : '外层功耗反馈未启用';
       const nCut =
         win.n_cut_edges != null
           ? Number(win.n_cut_edges)
@@ -1376,10 +1401,17 @@ function renderResultTabs() {
             <span class="mono" style="color:#0369a1;">${escapeHtml(sub.coupling_mode || '')}</span>
           </div>
           <div class="mono" style="font-size:11px;line-height:1.65;color:#1e293b;">
+            ${picardRows}
+            ${sub.local_eff_h ? `局部稳态换热 · h_top=${sub.local_eff_h.h_top_eff.toFixed(2)} · h_bot=${sub.local_eff_h.h_bot_eff.toFixed(2)} W/(m²·K)<br>` : ''}
+            ${transientRow('全局', sub.global_transient)}
+            ${transientRow('局部', sub.local_transient)}
+            <strong>局部能量收支（W，向外为正，含全部跨界连接）</strong><br>
+            ${energyRows}
             <strong>耦合口径</strong>：${escapeHtml(sub.coupling_mode || '')} · <strong>外壳边界</strong>：${escapeHtml(sub.shell_boundary_note || '')}<br>
             <strong>子模型窗口</strong>：X [${Number(win.x_I_min ?? 0).toFixed(1)}, ${Number(win.x_I_max ?? 0).toFixed(1)}] × Y [${Number(win.y_I_min ?? 0).toFixed(1)}, ${Number(win.y_I_max ?? 0).toFixed(1)}] mm（面积占比 ${(areaRatio * 100).toFixed(1)}% · 截断边 ${nCut}/4）<br>
-            <strong>细网格与性能</strong>：局部 ${msh.local_nx}×${msh.local_ny} (${msh.local_cells} 单元 · ${msh.dx_f_mm}×${msh.dy_f_mm} mm · 过孔 ${msh.vias_in_submodel ?? 0}) · 耗时 ${perf.elapsed_ms ?? '—'} ms · 峰值内存 ${perf.peak_python_mb ?? '—'} MB · 边界历史 ${perf.boundary_history_kb ?? '—'} KB<br>
+            <strong>细网格与性能</strong>：局部 ${msh.local_nx}×${msh.local_ny} (${msh.local_cells} 单元 · ${msh.dx_f_mm}×${msh.dy_f_mm} mm · 过孔 ${msh.vias_in_submodel ?? 0}) · 耗时 ${perf.elapsed_ms ?? '—'} ms · Python 跟踪峰值 ${perf.peak_python_mb ?? '—'} MB · 边界历史 ${perf.boundary_history_kb ?? '—'} KB<br>
             ${outerTxt}
+            ${outer.history?.length ? ` · 末轮稳态 ΔP ${outer.history.at(-1).steady_dP_pct.toPrecision(4)}% · 瞬态 ΔP ${outer.history.at(-1).transient_dP_pct.toPrecision(4)}%` : ''}
           </div>
           ${
             qc
@@ -1387,7 +1419,7 @@ function renderResultTabs() {
           <div style="margin-top:6px;overflow-x:auto;">
             <table class="mini-table" style="font-size:11px;">
               <thead>
-                <tr><th>截断面热流 Q_cut 校核 (W)</th><th>局部细网格</th><th>全局粗网格</th><th>差值 (Local − Global)</th></tr>
+                <tr><th>横向面导热 Q_cut 校核 (W)</th><th>局部细网格</th><th>全局粗网格</th><th>差值 (Local − Global)</th></tr>
               </thead>
               <tbody>
                 ${sideRows}
@@ -2407,6 +2439,15 @@ function bindEvents() {
 
   // Verification & Export
   const peakRiseForVerify = (resObj, fieldObj, momentIdx = 0) => {
+    if (resObj.submodel_fields_meta && fieldObj) {
+      const meta = resObj.submodel_fields_meta;
+      const start = meta.offset_floats + momentIdx * meta.layers * meta.nx * meta.ny;
+      const end = start + meta.layers * meta.nx * meta.ny;
+      let peak = -Infinity;
+      for (let i = start; i < end; i++) peak = Math.max(peak, fieldObj[i]);
+      if (!Number.isFinite(peak)) throw Error('局部温度场缺失');
+      return { label: '局部板面峰值', val: peak };
+    }
     const probeVals = momentIdx === 0 ? resObj.steady?.[0] || [] : resObj.z?.at(-1)?.[0] || [];
     if (probeVals.length > 0) return { label: '主测点', val: Math.max(...probeVals) };
     if (fieldObj && resObj.fields_meta) {
@@ -2414,47 +2455,48 @@ function bindEvents() {
       const b = computeFieldBounds(fieldObj, resObj.fields_meta, m, 0, 'all', 0, null, resObj.submodel_fields_meta || null);
       return { label: '全板峰值', val: b.maxC };
     }
-    return { label: '峰值', val: 0 };
+    throw Error('缺少可复核的测点或温度场');
   };
 
-  $('btnVerifyMesh').onclick = async () => {
-    if (!store.state.result.data) return showToast('请先完成一次主仿真');
-    const p = store.state.project;
-    if (!p.sources.length) return showToast('请先添加发热源');
-    const fineCell = Math.max(0.4, Math.round(p.cell * 0.75 * 100) / 100);
-    setBusy(true, '网格加密复核…');
+  async function verify(kind) {
+    const result = store.state.result;
+    if (store.state.busy) return;
+    $('verifyHost').textContent = '';
+    if (!result.data || result.stale) return showToast('请先按当前参数完成主仿真');
+    const mesh = kind === 'mesh';
+    const title = mesh ? '网格复核' : '时间步复核';
+    setBusy(true, title + '…');
     try {
-      const fine = await apiJson('/run', buildSolverPayload({ cell: fineCell }));
-      const base = peakRiseForVerify(store.state.result.data, store.state.result.fieldData, 0);
-      const next = peakRiseForVerify(fine, fine.fieldData || null, 0);
-      const diffPct = base.val > 1e-6 ? (Math.abs(next.val - base.val) / base.val) * 100 : 0;
-      $('verifyHost').innerHTML = `<div class="closure-bar ${diffPct > 5 ? 'warn' : ''}">网格复核 (${p.cell}mm → ${fineCell}mm)：${base.label}最高稳态温升 ${base.val.toFixed(2)} K → ${next.val.toFixed(2)} K，相对差异 ${diffPct.toFixed(2)}%</div>`;
+      const request = verificationRequest(buildSolverPayload(), result.data, kind);
+      const fine = await apiJson(request.path, request.body);
+      if (result.stale || result !== store.state.result) throw Error('工程已变化，请重新仿真');
+      if ([result.data, fine].some((r) => r.nonlinear_log && r.nonlinear_log.status !== 'converged')) {
+        throw Error('存在未收敛或超限工况，请先检查迭代日志');
+      }
+      let label = request.label;
+      if (mesh && result.data.submodel) {
+        const a = result.data.submodel.mesh;
+        const b = fine.submodel.mesh;
+        if (b.dx_f_mm >= a.dx_f_mm && b.dy_f_mm >= a.dy_f_mm) throw Error('实际局部网格未加密');
+        label += ` ${a.dx_f_mm}×${a.dy_f_mm} → ${b.dx_f_mm}×${b.dy_f_mm} mm`;
+      }
+      if (!mesh && fine.t.length <= result.data.t.length) throw Error('实际时间步数未增加');
+      const moment = mesh ? 0 : (result.data.fields_meta?.moments || 2) - 1;
+      const base = peakRiseForVerify(result.data, result.fieldData, moment);
+      const next = peakRiseForVerify(fine, fine.fieldData, moment);
+      const delta = Math.abs(next.val - base.val);
+      const pct = Math.abs(base.val) > 1e-6 ? 100 * delta / Math.abs(base.val) : null;
+      const change = pct == null ? `绝对差 ${delta.toPrecision(3)} K` : `相对差 ${pct.toFixed(2)}%`;
+      $('verifyHost').innerHTML = `<div class="closure-bar ${pct > (mesh ? 5 : 3) ? 'warn' : ''}">${title}（${label}）· ${base.label}${mesh ? '稳态' : '末刻'}温升 ${base.val.toFixed(2)} K → ${next.val.toFixed(2)} K，${change}</div>`;
     } catch (err) {
-      showToast('网格复核失败: ' + err.message, 5000);
+      showToast(title + '失败 · ' + err.message, 5000);
     } finally {
       setBusy(false);
     }
-  };
+  }
 
-  $('btnVerifySteps').onclick = async () => {
-    if (!store.state.result.data) return showToast('请先完成一次主仿真');
-    const p = store.state.project;
-    if (!p.sources.length) return showToast('请先添加发热源');
-    const fineSteps = Math.min(60, p.steps * 2);
-    setBusy(true, '时间步复核…');
-    try {
-      const fine = await apiJson('/run', buildSolverPayload({ steps: fineSteps }));
-      const mIdx = (store.state.result.data.fields_meta?.moments || 1) - 1;
-      const base = peakRiseForVerify(store.state.result.data, store.state.result.fieldData, mIdx);
-      const next = peakRiseForVerify(fine, fine.fieldData || null, mIdx);
-      const diffPct = base.val > 1e-6 ? (Math.abs(next.val - base.val) / base.val) * 100 : 0;
-      $('verifyHost').innerHTML = `<div class="closure-bar ${diffPct > 3 ? 'warn' : ''}">时间步复核 (${p.steps} → ${fineSteps} 步)：${base.label}末刻最高温升 ${base.val.toFixed(2)} K → ${next.val.toFixed(2)} K，相对差异 ${diffPct.toFixed(2)}%</div>`;
-    } catch (err) {
-      showToast('时间步复核失败: ' + err.message, 5000);
-    } finally {
-      setBusy(false);
-    }
-  };
+  $('btnVerifyMesh').onclick = () => verify('mesh');
+  $('btnVerifySteps').onclick = () => verify('steps');
 
   $('btnLoadMeasuredCsv').onclick = () => $('fileMeasuredCsv').click();
   $('fileMeasuredCsv').onchange = async (e) => {

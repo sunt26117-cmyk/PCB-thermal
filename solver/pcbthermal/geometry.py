@@ -1077,7 +1077,7 @@ def cell_index_of_point(x, y, nx, ny, dx, dy):
     return i, j
 
 
-def edge_length_per_cell(poly, nx, ny, dx, dy):
+def edge_length_per_cell(poly, nx, ny, dx, dy, *, hole=False):
     """!
     @brief Length of the polygon outline that lies inside every grid cell (the perimeter that exchanges heat through the board edge).
     @details Every edge is sampled at steps of a tenth of the smaller cell side and each sample adds its step length to the cell that contains it.
@@ -1103,14 +1103,15 @@ def edge_length_per_cell(poly, nx, ny, dx, dy):
         if length <= 0:
             continue
         # Unit vector pointing into the board, perpendicular to the side
-        inward = sign * np.array([-(b[1] - a[1]), b[0] - a[0]]) / length
+        inward = (-sign if hole else sign) * np.array([-(b[1] - a[1]), b[0] - a[0]]) / length
         n = max(int(np.ceil(length / step)), 1)
         t = (np.arange(n) + 0.5) / n                             # Midpoints of the n pieces
         x = a[0] + t * (b[0] - a[0]) + nudge * inward[0]
         y = a[1] + t * (b[1] - a[1]) + nudge * inward[1]
         j = np.clip((x // dx).astype(int), 0, nx - 1)
         i = np.clip((y // dy).astype(int), 0, ny - 1)
-        np.add.at(out, (i, j), length / n)
+        inside = (x >= 0) & (x < nx * dx) & (y >= 0) & (y < ny * dy)
+        np.add.at(out, (i[inside], j[inside]), length / n)
     return out
 
 

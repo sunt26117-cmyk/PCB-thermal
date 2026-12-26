@@ -63,10 +63,18 @@ onmessage = ({ data }) => {
       if (fieldPy) {
         const u8 = fieldPy.toJs({ create_proxies: false });
         fieldPy.destroy();
-        // Copy into tightly trimmed Transferable ArrayBuffer for zero-copy transfer
-        const copy = u8.slice();
-        const ab = copy.buffer;
-        postMessage({ id, result, fieldBuffer: ab }, [ab]);
+        let ab = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer : u8.slice().buffer;
+        let compressed = false;
+        if (data.gzip && typeof CompressionStream !== 'undefined' && ab.byteLength >= 262144) {
+          const stream = new Blob([ab]).stream().pipeThrough(new CompressionStream('gzip'));
+          const packed = await new Response(stream).arrayBuffer();
+          if (packed.byteLength < ab.byteLength) {
+            ab = packed;
+            compressed = true;
+          }
+        }
+        postMessage({ id, result, fieldBuffer: ab, compressed }, [ab]);
       } else {
         postMessage({ id, result });
       }

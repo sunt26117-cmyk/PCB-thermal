@@ -1,10 +1,12 @@
 """Linear and nonlinear board thermal port analysis. All public dimensions in mm except cu/plating (um)."""
 import base64
+from functools import lru_cache
 import re
 import numpy as np
 import scipy.sparse as sp
 from intake import candidates, attach_pins, combined_drills, extract_silkscreen, build_components
 from port_area import contact
+from nonlinear_step import PicardStepper, SteadyGuard, thermal_status
 from thermal_ports import extend, Bordered
 from pcbthermal import fvm, gerber, copper, memory
 from pcbthermal.geometry import part_weights, exact_coverage, part_board_share
@@ -51,7 +53,41 @@ def _render_hi_fill(src, k, b, max_dim=1024):
     return int(nw), int(nh), base64.b64encode(out.tobytes()).decode('ascii')
 
 
-def board(d, meta=None):
+@lru_cache(maxsize=1)
+def _parse_artwork(files, edge):
+    return ([gerber.parse_layer(text, name) for name, text in files],
+            gerber.read_outline(edge) if edge else None)
+
+
+@lru_cache(maxsize=1)
+def _import_artwork(files, edge, drill, pth, cell, pixel):
+    import json
+    layers, outline = _parse_artwork(files, edge)
+    messages = []
+    drills = combined_drills(json.loads(drill), pth, layers, messages) if drill else []
+    imp = copper.import_copper(layers, outline, drills, cell_mm=cell, pixel_mm=pixel or None)
+    return imp, drills, messages
+
+
+def _mesh_rings(edge, drills, box):
+    origin = np.asarray(box[:2])
+    outer = edge.polygons[0].outer if edge else [
+        box[:2], (box[2], box[1]), box[2:], (box[0], box[3])]
+    rings = [np.asarray(outer, float)]
+    if edge:
+        rings.extend(np.asarray(h, float) for h in edge.polygons[0].holes)
+    for drill in drills:
+        for hole in drill.holes:
+            if not hole.is_slot:
+                continue
+            direction = np.arctan2(hole.y_end - hole.y, hole.x_end - hole.x)
+            angles = direction + np.linspace(-np.pi / 2, np.pi / 2, 33)
+            arc = hole.diameter / 2 * np.column_stack((np.cos(angles), np.sin(angles)))
+            rings.append(np.vstack((arc + (hole.x_end, hole.y_end), (hole.x, hole.y) - arc)))
+    return tuple((ring - origin) * 0.001 for ring in rings) if len(rings) > 1 else ()
+
+
+def board(d, meta=None, artwork=None):
     cu = vals(d['cu'], 1, 500)
     L = len(cu)
     check(2 <= L <= 12, '请输入 2 至 12 层铜厚')
@@ -59,21 +95,28 @@ def board(d, meta=None):
     files = d.get('files', [])
     notes = []
     if files:
-        copper.clear_cache()
+        import json
         check(len(files) == L, '铜层文件数与铜厚数量不符')
-        layers = [gerber.parse_layer(a['text'], a['name']) for a in files]
-        edge = gerber.read_outline(d['edge']['text']) if d.get('edge') else None
-        drills = combined_drills(d['drill'], d.get('pth'), layers, notes) if d.get('drill') else []
+        file_key = tuple((a['name'], a['text']) for a in files)
+        edge_text = d['edge']['text'] if d.get('edge') else None
+        layers, edge = _parse_artwork(file_key, edge_text)
         pixel = d.get('rasterMM', 0)
         if pixel:
             vals([pixel], 0.005, 0.2)
             check(pixel <= cell / 10 + 1e-9, '锁定的铜图像素太粗，请设为最细网格的 1/10 或更小')
             if pixel > min([t for t in (a.thinnest_feature_mm() for a in layers) if t] or [1]):
                 notes.append('铜图像素大于最小图元，请减小像素或恢复自动')
-        imp = copper.import_copper(layers, edge, drills, cell_mm=cell, pixel_mm=pixel or None)
-        notes.extend(imp.warnings)
+        drill = json.dumps(d['drill'], sort_keys=True) if d.get('drill') else None
+        imp, drills, warnings = _import_artwork(file_key, edge_text, drill, d.get('pth'), cell, pixel)
+        notes.extend(warnings)
+        notes.extend(msg for msg in imp.warnings if 'routed slots' not in msg and 'cut-outs' not in msg)
+        if artwork is not None:
+            artwork.update(gerber_layers=layers, edge_outline=edge, board_box_mm=imp.box_mm)
         check(not any('blind' in n for n in notes), '不支持盲埋孔，请检查钻孔文件')
         p = imp.to_problem(thickness_mm=h)
+        p.board.mesh_rings = _mesh_rings(edge, drills, imp.box_mm)
+        if p.board.mesh_rings:
+            notes.append('已计入内轮廓及直线槽孔的开口与侧壁，槽端以折线近似，未计槽壁镀铜。')
         if meta is not None:
             flashes, linked = attach_pins(candidates(layers, imp.box_mm), d.get('parts', {}), imp.box_mm, L)
             holes = {(round(v.x * 1000, 3), round(v.y * 1000, 3)) for v in p.vias}
@@ -95,7 +138,7 @@ def board(d, meta=None):
     vals([d['plate']], 1, 150)
     vals([b.ambient], -100, 300)
     kz, kxy, rho, cp = vals([d['kz'], d['kxy'], d['rho'], d['cp']], 0.001, 30000)
-    if d.get('kcu'):
+    if d.get('kcu') is not None:
         b.materials.k_copper = float(vals([d['kcu']], 50, 500)[0])
     gaps = d['gaps'] or [(h - sum(cu) * 0.001) / (L - 1)] * (L - 1)
     check(
@@ -103,8 +146,19 @@ def board(d, meta=None):
         '介质厚度数量应等于层数减一，介质与铜厚之和须等于板厚',
     )
     b.dielectrics = [Dielectric(x * 0.001, 'FR4', kz, kxy, rho, cp) for x in vals(gaps, 0.001, 10)]
+    from pcbthermal.model import via_fill_k
     for row in d.get('vias', []):
-        p.add_via(*vals(row, 0, 500))
+        if isinstance(row, dict):
+            x, y, diameter = vals([row['x_mm'], row['y_mm'], row.get('diameter_mm', 0.3)], 0, 500)
+            fill_k = float(vals([row.get('fill_k_w_per_mk', row.get('fill_k', via_fill_k(row.get('fill'))))], 0, 500)[0])
+            p.add_via(x, y, diameter, filled=bool(row.get('filled')), fill_k=fill_k,
+                      fill=str(row.get('fill', '')), name=str(row.get('name', '')))
+        else:
+            p.add_via(*vals(row[:3], 0, 500), filled=bool(row[3]) if len(row) > 3 else False,
+                      fill_k=float(vals([row[4]], 0, 500)[0]) if len(row) > 4 else 0.)
+    for via in p.vias:
+        check(via.diameter > 0 and 0 <= via.x <= b.width and 0 <= via.y <= b.height,
+              '过孔直径或位置无效')
     b.validate()
     return p, notes
 
@@ -156,7 +210,7 @@ def _build_base_state(net, d):
     top_occ, bot_occ = build_tim_occlusion_masks(net, d)
     return dict(
         S_base=net.S[:L].copy(),
-        face_context=net._face_context,
+        face_context=net._face_reference,
         k_cu_base=float(b.materials.k_copper),
         tc=tc,
         diel_t=diel_t[:, None, None],
@@ -219,15 +273,53 @@ def _build_periodic_schedule(d, notes):
     return sched, False
 
 
-def run(d, preview=False):
-    global LAST_FIELD_BYTES
-    LAST_FIELD_BYTES = None
+def check_budget(problem, d, layers, nx, ny, extra=0):
+    cells = nx * ny
+    ports = len(d.get('sources', []))
+    auxiliary = sum(len(branch) for branch in (d.get('packages') or {}).values())
+    auxiliary += sum(bool(block.get('dynamic')) for block in d.get('heatsinkBlocks', []))
+    if (d.get('environment') or {}).get('mode', 'bare') != 'bare':
+        auxiliary += 3
+    nodes = cells * layers + auxiliary
+    spacing = 1000 * min(problem.board.width / nx, problem.board.height / ny)
+    # Both time steppers release the previous factor before refactoring.
+    factor = 1.0 if d.get('runMode') == 'steady' else 1.3
+    estimate = memory.estimate_bytes('fvm', nodes, cells, factor=factor,
+                                     via_footprint_cells=memory.via_cells(problem, spacing))
+    frames = 0 if d.get('checkOnly') or d.get('fields') is False else (1 if d.get('runMode') == 'steady' else 3)
+    cases = ports if d.get('mode') == 'unit' else 1
+    estimate += memory.copper_run_bytes(problem) + extra + nodes * (24 * ports + 12 * frames * cases)
+    available = memory.available_bytes(include_commit=True)
+    limit = min(memory.limit_bytes(), (available if available is not None else 8e9) * 0.8)
+    if np.dtype(np.intp).itemsize == 4:
+        limit = min(limit, 1_600_000_000)
+    check(estimate < limit, f'预计 {nodes} 个矩阵节点，内存 {estimate/1e9:.2f} GB 超出预算 {limit/1e9:.2f} GB，请调粗网格')
+    return int(estimate)
+
+
+def prepare(d, preview=False):
+    artwork = dict(gerber_layers=None, edge_outline=None, board_box_mm=None)
+    cfg = d.get('nonlinear') or {}
+    if not preview:
+        check(1 <= len(d.get('sources') or []) <= 24 and len(d.get('probes') or []) <= 24, '热源或测点数量无效')
+    if cfg.get('enabled'):
+        vals([cfg.get('tolT', 0.02), cfg.get('tolP', 0.001)], 1e-14, 100)
+        vals([cfg.get('relax', 0.5)], 1e-6, 1)
+        vals([cfg.get('maxIter', 50)], 1, 1000)
+        check(int(cfg.get('maxIter', 50)) == cfg.get('maxIter', 50), '迭代上限必须为整数')
+        for model in (cfg.get('powerModels') or {}).values():
+            for key in ('alpha', 'beta', 'tRef', 'p0', 'pCond', 'pSw', 'pOther'):
+                if key in model:
+                    check(np.isfinite(float(model[key])), '功耗参数必须为有限数值')
+        vals([cfg.get('tLimitC', 175)], -100, 2000)
     meta = {}
-    p, notes = board(d, meta if preview else None)
+    p, notes = board(d, meta if preview else None, artwork)
     b = p.board
     w, h = b.width * 1000, b.height * 1000
     cell = d['cell']
     check(w * h / cell ** 2 * b.layers < 650000, '网格过密，请增大单元尺寸')
+    # Guard before allocating dense coverage and copper masks in unknowns().
+    check_budget(p, d, b.layers, max(2, round(w / cell)), max(2, round(h / cell)))
     n, L, nx, ny = fvm.unknowns(p, cell)
     info = dict(
         **meta,
@@ -267,9 +359,8 @@ def run(d, preview=False):
             info['stackup_templates'] = {}
         return info
 
-    limit = min(memory.limit_bytes(), (memory.available_bytes() or 8e9) * 0.8)
-    estimate = memory.estimate_bytes('fvm', L * nx * ny, nx * ny, factor=1.9) + memory.copper_run_bytes(p)
-    check(estimate < limit, f'内存估算 {estimate / 1e9:.1f} GB，建议加大网格尺寸')
+    estimate = check_budget(p, d, L, nx, ny)
+    info['estimated_bytes'] = estimate
 
     src_rows = d.get('sources') or []
     prb_rows = d.get('probes') or []
@@ -306,6 +397,9 @@ def run(d, preview=False):
         p.add_heatsink(int(l), extra, rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2))
 
     net = fvm.Network(p, nx, ny)
+    if net.nl != L:
+        estimate = info['estimated_bytes'] = check_budget(p, d, net.nl, nx, ny)
+    info['nodes'] = net.K.shape[0]
     dx, dy = w / nx, h / ny
     masks = {}
     copper_only = bool(d.get('copperOnly', False))
@@ -313,7 +407,7 @@ def run(d, preview=False):
     def weights(row):
         name, l, x, y, a, c, *_ = row
         poly = np.array([[x - a / 2, y - c / 2], [x + a / 2, y - c / 2], [x + a / 2, y + c / 2], [x - a / 2, y + c / 2]]) * 0.001
-        check(part_board_share(poly, b.width, b.height, b.outline) > 0.99, name + ' 区域超出有效板框')
+        check(part_board_share(poly, b.width, b.height, net.mesh_polygon) > 0.99, name + ' 区域超出有效板框')
         if b.outline is None:
             mat = exact_coverage(poly, nx, ny, dx * 0.001, dy * 0.001) * net.active
         else:
@@ -364,6 +458,7 @@ def run(d, preview=False):
     W_board = W_board.tocsr()
     masks.clear()
 
+    check(np.isfinite(net.C).all() and (net.C >= 0).all(), '热容无效')
     check(d['mode'] in ('load', 'unit'), '未知激励模式')
     check(np.allclose(Q_unit_board.sum(axis=0), 1, atol=1e-10, rtol=0), '热源分配未归一化')
 
@@ -375,8 +470,35 @@ def run(d, preview=False):
     if run_mode in ('multistage', 'periodic') and d['mode'] == 'unit':
         raise ValueError('多段功耗与周期脉冲直算模式请切换至“同时发热”模式')
 
+    return dict(prob=p, net=net, info=info, notes=notes, w=w, h=h, nx=nx, ny=ny,
+                Q_unit_board=Q_unit_board, W_board=W_board, estimate=estimate,
+                base_state=_build_base_state(net, d), **artwork)
+
+
+def run(d, preview=False):
+    global LAST_FIELD_BYTES
+    LAST_FIELD_BYTES = None
+    context = prepare(d, preview)
+    if preview:
+        return context
+    return solve_prepared(d, context)
+
+
+def solve_prepared(d, context, observer=None):
+    global LAST_FIELD_BYTES
+    p = context['prob']
+    net = context['net']
+    b = net.problem.board
+    nx, ny = net.nx, net.ny
+    Q_unit_board, W_board = context['Q_unit_board'], context['W_board']
+    info = dict(context['info'], notes=list(context['notes']))
+    notes = info['notes']
+    estimate = context['estimate']
+    dx, dy = context['w'] / nx, context['h'] / ny
+    is_nl = has_nonlinear(d)
+    run_mode = d.get('runMode', 'pulse')
     size = net.K.shape[0]
-    base_state = _build_base_state(net, d)
+    base_state = context['base_state']
     nl_cfg = d.get('nonlinear') or {}
 
     if nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion'):
@@ -438,75 +560,62 @@ def run(d, preview=False):
     if is_nl:
         tol_T = float(nl_cfg.get('tolT', 0.02))
         tol_P = float(nl_cfg.get('tolP', 0.001))
-        max_iter = int(nl_cfg.get('maxIter', 50))
-        relax = float(nl_cfg.get('relax', 0.5))
+        max_iter = max(1, int(nl_cfg.get('maxIter', 50)))
         t_limit = float(nl_cfg.get('tLimitC', 175.0))
         p_models = nl_cfg.get('powerModels') or {}
 
         theta = np.zeros((len(C), 1), dtype=float)
         prev_p = np.array([float(r[6]) for r in d['sources']], dtype=float)
-        prev_dT = float('inf')
-        grow_streak = 0
+        guard = SteadyGuard(nl_cfg, prev_p)
+        if observer is not None and observer.steady_override is not None:
+            prev_p = observer.steady_override.copy()
         converged = False
         status = 'not_converged'
         last_dT = 0.0
         last_dP = 0.0
-        last_bal_pct = 0.0
         fb_temps = np.full(len(d['sources']), amb)
         eff_h_info = {}
         iter_used = 0
         fit_warns = []
 
-        for it in range(1, max_iter + 1):
-            iter_used = it
-            T_vec_C = theta[:, 0] + amb
-            T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
-            shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
+        with fvm.factor_reuse():
+            for it in range(1, max_iter + 1):
+                iter_used = it
+                T_vec_C = theta[:, 0] + amb
+                T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
+                shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
 
-            eff_h_info = apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=shell_in_C)
-            powers, fb_temps, fit_warns = eval_component_powers(
-                d['sources'], p_models, T_vec_C, Q_unit_board, aux_map, amb
-            )
-            saved_notes = len(info['notes'])
-            K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board, powers)
-            del info['notes'][saved_notes:]
+                eff_h_info = apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=shell_in_C,
+                                                   air_C=T_vec_C[aux_map['Air']] if 'Air' in aux_map else None)
+                powers, fb_temps, fit_warns = eval_component_powers(
+                    d['sources'], p_models, T_vec_C, Q_unit_board, aux_map, amb
+                )
+                if observer is not None and observer.steady_override is not None:
+                    powers[observer.indices] = observer.steady_override[observer.indices]
+                saved_notes = len(info['notes'])
+                K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board, powers)
+                del info['notes'][saved_notes:]
 
-            theta_new = factor(K, border).solve(Q)
-            unrelaxed_dT = float(np.max(np.abs(theta_new - theta)))
-            rel_dP = float(np.max(np.abs(powers - prev_p)) / max(float(np.max(np.abs(powers))), 1e-6))
-            q_sum = max(float(Q.sum()), 1e-9)
-            bal_err = float(np.max(np.abs(ambient_g @ theta_new - Q.sum(0))))
-            bal_pct = 100.0 * bal_err / q_sum
+                theta_new = factor(K, border).solve(Q) if border else fvm.direct_solve(K, Q)
+                unrelaxed_dT = float(np.max(np.abs(theta_new - theta)))
+                rel_dP = float(np.max(np.abs(powers - prev_p)) / max(float(np.max(np.abs(powers))), 1e-6))
+                q_sum = max(float(Q.sum()), 1e-9)
 
-            last_dT, last_dP, last_bal_pct = unrelaxed_dT, rel_dP, bal_pct
-            max_T_C = float(np.max(theta_new) + amb)
+                last_dT, last_dP = unrelaxed_dT, rel_dP
+                max_T_C = float(np.max(theta_new) + amb)
 
-            if max_T_C > t_limit + 50.0 or not np.isfinite(max_T_C):
-                status = 'thermal_runaway_risk'
-                theta = theta_new
+                risk = guard.check(it, unrelaxed_dT, powers, max_T_C)
+                theta = guard.relax * theta_new + (1.0 - guard.relax) * theta
                 prev_p = powers
-                break
+                if risk == 'thermal_runaway_risk':
+                    status = risk
+                    break
 
-            if unrelaxed_dT > prev_dT * 1.15 and it > 3:
-                grow_streak += 1
-                relax = max(0.15, relax * 0.7)
-            else:
-                grow_streak = 0
-
-            if grow_streak >= 6 and np.any(powers > np.array([float(r[6]) for r in d['sources']]) * 1.5):
-                status = 'thermal_runaway_risk'
-                theta = relax * theta_new + (1.0 - relax) * theta
-                prev_p = powers
-                break
-
-            theta = relax * theta_new + (1.0 - relax) * theta
-            prev_p = powers
-            prev_dT = unrelaxed_dT
-
-            if unrelaxed_dT <= tol_T and rel_dP <= tol_P and bal_pct <= 0.1:
-                converged = True
-                status = 'limit_exceeded' if max_T_C > t_limit else 'converged'
-                break
+                bal_err = float(np.max(np.abs(ambient_g @ theta - Q.sum(0))))
+                if unrelaxed_dT <= tol_T and rel_dP <= tol_P and bal_err <= max(1e-8, 0.001 * q_sum):
+                    converged = True
+                    status = 'limit_exceeded' if max_T_C > t_limit else 'converged'
+                    break
 
         steady = theta
         final_powers = prev_p.tolist()
@@ -523,9 +632,10 @@ def run(d, preview=False):
             iterations=iter_used,
             converged=converged,
             status=status,
+            peak_C=max_T_C,
             max_dT_K=round(last_dT, 5),
             rel_dP_pct=round(last_dP * 100.0, 4),
-            balance_pct=round(last_bal_pct, 5),
+            balance_pct=100 * float(np.max(np.abs(ambient_g @ steady - Q.sum(0)))) / q_sum,
             final_powers_W=[round(x, 5) for x in final_powers],
             feedback_temps_C=[round(float(x), 3) for x in fb_temps],
             eff_h=eff_h_info,
@@ -533,6 +643,9 @@ def run(d, preview=False):
     else:
         steady = factor(K, border).solve(Q)
 
+    check(np.isfinite(steady).all(), '稳态求解失败，存在非有限温度')
+    if observer is not None:
+        observer.steady(steady[:, 0], aux_map, np.asarray(final_powers), nl_log)
     info['nonlinear_log'] = nl_log
     info['aux_steady'] = steady[aux].T.tolist()
     info['power_W'] = Q.sum(axis=0).tolist()
@@ -545,7 +658,7 @@ def run(d, preview=False):
     )
 
     def extract_all_layers(state):
-        if d.get('checkOnly'):
+        if d.get('checkOnly') or d.get('fields') is False:
             return None, None
         full = P @ state if P is not None else state
         arr = full[:size].reshape(net.nl, ny, nx, -1)[:b.layers].transpose(3, 0, 1, 2).astype(np.float32)
@@ -588,11 +701,19 @@ def run(d, preview=False):
     steps = int(vals([d['steps']], 4, 60)[0])
     check(steps == d['steps'], '时间步数必须为整数')
     x = np.zeros_like(Q)
+    if observer is not None and observer.initial is not None:
+        initial = np.asarray(observer.initial).ravel()
+        count = min(initial.size, len(x))
+        x[:count, 0] = initial[:count]
     time = [0.0]
     extra = [x[aux].T.tolist()]
     z = [(W @ x).T.tolist()]
     loss = ambient_g @ x
     energy_error = 0.0
+
+    if is_nl:
+        stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map)
+        nl_log['transient'] = stepper.log
 
     def audit(before, after, out, src_col, dt_val):
         sink = ambient_g @ after
@@ -600,7 +721,7 @@ def run(d, preview=False):
         return sink, float(np.max(abs(err)))
 
     def advance_segment(duration, Q_seg, n_steps, is_first_seg=False, seg_power_scale=None):
-        nonlocal x, loss, energy_error, K, C, ambient_g, aux, border, W, Q_ext_unit
+        nonlocal x, loss, energy_error
         if duration <= 0:
             return
         count = (
@@ -609,74 +730,56 @@ def run(d, preview=False):
             else max(1, min(3, int(np.ceil(np.log2(duration / 0.05 + 1)))))
         )
         start = time[-1]
+        if observer is not None:
+            observer.start(start, x[:, 0])
         for stage in range(count):
             dt = duration * (2 ** stage) / (((2 ** count) - 1) * n_steps)
-            if is_nl:
-                T_vec_C = x[:, 0] + amb
-                T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
-                shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
-                apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=shell_in_C)
-                p_models = nl_cfg.get('powerModels') or {}
-                powers, _, _ = eval_component_powers(d['sources'], p_models, T_vec_C, Q_unit_board, aux_map, amb)
-                if seg_power_scale is not None:
-                    powers = powers * seg_power_scale
-                elif Q_seg.sum() == 0:
-                    powers = np.zeros_like(powers)
-                saved_n = len(info['notes'])
-                K, C, Q_cur, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board, powers)
-                del info['notes'][saved_n:]
-                src_col = Q_cur
-                loss = ambient_g @ x
-            else:
-                src_col = Q_seg
-            D = sp.diags(C / dt)
-            lu = factor((D + 0.5 * K).tocsc(), border)
-            B = (D - 0.5 * K).tocsr()
+            if not is_nl:
+                D = sp.diags(C / dt)
+                lu = factor((D + 0.5 * K).tocsc(), border)
+                B = (D - 0.5 * K).tocsr()
             for i in range(n_steps):
                 before = x
-                if is_nl and i > 0:
-                    T_vec_s = x[:, 0] + amb
-                    p_models = nl_cfg.get('powerModels') or {}
-                    step_p, _, _ = eval_component_powers(d['sources'], p_models, T_vec_s, Q_unit_board, aux_map, amb)
-                    if seg_power_scale is not None:
-                        step_p = step_p * seg_power_scale
-                    elif Q_seg.sum() == 0:
-                        step_p = np.zeros_like(step_p)
-                    src_step = Q_ext_unit @ step_p.reshape(-1, 1)
-                    if P is not None:
-                        src_step = P.T @ src_step
-                    if nl_log is not None:
-                        nl_log['transient_end_powers_W'] = [round(float(v), 5) for v in step_p]
+                startup = stage == 0 and i == 0
+                if is_nl:
+                    forced = observer.forced(time[-1] + 0.5 * dt) if observer is not None else None
+                    state, applied, _ = stepper.advance(x[:, 0], time[-1], dt, seg_power_scale, startup, forced=forced)
+                    x = state[:, None]
+                    err = stepper.log['max_balance_W']
+                    nl_log['transient_end_powers_W'] = applied.tolist()
+                    if d.get('recordPowerHistory'):
+                        nl_log.setdefault('step_powers_W', []).append(applied.tolist())
+                elif startup:
+                    mid = lu.solve((C / dt)[:, None] * x + 0.5 * Q_seg)
+                    x = lu.solve((C / dt)[:, None] * mid + 0.5 * Q_seg)
+                    loss, err = audit(before, x, ambient_g @ mid, Q_seg, dt)
                 else:
-                    src_step = src_col
-                    if is_nl and nl_log is not None:
-                        nl_log['transient_end_powers_W'] = [round(float(v), 5) for v in powers]
-                if stage == 0 and i == 0:
-                    mid = lu.solve((C / dt)[:, None] * x + 0.5 * src_step)
-                    x = lu.solve((C / dt)[:, None] * mid + 0.5 * src_step)
-                    loss, err = audit(before, x, ambient_g @ mid, src_step, dt)
-                else:
-                    x = lu.solve(B @ x + src_step)
-                    loss, err = audit(before, x, loss, src_step, dt)
+                    x = lu.solve(B @ x + Q_seg)
+                    loss, err = audit(before, x, loss, Q_seg, dt)
                 energy_error = max(energy_error, err)
                 extra.append(x[aux].T.tolist())
                 time.append(time[-1] + dt)
                 z.append((W @ x).T.tolist())
-            del lu
+                if observer is not None:
+                    observer.step(time[-1], x[:, 0], applied if is_nl else None)
+            if not is_nl:
+                del lu
         time[-1] = start + duration
+        if observer is not None:
+            observer.finish(time[-1], x[:, 0])
 
     if run_mode == 'pulse':
         vals([d['heat']], 0.001, 1e6)
         vals([d['cool']], 0, 1e6)
         if d['heat'] > 0:
-            advance_segment(float(d['heat']), Q, steps, is_first_seg=True)
+            advance_segment(float(d['heat']), Q, steps, is_first_seg=True, seg_power_scale=1.0)
             arr_h, flux_h = extract_all_layers(x)
             if arr_h is not None:
                 field_moments.append(arr_h)
                 flux_moments.append(flux_h)
                 moment_labels.append('加热结束')
         if d['cool'] > 0:
-            advance_segment(float(d['cool']), np.zeros_like(Q), steps, is_first_seg=True)
+            advance_segment(float(d['cool']), np.zeros_like(Q), steps, is_first_seg=True, seg_power_scale=0.0)
             arr_c, flux_c = extract_all_layers(x)
             if arr_c is not None:
                 field_moments.append(arr_c)
@@ -715,6 +818,12 @@ def run(d, preview=False):
             flux_moments.append(flux_e)
             moment_labels.append('工况结束')
 
+    if is_nl:
+        nl_log['peak_C'] = max(nl_log['peak_C'], stepper.log['peak_C'])
+    if is_nl and thermal_status(stepper.log['peak_C'], nl_cfg):
+        notes.append(f"瞬态峰值 {stepper.log['peak_C']:.2f} °C 超过设定温度限值。")
+        if nl_log['status'] == 'converged':
+            nl_log['status'] = 'limit_exceeded'
     if len(d.get('probes') or []) > 0 and np.min(z) < -1e-6:
         notes.append('出现负温升，请关闭局部降阶并加倍时间步数复核，勿直接用于设计。')
 

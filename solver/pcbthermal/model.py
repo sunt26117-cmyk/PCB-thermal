@@ -228,6 +228,23 @@ class Board:
         self.thickness = self.total_thickness()
         return t
 
+    # Runtime-only integration geometry. A window may intersect a nonconvex
+    # parent in several pieces, so keep the uncut translated rings.
+    mesh_rings: tuple = field(default=(), compare=False, repr=False)
+
+    def mesh_polygon(self):
+        if not self.mesh_rings:
+            return self.outline
+        from .geometry import polygon_area_signed
+        outer, *holes = self.mesh_rings
+        parts = [outer, outer[:1]]
+        for hole in holes:
+            if polygon_area_signed(hole) * polygon_area_signed(outer) > 0:
+                hole = hole[::-1]
+            # Opposite bridge edges cancel in the signed cover and aperture integrals.
+            parts.extend((hole, hole[:1], outer[:1]))
+        return np.concatenate(parts)
+
     def has_outline(self):
         """!
         @brief True when the board is not the full rectangle (an outline polygon is set).
@@ -248,9 +265,10 @@ class Board:
         @param minimum Smallest coverage kept.
         @return Array (ny, nx) with values in [0, 1].
         """
-        if self.outline is None:
+        poly = self.mesh_polygon()
+        if poly is None:
             return np.ones((ny, nx))
-        c = exact_coverage(self.outline, nx, ny, dx, dy)
+        c = exact_coverage(poly, nx, ny, dx, dy)
         return np.where(c >= minimum, c, 0.0)
 
     def board_area(self):

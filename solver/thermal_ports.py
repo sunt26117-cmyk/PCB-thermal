@@ -23,7 +23,12 @@ class Bordered:
 
     def solve(self, q):
         x = self.lu.solve(q[:-self.n])
-        y = np.linalg.solve(self.S, q[-self.n:] - self.b.T @ x)
+        try:
+            y = np.linalg.solve(self.S, q[-self.n:] - self.b.T @ x)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError('辅助热网络奇异，请检查外壳与散热器的连接和环境边界') from exc
+        if not np.isfinite(y).all():
+            raise ValueError('辅助热网络温度无效')
         return np.vstack([x - self.y @ y, y])
 
 

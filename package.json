@@ -10,7 +10,9 @@
     "build:desktop": "node scripts/build-desktop-kit.mjs",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server.test.ts"
+    "test": "npm run test:web && npm run test:solver",
+    "test:web": "tsx --test server.test.ts public/web/physics-utils.test.ts",
+    "test:solver": "python -B solver/verify_submodel.py"
   },
   "dependencies": {
     "@types/express": "^5.0.6",

@@ -1343,3 +1343,28 @@ function round4(n) {
 function round5(n) {
   return Math.round(n * 100000) / 100000;
 }
+
+
+export function verificationRequest(payload, result, kind) {
+  const local = Boolean(result.submodel);
+  if (local !== Boolean(payload.submodel?.enabled)) throw Error('求解模式已变更，请重新仿真');
+  const path = local ? '/submodel' : '/run';
+  if (kind === 'steps') {
+    if (payload.runMode === 'steady') throw Error('稳态工况没有时间步');
+    const limit = payload.runMode === 'pulse' ? 60 : 12;
+    const steps = Math.min(limit, payload.steps * 2);
+    if (steps <= payload.steps) throw Error('当前工况已达到有效步数上限');
+    return { path, body: { ...payload, steps }, label: `每阶段 ${payload.steps} → ${steps} 步` };
+  }
+  if (local) {
+    const mesh = result.submodel.mesh;
+    const size = Math.min(mesh.dx_f_mm, mesh.dy_f_mm);
+    const fine = Math.max(0.05, size * 0.6);
+    if (fine >= size) throw Error('已达到局部网格下限');
+    const submodel = { ...payload.submodel, fine_cell_mm: fine };
+    return { path, body: { ...payload, submodel }, label: '局部网格' };
+  }
+  const cell = Math.max(0.4, Math.round(payload.cell * 75) / 100);
+  if (cell >= payload.cell) throw Error('已达到整板复核网格下限');
+  return { path, body: { ...payload, cell }, label: `${payload.cell} → ${cell} mm` };
+}

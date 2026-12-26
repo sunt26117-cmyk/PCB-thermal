@@ -9,6 +9,8 @@ inside a native desktop window (pywebview) or local browser on 127.0.0.1.
 from __future__ import annotations
 
 import argparse
+import gzip
+import multiprocessing
 import json
 import mimetypes
 import os
@@ -141,6 +143,131 @@ class _SolverRuntime:
             return json_bytes, field_bytes
 
 
+def _solver_child(pipe):
+    runtime = _SolverRuntime()
+    try:
+        while True:
+            action, raw = pipe.recv()
+            try:
+                value = runtime.backend_name if action == '_backend' else runtime.dispatch(action, raw)
+                pipe.send((True, value))
+                del value
+            except Exception as exc:
+                if os.environ.get("PCB_THERMAL_DEBUG") == "1":
+                    traceback.print_exc()
+                pipe.send((False, str(exc) or type(exc).__name__))
+            finally:
+                del raw
+    except (EOFError, OSError):
+        pass
+    finally:
+        pipe.close()
+
+
+class _ProcessRuntime:
+    """One reusable worker. Only the HTTP thread owning the pipe reads or closes it."""
+
+    def __init__(self):
+        self.serial = threading.Lock()
+        self.state = threading.Lock()
+        self.worker = self.pipe = self.active = None
+        self.closed = False
+        self.jobs = {}
+        self.early_cancels = {}
+        self._backend = None
+
+    def _discard(self):
+        if self.worker is not None:
+            if self.worker.is_alive():
+                self.worker.terminate()
+            self.worker.join()
+            self.worker.close()
+            self.pipe.close()
+            self.worker = self.pipe = None
+
+    def _start(self):
+        if self.worker is None or not self.worker.is_alive():
+            self._discard()
+            ctx = multiprocessing.get_context('spawn')
+            parent, child = ctx.Pipe()
+            worker = ctx.Process(target=_solver_child, args=(child,), daemon=True)
+            try:
+                worker.start()
+            except BaseException:
+                parent.close()
+                raise
+            finally:
+                child.close()
+            self.worker, self.pipe = worker, parent
+
+    def cancel(self, job):
+        with self.state:
+            if not job:
+                return False
+            if job not in self.jobs:
+                # Cancel can arrive while another HTTP thread reads a large body.
+                if len(self.early_cancels) >= 64:
+                    self.early_cancels.pop(next(iter(self.early_cancels)))
+                self.early_cancels[job] = True
+                return False
+            self.jobs[job] = True
+            if job == self.active and self.worker and self.worker.is_alive():
+                self.worker.terminate()
+            return True
+
+    def close(self):
+        with self.state:
+            self.closed = True
+            if self.worker and self.worker.is_alive():
+                self.worker.terminate()
+        with self.serial, self.state:
+            self._discard()
+
+    def ensure_loaded(self):
+        if self._backend is None:
+            self._backend = self.dispatch('_backend', b'')
+
+    @property
+    def backend_name(self):
+        self.ensure_loaded()
+        return self._backend
+
+    def dispatch(self, action, raw_body, job=''):
+        job = job or secrets.token_hex(16)
+        with self.state:
+            if self.closed or job in self.jobs or len(self.jobs) >= 8:
+                raise ValueError('Solver unavailable or duplicate job')
+            self.jobs[job] = self.early_cancels.pop(job, False)
+        with self.serial:
+            try:
+                with self.state:
+                    if self.closed or self.jobs[job]:
+                        raise ValueError('Solve cancelled')
+                    self._start()
+                    self.active = job
+                try:
+                    self.pipe.send((action, raw_body))
+                    success, result = self.pipe.recv()
+                except (EOFError, OSError) as exc:
+                    with self.state:
+                        cancelled = self.jobs[job] or self.closed
+                        self._discard()
+                    raise ValueError('Solve cancelled' if cancelled else
+                                     'Solver process exited. Retry with a coarser mesh.') from exc
+                with self.state:
+                    if self.jobs[job]:
+                        raise ValueError('Solve cancelled')
+                    self.active = None
+                if not success:
+                    raise ValueError(result)
+                return result
+            finally:
+                with self.state:
+                    self.active = None
+                    if self.jobs.pop(job):
+                        self._discard()
+
+
 def _safe_resolve_under(base_dir: Path, rel_url_path: str) -> Path | None:
     """Resolve a URL path strictly inside base_dir, rejecting path traversal."""
     unquoted = urllib.parse.unquote(rel_url_path).lstrip("/")
@@ -157,7 +284,7 @@ def _safe_resolve_under(base_dir: Path, rel_url_path: str) -> Path | None:
     return candidate
 
 
-def make_handler(runtime: _SolverRuntime, session_token: str, port_holder: list[int]):
+def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list[int]):
     class DesktopRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -275,6 +402,10 @@ def make_handler(runtime: _SolverRuntime, session_token: str, port_holder: list[
                 return
 
             action = parsed.path[len("/api/solve/"):].strip("/")
+            job = self.headers.get("X-Solver-Job", "")
+            if action == "cancel":
+                self._send_json(HTTPStatus.OK, {"cancelled": runtime.cancel(job)})
+                return
             if action not in ALLOWED_SOLVE_PATHS:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Unknown solver action: {action}"})
                 return
@@ -290,9 +421,11 @@ def make_handler(runtime: _SolverRuntime, session_token: str, port_holder: list[
                 return
 
             raw_body = self.rfile.read(length) if length > 0 else b""
+            if len(raw_body) != length:
+                return
 
             try:
-                json_bytes, field_bytes = runtime.dispatch(action, raw_body)
+                json_bytes, field_bytes = runtime.dispatch(action, raw_body, job)
             except Exception as exc:
                 if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                     traceback.print_exc()
@@ -302,17 +435,36 @@ def make_handler(runtime: _SolverRuntime, session_token: str, port_holder: list[
             # Binary frame: [uint32LE json_len][json_utf8][raw_float32_field_bytes]
             header = struct.pack("<I", len(json_bytes))
             payload = header + json_bytes + (bytes(field_bytes) if field_bytes else b"")
-            self._send_bytes(HTTPStatus.OK, payload, "application/octet-stream")
+            headers = {"Vary": "Accept-Encoding"}
+            encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
+            if len(payload) >= 32768 and "gzip" in (e.strip() for e in encodings):
+                packed = gzip.compress(payload, compresslevel=1)
+                if len(packed) < len(payload):
+                    payload = packed
+                    headers["Content-Encoding"] = "gzip"
+            self._send_bytes(HTTPStatus.OK, payload, "application/octet-stream", headers)
 
     return DesktopRequestHandler
 
 
-def start_server(port: int = 0) -> tuple[ThreadingHTTPServer, int, _SolverRuntime]:
-    runtime = _SolverRuntime()
+class _DesktopServer(ThreadingHTTPServer):
+    def shutdown(self):
+        super().shutdown()
+        self.server_close()
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, 'runtime'):
+            self.runtime.close()
+
+
+def start_server(port: int = 0) -> tuple[ThreadingHTTPServer, int, _ProcessRuntime]:
+    runtime = _ProcessRuntime()
     session_token = secrets.token_urlsafe(24)
     port_holder = [port]
     handler_cls = make_handler(runtime, session_token, port_holder)
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+    server = _DesktopServer(("127.0.0.1", port), handler_cls)
+    server.runtime = runtime
     actual_port = int(server.server_address[1])
     port_holder[0] = actual_port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -373,4 +525,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

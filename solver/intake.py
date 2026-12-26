@@ -233,7 +233,7 @@ def combined_drills(first, confirm, layers, notes):
     if skipped_npth:
         parts_msg.append(f'忽略非金属化孔 {skipped_npth} 个')
     if skipped_slots:
-        parts_msg.append(f'忽略槽孔 {skipped_slots} 个')
+        parts_msg.append(f'槽孔 {skipped_slots} 个（不作为过孔）')
     notes.append('钻孔统计：' + '，'.join(parts_msg) + '。')
     return out
 

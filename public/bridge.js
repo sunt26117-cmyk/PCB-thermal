@@ -52,7 +52,12 @@ function bootOffline() {
         json: async () => {
           const parsed = JSON.parse(data.result);
           if (data.fieldBuffer) {
-            parsed.fieldData = new Float32Array(data.fieldBuffer);
+            let fields = data.fieldBuffer;
+            if (data.compressed) {
+              const stream = new Blob([fields]).stream().pipeThrough(new DecompressionStream('gzip'));
+              fields = await new Response(stream).arrayBuffer();
+            }
+            parsed.fieldData = new Float32Array(fields);
           }
           return parsed;
         },
@@ -64,7 +69,8 @@ function bootOffline() {
 async function detectNativeBackend() {
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 800);
+    // The first native request may need to start Python and load SciPy.
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     const res = await fetch('/api/native-info', {
       cache: 'no-store',
       signal: ctrl.signal,
@@ -95,6 +101,7 @@ async function nativeRequest(path, o) {
     : o.body;
 
   const ctrl = new AbortController();
+  ctrl.job = crypto.randomUUID();
   activeAbort = ctrl;
   try {
     const res = await fetch(endpoint, {
@@ -103,6 +110,7 @@ async function nativeRequest(path, o) {
         'Content-Type': isBinary ? 'application/octet-stream' : 'application/json',
         'X-Requested-With': 'BLDC-Thermal-Desktop',
         'X-Desktop-Token': nativeToken,
+        'X-Solver-Job': ctrl.job,
       },
       body,
       signal: ctrl.signal,
@@ -168,13 +176,21 @@ async function localRequest(path, o) {
   return new Promise((resolve, reject) => {
     const id = ++seq;
     waiting.set(id, { resolve, reject });
-    w.postMessage({ id, path: path.slice(1), raw });
+    w.postMessage({ id, path: path.slice(1), raw, gzip: typeof DecompressionStream !== 'undefined' });
   });
 }
 
 function restartEngine() {
   if (nativeMode) {
     if (activeAbort) {
+      fetch('/api/solve/cancel', {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'BLDC-Thermal-Desktop',
+          'X-Desktop-Token': nativeToken,
+          'X-Solver-Job': activeAbort.job,
+        },
+      }).catch(() => {});
       activeAbort.abort();
       activeAbort = null;
     }

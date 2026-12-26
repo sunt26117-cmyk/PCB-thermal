@@ -173,7 +173,7 @@ def build_tim_occlusion_masks(net, d):
     return top_occ, bot_occ
 
 
-def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None):
+def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, master_board=None, air_C=None):
     """Update net.S, net.g_top, net.g_bottom, net.g_side, net.g_amb and reassemble net.K."""
     b = net.problem.board
     L = b.layers
@@ -199,15 +199,15 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None):
             k_grid = copper_k_at_temp(layer_means, k_ref, a_k, t_ref)[:, None, None] * np.ones((1, ny, nx))
         f = net.fill[:L]
         tc = base_state['tc']
-        diel_t = base_state['diel_t']
-        k_lam = base_state['k_lam']
-        net.S[:L] = (f * k_grid * tc + k_lam[:, None, None] * diel_t) * net.cover[None]
+        # Preserve laminate redistribution and the imported face reductions.
+        k0 = float(base_state['k_cu_base'])
+        change = f * (k_grid - k0) * tc * net.cover[None]
+        net.S[:L] = base_state['S_base'] + change
         if base_state['face_context'] is not None:
-            k0 = float(base_state['k_cu_base'])
             ratio = np.array([float(k_grid[k][net.active].mean()) / k0 if net.active.any() else 1.0 for k in range(L)])
-            _, cu_sheet_old, bare_sheet = base_state['face_context']
+            original, cu_sheet_old, bare_sheet = base_state['face_context']
             cu_only = cu_sheet_old - bare_sheet
-            net._face_context = (net.S[:L].copy(), bare_sheet + cu_only * ratio, bare_sheet)
+            net._face_context = (original + change, bare_sheet + cu_only * ratio, bare_sheet)
         net._lateral = None
     else:
         net.S[:L] = base_state['S_base']
@@ -228,16 +228,18 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None):
     T_side_mean = 0.5 * (T_top_mean + T_bot_mean)
     T_rad_ref = float(shell_in_C) if (env_mode != 'bare' and shell_in_C is not None) else amb
 
-    area_m2 = b.width * b.height
-    perim_m = 2.0 * (b.width + b.height)
+    geometry = master_board or b
+    area_m2 = geometry.width * geometry.height
+    perim_m = 2.0 * (geometry.width + geometry.height)
+    air = amb if air_C is None else air_C
     if auto_nat:
         if orient == 'vertical':
-            h_top_conv = h_natural_vertical(T_top_mean, amb, b.height)
-            h_bot_conv = h_natural_vertical(T_bot_mean, amb, b.height)
+            h_top_conv = h_natural_vertical(T_top_mean, air, geometry.height)
+            h_bot_conv = h_natural_vertical(T_bot_mean, air, geometry.height)
         else:
-            h_top_conv = h_natural_horizontal(T_top_mean, amb, area_m2, perim_m, face='top')
-            h_bot_conv = h_natural_horizontal(T_bot_mean, amb, area_m2, perim_m, face='bottom')
-        h_side_conv = h_natural_vertical(T_side_mean, amb, max(b.total_thickness(), 0.005))
+            h_top_conv = h_natural_horizontal(T_top_mean, air, area_m2, perim_m, face='top')
+            h_bot_conv = h_natural_horizontal(T_bot_mean, air, area_m2, perim_m, face='bottom')
+        h_side_conv = h_natural_vertical(T_side_mean, air, max(geometry.total_thickness(), 0.005))
     else:
         h_top_conv = float(b.h_top)
         h_bot_conv = float(b.h_bottom)
@@ -267,7 +269,12 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None):
 
     h_side_base = float(base_state['h_side_base'])
     if h_side_base > 1e-12:
-        net.g_side = base_state['g_side_base'] * ((h_side_conv + h_rad_side) / h_side_base)
+        side_area = base_state['g_side_base'] / h_side_base
+        net.g_side = side_area * h_side_conv
+        if env_mode == 'bare':
+            net.g_side += side_area * h_rad_side
+        else:
+            g_rad_shell += side_area * h_rad_side
 
     net.g_rad_shell = g_rad_shell
     net.g_amb = net.g_top + net.g_bottom + net.g_heatsink + net.g_side + net.g_block + g_rad_shell + net.g_pin

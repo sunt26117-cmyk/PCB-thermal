@@ -31,7 +31,7 @@ import scipy.sparse.linalg as spla
 from scipy.sparse import csgraph
 
 from . import copper, memory, blocks, laminate, viawell, thickness
-from .geometry import (cover_centroids, part_weights, edge_length_on_board, nearest_active_cell, coverage_fraction, cell_index_of_point, polygon_centroid, zone_fill,
+from .geometry import (edge_length_per_cell, cover_centroids, part_weights, edge_length_on_board, nearest_active_cell, coverage_fraction, cell_index_of_point, polygon_centroid, zone_fill,
                        face_apertures, signed_distance_to_outline)
 from .results import SteadyResult, TransientResult
 from .numfmt import num
@@ -67,7 +67,8 @@ class _PardisoFactor:
 
     def __init__(self, A_csr, mtype=2):
         # mtype=2: real symmetric positive definite; mtype=11: real unsymmetric
-        self._A = A_csr.tocsr()
+        # MKL expects only the upper triangle for a symmetric matrix.
+        self._A = sp.triu(A_csr, format='csr') if mtype == 2 else A_csr.tocsr()
         self._A.sum_duplicates()
         self._A.sort_indices()
         self._solver = _PyPardisoSolver(mtype=mtype)
@@ -121,6 +122,8 @@ def lu_factor(A):
     @return Factor object with a solve(b) method.
     """
     A = A.tocsc()
+    if not np.isfinite(A.data).all() or np.any(A.diagonal() <= 0):
+        raise ValueError('矩阵存在非有限值或未连接节点，请检查材料、板框和热边界')
     if SYMMETRIC_LU and A.shape[0] > 0:
         lu = None
         try:
@@ -150,7 +153,10 @@ def lu_factor(A):
         except (RuntimeError, ValueError, MemoryError) as exc:
             log.warning("Symmetric LU failed (%s); using the default factorisation", exc)
         lu = None                                  # Release a rejected factor before the default one is built (peak memory of one factorisation)
-    return spla.splu(A, permc_spec=ORDERING)
+    try:
+        return spla.splu(A, permc_spec=ORDERING)
+    except RuntimeError as exc:
+        raise ValueError('热矩阵分解失败，请检查孤立区域和散热边界') from exc
 
 
 @contextlib.contextmanager
@@ -281,7 +287,12 @@ class Network:
         # layer, with the distance measured from the CENTROID of the board part of the cell (`_cut_edge_film`, `research/imported-copper-edge-film`): measured from the cell
         # centre it added +1.6 % at 1 mm to an aligned board whose copper is held 1.2 mm inside the edge
         self.cut_edge = bool(cut_cells)
-        self.cut_links = bool(cut_cells) and b.has_outline()
+        self.mesh_polygon = b.mesh_polygon()
+        self.cut_links = bool(cut_cells) and self.mesh_polygon is not None
+        self.mesh_edges = None
+        if b.mesh_rings:
+            self.mesh_edges = sum(edge_length_per_cell(ring, nx, ny, dx, dy, hole=i > 0)
+                                  for i, ring in enumerate(b.mesh_rings)) * self.active
 
         # --- Sheet conductance (W/K) and heat capacity (J/K) of every cell
         tc = t_cu[:, None, None]
@@ -324,9 +335,9 @@ class Network:
             layers = blocks.extra_layers(problem, lambda poly, n: blocks.block_cover(poly, b.outline if b.has_outline() else None, nx, ny, dx, dy, self.cover), area, f, dx, dy,
                                          board_cover=self.cover)
             self._add_blocks(layers)
-        if b.h_side and b.has_outline():
+        if b.h_side and self.mesh_polygon is not None:
             # Edge of a non-rectangular board: the length of the outline inside every cell times the slab thickness
-            edge = edge_length_on_board(b.outline, nx, ny, dx, dy, self.active)
+            edge = self._edge_lengths()
             self.g_side[:L] += b.h_side * slab[:, None, None] * edge[None]
         elif b.h_side:
             # Each edge cell exposes a face of (cell edge length) x (slab thickness)
@@ -345,7 +356,7 @@ class Network:
         self.aperture = None
         if self.cut_links:
             # Open fraction of every interior face (only the board edge cuts a face); a face between two whole cells is exactly 1
-            self.aperture = face_apertures(b.outline, nx, ny, dx, dy, cover=self.cover)
+            self.aperture = face_apertures(self.mesh_polygon, nx, ny, dx, dy, cover=self.cover)
         if self.cut_edge and b.h_side:
             self.g_side = self._cut_edge_film(self.g_side)
         self.g_amb = self.g_top + self.g_bottom + self.g_heatsink + self.g_side + self.g_block
@@ -383,6 +394,8 @@ class Network:
             else sp.csc_matrix((n_cells, 0))
         self.footprints = [np.flatnonzero(w.ravel() > 0) for w in self.Qw]
 
+        self._face_reference = self._face_context
+        self._static_links = None
         self.K = self._assemble() if assemble else None
 
     def _edge_lengths(self):
@@ -391,6 +404,8 @@ class Network:
         @return Array (ny, nx).
         """
         b = self.problem.board
+        if self.mesh_edges is not None:
+            return self.mesh_edges
         if b.has_outline():
             return edge_length_on_board(b.outline, self.nx, self.ny, self.dx, self.dy, self.active)
         e = np.zeros((self.ny, self.nx))
@@ -506,13 +521,21 @@ class Network:
         H = np.zeros_like(g0)
         np.divide(g0, L[None], out=H, where=L[None] > 0)
         b = self.problem.board
-        if b.has_outline():
+        if self.mesh_polygon is not None:
+            def distance(x, y):
+                if not b.mesh_rings:
+                    return signed_distance_to_outline(b.outline, x, y)
+                dist = signed_distance_to_outline(b.mesh_rings[0], x, y)
+                for hole in b.mesh_rings[1:]:
+                    dist = np.minimum(dist, -signed_distance_to_outline(hole, x, y))
+                return dist
+
             d = np.zeros((self.ny, self.nx))
             cells = np.argwhere(L > 0)
             if len(cells):
                 x = (cells[:, 1] + 0.5) * self.dx
                 y = (cells[:, 0] + 0.5) * self.dy
-                d[cells[:, 0], cells[:, 1]] = signed_distance_to_outline(b.outline, x, y)
+                d[cells[:, 0], cells[:, 1]] = distance(x, y)
             dist = d
             if len(cells):
                 # Every copper layer and laminate node of a board with an outline (drawn or imported): d from the centroid of the board part of the cell, never negative. The unknown
@@ -523,7 +546,7 @@ class Network:
                 dc = d.copy()
                 r, c = cells[:, 0], cells[:, 1]
                 try:
-                    cx, cy, share = cover_centroids(b.outline, self.nx, self.ny, self.dx, self.dy, L > 0)
+                    cx, cy, share = cover_centroids(self.mesh_polygon, self.nx, self.ny, self.dx, self.dy, L > 0)
                 except ValueError as exc:
                     log.warning("edge film measured from the cell centre, not from the centroid of the board part: %s", exc)
                 else:
@@ -531,7 +554,7 @@ class Network:
                     # A concave board part (a reflex corner or a slot inside one cell) can have its centroid off the board; the distance is then clamped to 0, which drops the
                     # series term of that cell. Measured on a 0.6 mm slot centred in a 1 mm cell row (10 cells): at most 0.26 % of the heater rise against the |distance| variant
                     # (200 W/m2K), 0.25 % at 1000 W/m2K and 0.1 % at 5000, so it is left as the smallest rule (tests/test_imported_edge_film_centroid.py)
-                    dc[r[has], c[has]] = np.maximum(signed_distance_to_outline(b.outline, cx[r, c][has], cy[r, c][has]), 0.0)
+                    dc[r[has], c[has]] = np.maximum(distance(cx[r, c][has], cy[r, c][has]), 0.0)
                 cen = np.ones(self.nl, bool)
                 for info in self.block_info:
                     cen[info["layer"]] = False
@@ -600,8 +623,8 @@ class Network:
                     for layer in self.copper.layers:
                         red = np.where(self.cover > 0, np.maximum(s_pre[layer] - self.S[layer], 0.0) / self.cover, 0.0)
                         self._lateral[layer] = self.copper.lateral(layer, a_full[layer], b_bare[layer], red, self.cover, self.ny, self.nx, b.width, b.height,
-                                                                   outline=b.outline if self.cut_links else None)
-                self._face_context = None                       # The copy of the sheet is not needed again
+                                                                   outline=self.mesh_polygon if self.cut_links else None)
+                # Keep the sheet for subsequent nonlinear reassembly.
         return self._lateral
 
     # ------------------------------------------------------------------ assembly
@@ -641,15 +664,21 @@ class Network:
         gx, gy = self._lateral_links()
         couple(idx[:, :, :-1], idx[:, :, 1:], gx)
         couple(idx[:, :-1, :], idx[:, 1:, :], gy)
-        if nb > 1:
-            couple(idx[:nb - 1], idx[1:nb], self.gz)
-        for a_layer, b_layer, g in self.extra_links:           # Contact of a metal block with its board face
-            couple(idx[a_layer], idx[b_layer], g)
-        # The mean-potential couplings of the vias (they add to the diagonal and couple the footprint cells of the layers they join)
-        vr, vc, vv = viawell.matrix_entries(self.via_blocks, idx)
-        rows.extend(vr)
-        cols.extend(vc)
-        vals.extend(vv)
+        # Geometry, through-thickness links and via footprints are invariant
+        # during Picard updates. Reuse their sparse entries across assemblies.
+        if self._static_links is None:
+            start = len(rows)
+            if nb > 1:
+                couple(idx[:nb - 1], idx[1:nb], self.gz)
+            for a_layer, b_layer, g in self.extra_links:
+                couple(idx[a_layer], idx[b_layer], g)
+            vr, vc, vv = viawell.matrix_entries(self.via_blocks, idx)
+            self._static_links = tuple(np.concatenate(items[start:] + extra) if items[start:] or extra
+                                       else np.empty(0, dtype=dtype)
+                                       for items, extra, dtype in ((rows, vr, int), (cols, vc, int), (vals, vv, float)))
+            del rows[start:], cols[start:], vals[start:]
+        for entries, fixed in zip((rows, cols, vals), self._static_links):
+            entries.append(fixed)
         # Conductance to ambient only adds to the diagonal
         n = L * ny * nx
         diag = self.g_amb.ravel()
@@ -1041,7 +1070,7 @@ def attach_block_results(res, net, T_all, theta):
         res.extras[f"block_{tag}_w_to_air"] = float((net.g_block[bi["layer"]] * layer_theta).sum())
 
 
-def unknowns(problem, cell_mm=2.0):
+def unknowns(problem, cell_mm=2.0, grid=None):
     """!
     @brief Number of unknowns of the layered finite-volume model of a problem, counted without building it (the same nodes as Network, ragged).
     @details The model has one node per copper layer of nx x ny cells, the bottom node of a one-layer board, the laminate nodes of the rule (laminate.py) **only in the cells that
@@ -1055,6 +1084,8 @@ def unknowns(problem, cell_mm=2.0):
     b = problem.board
     nx = max(int(round(b.width * 1000.0 / cell_mm)), 2)
     ny = max(int(round(b.height * 1000.0 / cell_mm)), 2)
+    if grid is not None:
+        nx, ny = grid
     if laminate.uses_rule(problem):
         # The laminate nodes of the rule exist only in the flagged cells: count them as the network will (the same fill, cover and plan)
         dx, dy = b.width / nx, b.height / ny

@@ -76,7 +76,7 @@ def _base_payload(
 
 def _solve_reference_full(d_base, cell_mm):
     """Run full-board reference via production engine.run() and return clean metrics + timing."""
-    d_ref = dict(d_base)
+    d_ref = dict(d_base, recordPowerHistory=True)
     d_ref['cell'] = float(cell_mm)
     t0 = time.perf_counter()
     res = engine.run(d_ref)
@@ -121,6 +121,11 @@ def _solve_reference_full(d_base, cell_mm):
         nx=res['nx'],
         ny=res['ny'],
         cells=len(d_ref['cu']) * res['nx'] * res['ny'],
+        times=res['t'],
+        probe_curves={name: [row[0][i] for row in res['z']] for i, name in enumerate(p_names)},
+        tj_curves={name: [row[0][i] for row in res['aux']]
+                   for i, name in enumerate(aux_names) if name.startswith('Tj_')},
+        step_powers=nl_log.get('step_powers_W'),
         steady_probes_rise=steady_probes,
         end_probes_rise=end_probes,
         steady_aux_rise=steady_aux,
@@ -130,6 +135,40 @@ def _solve_reference_full(d_base, cell_mm):
         final_powers=final_powers,
         transient_end_powers=transient_end_powers,
     )
+
+
+def _curve_metrics(sub, reference, limit_pct):
+    """Peak-normalized infinity norm avoids dividing by the initial zero rise."""
+    local = sub['_local_res']
+    np.testing.assert_allclose(local['t'], reference['times'], atol=1e-12, rtol=1e-10)
+    curves = {}
+    for i, name in enumerate(sub['probes']):
+        curves[name] = ([row[i] for row in local['probes_t']], reference['probe_curves'][name])
+    for name, values in reference['tj_curves'].items():
+        if name in local['steady_aux']:
+            curves[name] = ([row[name] for row in local['aux_t']], values)
+    if not curves:
+        raise ValueError('No local probe or junction trace to check')
+    errors = {}
+    for name, (actual, expected) in curves.items():
+        scale = max(float(np.max(np.abs(expected))), 1e-6)
+        error = float(np.max(np.abs(np.subtract(actual, expected))))
+        peak_error = abs(float(max(actual) - max(expected)))
+        errors[name] = dict(max_K=error, max_pct=100 * error / scale,
+                            peak_K=peak_error, peak_pct=100 * peak_error / scale)
+    history = sub['q_cut_history']
+    np.testing.assert_allclose([row['t_s'] for row in history], local['t'][1:])
+    delta = max(abs(row['delta_W']) for row in history)
+    power = max(float(np.sum(local['steady_powers_sub'])), 1e-6)
+    steady_error = sub['steady_energy_balance_W']
+    transient_error = sub['max_transient_balance_W']
+    budget_limit = power * 0.001 if sub['local_picard'] else 1e-8
+    passed = (all(row['max_pct'] <= limit_pct and row['peak_pct'] <= limit_pct for row in errors.values())
+              and delta <= 0.1 * power and steady_error <= budget_limit and transient_error <= 1e-8)
+    return dict(passed=bool(passed), traces=errors, samples=len(history),
+                limits=dict(curve_pct=limit_pct, cut_difference_W=0.1 * power,
+                            steady_W=budget_limit, transient_W=1e-8),
+                max_cut_difference_W=delta, steady_error_W=steady_error, transient_error_W=transient_error)
 
 
 def _max_rel_err_pct(pred_map, ref_map, keys=None):
@@ -316,9 +355,15 @@ def test_0b_1d_transient_analytical():
     q_loc = res['q_cut_end']['local_total_W']
     q_err_pct = float(100.0 * abs(q_loc - q_cut_exact) / abs(q_cut_exact))
     bal_W = float(res['max_transient_balance_W'])
+    cut_errors = []
+    for row in res['q_cut_history']:
+        exact = q_cut_exact * math.exp(gamma * (t_end - row['t_s']))
+        cut_errors.append(100 * abs(row['local_W'] - exact) / abs(exact))
+    max_cut_error = max(cut_errors)
 
     passed = (
         win['cut_edges'] == dict(left=False, right=True, bottom=False, top=False)
+        and max_cut_error < 2.0
         and ic_err_pct < 0.5
         and prof_err_pct < 1.0
         and q_loc > 0.0
@@ -338,6 +383,7 @@ def test_0b_1d_transient_analytical():
         q_cut_local_W=round(q_loc, 5),
         q_cut_global_W=round(res['q_cut_end']['global_total_W'], 5),
         q_cut_err_pct=round(q_err_pct, 3),
+        max_cut_curve_err_pct=max_cut_error,
         max_cn_balance_W=bal_W,
         elapsed_ms=res['perf']['elapsed_ms'],
     )
@@ -400,6 +446,7 @@ def case_1_baseline_margin_sweep():
         pk_tr_err = round(100.0 * abs(sub['max_end_board_rise_K'] - ref_fine['max_end_rise']) / max(ref_fine['max_end_rise'], 1e-6), 3)
         sweep.append(
             dict(
+                curves=_curve_metrics(sub, ref_fine, 2.5),
                 margin_mm=margin,
                 cut_edges_count=win['cut_edges_count'],
                 cut_edges=win['cut_edges'],
@@ -443,7 +490,7 @@ def case_1_baseline_margin_sweep():
         and m25['probe_2s_err_pct'] <= m10['probe_2s_err_pct'] + 0.5
         and m25['probe_steady_err_pct'] <= m10['probe_steady_err_pct'] + 0.5
     )
-    passed = bool(all_have_cuts and non_brittle_ok)
+    passed = bool(all_have_cuts and non_brittle_ok and all(row['curves']['passed'] for row in sweep))
     return dict(
         name='Case 1: 100x80 mm 4L BLDC Baseline (Margin Sweep)',
         passed=passed,
@@ -607,10 +654,12 @@ def case_2_real_gerber_narrow_necks():
         and sub_tr_err <= 4.0
         and sub_st_err <= 4.0
     )
+    curves = _curve_metrics(sub, ref_fine, 4)
     passed = bool(win['cut_edges_count'] >= 2 and coarse_has_real_error and sub_beats_coarse)
     return dict(
         name='Case 2: 100x80 mm 2L Real Gerber (Narrow Necks + Split Planes)',
-        passed=passed,
+        passed=passed and curves['passed'],
+        curves=curves,
         cut_edges_count=win['cut_edges_count'],
         cut_edges=win['cut_edges'],
         window_area_ratio=win['window_area_ratio'],
@@ -717,6 +766,7 @@ def case_3_enclosure_cross_hs_cauer():
     shell_glob_st = sub['global_aux_steady_rise_K'].get('Shell_in', 0.0)
 
     no_double_count = ('HS_MainHS' in cross_hs) and (abs(shell_sub_st - shell_glob_st) < 1e-9)
+    curves = _curve_metrics(sub, ref_fine, 3)
     passed = bool(
         win['cut_edges_count'] >= 2
         and no_double_count
@@ -726,7 +776,8 @@ def case_3_enclosure_cross_hs_cauer():
     )
     return dict(
         name='Case 3: Sealed ECU + Cross-Boundary HS + Cauer Tj',
-        passed=passed,
+        passed=passed and curves['passed'],
+        curves=curves,
         shell_boundary_note=sub['shell_boundary_note'],
         cross_boundary_hs_in_B=cross_hs,
         cut_edges_count=win['cut_edges_count'],
@@ -816,8 +867,25 @@ def case_4_nonlinear_electrothermal():
     p_2s_err, _ = _max_rel_err_pct(p_2s_sub, p_2s_ref)
 
     fb = sub['outer_feedback']
+    one_way = submodel.run_submodel(d, margin_mm=20.0, fine_cell_mm=fine_cell, bidirectional_power=False)
+    one_way_curves = _curve_metrics(one_way, ref_fine, 3)
+    ref_power = np.asarray(ref_fine['step_powers'])
+    def power_error(result):
+        actual = result['_local_res']['seg_waveforms'][0][1][1:]
+        assert actual.shape == ref_power.shape
+        return float(100 * np.max(np.abs(actual - ref_power) / np.maximum(np.abs(ref_power), 1e-6)))
+    one_way_power_error = power_error(one_way)
+    power_curve_error = power_error(sub)
+    curves = _curve_metrics(sub, ref_fine, 3)
     passed = bool(
         win['cut_edges_count'] >= 2
+        and one_way_curves['passed']
+        and not one_way['outer_feedback']['enabled']
+        and power_curve_error <= 2.0 and power_curve_error <= one_way_power_error + 0.05
+        and sub['global_picard']['converged'] and sub['local_picard']['converged']
+        and sub['local_eff_h']['h_top_eff'] != sub['_global_res']['eff_h_steady']['h_top_eff']
+        and sub['local_transient']['steps'] >= len(sub['q_cut_history'])
+        and sub['global_transient']['max_dT_K'] <= d['nonlinear']['tolT']
         and fb['enabled']
         and fb['status'] == 'converged'
         and sub_2s_err <= 3.0
@@ -826,11 +894,19 @@ def case_4_nonlinear_electrothermal():
     )
     return dict(
         name='Case 4: 2s Nonlinear Electro-Thermal (P(T) + k_Cu(T) + Rad + NatConv)',
-        passed=passed,
+        passed=passed and curves['passed'],
+        curves=curves,
         coupling_mode=sub['coupling_mode'],
         cut_edges_count=win['cut_edges_count'],
         window_area_ratio=win['window_area_ratio'],
         outer_feedback=fb,
+        local_transient=sub['local_transient'],
+        global_transient=sub['global_transient'],
+        local_film=sub['local_eff_h'],
+        global_film=sub['_global_res']['eff_h_steady'],
+        power_curve_err_pct=power_curve_error,
+        one_way_power_curve_err_pct=one_way_power_error,
+        one_way_curves=one_way_curves,
         coarse_2s_err_pct=coarse_2s_err,
         submodel_2s_err_pct=sub_2s_err,
         submodel_2s_err_K=sub_2s_abs,
@@ -927,6 +1003,7 @@ def case_5_concave_notched_board():
     sub_2s_err, sub_2s_abs = _max_rel_err_pct(sub['probe_end_rise_K'], ref_fine['end_probes_rise'])
     sub_st_err, sub_st_abs = _max_rel_err_pct(sub['probe_steady_rise_K'], ref_fine['steady_probes_rise'])
 
+    curves = _curve_metrics(sub, ref_fine, 3.5)
     passed = bool(
         win['cut_edges_count'] == 2
         and win['cut_edges'] == dict(left=False, right=True, bottom=False, top=True)
@@ -940,7 +1017,8 @@ def case_5_concave_notched_board():
     )
     return dict(
         name='Case 5: Concave Notched 100x80 mm Board + Edge-Adjacent MOS',
-        passed=passed,
+        passed=passed and curves['passed'],
+        curves=curves,
         cut_edges_count=win['cut_edges_count'],
         cut_edges=win['cut_edges'],
         window_area_ratio=win['window_area_ratio'],
@@ -961,6 +1039,126 @@ def case_5_concave_notched_board():
     )
 
 
+def test_audit_and_nonconvergence():
+    """A deliberate heat deficit and an exhausted Picard limit must stay visible."""
+    import scipy.sparse as sp
+    meter = submodel._energy_meter(np.array([0.5, 0., 0.]), np.array([0]),
+                                  np.array([1, 2]), sp.csr_matrix([[-2., -3.]]), 2)
+    # 5 W ambient, 4 W through the cut, -3 W from the shared node, 2 W stored.
+    budget = meter(np.array([9.]), np.array([10.]), np.array([8., 11.]), storage=2.)
+    expected = dict(input_W=9., ambient_W=5., cut_W=4., shared_W=-3., storage_W=2., error_W=1.)
+    if budget != expected:
+        raise AssertionError(budget)
+
+    d = _base_payload(width=32, height=24, cu=(35, 35), run_mode='steady')
+    d.update(sources=[['Q', 1, 16, 12, 4, 4, 1]], probes=[['P', 1, 16, 12, 2, 2]],
+             nonlinear=dict(enabled=True, maxIter=1, tolT=1e-9, copperK=dict(enabled=True)),
+             submodel=dict(margin_mm=6, fine_cell_mm=1, bidirectional_power=False))
+    result = submodel.run_submodel_ui(d)
+    sub = result['submodel']
+    log = result['nonlinear_log']
+    passed = (not log['converged'] and log['status'] == 'not_converged'
+              and not sub['outer_feedback']['enabled'] and result['transient_balance_W'] is None
+              and all(not row['converged'] and row['iterations'] == 1 and row['max_dT_K'] > 0
+                      for row in (sub['global_picard'], sub['local_picard'])))
+    d.update(runMode='pulse', heat=0.1, cool=0.2, steps=4,
+             nonlinear=dict(enabled=True, powerModels=dict(Q=dict(enabled=True, kind='alpha', alpha=0.002, tRef=25))))
+    pulse = submodel.run_submodel_ui(d)
+    diagnostics = pulse['submodel']
+    passed = (passed and len(pulse['moment_labels']) == 3
+              and pulse['nonlinear_log']['converged'] and pulse['nonlinear_log']['balance_pct'] <= 0.1
+              and len(diagnostics['q_cut_history']) == len(pulse['t']) - 1
+              and diagnostics['q_cut_heat_end'] != diagnostics['q_cut_end']
+              and pulse['transient_balance_W'] < 1e-8)
+    return dict(name='Energy deficit, Picard iteration limit and cooling', passed=passed, budget=budget, log=log)
+
+
+def case_6_fine_gerber():
+    """60 x 45 mm board, half-millimetre neck and a 0.375 mm whole-board reference."""
+    d = _base_payload(width=60, height=45, cu=(70, 70), cell=1.5, heat=0.25, steps=4)
+    top = _wrap_gerber([_gerber_rect(15, 20, 21, 25), _gerber_rect(21, 22.25, 29, 22.75),
+                        _gerber_rect(29, 4, 56, 41)])
+    d.update(files=[dict(name='top.gtl', text=top),
+                    dict(name='bottom.gbl', text=_wrap_gerber([_gerber_rect(1, 1, 59, 44)]))],
+             edge=dict(name='edge.gko', text=_make_outline_gerber([(0, 0), (60, 0), (60, 45), (0, 45)])),
+             sources=[['Q', 1, 18, 22.5, 4, 4, 2]],
+             probes=[['pad', 1, 18, 22.5, 1, 1], ['neck', 1, 25, 22.5, 1, 0.5]])
+    reference = _solve_reference_full(d, 0.375)
+    coarse = _solve_reference_full(d, 1.5)
+    local = submodel.run_submodel(d, margin_mm=14, fine_cell_mm=0.375, bidirectional_power=False)
+    curves = _curve_metrics(local, reference, 1.0)
+    coarse_pct, _ = _max_rel_err_pct(coarse['end_probes_rise'], reference['end_probes_rise'])
+    local_pct, _ = _max_rel_err_pct(local['probe_end_rise_K'], reference['end_probes_rise'])
+    steady_pct, steady_K = _max_rel_err_pct(local['probe_steady_rise_K'], reference['steady_probes_rise'])
+    return dict(name='Case 6: 0.5 mm neck, 0.375 mm reference', curves=curves,
+                passed=bool(curves['passed'] and local_pct < coarse_pct and steady_pct <= 1.0),
+                coarse_pct=coarse_pct, local_pct=local_pct, steady_pct=steady_pct, steady_K=steady_K,
+                reference_cells=reference['cells'], reference_ms=reference['elapsed_ms'])
+
+
+def case_7_nonlinear_time_convergence():
+    """Symmetric full copper and uniform heating give C*dT/dt = P0 - (G-beta)*T."""
+    d = _base_payload(width=12, height=12, cu=(35, 35), cell=2,
+                      h_top=200, h_bottom=200, h_side=0, heat=8, cool=4)
+    d['sources'] = [['A', 1, 6, 6, 12, 12, 1], ['B', 2, 6, 6, 12, 12, 1]]
+    d['probes'] = [['center', 1, 6, 6, 2, 2]]
+    d['nonlinear'] = dict(enabled=True, tolT=1e-7, tolP=1e-8, maxIter=100, relax=0.8,
+                          powerModels={k: dict(kind='beta', beta=0.005) for k in ('A', 'B')})
+    net = submodel._prepare_global_network(d)['net']
+    capacity = float(net.C.sum())
+    conductance = 2 * 200 * 0.012**2
+    effective = conductance - 0.01
+    errors = []
+    for steps in (4, 8, 16):
+        result = engine.run(dict(d, steps=steps))
+        times = np.asarray(result['t'])
+        exact = 2 / effective * (1 - np.exp(-effective * np.minimum(times, 8) / capacity))
+        exact *= np.exp(-conductance * np.maximum(times - 8, 0) / capacity)
+        errors.append(float(np.max(abs(np.asarray(result['z'])[:, 0, 0] - exact))))
+    log = result['nonlinear_log']['transient']
+    adaptive = engine.run(dict(d, steps=4, nonlinear=dict(d['nonlinear'], maxIter=4, tolT=1e-6, tolP=1e-7)))
+    retries = adaptive['nonlinear_log']['transient']['subdivisions']
+    passed = (retries > 0 and len(adaptive['t']) == 77 and errors[2] < 0.02 and errors[2] < 0.4 * errors[1] and errors[1] < 0.4 * errors[0]
+              and log['max_balance_W'] < 1e-8 and log['steps'] == len(times) + 1
+              and log['factorizations'] < log['steps'])
+    return dict(name='Case 7: analytic P(T) heating and cooling', passed=bool(passed),
+                steps=[4, 8, 16], max_errors_K=errors, transient=log, adaptive_subdivisions=retries)
+
+
+def case_8_switching_and_limits():
+    """Check both solve paths, hard power breaks, and fail-closed iteration exhaustion."""
+    d = _base_payload(width=32, height=24, cu=(35, 35), run_mode='multistage', steps=4)
+    d.update(sources=[['Q', 1, 16, 12, 4, 4, 1]], probes=[['P', 1, 16, 12, 2, 2]],
+             multistage=[dict(t=t, powers={'Q': p}) for t, p in [(0, 2), (0.04, 0), (0.1, 1), (0.15, 0)]],
+             submodel=dict(margin_mm=6, fine_cell_mm=1, bidirectional_power=True),
+             nonlinear=dict(enabled=True, powerModels=dict(Q=dict(enabled=True, kind='alpha', alpha=0.002))),
+             recordPowerHistory=True)
+    result = engine.run(d)
+    local = submodel.run_submodel_ui(d)
+    np.testing.assert_allclose(result['t'], local['t'])
+    times = np.array(result['t'])
+    powers = np.array(result['nonlinear_log']['step_powers_W'])[:, 0]
+    off = (times[:-1] >= 0.04) & (times[:-1] < 0.1)
+    if not off.any() or not np.all(powers[off] == 0) or not np.all(powers[~off] > 0):
+        raise AssertionError('Power history crosses a switching event')
+    statuses = []
+    for run in (engine.run, submodel.run_submodel_ui):
+        for limit in (90, 35):
+            logged = run(dict(d, runMode='steady', nonlinear=dict(d['nonlinear'], tLimitC=limit)))
+            statuses.append(logged['nonlinear_log']['status'])
+        try:
+            run(dict(d, nonlinear=dict(d['nonlinear'], maxIter=1)))
+        except ValueError as exc:
+            if 'Picard' not in str(exc):
+                raise
+        else:
+            raise AssertionError('Unconverged transient accepted')
+    return dict(name='Case 8: switching, thermal limits and rejected steps',
+                passed=statuses == ['limit_exceeded', 'thermal_runaway_risk'] * 2
+                and local['nonlinear_log']['converged'] and local['transient_balance_W'] < 1e-8,
+                statuses=statuses, samples=len(times))
+
+
 def run_all():
     t0 = time.perf_counter()
     results = []
@@ -972,8 +1170,15 @@ def run_all():
         case_3_enclosure_cross_hs_cauer,
         case_4_nonlinear_electrothermal,
         case_5_concave_notched_board,
+        test_audit_and_nonconvergence,
+        case_6_fine_gerber,
+        case_7_nonlinear_time_convergence,
+        case_8_switching_and_limits,
     ):
-        r = fn()
+        try:
+            r = fn()
+        except Exception as exc:
+            r = dict(name=fn.__name__, passed=False, error=f'{type(exc).__name__}: {exc}')
         results.append(r)
         gc.collect()
     total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -985,3 +1190,23 @@ def run_all():
         total_elapsed_ms=total_ms,
         results=results,
     )
+
+def main():
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--json', action='store_true', help='Write the complete report as JSON')
+    args = parser.parse_args()
+    report = run_all()
+    if args.json:
+        print(json.dumps(report, allow_nan=False, indent=2))
+    else:
+        for case in report['results']:
+            print('PASS' if case['passed'] else 'FAIL', case['name'], case.get('error', ''))
+        print(f"{report['passed_count']}/{report['total_count']} passed in {report['total_elapsed_ms'] / 1000:.2f}s")
+    return 0 if report['all_passed'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
