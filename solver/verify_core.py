@@ -25,6 +25,8 @@ def payload(layers=2, fill=0., cell=2.):
 def benchmark():
     rows = []
     original = fvm.USE_PARDISO
+    original_min = fvm.PARDISO_MIN_DOF
+    fvm.PARDISO_MIN_DOF = 0
     try:
         for layers in (2, 4, 6, 8):
             for fill in (0., .3, 398.):
@@ -59,6 +61,7 @@ def benchmark():
                 rows.append(row)
     finally:
         fvm.USE_PARDISO = original
+        fvm.PARDISO_MIN_DOF = original_min
     return rows
 
 

@@ -267,6 +267,65 @@ def resident_bytes() -> float:
     return BASE_DEFAULT
 
 
+def _psutil():
+    """Lazy-load psutil so WASM/minimal environments stay unaffected."""
+    try:
+        import psutil
+        return psutil
+    except Exception:
+        return None
+
+
+def process_rss_bytes() -> float:
+    """Current process resident set size in bytes (psutil preferred, else OS fallback)."""
+    ps = _psutil()
+    if ps is not None:
+        try:
+            return float(ps.Process().memory_info().rss)
+        except Exception:
+            pass
+    return resident_bytes()
+
+
+def desktop_available_bytes(include_commit: bool = True) -> Optional[float]:
+    """Conservative available memory using both OS query and psutil when available."""
+    avail = available_bytes(include_commit=include_commit)
+    ps = _psutil()
+    if ps is not None:
+        try:
+            ps_avail = float(ps.virtual_memory().available)
+            avail = ps_avail if avail is None else min(float(avail), ps_avail)
+        except Exception:
+            pass
+    return None if avail is None else float(avail)
+
+
+def desktop_budget_bytes(safety: float = 0.80) -> float:
+    """Active memory budget capped by limit_bytes(), available RAM * safety, and 32-bit cap."""
+    import numpy as np
+    avail = desktop_available_bytes(include_commit=True)
+    budget = min(limit_bytes(), (avail if avail is not None else 8e9) * float(safety))
+    if np.dtype(np.intp).itemsize == 4:
+        budget = min(budget, 1_600_000_000.0)
+    return float(max(0.0, budget))
+
+
+def check_desktop_budget(stage: str, required_bytes: float, *, safety: float = 0.80):
+    """Evaluate a lightweight desktop memory budget guard at a named solve checkpoint."""
+    avail = desktop_available_bytes(include_commit=True)
+    budget = desktop_budget_bytes(safety=safety)
+    req = float(required_bytes)
+    rss = process_rss_bytes()
+    info = dict(
+        stage=str(stage),
+        required_bytes=int(max(0.0, req)),
+        budget_bytes=int(budget),
+        rss_bytes=int(rss),
+        available_bytes=None if avail is None else int(avail),
+    )
+    return (req <= budget), info
+
+
 _BASELINE: Optional[float] = None       # Resident size read once for the process, kept for every later estimate (see baseline_bytes)
 _BASELINE_LOCK = threading.Lock()        # The first reading is made once even when two threads estimate at the same moment
 

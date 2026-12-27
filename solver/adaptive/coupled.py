@@ -2,7 +2,7 @@
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import cg
-from pcbthermal import fvm, memory, laminate, copper
+from pcbthermal import blocks, fvm, geometry, memory, laminate, copper
 from .assembly import Network
 from .boundaries import Boundary, contacts
 from .projection import copper_area, rectangle_area, _squares
@@ -128,6 +128,51 @@ def _hotspots(circuit, ambient, fine):
     return centers[keep]*1e-3
 
 
+def exact_regular_dof(problem, fine_cell_mm):
+    """Analytically compute regular fine-grid DOFs (zero sparse matrix assembly)."""
+    board = problem.board
+    nx = max(int(round(board.width * 1000.0 / fine_cell_mm)), 2)
+    ny = max(int(round(board.height * 1000.0 / fine_cell_mm)), 2)
+    dx, dy = board.width / nx, board.height / ny
+    active = board.cover(nx, ny, dx, dy) > 0
+    active_cells = int(active.sum())
+    if laminate.uses_rule(problem):
+        fill = geometry.zone_fill(problem.zones, board.layers, nx, ny, dx, dy, samples=4)
+        src = copper.resolve(None, problem)
+        copper.override_fill(fill, src, ny, nx, board.width, board.height)
+        for layer, cell_fill in copper.drawn_layer_cuts(problem, nx, ny).items():
+            fill[layer] = cell_fill
+        if board.h_side:
+            if board.mesh_rings:
+                edge = geometry.rings_edge_lengths(board.mesh_rings, nx, ny, dx, dy, active)
+            else:
+                edge = laminate.edge_lengths(board, nx, ny, dx, dy, active)
+        else:
+            edge = None
+        plans = laminate.plan_gaps(board, fill, dx, active, edge=edge)
+        one = board.layers == 1
+        nl = board.layers + (1 if one else 0) + sum(p.n - 1 for p in plans)
+        flagged_total = sum((p.n - 1) * int(p.flagged.sum()) for p in plans)
+        active_dof = (board.layers + (1 if one else 0)) * active_cells + flagged_total
+        solved_dof = (board.layers + (1 if one else 0)) * (nx * ny) + flagged_total
+        dense_dof = nl * nx * ny
+    else:
+        lam = laminate.nodes(board)
+        n_blk = len(blocks.block_faces(problem))
+        nl = board.layers + (lam.count if lam is not None else 0) + n_blk
+        dense_dof = solved_dof = nl * nx * ny
+        active_dof = (board.layers + (lam.count if lam is not None else 0) + n_blk) * active_cells
+    return dict(
+        active_dof=int(active_dof),
+        solved_dof=int(solved_dof),
+        dense_dof=int(dense_dof),
+        layers=int(nl),
+        nx=int(nx),
+        ny=int(ny),
+        active_cells=int(active_cells),
+    )
+
+
 def prepare(problem, d, circuit, info, artwork):
     """Return an engine context or a reason for a budget-checked fine solve."""
     cfg = d['adaptive_mesh']
@@ -143,10 +188,8 @@ def prepare(problem, d, circuit, info, artwork):
     nl = d['nonlinear']
     enclosed = (d.get('environment') or {}).get('mode', 'bare') != 'bare'
     board = problem.board
-    available = memory.available_bytes(include_commit=True)
-    limit = min(memory.limit_bytes(), (available or 8e9)*.8)
-    if np.dtype(np.intp).itemsize == 4:
-        limit = min(limit, 1_600_000_000)
+    budget_checks = []
+    limit = memory.desktop_budget_bytes(safety=0.80)
     overhead = memory.copper_run_bytes(problem) + circuit.size*2400 + circuit.mask.size*24
     if d.get('fields') is not False and not d.get('checkOnly'):
         overhead += info['nx']*info['ny']*board.layers*48
@@ -158,8 +201,11 @@ def prepare(problem, d, circuit, info, artwork):
     if board.layers == 1:
         layers += laminate.n_for_gap(board.total_thickness()-board.copper_thickness[0],
                                      *laminate.parameters())
+    # Guard 1: pre-mesh / copper preprocessing memory check.
+    ok_mesh, info_mesh = memory.check_desktop_budget('pre_mesh', overhead + memory.baseline_bytes())
+    budget_checks.append(info_mesh)
     max_leaves = int((limit-overhead-memory.baseline_bytes()) / (per_node*layers+1024))
-    if max_leaves <= 0:
+    if not ok_mesh or max_leaves <= 0:
         raise ValueError('电热网络超出可用内存')
     radius = float(cfg.get('refine_radius_mm', fine))
     if not np.isfinite(radius) or radius < 0:
@@ -173,33 +219,46 @@ def prepare(problem, d, circuit, info, artwork):
                  max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes)
     cells = len(mesh.size)
     n = cells * layers
-    ref_cells = max(2, round(info['w']/fine))*max(2, round(info['h']/fine))
+    ref_dof = exact_regular_dof(problem, fine)
+    ref_cells = ref_dof['active_cells']
+    ref_nodes = ref_dof['active_dof']
     coverage = float(mesh.area[mesh.size < mesh.root_size].sum()/mesh.area.sum())
-    ratio = cells / ref_cells
+    ratio = n / ref_nodes if ref_nodes > 0 else 1.0
     factor = 1.3 if d['runMode'] == 'pulse' else 1.
     via_cells = memory.via_cells(problem, float(mesh.pitch.min()*1000))
     direct = memory.estimate_bytes('fvm', n, cells, factor=factor,
                                    via_footprint_cells=via_cells) + overhead + n*per_node
     direct += 24*n*(3*enclosed + len({owner for owner, *_ in pads if owner is not None}))
-    baseline = memory.estimate_bytes('fvm', ref_cells*layers, ref_cells,
+    baseline = memory.estimate_bytes('fvm', ref_dof['solved_dof'], max(1, ref_cells),
                                      factor=factor, via_footprint_cells=memory.via_cells(problem, fine))
-    baseline += overhead + ref_cells*layers*(24*len(d['sources'])+36)
+    baseline += overhead + ref_dof['solved_dof']*(24*len(d['sources'])+36)
     meta.update(refined_coverage=coverage, dof_ratio=ratio, candidate_nodes=n,
-                reference_nodes=ref_cells*layers, estimated_direct_bytes=int(direct),
+                reference_nodes=ref_nodes, reference_solved_nodes=ref_dof['solved_dof'],
+                reference_dense_nodes=ref_dof['dense_dof'],
+                estimated_direct_bytes=int(direct),
                 estimated_full_bytes=int(baseline))
-    if (baseline < limit and ref_cells*board.layers < 650000 and
-            (ratio >= .9 or (coverage >= .8 and ratio >= .7 and direct >= baseline))):
-        meta['reason'] = 'dense_refinement'
+    # Guard 2: pre-full-fine fallback memory check + calibrated 0.85 / 0.70 threshold.
+    ok_full, info_full = memory.check_desktop_budget('pre_full_fine', baseline)
+    budget_checks.append(info_full)
+    if (ok_full and ref_dof['nx']*ref_dof['ny']*board.layers < 650000 and
+            (ratio >= .85 or (coverage >= .70 and ratio >= .70 and direct >= baseline))):
+        meta.update(reason='dense_refinement', budget_checks=budget_checks)
         return None, meta
     solver = cfg.get('solver', 'auto')
     if solver not in ('auto', 'cg', 'direct'):
         raise ValueError('未知自适应线性求解器')
-    iterative = solver == 'cg' or direct >= limit
-    estimate = (memory.baseline_bytes()+overhead+n*per_node+1024*cells if iterative else direct)
+    # Guard 3: pre-direct-factorization memory check; auto-fallback to CG on pressure.
+    ok_dir, info_dir = memory.check_desktop_budget('pre_direct_factor', direct)
+    budget_checks.append(info_dir)
+    cg_est = memory.baseline_bytes()+overhead+n*per_node+1024*cells
+    iterative = solver == 'cg' or not ok_dir
+    budget_fallback = 'cg' if (not ok_dir and solver != 'cg' and cg_est < limit) else None
+    estimate = cg_est if iterative else direct
     if estimate >= limit:
         raise ValueError('四叉树矩阵超出内存预算')
     meta.update(mode='quadtree', solver='cg' if iterative else 'direct',
-                minimum_pitch_mm=(mesh.pitch*1000).tolist(), reason=None)
+                minimum_pitch_mm=(mesh.pitch*1000).tolist(), reason=None,
+                budget_fallback=budget_fallback, budget_checks=budget_checks)
     net = CoupledNetwork(problem, mesh, iterative, (info['ny'], info['nx']))
     net.attach_boundary(d, pads)
     unit, probes = _ports(net, d, info)

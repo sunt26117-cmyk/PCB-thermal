@@ -51,8 +51,50 @@ SYMMETRIC_LU_TOLERANCE = 1e-8
 SYMMETRIC_LU = True
 # Set PCB_THERMAL_DISABLE_PARDISO=1 to force SciPy SuperLU even when pypardiso is installed
 USE_PARDISO = _PyPardisoSolver is not None and os.environ.get("PCB_THERMAL_DISABLE_PARDISO") != "1"
+# Below this DOF threshold, uncached SuperLU beats Pardiso's ~90 ms cold-start setup.
+PARDISO_MIN_DOF = 15000
+
+_PARDISO_STATS = {
+    "symbolic_runs": 0,
+    "symbolic_reuses": 0,
+    "numerical_runs": 0,
+    "releases": 0,
+    "fallbacks": 0,
+}
 
 log = logging.getLogger(__name__)
+
+
+def pardiso_stats():
+    """Return a snapshot copy of Pardiso phase/reuse/release counters."""
+    return dict(_PARDISO_STATS)
+
+
+@contextlib.contextmanager
+def mkl_threads(n_threads):
+    """Safely scope MKL/BLAS/OpenMP thread count via lazy-loaded threadpoolctl."""
+    if n_threads is None:
+        yield
+        return
+    try:
+        from threadpoolctl import threadpool_limits
+    except Exception:
+        yield
+        return
+    with threadpool_limits(limits=int(n_threads)):
+        yield
+
+
+def current_mkl_threads():
+    """Best-effort query of active MKL thread limit, or None if unavailable."""
+    try:
+        from threadpoolctl import threadpool_info
+        for item in threadpool_info():
+            if item.get("internal_api") == "mkl":
+                return int(item.get("num_threads"))
+    except Exception:
+        pass
+    return None
 
 
 def solver_backend_name():
@@ -62,20 +104,91 @@ def solver_backend_name():
     return "SciPy SuperLU (64-bit)" if os.environ.get("PCB_THERMAL_NATIVE_64BIT") == "1" else "SciPy SuperLU (WASM)"
 
 
+def _upper_canonical(A_csr, mtype):
+    """Return canonical upper-triangle CSR (for mtype=2) and its sparsity digest."""
+    A = sp.triu(A_csr, format="csr") if mtype == 2 else A_csr.tocsr()
+    A.sum_duplicates()
+    A.sort_indices()
+    A = A.astype(np.float64, copy=False)
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(f"{mtype}:{A.shape[0]}:{A.shape[1]}:{A.nnz}:{A.indptr.dtype.str}:{A.indices.dtype.str}".encode())
+    digest.update(np.ascontiguousarray(A.indptr).tobytes())
+    digest.update(np.ascontiguousarray(A.indices).tobytes())
+    return A, digest.hexdigest()
+
+
 class _PardisoFactor:
-    """Thin adapter around PyPardisoSolver exposing the same .solve(b) contract as SuperLU."""
+    """SPD (mtype=2) PyPardisoSolver adapter with phase=11 symbolic reuse and safe phase=-1 release."""
 
     def __init__(self, A_csr, mtype=2):
         # mtype=2: real symmetric positive definite; mtype=11: real unsymmetric
-        # MKL expects only the upper triangle for a symmetric matrix.
-        self._A = sp.triu(A_csr, format='csr') if mtype == 2 else A_csr.tocsr()
-        self._A.sum_duplicates()
-        self._A.sort_indices()
-        self._solver = _PyPardisoSolver(mtype=mtype)
-        self._solver.factorize(self._A)
+        self._mtype = int(mtype)
+        self._closed = False
+        self._solver = None
+        self._A, self._sig = _upper_canonical(A_csr, self._mtype)
+        self._solver = _PyPardisoSolver(mtype=self._mtype)
+        self._use_phases = hasattr(self._solver, "set_phase") and hasattr(self._solver, "_call_pardiso")
+        try:
+            if self._use_phases:
+                dummy = np.zeros(self._A.shape[0], dtype=np.float64)
+                self._solver.set_phase(11)
+                self._solver._call_pardiso(self._A, dummy)
+                _PARDISO_STATS["symbolic_runs"] += 1
+                self._solver.set_phase(22)
+                self._solver._call_pardiso(self._A, dummy)
+                _PARDISO_STATS["numerical_runs"] += 1
+            else:
+                self._solver.factorize(self._A)
+                _PARDISO_STATS["symbolic_runs"] += 1
+                _PARDISO_STATS["numerical_runs"] += 1
+        except Exception:
+            self.close()
+            raise
+
+    def same_structure(self, A_csr):
+        """Return True iff this factor is live and matches A_csr's canonical sparsity structure."""
+        if self._closed or self._solver is None:
+            return False
+        _, sig = _upper_canonical(A_csr, self._mtype)
+        return sig == self._sig
+
+    def refactorize(self, A_csr):
+        """Update numerical values on the same sparsity structure, reusing phase=11 analysis."""
+        if self._closed or self._solver is None:
+            raise RuntimeError("Pardiso factor already closed")
+        A, sig = _upper_canonical(A_csr, self._mtype)
+        if sig != self._sig:
+            raise ValueError("Matrix sparsity structure changed; cannot reuse symbolic factor")
+        self._A = A
+        if self._use_phases:
+            dummy = np.zeros(self._A.shape[0], dtype=np.float64)
+            self._solver.set_phase(22)
+            self._solver._call_pardiso(self._A, dummy)
+            _PARDISO_STATS["symbolic_reuses"] += 1
+            _PARDISO_STATS["numerical_runs"] += 1
+        else:
+            self._solver.factorize(self._A)
+            _PARDISO_STATS["numerical_runs"] += 1
+        return self
 
     def solve(self, b):
+        if self._closed or self._solver is None:
+            raise RuntimeError("Pardiso factor already closed")
         arr = np.asarray(b, dtype=np.float64)
+        if self._use_phases:
+            self._solver.set_phase(33)
+            if arr.ndim == 1:
+                return np.asarray(self._solver._call_pardiso(self._A, np.ascontiguousarray(arr)), dtype=np.float64)
+            if arr.ndim == 2:
+                if arr.shape[1] == 1:
+                    out = self._solver._call_pardiso(self._A, np.ascontiguousarray(arr[:, 0]))
+                    return np.asarray(out, dtype=np.float64).reshape(-1, 1)
+                cols = [
+                    np.asarray(self._solver._call_pardiso(self._A, np.ascontiguousarray(arr[:, j])), dtype=np.float64)
+                    for j in range(arr.shape[1])
+                ]
+                return np.column_stack(cols)
+            raise ValueError(f"Unsupported RHS ndim={arr.ndim}")
         if arr.ndim == 1:
             return np.asarray(self._solver.solve(self._A, np.ascontiguousarray(arr)), dtype=np.float64)
         if arr.ndim == 2:
@@ -86,14 +199,26 @@ class _PardisoFactor:
             return np.column_stack(cols)
         raise ValueError(f"Unsupported RHS ndim={arr.ndim}")
 
-    def __del__(self):
+    def close(self):
+        """Idempotently release MKL Pardiso internal memory (phase=-1)."""
+        if getattr(self, "_closed", True):
+            return
+        self._closed = True
         solver = getattr(self, "_solver", None)
+        self._solver = None
+        self._A = None
         if solver is not None:
             try:
                 solver.free_memory(everything=True)
+                _PARDISO_STATS["releases"] += 1
             except Exception:
                 pass
-            self._solver = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 # Blocks of the block SOR (unknowns of the merged footprints of vias that touch): the build of the dense inverse of a block of n unknowns takes about 75 n^2 bytes
 # (measured 66 to 75 n^2; 5 000 unknowns are about 1.9 GB, not the 200 MB an earlier comment said) and every inverse is kept, so the sum over the blocks is allowed
@@ -110,19 +235,25 @@ EDGE_FILM_FLOOR = 0.25
 _REUSE = threading.local()
 
 
-def lu_factor(A):
+def _close_factor(factor):
+    close = getattr(factor, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def lu_factor(A, *, reuse=None):
     """!
-    @brief Sparse direct factorisation of a thermal matrix (MKL Pardiso on native 64-bit if available, else SuperLU symmetric mode).
-    @details The conductance matrices of the FVM, FDM and transient steps are symmetric and positive definite, so the diagonal is a good pivot:
-             `diag_pivot_thresh=0` with `SymmetricMode` keeps the symmetric ordering (no row exchanges), which gives the same fill with far less work and
-             workspace. The mode is used only after a cheap check (positive diagonal, symmetric values) and is kept only if a probe solve has a relative
-             residual below SYMMETRIC_LU_TOLERANCE; if the check fails, the factorisation raises, or the residual is worse, the default mode is used
-             instead (never a silent wrong answer).
+    @brief Sparse direct factorisation of a thermal matrix (MKL Pardiso SPD on large matrices/symbolic reuse, else SuperLU symmetric mode).
     @param A Square sparse matrix in W/K, any format.
+    @param reuse Optional previous factor object; if it is a _PardisoFactor with identical sparsity structure, phase=11 is reused.
     @return Factor object with a solve(b) method.
     """
     A = A.tocsc()
     if not np.isfinite(A.data).all() or np.any(A.diagonal() <= 0):
+        _close_factor(reuse)
         raise ValueError('矩阵存在非有限值或未连接节点，请检查材料、板框和热边界')
     if SYMMETRIC_LU and A.shape[0] > 0:
         lu = None
@@ -130,17 +261,29 @@ def lu_factor(A):
             scale = float(abs(A).max())
             # Symmetry to rounding (the assembly builds both triangles from the same couplings) and a positive diagonal
             is_spd = scale > 0.0 and A.diagonal().min() > 0.0 and abs(A - A.T).max() <= 1e-12 * scale
-            if is_spd and USE_PARDISO and A.shape[0] >= 512:
+            can_reuse_pardiso = isinstance(reuse, _PardisoFactor) and reuse.same_structure(A)
+            if is_spd and USE_PARDISO and (A.shape[0] >= PARDISO_MIN_DOF or can_reuse_pardiso):
+                pf = None
                 try:
-                    pf = _PardisoFactor(A, mtype=2)
+                    if can_reuse_pardiso:
+                        pf = reuse.refactorize(A)
+                    else:
+                        _close_factor(reuse)
+                        pf = _PardisoFactor(A, mtype=2)
                     x0 = 1.0 + np.arange(A.shape[0], dtype=float) / A.shape[0]
                     b0 = A @ x0
                     rel = float(np.linalg.norm(A @ pf.solve(b0) - b0)) / max(float(np.linalg.norm(b0)), 1e-300)
                     if np.isfinite(rel) and rel <= SYMMETRIC_LU_TOLERANCE:
                         return pf
+                    _PARDISO_STATS["fallbacks"] += 1
                     log.warning("Pardiso SPD residual %.2e too large; falling back to SuperLU", rel)
+                    _close_factor(pf)
                 except Exception as exc:
+                    _PARDISO_STATS["fallbacks"] += 1
                     log.warning("Pardiso SPD failed (%s); falling back to SuperLU", exc)
+                    _close_factor(pf if pf is not None else reuse)
+            else:
+                _close_factor(reuse)
             if is_spd:
                 lu = spla.splu(A, permc_spec=ORDERING, diag_pivot_thresh=0.0, options={"SymmetricMode": True})
                 # The probe is a ramp, so that the residual tests the whole factor and not one eigenvector
@@ -153,6 +296,8 @@ def lu_factor(A):
         except (RuntimeError, ValueError, MemoryError) as exc:
             log.warning("Symmetric LU failed (%s); using the default factorisation", exc)
         lu = None                                  # Release a rejected factor before the default one is built (peak memory of one factorisation)
+    else:
+        _close_factor(reuse)
     try:
         return spla.splu(A, permc_spec=ORDERING)
     except RuntimeError as exc:
@@ -163,13 +308,6 @@ def lu_factor(A):
 def factor_reuse():
     """!
     @brief Within this block, a direct solve of a matrix identical to the previous one reuses its LU factorisation instead of factorising again.
-    @details Used by api._solve_with_tc around the top-path split and the power-coefficient loop, and by inverse.power_from_temperature around its runs at
-             other powers, which solve the same board with other part powers: with fixed face coefficients every board solve has the same matrix (6 factorisations
-             become 1 for one part with a top path, 4 become 1 for the Power Calculator; with computed coefficients the matrix changes at every Picard step and
-             nothing is reused). One factorisation is kept at a time (the old one is released before a new one is made), and it is
-             released when the outermost block ends. The peak is therefore one LU plus the matrices of the solve being made (the board matrix and its
-             CSC copy, and the assembly of the next one), as in a plain solve, and not several factors; the kept LU stays in memory between the solves of the block. SuperLU's splu + solve gives the same numbers as spsolve
-             with the same column ordering (tests/test_top_path.py checks it to 1e-9 K). Nested blocks share the outer one.
     @return Context manager (yields nothing).
     """
     outer = getattr(_REUSE, "slot", None)
@@ -179,6 +317,10 @@ def factor_reuse():
         yield
     finally:
         if outer is None:
+            slot = getattr(_REUSE, "slot", None)
+            if isinstance(slot, dict):
+                _close_factor(slot.get("lu"))
+                slot.clear()
             _REUSE.slot = None                     # Release the kept factorisation
 
 
@@ -191,20 +333,22 @@ def direct_solve(A, b):
     """
     slot = getattr(_REUSE, "slot", None)
     if slot is None:
-        return lu_factor(A).solve(np.asarray(b, dtype=float))
+        lu = lu_factor(A)
+        try:
+            return lu.solve(np.asarray(b, dtype=float))
+        finally:
+            _close_factor(lu)
     A = A.tocsc()
     A.sum_duplicates()                             # Canonical form, so that equal matrices give equal bytes
     # The key is the exact content (structure and values), hashed: two matrices differ by a face coefficient in the computed-h loop
     digest = hashlib.blake2b(digest_size=20)
-    # (the dtypes go in too, so that the byte stream parses one way only; a 160-bit digest makes an accidental collision of two consecutive matrices
-    # about 2^-160, and a different key only costs a new factorisation, never a wrong reuse)
     digest.update(f"{A.indptr.dtype.str}{A.indices.dtype.str}{A.data.dtype.str}".encode())
     for arr in (np.asarray(A.shape), A.indptr, A.indices, A.data):
         digest.update(np.ascontiguousarray(arr).tobytes())
     key = digest.hexdigest()
     if slot.get("key") != key:
-        slot.clear()                               # Release the old LU before the new one is made (peak memory of one factorisation)
-        slot["lu"] = lu_factor(A)
+        prev = slot.pop("lu", None)
+        slot["lu"] = lu_factor(A, reuse=prev)
         slot["key"] = key
         _REUSE.count = getattr(_REUSE, "count", 0) + 1
     return slot["lu"].solve(np.asarray(b, dtype=float))

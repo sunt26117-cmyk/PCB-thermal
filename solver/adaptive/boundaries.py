@@ -2,6 +2,7 @@
 import numpy as np
 import scipy.sparse as sp
 
+from pcbthermal import fvm, memory
 from physics_nonlinear import film_coefficients
 from thermal_ports import Bordered
 from .materials import CopperLaw
@@ -152,10 +153,36 @@ class FrozenFactor:
         self.retries = 0
         self.cg_iterations = 0
         self.cg_residual = 0.
+        self.budget_fallback = None
+
+    def close(self):
+        factor = getattr(self, 'factor', None)
+        self.factor = None
+        if factor is not None:
+            close_fn = getattr(factor, 'close', None)
+            if close_fn is not None:
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            inner = getattr(factor, 'lu', None)
+            inner_close = getattr(inner, 'close', None) if inner is not None else None
+            if inner_close is not None:
+                try:
+                    inner_close()
+                except Exception:
+                    pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def solve(self, matrix, rhs, signature, initial=None):
-        if self.net.iterative:
-            solver = self.net.factor(matrix)
+        if self.net.iterative or self.budget_fallback == 'cg':
+            from .coupled import JacobiCG
+            solver = self.net.factor(matrix) if self.net.iterative else JacobiCG(matrix)
             solution = solver.solve(rhs, initial)
             self.cg_iterations += solver.iterations
             self.cg_residual = max(self.cg_residual, solver.residual)
@@ -177,7 +204,28 @@ class FrozenFactor:
                     previous = norm
                     solution += self.factor.solve(residual)
             self.retries += 1
-        self.factor = None
+        # Guard 4: check memory before caching/replacing a nonlinear/transient direct factor.
+        prev = self.factor
+        can_reuse = (not self.border and isinstance(prev, fvm._PardisoFactor)
+                     and prev.same_structure(matrix))
+        if can_reuse:
+            self.factor = fvm.lu_factor(matrix, reuse=prev)
+            self.reference = signature.copy()
+            self.count += 1
+            return self.factor.solve(rhs)
+        self.close()
+        n_est = matrix.shape[0]
+        nl_est = max(1, int(getattr(self.net, 'nl', 1)))
+        est = memory.estimate_bytes('fvm', n_est, max(1, n_est // nl_est))
+        ok_cache, _ = memory.check_desktop_budget('factor_cache', est)
+        if not ok_cache:
+            from .coupled import JacobiCG
+            self.budget_fallback = 'cg'
+            solver = JacobiCG(matrix)
+            solution = solver.solve(rhs, initial)
+            self.cg_iterations += solver.iterations
+            self.cg_residual = max(self.cg_residual, solver.residual)
+            return solution
         self.factor = Bordered(matrix, self.border) if self.border else self.net.factor(matrix)
         self.reference = signature.copy()
         self.count += 1

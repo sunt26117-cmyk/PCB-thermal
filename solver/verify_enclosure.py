@@ -54,7 +54,7 @@ def copper_gap():
     problem = Problem.new(32, 16, 4)
     problem.add_zone(1, rect=(3.1, 2, 12.95, 11.05))
     problem.add_zone(1, rect=(13.05, 2, 22, 11.05))
-    mesh = build(problem, 2, 2)
+    mesh = build(problem, 2, 2, max_extra_level=0)
     net = CoupledNetwork(problem, mesh, False, mesh.shape)
     i, j, axis = mesh.faces.T
     x, y = mesh.centers.T * 1000
