@@ -11,7 +11,7 @@ from shapely import Polygon
 from shapely.ops import unary_union
 
 import engine
-from adaptive import assembly as adaptive_assembly, materials, projection, quadtree
+from adaptive import assembly as adaptive_assembly, coupled, materials, projection, quadtree
 from pcbthermal import geometry, model
 from verify_adaptive import coupled_payload, solve
 from verify_submodel import _make_outline_gerber
@@ -52,9 +52,10 @@ def test_3_1_mixed_cell_area_and_capacity():
     p.add_zone(1, polygon=poly_tri)
     p.add_heater(1, 0.5, rect=(2.0, 3.0, 4.0, 5.0))
 
-    cu_ref = unary_union([
+    cu_geom = unary_union([
         shapely.box(r[0] * 1e-3, r[1] * 1e-3, r[2] * 1e-3, r[3] * 1e-3) for r in rects
-    ] + [Polygon(np.array(poly_slant) * 1e-3), Polygon(np.array(poly_tri) * 1e-3)]).intersection(domain).area
+    ] + [Polygon(np.array(poly_slant) * 1e-3), Polygon(np.array(poly_tri) * 1e-3)]).intersection(domain)
+    cu_ref = cu_geom.area
 
     net = adaptive_assembly.Network(p, cell_mm=4.0, max_level=3)
     cu_arr = projection.copper_area(p, net.mesh)
@@ -65,7 +66,33 @@ def test_3_1_mixed_cell_area_and_capacity():
     cap_ref = (domain.area * board.thickness - cu_ref * t_cu) * mat.rho_fr4 * mat.cp_fr4 + cu_ref * t_cu * mat.rho_copper * mat.cp_copper
     cap_err = rel_err(net.C.sum(), cap_ref)
     assert area_err <= 1e-10 and cu_err <= 1e-10 and cap_err <= 1e-10, (area_err, cu_err, cap_err)
-    report('3.1', area_err=area_err, cu_err=cu_err, cap_err=cap_err, circle_approx_err=circle_err)
+
+    # Per-leaf exact area, copper area, and heat capacity checks.
+    lo = net.mesh.origin * net.mesh.pitch
+    hi = lo + net.mesh.size[:, None] * net.mesh.pitch
+    full_leaf_area = (net.mesh.size.astype(float) ** 2) * float(np.prod(net.mesh.pitch))
+    leaf_boxes = shapely.box(lo[:, 0], lo[:, 1], hi[:, 0], hi[:, 1])
+    ref_a = shapely.area(shapely.intersection(leaf_boxes, domain))
+    ref_cu = shapely.area(shapely.intersection(leaf_boxes, cu_geom))
+    ref_cap = (ref_a * board.thickness - ref_cu * t_cu) * mat.rho_fr4 * mat.cp_fr4 + ref_cu * t_cu * mat.rho_copper * mat.cp_copper
+    full_leaf_cap = full_leaf_area * board.thickness * mat.rho_fr4 * mat.cp_fr4
+    max_leaf_area_err = float(np.max(np.abs(net.mesh.area - ref_a) / full_leaf_area))
+    max_leaf_cu_err = float(np.max(np.abs(cu_arr[0] - ref_cu) / full_leaf_area))
+    max_leaf_cap_err = float(np.max(np.abs(net.C.sum(axis=0) - ref_cap) / full_leaf_cap))
+    assert max_leaf_area_err <= 1e-10, max_leaf_area_err
+    assert max_leaf_cu_err <= 1e-10, max_leaf_cu_err
+    assert max_leaf_cap_err <= 1e-10, max_leaf_cap_err
+
+    # Production CoupledNetwork (metal_area / thick-gap laminate subdivision path).
+    cnet = coupled.CoupledNetwork(p, net.mesh, False, net.mesh.shape)
+    coupled_cap_err = rel_err(cnet.C.sum(), cap_ref)
+    max_coupled_leaf_cap_err = float(np.max(np.abs(cnet.C.sum(axis=0) - ref_cap) / full_leaf_cap))
+    assert coupled_cap_err <= 1e-10 and max_coupled_leaf_cap_err <= 1e-10, (coupled_cap_err, max_coupled_leaf_cap_err)
+
+    report('3.1', area_err=area_err, cu_err=cu_err, cap_err=cap_err,
+           max_leaf_area_err=max_leaf_area_err, max_leaf_cu_err=max_leaf_cu_err,
+           max_leaf_cap_err=max_leaf_cap_err, coupled_cap_err=coupled_cap_err,
+           max_coupled_leaf_cap_err=max_coupled_leaf_cap_err, circle_approx_err=circle_err)
 
 
 def test_3_2_shared_edge_1d_copper_width():
@@ -164,20 +191,24 @@ def test_3_3_zero_shapely_in_kT_iterations():
             law.update(np.linspace(0.0, t_max, net.C.size))
     assert calls[0] == 0
 
-    # Also verify full nonlinear k_Cu(T) engine run invokes zero Shapely during iteration.
+    # Also verify full nonlinear k_Cu(T) engine.solve_prepared invokes zero Shapely across Picard loop.
     d, _ = coupled_payload(True, 'steady')
     d['nonlinear'] = dict(enabled=True, tolT=0.002, tolP=0.0001, maxIter=30,
                           copperK=dict(enabled=True, level=2, kRef=398.0, aK=-0.13, tRef=25.0))
-    orig_update = materials.CopperLaw.update
-    def guarded_update(self, rise):
+    orig_solve_prepared = engine.solve_prepared
+    def guarded_solve_prepared(*args, **kwargs):
         with patch.object(shapely, 'intersection', trip), \
              patch.object(shapely, 'area', trip), \
+             patch.object(shapely, 'length', trip), \
              patch.object(shapely, 'STRtree', trip), \
              patch.object(shapely, 'box', trip), \
              patch.object(shapely, 'Polygon', trip), \
-             patch.object(shapely.ops, 'unary_union', trip):
-            return orig_update(self, rise)
-    with patch.object(materials.CopperLaw, 'update', guarded_update):
+             patch.object(shapely, 'LineString', trip), \
+             patch.object(shapely, 'Point', trip), \
+             patch.object(shapely.ops, 'unary_union', trip), \
+             patch.object(shapely.ops, 'nearest_points', trip):
+            return orig_solve_prepared(*args, **kwargs)
+    with patch.object(engine, 'solve_prepared', guarded_solve_prepared):
         res, _, _, _ = solve(d)
     assert res['electrical']['resolved'] and calls[0] == 0
     report('3.3', shapely_calls_in_kT=calls[0], zero_dK_at_tref=True)

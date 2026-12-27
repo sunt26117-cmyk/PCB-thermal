@@ -298,9 +298,17 @@ def v15(mode):
     if adaptive:
         metrics['coverage'] = r['adaptive_mesh']['refined_coverage']
     if sys.platform != 'emscripten':
-        import resource
-        metrics['peak_RSS_MiB'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (
-            1024**2 if sys.platform == 'darwin' else 1024)
+        from pcbthermal import memory
+        peak = memory.peak_rss_bytes()
+        if peak is None:
+            try:
+                import psutil
+                info = psutil.Process().memory_info()
+                peak = float(getattr(info, 'peak_wset', info.rss))
+            except Exception:
+                peak = None
+        if peak is not None:
+            metrics['peak_RSS_MiB'] = peak / 1024**2
     report('V15', **metrics)
 
 

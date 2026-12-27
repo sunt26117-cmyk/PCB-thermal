@@ -79,8 +79,51 @@ def copper_gap():
     report('V19-gap', faces=len(edges), relative_error=float(abs(actual/expected-1).max()))
 
 
+def copper_gap_default():
+    # Same 0.1 mm resin gap with default auto local refinement (max_extra_level=2).
+    problem = Problem.new(32, 16, 4)
+    problem.add_zone(1, rect=(3.1, 2, 12.95, 11.05))
+    problem.add_zone(1, rect=(13.05, 2, 22, 11.05))
+    mesh = build(problem, 2, 2)
+    assert mesh.extra_level == 2, f'Expected extra_level=2, got {mesh.extra_level}'
+    net = CoupledNetwork(problem, mesh, False, mesh.shape)
+    i, j, axis = mesh.faces.T
+    x, y = mesh.centers.T * 1000
+    edges = np.flatnonzero((axis == 0) & (np.minimum(x[i], x[j]) < 13.0)
+                           & (np.maximum(x[i], x[j]) > 13.0)
+                           & (y[i] > 4) & (y[i] < 8))
+    assert edges.size > 0 and net.hanging.size >= 0
+    assert np.all(net.links.foil_copper[0, edges] == 0.0), 'Non-zero direct copper across resin gap'
+    law = CopperLaw(net, dict(level=2, kRef=390., aK=-.5, tRef=net.ambient))
+    rise = np.linspace(10., 100., net.C.size).reshape(net.C.shape)
+    rise[0, i[edges]] = 20.
+    rise[0, j[edges]] = 60.
+    delta, hanging = law.update(rise)
+    assert (delta-delta.T).nnz == 0 and abs(delta.sum(axis=1)).max() < 1e-15
+    if net.hanging.size:
+        ids = net.hanging + np.arange(net.nl)[:, None]*net.links.foil.shape[1]
+        matrix = net.K + delta
+        np.testing.assert_allclose(np.asarray(matrix[net.start[ids].ravel(), net.end[ids].ravel()]).ravel(),
+                                   -hanging.ravel(), rtol=1e-12, atol=1e-16)
+    board = problem.board
+    resin = board.layer_laminate()[0][0]
+    t_cu = board.copper_thickness[0]
+    di_mm = 0.5 * mesh.size[i[edges]] * mesh.pitch[0] * 1000.0
+    dj_mm = 0.5 * mesh.size[j[edges]] * mesh.pitch[0] * 1000.0
+    w_mm = mesh.size[j[edges]] * mesh.pitch[1] * 1000.0
+    cu_i = np.maximum(0.0, np.abs(13.0 - x[i[edges]]) - 0.05)
+    cu_j = np.maximum(0.0, np.abs(x[j[edges]] - 13.0) - 0.05)
+    res_mm = (di_mm + dj_mm) - cu_i - cu_j
+    expected = t_cu * w_mm / (cu_i / 380.0 + cu_j / 360.0 + res_mm / resin)
+    actual = net.links.foil[0, edges] - np.asarray(delta[i[edges], j[edges]]).ravel()
+    np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=0.)
+    report('V19-gap-default', extra_level=int(mesh.extra_level), faces=len(edges),
+           relative_error=float(abs(actual/expected-1).max()))
+
+
 def v19():
     copper_gap()
+    copper_gap_default()
     control = checked(payload(True))
     fields = []
     for level in (1, 2):
