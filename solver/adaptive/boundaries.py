@@ -1,4 +1,5 @@
 """Bare-board and enclosed films and rectangular TIM contacts on a shared XY mesh."""
+import time
 import numpy as np
 import scipy.sparse as sp
 
@@ -154,8 +155,12 @@ class FrozenFactor:
         self.cg_iterations = 0
         self.cg_residual = 0.
         self.budget_fallback = None
+        self.preconditioner = None
+        self.cg_info = {}
 
     def close(self):
+        self.preconditioner = None
+        self.cg_info = {}
         factor = getattr(self, 'factor', None)
         self.factor = None
         if factor is not None:
@@ -179,14 +184,49 @@ class FrozenFactor:
         except Exception:
             pass
 
-    def solve(self, matrix, rhs, signature, initial=None):
-        if self.net.iterative or self.budget_fallback == 'cg':
-            from .coupled import JacobiCG
-            solver = self.net.factor(matrix) if self.net.iterative else JacobiCG(matrix)
+    def _setup_amg(self, matrix):
+        # Reserve hierarchy, setup workspaces and the retained finest operator.
+        required = memory.process_rss_bytes() + 160*matrix.nnz + 192*matrix.shape[0]
+        ok, check = memory.check_desktop_budget('amg_setup', required)
+        self.cg_info.update(budget=check)
+        if not ok:
+            self.cg_info['fallback'] = 'budget'
+            return
+        start = time.perf_counter()
+        try:
+            from pyamg import ruge_stuben_solver
+            # Never use the default dense coarse inverse, even if coarsening stalls.
+            sweep = ('gauss_seidel', dict(sweep='symmetric', iterations=2))
+            hierarchy = ruge_stuben_solver(matrix.tocsr(copy=True), max_levels=12,
+                                           max_coarse=32, coarse_solver=sweep)
+            if len(hierarchy.levels) < 2 or hierarchy.operator_complexity() > 4:
+                self.cg_info['fallback'] = 'complexity'
+                return
+            self.preconditioner = hierarchy.aspreconditioner(cycle='V')
+            self.cg_info['method'] = 'amg'
+        except (ImportError, MemoryError, RuntimeError, ValueError) as exc:
+            self.cg_info['fallback'] = type(exc).__name__
+        finally:
+            self.cg_info.update(setup_s=time.perf_counter()-start, setup_peak_bytes=memory.peak_rss_bytes())
+
+    def _cg(self, matrix, rhs, initial):
+        from .coupled import JacobiCG
+        large = matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
+        with fvm.mkl_threads(1 if large else None):
+            if not self.cg_info:
+                self.cg_info['method'] = 'jacobi'
+                if large:
+                    self._setup_amg(matrix)
+            # Picard changes the operator: reuse only the fixed SPD preconditioner.
+            solver = JacobiCG(matrix, self.preconditioner)
             solution = solver.solve(rhs, initial)
             self.cg_iterations += solver.iterations
             self.cg_residual = max(self.cg_residual, solver.residual)
             return solution
+
+    def solve(self, matrix, rhs, signature, initial=None):
+        if self.net.iterative or self.budget_fallback == 'cg':
+            return self._cg(matrix, rhs, initial)
         if self.factor is not None:
             change = abs(signature-self.reference)
             if np.all(change <= .25*np.maximum(self.reference, 1e-18)):
@@ -213,14 +253,9 @@ class FrozenFactor:
         can_reuse = (not self.border and isinstance(prev, fvm._PardisoFactor)
                      and prev.same_structure(matrix))
         if not ok_cache:
-            from .coupled import JacobiCG
             self.close()
             self.budget_fallback = 'cg'
-            solver = JacobiCG(matrix)
-            solution = solver.solve(rhs, initial)
-            self.cg_iterations += solver.iterations
-            self.cg_residual = max(self.cg_residual, solver.residual)
-            return solution
+            return self._cg(matrix, rhs, initial)
         if can_reuse:
             self.factor = fvm.lu_factor(matrix, reuse=prev)
             self.reference = signature.copy()

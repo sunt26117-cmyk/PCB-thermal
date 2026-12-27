@@ -42,6 +42,7 @@ hiddenimports = [
     "shapely",
     "psutil",
     "threadpoolctl",
+    "pyamg",
     "scipy.interpolate",
     "scipy.special._ufuncs_cxx",
     "webview",
@@ -53,7 +54,7 @@ from importlib.metadata import distribution
 
 hiddenimports.append("pypardiso")
 binaries = []
-for package in ("pypardiso", "mkl", "onemkl-license", "intel-openmp", "tbb", "tcmlib", "intel-cmplr-lib-ur", "umf"):
+for package in ("pyamg", "pypardiso", "mkl", "onemkl-license", "intel-openmp", "tbb", "tcmlib", "intel-cmplr-lib-ur", "umf"):
     for entry in distribution(package).files or ():
         if entry.suffix.lower() == ".dll":
             binaries.append((str(entry.locate().resolve()), "."))

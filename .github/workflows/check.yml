@@ -34,6 +34,7 @@ jobs:
       - run: npm run test:stage3
       - run: npm run test:stage3h
       - run: npm run test:memory
+      - run: npm run test:stage4:v24
       - run: npm run test:adaptive
       - run: npm run test:v15:quadtree
       - run: npm run test:v15:full_fine
@@ -68,6 +69,7 @@ jobs:
       - run: python -m pip install -r desktop/requirements.txt
       - run: npm run check:solver-bundle
       - run: npm run test:stage4
+      - run: npm run test:stage4:v24
       - run: npm run test:core
       - run: npm run test:geometry4d1
       - run: npm run test:stage1

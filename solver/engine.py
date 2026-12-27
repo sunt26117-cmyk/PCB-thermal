@@ -783,6 +783,7 @@ def solve_prepared(d, context, observer=None):
         steady = pic_res['theta']
         if adaptive:
             info['cg_iterations'] = context['thermal_factor'].cg_iterations
+            info['cg_preconditioner'] = context['thermal_factor'].cg_info.copy()
             info['cg_max_residual_W'] = context['thermal_factor'].cg_residual
             info['boundary_factorizations'] = context['thermal_factor'].count
             info['boundary_refactors'] = context['thermal_factor'].retries

@@ -37,12 +37,17 @@ Windows EXE 支持离线求解。若电脑没有可用的 WebView2，可加 `--b
 npm run lint
 npm test
 npm run test:core
+npm run test:stage4:v24
 npm run test:desktop
 npm run build:release
 npm run check:solver-bundle
 ```
 
 `build:solver` 从 `solver/` 重新生成 `public/thermal.zip`。`build:html` 会先同步求解器，再用声明的 esbuild 依赖生成单文件 HTML。`build:desktop` 生成安装与打包套件。发布产物放在 `public/`。Windows 构建后可用 `python scripts/smoke-exe.py 路径\BLDC_PCB_Thermal_v1.0.exe` 检查启动、预览、求解和内存状态。
+
+V24 使用仓库内四层无刷驱动板。激活原生 Python 环境后，执行 `npm run test:stage4:v24 -- --full` 追加细网格和真板电热对照。预算不足或超时返回 2，不计通过。详见[工况与限制](docs/adaptive-4b.md#v24)。
+
+原生数值测试需要 NumPy、SciPy、Shapely 2、psutil、threadpoolctl。Windows 依赖清单还安装 PyPardiso/MKL 和 PyAMG；未安装 PyAMG 的环境仍可运行 Jacobi-CG，但大板会慢得多。
 
 ### Web 离线部署
 
