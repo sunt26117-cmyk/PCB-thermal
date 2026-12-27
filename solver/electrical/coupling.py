@@ -55,7 +55,7 @@ class JouleLoad:
 
     def _record_substep_thermal(self, state, time, margin, info):
         n = self.net
-        size = n.problem.board.layers * n.ny * n.nx
+        size = getattr(n, 'board_size', n.problem.board.layers * n.ny * n.nx)
         board_peak = float(np.max(state[:size]) + self.ambient)
         self.board_peak = max(self.board_peak, board_peak)
         self.peak = max(self.peak, board_peak, float(info['temperature_C']))
@@ -70,13 +70,17 @@ class JouleLoad:
 
     def capture(self, state, time, aux, powered):
         n = self.net
-        size = n.problem.board.layers*n.ny*n.nx
+        size = getattr(n, 'board_size', n.problem.board.layers*n.ny*n.nx)
         idx = int(np.argmax(state[:size]))
-        layer, row, col = np.unravel_index(idx, (n.problem.board.layers, n.ny, n.nx))
+
         temperature = float(state[idx]+self.ambient)
         self.board_peak = max(self.board_peak, temperature)
-        location = dict(kind='board', layer=int(layer)+1, x_mm=float((col+.5)*n.dx*1000),
-                        y_mm=float((row+.5)*n.dy*1000))
+        if hasattr(n, 'mesh'):
+            location = n.location(idx, self.circuit.barrels)
+        else:
+            layer, row, col = np.unravel_index(idx, (n.problem.board.layers, n.ny, n.nx))
+            location = dict(kind='board', layer=int(layer)+1, x_mm=float((col+.5)*n.dx*1000),
+                            y_mm=float((row+.5)*n.dy*1000))
         margin = self.limit-temperature
         limit_used = self.limit
         self.peak = max(self.peak, temperature)
@@ -92,7 +96,7 @@ class JouleLoad:
                 limit_used = tj_lim
                 temperature = tj
                 location = dict(kind='junction', name=name[3:])
-        if location['kind'] == 'board' and (margin < self.margin or (margin < 0 and self.first is None)):
+        if not hasattr(n, 'mesh') and location['kind'] == 'board' and (margin < self.margin or (margin < 0 and self.first is None)):
             location['via_indices_in_cell'] = [
                 i for i, via, _ in self.circuit.barrels
                 if min(n.nx-1, int(via.x/n.dx)) == col and min(n.ny-1, int(via.y/n.dy)) == row
@@ -164,9 +168,17 @@ def run_electrical(project, fine=False):
         d['nonlinear'] = {k: v for k, v in (d.get('nonlinear') or {}).items()
                           if k in ('tLimitC', 'runawayTempC', 'tolT', 'tolP', 'maxIter', 'relax')}
     d['nonlinear'] = dict(d['nonlinear'], enabled=True)
-    ctx = engine.prepare(d, distributed=True)
-    engine.check_budget(ctx['prob'], d, ctx['net'].nl, ctx['nx'], ctx['ny'],
-                        extra=circuit.size*2400 + circuit.mask.size*24)
+    requested = cfg.get('adaptive_mesh', d.get('adaptive_mesh')) or {}
+    adaptive = requested.get('enabled') and not fine
+    if adaptive:
+        d['adaptive_mesh'] = requested
+    ctx = engine.prepare(d, distributed=True, circuit=circuit if adaptive else None)
+    meta = ctx['info'].get('adaptive_mesh')
+    if not hasattr(ctx['net'], 'mesh'):
+        engine.check_budget(ctx['prob'], d, ctx['net'].nl, ctx['nx'], ctx['ny'],
+                            extra=circuit.size*2400 + circuit.mask.size*24)
+    mesh_mode = meta['mode'] if meta else ('full_fine' if fine else 'board')
+    spacing = meta['fine_cell_mm'] if meta else d['cell']
     circuit.map_to_heat(ctx['net'])
     if fine:
         ctx['notes'].append('电热耦合使用整板细网格，保留完整电流路径和窗口外铜耗。')
@@ -195,7 +207,9 @@ def run_electrical(project, fine=False):
         )
         electrical = circuit.report(current, temperatures, maps, thermal_ctx=thermal_ctx)
         electrical.update(summary, sample_s=load.powered_time, history=load.power_history,
-                          thermal_mesh='full_fine' if fine else 'board', thermal_cell_mm=d['cell'])
+                          thermal_mesh=mesh_mode, thermal_cell_mm=spacing)
+        if meta:
+            electrical['adaptive_mesh'] = meta
         result['electrical'] = electrical
         if not summary['resolved']:
             result.update(verdict='undetermined', verdict_label='无法判定')
@@ -210,5 +224,8 @@ def run_electrical(project, fine=False):
 
     if action == 'ampacity':
         bounds = search(evaluate, cfg.get('search') or {}, rated)
-        return dict(electrical=dict(ampacity=bounds, thermal_cell_mm=d['cell']), notes=ctx['notes'])
+        result = dict(ampacity=bounds, thermal_cell_mm=spacing)
+        if meta:
+            result.update(thermal_mesh=mesh_mode, adaptive_mesh=meta)
+        return dict(electrical=result, notes=ctx['notes'])
     return evaluate(rated, report=True)

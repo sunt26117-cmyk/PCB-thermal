@@ -870,7 +870,10 @@
 
               <!-- Electrical Mesh & Copper Resistivity -->
               <details class="sub-box" style="padding:5px 8px;">
-                <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#334155;">铜电阻率 ρ(T) 与电栅格精度</summary>
+                <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#334155;">铜电阻率 ρ(T) 与网格精度</summary>
+                <label title="用于电热耦合和载流反推。密集加密时自动回退到整板细网格。">
+                  <input id="inElAdaptive" type="checkbox"> 自适应热网格（四叉树）
+                </label>
                 <div class="form-grid-3" style="margin-top:6px;">
                   <div class="field">
                     <label for="inElPixelMm">像素 <span class="unit">mm</span></label>

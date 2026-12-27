@@ -124,6 +124,11 @@ class Circuit:
 
     def map_to_heat(self, net):
         """Area-weighted pixel scatter, with its transpose used for temperature sampling."""
+        self._fixed = None
+        if hasattr(net, 'mesh'):
+            from adaptive.projection import mapping
+            self.mapping = mapping(self, net)
+            return
         ny, nx = net.ny, net.nx
         t = self.topology
         k, y, x = np.nonzero(self.mask)

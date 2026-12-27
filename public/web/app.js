@@ -1107,6 +1107,7 @@ function syncElectricalForm() {
   $('inElSearchMax').value = el.search?.max_A ?? 80;
   $('inElSearchTol').value = el.search?.tolerance_A ?? 0.2;
   $('inElSearchTrials').value = el.search?.max_trials ?? 16;
+  $('inElAdaptive').checked = Boolean(el.adaptive_mesh?.enabled);
   $('inElPixelMm').value = el.pixel_mm ?? 0.1;
   $('inElCellMm').value = el.cell_mm ?? 0.2;
   $('inElRho').value = Number(((el.rho_ohm_m ?? 1.724e-8) * 1e9).toFixed(3));
@@ -2645,6 +2646,14 @@ function renderElectricalResults() {
       ? {
           label: '最大单孔电流 / J',
           val: `${Number(peakVia.peak_A ?? 0).toFixed(2)} A${peakVia.peak_A_mm2 != null ? ` · ${Number(peakVia.peak_A_mm2).toFixed(1)} A/mm²` : ''}`,
+        }
+      : null,
+    el.adaptive_mesh
+      ? {
+          label: '热网格',
+          val: el.thermal_mesh === 'quadtree'
+            ? `四叉树 · 自由度约为细网格的 ${(100 * el.adaptive_mesh.dof_ratio).toFixed(1)}%`
+            : el.adaptive_mesh.reason === 'dense_refinement' ? '整板细网格（加密密集）' : '整板细网格（热边界模型）',
         }
       : null,
     el.peak_C != null
@@ -4251,6 +4260,11 @@ function bindEvents() {
     bindNum('inElSearchMax', (v) => (ensureElectrical().search.max_A = Math.max(0.1, v)));
     bindNum('inElSearchTol', (v) => (ensureElectrical().search.tolerance_A = Math.max(0.001, v)));
     bindNum('inElSearchTrials', (v) => (ensureElectrical().search.max_trials = Math.max(3, Math.min(64, Math.round(v)))));
+    $('inElAdaptive').onchange = (event) => {
+      const el = ensureElectrical();
+      el.adaptive_mesh = { ...el.adaptive_mesh, enabled: event.target.checked };
+      store.markProjectDirty();
+    };
     bindNum('inElPixelMm', (v) => (ensureElectrical().pixel_mm = Math.max(0.005, Math.min(0.2, v))));
     bindNum('inElCellMm', (v) => (ensureElectrical().cell_mm = Math.max(0.005, Math.min(2.0, v))));
     bindNum('inElRho', (v) => (ensureElectrical().rho_ohm_m = Math.max(1e-10, v * 1e-9)));

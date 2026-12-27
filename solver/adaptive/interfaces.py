@@ -1,0 +1,212 @@
+"""Shared subfaces, through-plane links and exposed sides, in SI units."""
+from dataclasses import dataclass
+import numpy as np
+from pcbthermal import laminate, viawell
+
+
+@dataclass
+class Interfaces:
+    foil: np.ndarray       # (layer, face), includes series Cu-to-resin contacts
+    substrate: np.ndarray
+    vertical: np.ndarray   # (gap, leaf), dielectric only
+    vias: tuple            # start, end, G after eliminating the barrel nodes
+    slab: np.ndarray
+    sheet: np.ndarray
+    capacity: np.ndarray
+    layer_pairs: np.ndarray
+    sides: np.ndarray      # (leaf, normal axis, sign)
+
+
+def _exposed(mesh):
+    i, j, axis = mesh.faces.T
+    delta = mesh.origin[j, axis] - mesh.origin[i, axis]
+    occupied = np.zeros((len(mesh.size), 2, 2), bool)
+    occupied[i, axis, (delta > 0).astype(int)] = True
+    occupied[j, axis, (delta < 0).astype(int)] = True
+    cell, axis, side = np.nonzero(~occupied)
+    return np.column_stack((cell, axis, 2*side - 1))
+
+
+class _FootprintGrid:
+    """Read only the lattice pixels requested by the existing via well model."""
+
+    def __init__(self, mesh, sheet):
+        self.shape = mesh.shape
+        self.sheet = sheet
+        self.sizes = np.unique(mesh.size)
+        self.lookup = {(y, x, size): i for i, ((x, y), size) in
+                       enumerate(zip(mesh.origin, mesh.size))}
+
+    def leaf(self, row, col):
+        for size in self.sizes:
+            key = (row // size * size, col // size * size, size)
+            if key in self.lookup:
+                return self.lookup[key]
+        return None
+
+    def __getitem__(self, key):
+        cell = self.leaf(*key[-2:])
+        if len(key) == 2:
+            return float(cell is not None)
+        return self.sheet[key[0], cell]
+
+
+def _via_links(problem, mesh, sheet):
+    start, end, conductance = [], [], []
+    board = problem.board
+    if board.layers > 1 and problem.vias:
+        grid = _FootprintGrid(mesh, sheet)
+        blocks, _ = viawell.build(problem, board.gap_thicknesses(), grid, grid,
+                                  *mesh.pitch, *mesh.shape[::-1], 0., point_map=False)
+        n = len(mesh.size)
+        for rows, cols, weights, matrix in blocks:
+            # Distribute each reduced layer pair as parallel positive links.
+            # This preserves the well conductance for equal footprint temperatures
+            # and avoids dense within-layer terms in the graph Laplacian.
+            cells = [grid.leaf(r, c) for r, c in zip(rows, cols)]
+            for a, b in zip(*np.nonzero(np.triu(matrix, 1))):
+                start.extend(a*n + cell for cell in cells)
+                end.extend(b*n + cell for cell in cells)
+                conductance.extend(weights * matrix[a, b])
+    return (np.asarray(start, dtype=np.intp), np.asarray(end, dtype=np.intp),
+            np.asarray(conductance, dtype=float))
+
+
+def _copper_intervals(polygons, axis, tangent):
+    """Union of metal intervals on a normal ray, including overlapping zones."""
+    intervals = []
+    for polygon in polygons:
+        x, y = polygon[:, axis], polygon[:, 1-axis]
+        u, v = np.roll(x, 1), np.roll(y, 1)
+        hit = (y > tangent) != (v > tangent)
+        if hit.any():
+            crossing = x[hit] + (tangent-y[hit]) * (u[hit]-x[hit]) / (v[hit]-y[hit])
+            intervals.extend(np.sort(crossing).reshape(-1, 2))
+    merged = []
+    for start, stop in sorted(intervals, key=lambda pair: pair[0]):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(stop, merged[-1][1])
+        else:
+            merged.append([start, stop])
+    return merged
+
+
+def _cut_channels(problem, mesh, foil, thickness, k):
+    """Integrate parallel rays across drawn edges. Each ray includes every
+    resin gap in series, even a gap narrower than a finest lattice cell.
+    """
+    i, j, normal = mesh.faces.T
+    centers = mesh.centers
+    for layer, cells in mesh.cut_copper.items():
+        polygons = [z.polygon for z in problem.zones if z.layer == layer and z.fill]
+        touched = np.zeros(len(mesh.size), bool)
+        touched[cells] = True
+        for axis in (0, 1):
+            faces = np.flatnonzero((normal == axis) & (touched[i] | touched[j]))
+            # The halo makes every cut face a pair of finest-level neighbours.
+            tangent = 1-axis
+            lines = mesh.origin[i[faces], tangent]
+            order = np.argsort(lines)
+            groups = np.flatnonzero(np.diff(lines[order])) + 1
+            for group in np.split(order, groups):
+                if not group.size:
+                    continue
+                ids = faces[group]
+                left = np.minimum(centers[i[ids], axis], centers[j[ids], axis])
+                length = mesh.pitch[axis]
+                width = mesh.pitch[tangent]
+                foil[layer, ids] = 0
+                for offset in (.125, .375, .625, .875):
+                    y = (lines[group[0]] + offset) * width
+                    metal = np.zeros_like(left)
+                    for a, b in _copper_intervals(polygons, axis, y):
+                        metal += np.maximum(0., np.minimum(left+length, b) - np.maximum(left, a))
+                    resin = np.maximum(0., length-metal)
+                    resistance = metal / problem.board.materials.k_copper + resin / k[layer]
+                    foil[layer, ids] += thickness[layer] * width / (4 * resistance)
+
+
+def interfaces(problem, mesh, metal_area=None):
+    board = problem.board
+    mat = board.materials
+    slab = board.slab_thicknesses()
+    thickness = np.asarray(board.copper_thickness)
+    k, rho_cp = board.layer_laminate()
+    gap = board.gap_thicknesses()
+    kz = board.gap_properties()[0]
+    lam = laminate.nodes(board)
+    if lam is not None and metal_area is not None:
+        lam = laminate.nodes(board, laminate.n_for_gap(slab[0]-thickness[0], *laminate.parameters()))
+    if lam is not None:
+        slab = np.r_[lam.copper_slab, lam.slabs]
+        thickness = np.pad(thickness, (0, lam.count))
+        k = np.r_[k, np.full(lam.count, lam.k_inplane)]
+        rho_cp = np.r_[rho_cp, np.full(lam.count, lam.rho_cp)]
+        gap = np.full(lam.count, lam.gap)
+        kz = np.full(lam.count, lam.k_through)
+    if np.any(slab < thickness) or np.any(gap <= 0):
+        raise ValueError('Invalid stack-up thickness')
+    cu = np.pad(mesh.copper, ((0, len(slab)-board.layers), (0, 0)))
+    metal = cu * thickness[:, None]
+    dielectric = slab[:, None] - metal
+    capacity = mesh.area * (metal * mat.rho_copper * mat.cp_copper + dielectric * rho_cp[:, None])
+    sheet = metal * mat.k_copper + dielectric * k[:, None]
+
+    i, j, axis = mesh.faces.T
+    half = mesh.pitch[axis] / 2
+    di, dj = half * mesh.size[i], half * mesh.size[j]
+    width = mesh.pitch[1-axis] * mesh.size[j]
+    # Each leaf is uniform at the resolved mask scale. Resistances in each
+    # channel add normally, the two channels conduct in parallel.
+    foil_k = np.where(cu, mat.k_copper, k[:, None])
+    foil = thickness[:, None] * width / (di/foil_k[:, i] + dj/foil_k[:, j])
+    if mesh.cut_copper:
+        _cut_channels(problem, mesh, foil, thickness, k)
+    substrate = (k * (slab-thickness))[:, None] * width / (di+dj)
+    vertical = (kz/gap)[:, None] * mesh.area
+    vias = _via_links(problem, mesh, sheet)
+    pairs = [(a, a+1) for a in range(len(gap))]
+    if metal_area is not None and lam is not None:
+        capacity[0] += ((metal_area[0]-cu[0]*mesh.area)*thickness[0]
+                        * (mat.rho_copper*mat.cp_copper-rho_cp[0]))
+        vertical[0] = kz[0]*mesh.area/(gap[0]+(1-metal_area[0]/mesh.area)*thickness[0]/2)
+    elif metal_area is not None:
+        # Split each thick gap on the shared XY forest. Keep board layers first
+        # so electrical, heater and Cauer indices stay independent of the stack.
+        fill = metal_area / mesh.area
+        capacity = (slab[:, None]*mesh.area*rho_cp[:, None]
+                    + thickness[:, None]*metal_area*(mat.rho_copper*mat.cp_copper-rho_cp[:, None]))
+        bare = (1-fill)*thickness[:, None]/2
+        pairs, conductances, interiors = [], [], []
+        _, kxy, specific = board.gap_properties()
+        for a, d in enumerate(gap):
+            count = laminate.n_for_gap(d, *laminate.parameters())
+            if not board.h_side and np.all(fill[a:a+2] >= laminate.BARE):
+                count = 1
+            step = d/count
+            move = (d-step)/2
+            slab[a:a+2] -= move
+            capacity[a:a+2] -= specific[a]*move*mesh.area
+            substrate[a:a+2] -= kxy[a]*move*width/(di+dj)
+            sheet[a:a+2] -= kxy[a]*move
+            prev = a
+            for sub in range(count):
+                last = sub == count-1
+                nxt = a+1 if last else board.layers+len(interiors)
+                if not last:
+                    interiors.append((step, kxy[a], specific[a]))
+                distance = step + (bare[a] if sub == 0 else 0.) + (bare[a+1] if last else 0.)
+                pairs.append((prev, nxt))
+                conductances.append(kz[a]*mesh.area/distance)
+                prev = nxt
+        vertical = np.stack(conductances)
+        if interiors:
+            th, conductivity, density = np.asarray(interiors).T
+            extra = (th*conductivity)[:, None]
+            slab = np.r_[slab, th]
+            capacity = np.vstack((capacity, (th*density)[:, None]*mesh.area))
+            sheet = np.vstack((sheet, np.broadcast_to(extra, (len(th), len(mesh.size)))))
+            substrate = np.vstack((substrate, extra*width/(di+dj)))
+            foil = np.pad(foil, ((0, len(th)), (0, 0)))
+    return Interfaces(foil, substrate, vertical, vias, slab, sheet, capacity,
+                      np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh))

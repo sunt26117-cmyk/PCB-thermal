@@ -7,6 +7,7 @@ export function createDefaultElectrical() {
     action: 'coupled', // 'pick' | 'dc' | 'coupled' | 'ampacity'
     current_A: 20,
     temperature_C: 25,
+    adaptive_mesh: { enabled: false },
     pixel_mm: 0.1,
     cell_mm: 0.2,
     maps: true,
@@ -98,6 +99,14 @@ export function normalizeElectrical(raw) {
 
   return {
     enabled: Boolean(raw.enabled),
+    adaptive_mesh: {
+      enabled: Boolean(raw.adaptive_mesh?.enabled),
+      max_level: Math.max(0, Math.min(8, Math.round(finiteOr(raw.adaptive_mesh?.max_level, 2)))),
+      halo: raw.adaptive_mesh?.halo === 1 ? 1 : 2,
+      ...(raw.adaptive_mesh?.refine_radius_mm != null
+        ? { refine_radius_mm: Math.max(0, finiteOr(raw.adaptive_mesh.refine_radius_mm, 0)) }
+        : {}),
+    },
     action,
     current_A: Math.max(1e-6, finiteOr(raw.current_A, base.current_A)),
     temperature_C: finiteOr(raw.temperature_C, base.temperature_C),
@@ -129,6 +138,7 @@ export function serializeElectricalConfig(raw) {
   const norm = normalizeElectrical(raw);
   return {
     enabled: norm.enabled,
+    adaptive_mesh: { ...norm.adaptive_mesh },
     action: norm.action,
     current_A: norm.current_A,
     temperature_C: norm.temperature_C,
@@ -275,6 +285,7 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
     ports: solverPorts,
   };
 
+  if (el.adaptive_mesh.enabled && ['coupled', 'ampacity'].includes(action)) out.adaptive_mesh = el.adaptive_mesh;
   if (action === 'dc') {
     out.temperature_C = Number(el.temperature_C ?? project.ambient ?? 25);
   }

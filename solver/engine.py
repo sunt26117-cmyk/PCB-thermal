@@ -97,7 +97,7 @@ def _mesh_rings(edge, drills, box):
 def board(d, meta=None, artwork=None):
     cu = vals(d['cu'], 1, 500)
     L = len(cu)
-    check(2 <= L <= 12, '请输入 2 至 12 层铜厚')
+    check(1 <= L <= 12, '请输入 1 至 12 层铜厚')
     h, cell = vals([d['thick'], d['cell']], 0.1, 10)
     files = d.get('files', [])
     notes = []
@@ -158,12 +158,18 @@ def board(d, meta=None, artwork=None):
     kz, kxy, rho, cp = vals([d['kz'], d['kxy'], d['rho'], d['cp']], 0.001, 30000)
     if d.get('kcu') is not None:
         b.materials.k_copper = float(vals([d['kcu']], 50, 500)[0])
-    gaps = d['gaps'] or [(h - sum(cu) * 0.001) / (L - 1)] * (L - 1)
-    check(
-        len(gaps) == L - 1 and abs(sum(gaps) + sum(cu) * 0.001 - h) < 0.0005,
-        '介质厚度数量应等于层数减一，介质与铜厚之和须等于板厚',
-    )
-    b.dielectrics = [Dielectric(x * 0.001, 'FR4', kz, kxy, rho, cp) for x in vals(gaps, 0.001, 10)]
+    if L == 1:
+        check(not d.get('gaps') and h > cu[0]*.001, '单层板须保留基材厚度且无层间介质')
+        b.materials.k_fr4_through, b.materials.k_fr4_inplane = kz, kxy
+        b.materials.rho_fr4, b.materials.cp_fr4 = rho, cp
+        b.dielectrics = None
+    else:
+        gaps = d['gaps'] or [(h - sum(cu) * 0.001) / (L - 1)] * (L - 1)
+        check(
+            len(gaps) == L - 1 and abs(sum(gaps) + sum(cu) * 0.001 - h) < 0.0005,
+            '介质厚度数量应等于层数减一，介质与铜厚之和须等于板厚',
+        )
+        b.dielectrics = [Dielectric(x * 0.001, 'FR4', kz, kxy, rho, cp) for x in vals(gaps, 0.001, 10)]
     from pcbthermal.model import via_fill_k
     for row in d.get('vias', []):
         if isinstance(row, dict):
@@ -188,11 +194,12 @@ def _compute_boundary_flux(net, theta_board, b, amb):
     T3 = theta_board.reshape(net.nl, ny, nx)
     g_rad = getattr(net, 'g_rad_shell', np.zeros_like(net.g_top))
     q_top = float(((net.g_top + g_rad)[0] * T3[0]).sum())
-    q_bot = float(((net.g_bottom + g_rad)[L - 1] * T3[L - 1]).sum())
+    bottom = net.laminate_layers[-1] if L == 1 and net.laminate_layers else L-1
+    q_bot = float(((net.g_bottom + g_rad)[bottom] * T3[bottom]).sum())
     q_side = float((net.g_side * T3).sum())
     q_hs = float((net.g_heatsink * T3).sum())
     t_top_mean = float(T3[0][net.active].mean() + amb) if net.active.any() else amb
-    t_bot_mean = float(T3[L - 1][net.active].mean() + amb) if net.active.any() else amb
+    t_bot_mean = float(T3[bottom][net.active].mean() + amb) if net.active.any() else amb
     return dict(
         top_W=round(q_top, 4),
         bottom_W=round(q_bot, 4),
@@ -315,7 +322,7 @@ def check_budget(problem, d, layers, nx, ny, extra=0):
     return int(estimate)
 
 
-def prepare(d, preview=False, *, distributed=False):
+def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0):
     artwork = dict(gerber_layers=None, edge_outline=None, board_box_mm=None)
     cfg = d.get('nonlinear') or {}
     if not preview:
@@ -336,10 +343,13 @@ def prepare(d, preview=False, *, distributed=False):
     b = p.board
     w, h = b.width * 1000, b.height * 1000
     cell = d['cell']
-    check(w * h / cell ** 2 * b.layers < 650000, '网格过密，请增大单元尺寸')
-    # Guard before allocating dense coverage and copper masks in unknowns().
-    check_budget(p, d, b.layers, max(2, round(w / cell)), max(2, round(h / cell)))
-    n, L, nx, ny = fvm.unknowns(p, cell)
+    nx, ny = max(2, round(w / cell)), max(2, round(h / cell))
+    if circuit is None:
+        check(w * h / cell ** 2 * b.layers < 650000, '网格过密，请增大单元尺寸')
+        check_budget(p, d, b.layers, nx, ny, extra_bytes)
+        n, L, nx, ny = fvm.unknowns(p, cell)
+    else:
+        n, L = nx*ny*b.layers, b.layers
     info = dict(
         **meta,
         w=w,
@@ -382,7 +392,7 @@ def prepare(d, preview=False, *, distributed=False):
             info['stackup_templates'] = {}
         return info
 
-    estimate = check_budget(p, d, L, nx, ny)
+    estimate = check_budget(p, d, L, nx, ny, extra_bytes) if circuit is None else 0
     info['estimated_bytes'] = estimate
 
     src_rows = d.get('sources') or []
@@ -419,6 +429,19 @@ def prepare(d, preview=False, *, distributed=False):
             check(m != l or abs(x - u) >= (a + w0) / 2 - 1e-7 or abs(y - v) >= (c + h0) / 2 - 1e-7, '同层散热区重叠，请核对，避免重复计热导')
         seenpads.append((l, x, y, a, c))
         p.add_heatsink(int(l), extra, rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2))
+
+    if circuit is not None:
+        from adaptive.coupled import prepare as prepare_adaptive
+        ctx, meta = prepare_adaptive(p, d, circuit, info, artwork)
+        if ctx is not None:
+            return ctx
+        fine = dict(d, cell=meta['fine_cell_mm'])
+        if fine.get('files'):
+            fine['rasterMM'] = min(fine['rasterMM'], fine['cell']/10)
+        ctx = prepare(fine, distributed=True, extra_bytes=circuit.size*2400 + circuit.mask.size*24)
+        ctx['info']['adaptive_mesh'] = meta
+        ctx['notes'].append('自适应热网格回退至整板细网格：' + meta['reason'])
+        return ctx
 
     net = fvm.Network(p, nx, ny)
     if net.nl != L:
@@ -555,7 +578,9 @@ def solve_prepared(d, context, observer=None):
     base_state = context['base_state']
     nl_cfg = d.get('nonlinear') or {}
 
-    if nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion'):
+    adaptive = hasattr(net, 'mesh')
+    board_size = getattr(net, 'board_size', b.layers * nx * ny)
+    if not adaptive and (nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion')):
         T0_layers = np.full((b.layers, ny, nx), float(d['ambient']), dtype=float)
         apply_nonlinear_state(net, base_state, T0_layers, d)
 
@@ -574,6 +599,8 @@ def solve_prepared(d, context, observer=None):
     aux_map = {name: idx for name, idx in zip(info['aux_names'], aux)}
 
     def factor(A, bdr=border):
+        if adaptive:
+            return net.factor(A)
         return Bordered(A, bdr) if bdr else fvm.lu_factor(A)
 
     P = None
@@ -625,27 +652,39 @@ def solve_prepared(d, context, observer=None):
         def _global_picard_step(cur_theta, _it):
             nonlocal K, C, Q, ambient_g, aux, border, W, Q_ext_unit
             T_vec_C = cur_theta[:, 0] + amb
-            T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
-            shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
-
-            eff_h_step = apply_nonlinear_state(
-                net, base_state, T_layers_C, d, shell_in_C=shell_in_C,
-                air_C=T_vec_C[aux_map['Air']] if 'Air' in aux_map else None,
-            )
+            if adaptive:
+                eff_h_step = dict(h_top_eff=b.h_top, h_bot_eff=b.h_bottom, h_side_eff=b.h_side,
+                                  h_rad_top=0., h_rad_bot=0.)
+            else:
+                T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
+                shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
+                eff_h_step = apply_nonlinear_state(
+                    net, base_state, T_layers_C, d, shell_in_C=shell_in_C,
+                    air_C=T_vec_C[aux_map['Air']] if 'Air' in aux_map else None,
+                )
             powers, fb_t, f_warns = eval_component_powers(
                 d['sources'], p_models, T_vec_C, Q_unit_board, aux_map, amb
             )
             if observer is not None and observer.steady_override is not None:
                 powers[observer.indices] = observer.steady_override[observer.indices]
             saved_notes = len(info['notes'])
-            K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board, powers)
+            if adaptive:
+                Q = Q_ext_unit @ powers[:, None]
+                deferred = net.correction_rhs(cur_theta)
+                Q[:size, 0] += deferred
+            else:
+                K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board, powers)
             if joule is not None:
                 heat, loss = joule(cur_theta[:, 0], 1.)
                 Q[:size, 0] += heat
                 powers = np.append(powers, loss)
             del info['notes'][saved_notes:]
 
-            if joule is not None and run_mode == 'steady' and not border:
+            if adaptive:
+                if 'thermal_factor' not in context:
+                    context['thermal_factor'] = net.factor(K)
+                theta_new = context['thermal_factor'].solve(Q)
+            elif joule is not None and run_mode == 'steady' and not border:
                 # Reuse only identical thermal operators within this electrical search.
                 cached = context.get('thermal_lu')
                 if cached is None or (cached[0] != K).nnz:
@@ -657,6 +696,7 @@ def solve_prepared(d, context, observer=None):
                 theta_new = factor(K, border).solve(Q) if border else fvm.direct_solve(K, Q)
             return dict(
                 theta_new=theta_new,
+                deferred=deferred if adaptive else None,
                 powers=powers,
                 q_sum=max(float(Q.sum()), 1e-9),
                 fb_temps=fb_t,
@@ -666,10 +706,22 @@ def solve_prepared(d, context, observer=None):
 
         def _global_picard_conv(relaxed_theta, _powers, _dT, _dP, step_info):
             bal_err = float(np.max(np.abs(ambient_g @ relaxed_theta - Q.sum(0))))
-            return bal_err <= max(1e-8, 0.001 * step_info['q_sum'])
+            if bal_err > max(1e-8, 0.001 * step_info['q_sum']):
+                return False
+            if adaptive:
+                change = net.correction_rhs(relaxed_theta) - step_info['deferred']
+                return np.max(abs(change)) <= max(1e-12, 1e-5 * step_info['q_sum'])
+            return True
 
         pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv)
         steady = pic_res['theta']
+        if adaptive:
+            if run_mode != 'steady':
+                context.pop('thermal_factor', None)
+            # Report the flux at the accepted state, including tangential correction.
+            change = net.correction_rhs(steady) - pic_res['info']['deferred']
+            Q[:size, 0] += change
+            info['deferred_change_W'] = float(np.max(abs(change)))
         final_powers = pic_res['powers'].tolist()
         iter_used = pic_res['iterations']
         converged = pic_res['converged']
@@ -732,6 +784,10 @@ def solve_prepared(d, context, observer=None):
         if d.get('checkOnly') or d.get('fields') is False:
             return None, None
         full = P @ state if P is not None else state
+        if adaptive:
+            from adaptive.recovery import display_field
+            arr = display_field(net, full[:board_size])
+            return arr, [net.flux(full[:size, j]) for j in range(full.shape[1])]
         arr = full[:size].reshape(net.nl, ny, nx, -1)[:b.layers].transpose(3, 0, 1, 2).astype(np.float32)
         fluxes = [_compute_boundary_flux(net, full[:size, j], b, amb) for j in range(full.shape[1])]
         return arr, fluxes
@@ -862,7 +918,7 @@ def solve_prepared(d, context, observer=None):
         steady_conv = True if not nl_log else bool(nl_log.get('converged'))
         steady_reason = (nl_log['status'] if steady_fuse else ('completed' if steady_conv else 'not_converged')) if nl_log else 'completed'
         full_steady = P @ steady if P is not None else steady
-        peak_board_rise = float(np.max(full_steady[:b.layers * nx * ny]))
+        peak_board_rise = float(np.max(full_steady[:board_size]))
         if joule is not None:
             joule.capture(steady[:, 0], None, aux_map, powered=True)
         info.update(_build_verdict_meta(peak_board_rise, info['aux_steady'], steady_conv, steady_reason, steady_fuse))
@@ -975,7 +1031,7 @@ def solve_prepared(d, context, observer=None):
 
     def board_peak(state):
         values = P @ state if P is not None else state
-        return float(np.max(values[:b.layers * nx * ny]))
+        return float(np.max(values[:board_size]))
 
     peak_tr_rise = board_peak(x)
     peak_time = 0.

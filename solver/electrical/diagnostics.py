@@ -559,17 +559,21 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
         ambient = float(thermal_ctx['ambient'])
         limit_C = float(thermal_ctx['limit_C'])
         sources = thermal_ctx.get('sources') or []
-        board_size = net.problem.board.layers * net.ny * net.nx
-        board_T = state[:board_size].reshape((net.problem.board.layers, net.ny, net.nx)) + ambient
+        board_size = getattr(net, 'board_size', net.problem.board.layers * net.ny * net.nx)
+        board_T = state[:board_size] + ambient
         peak_board_C = float(np.max(board_T))
         max_rise_K = peak_board_C - ambient
 
         if max_rise_K >= 12.0 or peak_board_C >= 0.85 * limit_C:
             # Find global board hotspot
             h_idx = int(np.argmax(board_T))
-            hk, hr, hc = np.unravel_index(h_idx, board_T.shape)
-            hx = float((hc + 0.5) * net.dx * 1000.0)
-            hy = float((hr + 0.5) * net.dy * 1000.0)
+            if hasattr(net, 'mesh'):
+                pos = net.location(h_idx)
+                hk, hx, hy = pos['layer']-1, pos['x_mm'], pos['y_mm']
+            else:
+                hk, hr, hc = np.unravel_index(h_idx, (net.problem.board.layers, net.ny, net.nx))
+                hx = float((hc + 0.5) * net.dx * 1000.0)
+                hy = float((hr + 0.5) * net.dy * 1000.0)
             h_rise = peak_board_C - ambient
 
             # Inspect local electrical load & copper coverage around hotspot (±4 mm)

@@ -58,7 +58,8 @@ class ExceedanceTracker:
         self.aux_map = aux_map or {}
         self.cfg = resolve_event_config(config)
         self.net = load.net
-        self.board_size = self.net.problem.board.layers * self.net.ny * self.net.nx
+        self.board_size = getattr(self.net, 'board_size',
+                                  self.net.problem.board.layers * self.net.ny * self.net.nx)
         self.tj_nodes = [
             (name[3:], int(idx), float(load.tj_limits.get(name[3:], load.limit)))
             for name, idx in self.aux_map.items()
@@ -69,6 +70,8 @@ class ExceedanceTracker:
 
     def _board_location(self, idx):
         n = self.net
+        if hasattr(n, 'mesh'):
+            return n.location(idx, self.load.circuit.barrels)
         layer, row, col = np.unravel_index(int(idx), (n.problem.board.layers, n.ny, n.nx))
         vias = [
             i for i, via, _ in self.load.circuit.barrels

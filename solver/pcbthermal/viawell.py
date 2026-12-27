@@ -609,7 +609,7 @@ def _zone_index(problem, n_layers, masks=None):
     return list(zip(polys, boxes))
 
 
-def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None):
+def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None, *, point_map=True):
     """!
     @brief Couplings of every via of a problem on a grid.
     @param problem The Problem.
@@ -624,6 +624,7 @@ def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None):
     @param active Deprecated and ignored (optional). It was the boolean array (ny, nx) of the cells on the board; a via without board under its drill disc
            is skipped now instead of being moved to the nearest active cell, so nothing reads it. The FVM and FDM no longer pass it; the keyword stays
            only so that research code that calls build() with it keeps working.
+    @param point_map Set False to omit the dense legacy point map and return None for gz_via.
     @return Tuple (blocks, gz_via): blocks is a list of (rows, cols, w, G) with the cell indices (integer arrays), the weights (sum 1) and the
             layer-to-layer conductances G (L, L) in W/K; gz_via is the array (L-1, ny, nx) with the barrel conductance in the cell of the via centre
             (the point treatment of the earlier versions, kept for the Lumped model, which reads rings of cells). A via whose drill disc has no board
@@ -634,7 +635,7 @@ def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None):
     k_cu = b.materials.k_copper
     L = len(d) + 1
     blocks = []
-    gz_via = np.zeros((L - 1, ny, nx))
+    gz_via = np.zeros((L - 1, ny, nx)) if point_map else None
     oy = origin * dy / dx                      # lower y edge of row 0 (-dy/2 for the FDM nodes)
     d_barrel = barrel_length(b, d)             # the barrel is longer than the gap by half the copper thickness (BARREL_COPPER_FRACTION)
     masks = rim_masks(problem) if problem.vias else None                   # imported copper: the rim test reads the masks (once per build)
@@ -650,8 +651,9 @@ def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None):
             # No cell of the board under the drill disc: the via conducts nothing. (It used to be moved onto the nearest board cell at the full barrel
             # conductance, which made a via off the outline of a T worth 2.7 K instead of nothing.)
             continue
-        ip, jp = cell_index_of_point(v.x - origin, v.y - oy, nx, ny, dx, dy)
-        gz_via[:, ip, jp] += gv
+        if point_map:
+            ip, jp = cell_index_of_point(v.x - origin, v.y - oy, nx, ny, dx, dy)
+            gz_via[:, ip, jp] += gv
         ic, jc = max(w, key=w.get)
         # Sheet conductance per unit of board: the cell value carries the cover factor
         s_cell = [float(S[l, ic, jc]) / float(cover[ic, jc]) for l in range(L)]

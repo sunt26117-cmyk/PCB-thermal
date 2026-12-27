@@ -274,12 +274,13 @@ class PicardStepper:
     def _assemble(self, state, scale, forced):
         temp = state + self.ambient
         net = self.net
-        layers = temp[:self.unit.shape[0]].reshape(net.nl, net.ny, net.nx)[:net.problem.board.layers]
         if self.system is None or not self.fixed_matrix:
-            apply_nonlinear_state(
-                net, self.base, layers, self.data, master_board=self.master,
-                shell_in_C=temp[self.aux['Shell_in']] if 'Shell_in' in self.aux else None,
-                air_C=temp[self.aux['Air']] if 'Air' in self.aux else None)
+            if not hasattr(net, 'mesh'):
+                layers = temp[:self.unit.shape[0]].reshape(net.nl, net.ny, net.nx)[:net.problem.board.layers]
+                apply_nonlinear_state(
+                    net, self.base, layers, self.data, master_board=self.master,
+                    shell_in_C=temp[self.aux['Shell_in']] if 'Shell_in' in self.aux else None,
+                    air_C=temp[self.aux['Air']] if 'Air' in self.aux else None)
             info = dict(w=net.problem.board.width * 1000, h=net.problem.board.height * 1000, notes=[])
             K, C, Q, ground, _, border = extend(net, self.data, self.unit.copy(), info)
             cross = None
@@ -299,6 +300,9 @@ class PicardStepper:
             power[indices] = values
         K, C, Q, ground, border, cross = self.system
         rhs = Q @ power
+        if hasattr(net, 'mesh'):
+            # Evaluate both R(T) and the tangential flux at the implicit stage.
+            rhs[:net.C.size] += net.correction_rhs(state)
         if self.joule is not None:
             heat, watts = self.joule(state, scale)
             rhs[:len(heat)] += heat
@@ -319,7 +323,8 @@ class PicardStepper:
             except (RuntimeError, ValueError):
                 self.log['factor_retries'] += 1
         self.factor = None
-        self.factor = Bordered(matrix, border) if border else fvm.lu_factor(matrix)
+        factor = getattr(self.net, 'factor', fvm.lu_factor)
+        self.factor = Bordered(matrix, border) if border else factor(matrix)
         self.factor_scale = factor_scale
         self.log['factorizations'] += 1
         return self.factor.solve(rhs[:, None])[:, 0]
@@ -413,7 +418,13 @@ class PicardStepper:
                 log['max_iterations'] = max(log['max_iterations'], iteration)
                 log['max_dT_K'] = max(log['max_dT_K'], delta)
                 log['max_dP_pct'] = max(log['max_dP_pct'], 100 * dp)
-                log['max_residual_W'] = max(log['max_residual_W'], float(np.max(abs(matrix @ increment - rhs))))
+                residual = matrix @ increment - rhs
+                if hasattr(self.net, 'mesh'):
+                    change = self.net.correction_rhs(average - film_state)
+                    residual[:len(change)] -= change
+                    log['max_deferred_change_W'] = max(log.get('max_deferred_change_W', 0.),
+                                                       float(np.max(abs(change))))
+                log['max_residual_W'] = max(log['max_residual_W'], float(np.max(abs(residual))))
                 if 'worst_step' not in log or abs(budget['error_W']) > log['max_balance_W']:
                     log['max_balance_W'] = abs(budget['error_W'])
                     log['worst_step'] = dict(t_s=start + dt, **budget)

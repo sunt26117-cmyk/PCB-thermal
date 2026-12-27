@@ -90,7 +90,8 @@ def extend(net, d, Q, info):
     dyn_blocks = [blk for blk in d.get('heatsinkBlocks', []) if blk.get('dynamic') and blk.get('pads')]
     block_nodes = []
     b = net.problem.board
-    cell_area = net.cover * (net.dx * net.dy)
+    if dyn_blocks:
+        cell_area = net.cover * (net.dx * net.dy)
     for bi, blk in enumerate(dyn_blocks):
         bname = str(blk.get('name') or f'HS{bi + 1}')
         mass_kg = positive(blk.get('mass_g', 20.0), '散热块质量') * 1e-3

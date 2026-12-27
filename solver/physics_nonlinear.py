@@ -255,19 +255,20 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
     top_open = (1.0 - base_state['top_occ']) if deduct_tim else np.ones((ny, nx))
     bot_open = (1.0 - base_state['bot_occ']) if deduct_tim else np.ones((ny, nx))
 
+    bottom = net.laminate_layers[-1] if L == 1 and net.laminate_layers else L-1
     net.g_top[:] = 0.0
     net.g_bottom[:] = 0.0
     g_rad_shell = np.zeros_like(net.g_top)
 
     if env_mode == 'bare':
         net.g_top[0] = (h_top_conv + h_rad_top) * cell_area * top_open
-        net.g_bottom[L - 1] = (h_bot_conv + h_rad_bot) * cell_area * bot_open
+        net.g_bottom[bottom] = (h_bot_conv + h_rad_bot) * cell_area * bot_open
     else:
         net.g_top[0] = h_top_conv * cell_area * top_open
-        net.g_bottom[L - 1] = h_bot_conv * cell_area * bot_open
+        net.g_bottom[bottom] = h_bot_conv * cell_area * bot_open
         if rad_on:
             g_rad_shell[0] = h_rad_top * cell_area * top_open
-            g_rad_shell[L - 1] = h_rad_bot * cell_area * bot_open
+            g_rad_shell[bottom] = h_rad_bot * cell_area * bot_open
 
     h_side_base = float(base_state['h_side_base'])
     if h_side_base > 1e-12:
