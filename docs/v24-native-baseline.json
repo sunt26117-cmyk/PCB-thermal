@@ -1,0 +1,461 @@
+{
+  "status": "unverified",
+  "revision": "5f47c5330bb457ce57f5c7fb0fba9caedd95f493",
+  "solver_sha256": "4046a6d7737dd50588731586873602a505c7045027478a461d4fcef951b4b5d6",
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "python": "3.12.8",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cpu": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+  "versions": {
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "shapely": "2.2.0",
+    "pyamg": "5.4.1",
+    "pypardiso": "0.4.7",
+    "mkl": "2025.3.1",
+    "threadpoolctl": "3.8.0"
+  },
+  "full": true,
+  "require_amg": true,
+  "cases": [
+    {
+      "case": "fvm",
+      "parameter_mm": 2,
+      "status": "pass",
+      "wall_s": 24.968999999808148,
+      "exit_code": 0,
+      "result": {
+        "probes": [
+          84.79076286872075,
+          91.72558050539656,
+          85.35073102108416,
+          83.62394904972645,
+          81.46776357267952,
+          87.6366670994789
+        ],
+        "pixel_um": 50.0,
+        "balance": 6.03073146976385e-13,
+        "nodes": 17500,
+        "estimate": 354091392,
+        "peak_bytes": 180740096.0,
+        "seconds": 24.485000000102445
+      }
+    },
+    {
+      "case": "fvm",
+      "parameter_mm": 1,
+      "status": "pass",
+      "wall_s": 19.67200000002049,
+      "exit_code": 0,
+      "result": {
+        "probes": [
+          84.33453854010682,
+          90.14153956384615,
+          87.90445064866012,
+          85.90820384896779,
+          82.58103955274885,
+          88.98480620353499
+        ],
+        "pixel_um": 50.0,
+        "balance": 1.1217693440812582e-12,
+        "nodes": 70000,
+        "estimate": 462527517,
+        "peak_bytes": 280907776.0,
+        "seconds": 19.187000000150874
+      },
+      "adjacent_delta_K": 2.5537196275759584
+    },
+    {
+      "case": "electrical",
+      "parameter_mm": 1,
+      "status": "pass",
+      "wall_s": 14.484000000171363,
+      "exit_code": 0,
+      "result": {
+        "VIN": {
+          "effective_mOhm": 2.6769190801072336,
+          "kcl_error_A": 5.146461035110406e-10,
+          "power_error_W": 8.8662410746565e-12,
+          "topology_warnings": null
+        },
+        "U": {
+          "effective_mOhm": 1.0766465224884894,
+          "kcl_error_A": 2.6716406864579767e-12,
+          "power_error_W": 6.938893903907228e-17,
+          "topology_warnings": [
+            "检测到 2 处未解析亚像素/灰度桥接冲突（首处 L2 (4.650, 47.150) mm, subpixel_gap）：无源/弱电网络已记录告警放行，请谨慎复核"
+          ]
+        },
+        "bracket_A": [
+          19.828521892882563,
+          20.4837566857414
+        ],
+        "first": {
+          "kind": "board",
+          "layer": 2,
+          "x_mm": 28.5,
+          "y_mm": 87.50000000000001,
+          "via_indices_in_cell": [
+            14
+          ],
+          "time_s": null,
+          "temperature_C": 40.5704370829929,
+          "limit_C": 40.0,
+          "constraint": "temperature",
+          "method": "steady"
+        },
+        "peak_bytes": 410193920.0,
+        "seconds": 13.983999999938533
+      }
+    },
+    {
+      "case": "window",
+      "parameter_mm": 0.5,
+      "status": "pass",
+      "wall_s": 37.312999999849126,
+      "exit_code": 0,
+      "result": {
+        "Q1": {
+          "seam_K": 1.275054312801558,
+          "cut_pct": 0.010187904426928185,
+          "error_W": 8.903988657493755e-14,
+          "rating": "review",
+          "rise_K": 60.34768955288606
+        },
+        "Q2": {
+          "seam_K": 3.2506801384992983,
+          "cut_pct": 0.13434773076820283,
+          "error_W": 9.370282327836321e-14,
+          "rating": "review",
+          "rise_K": 64.17779310817998
+        },
+        "Q3": {
+          "seam_K": 2.139050579508769,
+          "cut_pct": 0.5480205737558252,
+          "error_W": 3.9190872769268026e-14,
+          "rating": "review",
+          "rise_K": 63.62824178041963
+        },
+        "Q4": {
+          "seam_K": 0.7624971310980868,
+          "cut_pct": 0.11513380987483446,
+          "error_W": 6.539213615042172e-14,
+          "rating": "pass",
+          "rise_K": 61.89955958376812
+        },
+        "Q5": {
+          "seam_K": 1.7112543389550865,
+          "cut_pct": 0.24527952688506716,
+          "error_W": 1.2423395645555502e-13,
+          "rating": "review",
+          "rise_K": 57.481205741295504
+        },
+        "Q6": {
+          "seam_K": 1.884653175702823,
+          "cut_pct": 0.0317617070148879,
+          "error_W": 8.115730310009894e-14,
+          "rating": "review",
+          "rise_K": 63.80634515034521
+        },
+        "peak_bytes": 230404096.0,
+        "seconds": 36.812000000150874
+      }
+    },
+    {
+      "case": "reference",
+      "parameter_mm": 0.125,
+      "status": "pass",
+      "wall_s": 2.765000000130385,
+      "exit_code": 0,
+      "result": {
+        "reference_cell_mm": 0.125,
+        "display_ny": 80,
+        "display_nx": 160,
+        "reference_dof": 64000,
+        "adaptive_dof": 24220,
+        "thermal_mesh": "quadtree",
+        "electrical_nodes": 1022,
+        "electrical_branches": 3860,
+        "maximum_K": 0.1836566925048828,
+        "p95_K": 0.14435215294361115,
+        "hotspot_K": 0.14343251169283633,
+        "drop_error_mV": 0.010959656193257672,
+        "resistance_error_mOhm": 0.0027399140486048523,
+        "drop_relative_error": 0.0004890615105819965,
+        "resistance_relative_error": 0.0004890615106338666,
+        "peak_bytes": 276520960.0,
+        "seconds": 2.2030000002123415
+      }
+    },
+    {
+      "case": "margin",
+      "parameter_mm": 4,
+      "status": "pass",
+      "wall_s": 35.359999999869615,
+      "exit_code": 0,
+      "result": {
+        "trials": [
+          {
+            "round": 1,
+            "margin_mm": 4.0,
+            "bounds": [
+              [
+                18,
+                25,
+                21,
+                28
+              ]
+            ],
+            "skipped": false,
+            "quality": [
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 2.9148792104090475,
+                "max_cut_delta_W": 0.00013823147122526969,
+                "cut_pct_of_steady_power": 0.013823147122526969
+              }
+            ],
+            "sources": [
+              [
+                "Q3"
+              ]
+            ],
+            "input_W": [
+              1.0
+            ],
+            "error_W": [
+              -5.765388166878438e-13
+            ],
+            "worst_K": 2.9148792104090475
+          }
+        ],
+        "stop": "fixed_complete",
+        "probes": {
+          "P_Q3": 65.06378013246379
+        },
+        "peak_bytes": 341254144.0,
+        "seconds": 34.875
+      }
+    },
+    {
+      "case": "margin",
+      "parameter_mm": 5,
+      "status": "budget",
+      "wall_s": 33.57899999991059,
+      "exit_code": 2,
+      "reason": "UNVERIFIED 包含介质节点后局部矩阵超限，请调粗细网格或缩小窗口"
+    },
+    {
+      "case": "expand",
+      "parameter_mm": 4,
+      "status": "budget",
+      "wall_s": 50.561999999918044,
+      "exit_code": 2,
+      "reason": "UNVERIFIED 包含介质节点后局部矩阵超限，请调粗细网格或缩小窗口"
+    },
+    {
+      "case": "fvm",
+      "parameter_mm": 0.5,
+      "status": "pass",
+      "wall_s": 25.20299999997951,
+      "exit_code": 0,
+      "result": {
+        "probes": [
+          85.60483364173257,
+          89.24091707685147,
+          89.77293099402341,
+          87.32833649537176,
+          83.45745562741979,
+          89.42737403574353
+        ],
+        "pixel_um": 50.0,
+        "balance": 1.9184653865522705e-12,
+        "nodes": 280000,
+        "estimate": 1180983287,
+        "peak_bytes": 837656576.0,
+        "seconds": 24.67200000002049
+      },
+      "adjacent_delta_K": 1.8684803453632952
+    },
+    {
+      "case": "window",
+      "parameter_mm": 0.25,
+      "status": "pass",
+      "wall_s": 66.85899999993853,
+      "exit_code": 0,
+      "result": {
+        "Q1": {
+          "seam_K": 1.0187138939668827,
+          "cut_pct": 0.030431914428330487,
+          "error_W": 3.964606420936434e-13,
+          "rating": "review",
+          "rise_K": 60.174662760508824
+        },
+        "Q2": {
+          "seam_K": 1.2910268910211116,
+          "cut_pct": 0.15748951165913683,
+          "error_W": -4.107825191113079e-14,
+          "rating": "review",
+          "rise_K": 65.21533026592303
+        },
+        "Q3": {
+          "seam_K": 1.2980493293409836,
+          "cut_pct": 0.47297190014077284,
+          "error_W": 2.1815882433884326e-13,
+          "rating": "review",
+          "rise_K": 64.62010211264274
+        },
+        "Q4": {
+          "seam_K": 0.5396806860376415,
+          "cut_pct": 0.14078368908108096,
+          "error_W": 4.2799097599299785e-13,
+          "rating": "pass",
+          "rise_K": 62.236112604944424
+        },
+        "Q5": {
+          "seam_K": 1.7049253681772214,
+          "cut_pct": 0.2125908463496584,
+          "error_W": 1.580957587066223e-13,
+          "rating": "review",
+          "rise_K": 57.92162897665668
+        },
+        "Q6": {
+          "seam_K": 1.6043988501646211,
+          "cut_pct": 0.04426969639390599,
+          "error_W": -4.070077608275824e-13,
+          "rating": "review",
+          "rise_K": 64.30274228870886
+        },
+        "peak_bytes": 335159296.0,
+        "seconds": 66.375
+      },
+      "adjacent_delta_K": 1.0375371577430457
+    },
+    {
+      "case": "window",
+      "parameter_mm": 0.125,
+      "status": "pass",
+      "wall_s": 88.45300000021234,
+      "exit_code": 0,
+      "result": {
+        "Q1": {
+          "seam_K": 0.8693945135293575,
+          "cut_pct": 0.030604231825615003,
+          "error_W": -2.0127233213429463e-12,
+          "rating": "pass",
+          "rise_K": 60.24736291135781
+        },
+        "Q2": {
+          "seam_K": 1.2491308683203997,
+          "cut_pct": 0.14470561599845277,
+          "error_W": 5.53113110868253e-13,
+          "rating": "review",
+          "rise_K": 65.34886392070871
+        },
+        "Q3": {
+          "seam_K": 2.9148792104089765,
+          "cut_pct": 0.013823147122549173,
+          "error_W": -5.764277943853813e-13,
+          "rating": "review",
+          "rise_K": 65.06378013246417
+        },
+        "Q4": {
+          "seam_K": 0.42086194278542166,
+          "cut_pct": 0.14094590388136208,
+          "error_W": -1.6144863224099026e-12,
+          "rating": "pass",
+          "rise_K": 62.21034210708216
+        },
+        "Q5": {
+          "seam_K": 1.5789490918670452,
+          "cut_pct": 0.20511612292579695,
+          "error_W": -3.873568132917171e-13,
+          "rating": "review",
+          "rise_K": 58.01408148088449
+        },
+        "Q6": {
+          "seam_K": 1.1987345464962686,
+          "cut_pct": 0.05775104813767751,
+          "error_W": 2.1894708268632712e-12,
+          "rating": "review",
+          "rise_K": 64.30189911833816
+        },
+        "peak_bytes": 580403200.0,
+        "seconds": 87.88999999989755
+      },
+      "adjacent_delta_K": 0.4436780198214336
+    },
+    {
+      "case": "q3",
+      "parameter_mm": 0.125,
+      "status": "pass",
+      "wall_s": 17.0,
+      "exit_code": 0,
+      "result": {
+        "Q3": {
+          "seam_K": 1.6790867362949413,
+          "cut_pct": 0.04189610600394689,
+          "error_W": -6.058487045379479e-13,
+          "rating": "review",
+          "rise_K": 65.09384953760475
+        },
+        "peak_bytes": 354541568.0,
+        "seconds": 16.45299999997951
+      }
+    },
+    {
+      "case": "regular",
+      "parameter_mm": 2,
+      "status": "pass",
+      "wall_s": 7.2189999998081475,
+      "exit_code": 0,
+      "result": {
+        "peak_C": 28.45854564744132,
+        "drop_mV": 27.270329206083854,
+        "ratio": null,
+        "nodes": null,
+        "solve_s": 4.687000000150874,
+        "solver": null,
+        "cg": null,
+        "iterations": null,
+        "peak_bytes": 241602560.0,
+        "seconds": 6.672000000020489
+      }
+    },
+    {
+      "case": "adaptive",
+      "parameter_mm": 2,
+      "status": "pass",
+      "wall_s": 99.01500000013039,
+      "exit_code": 0,
+      "result": {
+        "peak_C": 29.7322646185418,
+        "drop_mV": 27.279229595345985,
+        "ratio": 0.24636017456432194,
+        "nodes": 655627,
+        "solve_s": 96.32799999997951,
+        "solver": "cg",
+        "cg": {
+          "method": "amg",
+          "budget": {
+            "stage": "amg_setup",
+            "required_bytes": 1386153184,
+            "budget_bytes": 1444570726,
+            "rss_bytes": 529735680,
+            "available_bytes": 1805713408
+          },
+          "setup_s": 1.6027921000495553,
+          "setup_peak_bytes": 802279424.0
+        },
+        "iterations": 529,
+        "peak_bytes": 830533632.0,
+        "seconds": 98.40599999995902
+      },
+      "peak_delta_K": 1.2737189711004824,
+      "drop_rel": 0.0003263763042562484
+    }
+  ]
+}

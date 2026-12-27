@@ -1891,13 +1891,16 @@ def run_submodel(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirecti
             bounds=[list(b) for b in bounds_sig],
             skipped=False,
             quality=[r['quality'] for r in results],
+            sources=[list(r['sources']) for r in results],
+            input_W=[float(r['energy']['steady']['input_W']) for r in results],
+            error_W=[float(r['energy']['steady']['error_W']) for r in results],
         ))
 
         issues = {x for r in results for x in r['quality']['reasons']}
         outer_statuses = {r['outer_feedback']['status'] for r in results}
-        fused = any(is_fuse_status(s) for s in outer_statuses)
-        if fused:
-            stop_reason = 'extreme_temp_fuse' if 'extreme_temp_fuse' in outer_statuses else 'thermal_runaway_risk'
+        statuses = outer_statuses | issues if strategy == 'adaptive' else outer_statuses
+        if any(is_fuse_status(s) for s in statuses):
+            stop_reason = 'extreme_temp_fuse' if 'extreme_temp_fuse' in statuses else 'thermal_runaway_risk'
             break
 
         if strategy == 'full_board':
@@ -1908,12 +1911,12 @@ def run_submodel(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirecti
             break
 
         seam_issues = {'cut_flux', 'seam_temperature'}
-        blocking_issues = issues - seam_issues - {'source_resolution', 'limit_exceeded'}
+        blocking_issues = issues - seam_issues - {'source_resolution'}
+        if blocking_issues:
+            stop_reason = 'not_converged' if blocking_issues & {'picard', 'transient'} else 'review_stopped'
+            break
         if not issues.intersection(seam_issues):
             stop_reason = 'converged'
-            break
-        if blocking_issues:
-            stop_reason = 'not_converged' if ('picard' in blocking_issues or 'transient' in blocking_issues) else 'review_stopped'
             break
         all_full = all(
             info['cut_edges_count'] == 0 for info in infos

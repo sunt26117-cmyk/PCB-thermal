@@ -1,7 +1,11 @@
 """Real BLDC acceptance. Each case has a fresh RSS high-water mark and deadline."""
 import argparse
+import hashlib
+import importlib.metadata
 import json
 import math
+import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -73,6 +77,7 @@ def electrical(d, problem, artwork):
     a = engine.run(d)['electrical']['ampacity']
     lo, hi = a['lower_A'], a['upper_A']
     assert a['status'] == 'bracketed' and lo == a['allowable_A'] and 0 < hi-lo <= 1
+    assert 19 < lo < hi < 21, (lo, hi)
     trials = {t['current_A']: t for t in a['trials'] if t['resolved']}
     assert not trials[lo]['exceeded'] and trials[hi]['exceeded']
     assert a['first_exceeded']['constraint'] == 'temperature' and trials[lo]['peak_C'] <= 40 < trials[hi]['peak_C']
@@ -101,11 +106,43 @@ def windows(d, fine, single):
     return result
 
 
-def case(kind, cell):
+def seam_study(d, kind, margin):
+    import submodel
+    auto = kind == 'expand'
+    names = list(MOS) if auto else ['Q3']
+    d.update(cell=2., submodel=dict(window_strategy='adaptive' if auto else 'fixed',
+                                   multi_window=auto, max_margin_trials=2))
+    first = submodel.run_submodel(d, margin_mm=margin, fine_cell_mm=.5 if auto else .125,
+                                  target_names=names, bidirectional_power=False)
+    trials = first['margin_trials']
+    for trial in trials:
+        if trial['skipped']:
+            continue
+        groups = trial['sources']
+        assert sorted(q for group in groups for q in group) == names, groups
+        for group, power, error, quality in zip(groups, trial['input_W'], trial['error_W'],
+                                                 trial['quality'], strict=True):
+            assert math.isclose(power, len(group)) and abs(error) < 1e-6
+            assert 0 <= quality['cut_pct_of_steady_power'] < 5
+            seam = quality['seam_max_K']
+            assert math.isfinite(seam) and seam >= 0
+            assert set(quality['reasons']) <= {'seam_temperature'}
+            if seam > 1:
+                assert quality['rating'] == 'review' and 'seam_temperature' in quality['reasons']
+        trial['worst_K'] = max(q['seam_max_K'] for q in trial['quality'])
+    if auto:
+        assert len(trials) == 2 and not trials[-1]['skipped']
+    return dict(trials=trials, stop=first['stop_reason'], probes=first['probe_steady_rise_K'])
+
+
+def case(kind, cell, require_amg=False):
     import engine
     import verify_gerber
     from pcbthermal import memory
-    pixel = .15 if kind in ('adaptive', 'regular') else (.05 if kind == 'fvm' and cell == .5 else .1)
+    if kind == 'reference':
+        from verify_accuracy_reference import run
+        return run()
+    pixel = .15 if kind in ('adaptive', 'regular') else (.05 if kind == 'fvm' else .1)
     d, problem, artwork, _ = verify_gerber.fixture(BOARD.read_bytes(), pixel)
     assert problem.board.layers == 4 and len(problem.vias) == 307 and d['pth']
     assert all(math.isclose(v, .1, abs_tol=1e-6) for v in (problem.board.width, problem.board.height))
@@ -118,9 +155,19 @@ def case(kind, cell):
         d['electrical'] = dict(enabled=True, action='coupled', current_A=10., pixel_mm=pixel, cell_mm=2.,
                                ports=ports('VIN'), maps=False, alpha_per_K=.00393,
                                adaptive_mesh=dict(enabled=kind == 'adaptive', max_level=1, max_extra_level=2))
+        if require_amg and kind == 'adaptive':
+            d['electrical']['adaptive_mesh']['solver'] = 'cg'
         from adaptive.boundaries import FrozenFactor
         start = time.monotonic()
         solve = FrozenFactor.solve
+        setup = FrozenFactor._setup_amg
+
+        def checked_setup(factor, matrix):
+            setup(factor, matrix)
+            if require_amg and factor.cg_info.get('fallback') == 'budget':
+                raise memory.MemoryGuardError(f"AMG setup refused: {factor.cg_info['budget']}")
+            if require_amg and factor.preconditioner is None:
+                raise RuntimeError(f'AMG unavailable: {factor.cg_info}')
 
         def timed(factor, *args, **kwargs):
             result = solve(factor, *args, **kwargs)
@@ -129,19 +176,25 @@ def case(kind, cell):
             return result
 
         print('fixture ready; solving', kind, file=sys.stderr, flush=True)
-        with patch.object(FrozenFactor, 'solve', timed):
+        with patch.object(FrozenFactor, 'solve', timed), patch.object(FrozenFactor, '_setup_amg', checked_setup):
             r = engine.run(d)
         e = r['electrical']
         assert e['resolved'] and e['thermal_mesh'] == ('quadtree' if kind == 'adaptive' else 'board')
         meta = e.get('adaptive_mesh', {})
         if kind == 'adaptive':
             assert 0 < meta['dof_ratio'] < 1
+            if require_amg:
+                assert meta['solver'] == 'cg' and r['cg_preconditioner']['method'] == 'amg', r['cg_preconditioner']
+                assert r['cg_iterations'] > 0
         return dict(peak_C=e['peak_C'], drop_mV=e['drop_mV'], ratio=meta.get('dof_ratio'),
+                    nodes=meta.get('candidate_nodes'), solve_s=time.monotonic()-start,
                     solver=meta.get('solver'), cg=r.get('cg_preconditioner'), iterations=r.get('cg_iterations'))
     for name in MOS:
         part = d['parts'][name]
         d['sources'].append([name, 1, part['x'], part['y'], 4.5, 4., 1.])
         d['probes'].append(['P_'+name, 1, part['x'], part['y'], 1., 1.])
+    if kind in ('expand', 'margin'):
+        return seam_study(d, kind, cell)
     if kind == 'fvm':
         if cell == 2:
             with patch.object(memory, 'available_bytes', return_value=2*1024**3):
@@ -155,19 +208,29 @@ def case(kind, cell):
         assert r['nodes'] == 7*round(100/cell)**2 and abs(r['balance']) < 1e-6 and r['power_W'] == [6.]
         probes = [25+v for v in r['steady'][0]]
         assert len(probes) == 6 and all(75 < v < 100 for v in probes)
-        return dict(probes=probes, balance=r['balance'], nodes=r['nodes'], estimate=r['estimated_bytes'])
+        assert math.isclose(r['pixel_um'], 50., abs_tol=.01)
+        return dict(probes=probes, pixel_um=r['pixel_um'], balance=r['balance'], nodes=r['nodes'], estimate=r['estimated_bytes'])
     d.update(cell=1. if kind == 'q3' else 2., rasterMM=.1)
     return windows(d, cell, kind == 'q3')
 
 
-def child(kind, cell):
+def budget_refusal(exc):
+    from pcbthermal.memory import MemoryGuardError
+    msg = str(exc)
+    return (isinstance(exc, MemoryGuardError) or
+            (msg.startswith('预计 ') and '个矩阵节点，内存' in msg and '超出预算' in msg) or
+            msg.split('，')[0] in {'电气掩膜超出预算', '电网络超出内存预算', '电热网络超出可用内存', '包含介质节点后局部矩阵超限',
+                                  '电路网络组装超出桌面内存预算', '结果打包超出桌面内存预算',
+                                  '四叉树矩阵超出内存预算', '四叉树平衡加密超出内存预算', '四叉树加密超出内存预算'})
+
+
+def child(kind, cell, require_amg=False):
     from pcbthermal import memory
     start = time.monotonic()
     try:
-        result = case(kind, cell)
+        result = case(kind, cell, require_amg)
     except ValueError as exc:
-        if not (str(exc).startswith('预计 ') and '超出预算' in str(exc) or
-                str(exc).endswith(('超出桌面内存预算', '超出内存预算'))):
+        if not budget_refusal(exc):
             raise
         print('UNVERIFIED', exc)
         return 2
@@ -176,24 +239,70 @@ def child(kind, cell):
     return 0
 
 
-def main(full):
+def main(full, require_amg, output, seams_only=False):
+    from pcbthermal.memory import MemoryGuardError
+    assert budget_refusal(MemoryGuardError('import'))
+    for msg in ('电气掩膜超出预算，请增大 pixel_mm 或减小模型', '电网络超出内存预算，请调整电网格或缩小选中网络', '电热网络超出可用内存'):
+        assert budget_refusal(ValueError(msg))
+    assert not budget_refusal(ValueError('CG 未收敛'))
     cases = [('fvm', 2), ('fvm', 1), ('electrical', 1), ('window', .5)]
-    if full:
-        cases += [('regular', 2), ('adaptive', 2), ('fvm', .5), ('window', .25), ('window', .125), ('q3', .125)]
+    cases.append(('reference', .125))
+    seams = [('margin', 4), ('margin', 5), ('expand', 4)]
+    if seams_only:
+        cases = seams
+    elif full:
+        cases += seams + [('fvm', .5), ('window', .25),
+                  ('window', .125), ('q3', .125), ('regular', 2), ('adaptive', 2)]
+    versions = {}
+    for name in ('numpy', 'scipy', 'shapely', 'pyamg', 'pypardiso', 'mkl', 'threadpoolctl'):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    root = BOARD.parents[2]
+    revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True).stdout.strip()
+    digest = hashlib.sha256()
+    for path in sorted((root/'solver').rglob('*.py')):
+        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(path.read_bytes().replace(b'\r\n', b'\n'))
+    report = dict(status='running', revision=revision, solver_sha256=digest.hexdigest(),
+                  board_sha256=hashlib.sha256(BOARD.read_bytes()).hexdigest(), python=platform.python_version(),
+                  platform=platform.platform(), cpu=platform.processor(), versions=versions,
+                  native_limits=os.environ.get('PCB_THERMAL_NATIVE_64BIT') == '1',
+                  full=full, require_amg=require_amg, seams_only=seams_only, cases=[])
+
+    def save(status):
+        report['status'] = status
+        if output:
+            output.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)+'\n', encoding='utf8')
+
     results = {}
     for kind, cell in cases:
         print('V24', kind, cell, flush=True)
         cmd = [sys.executable, '-B', '-X', 'utf8', __file__, '--child', kind, str(cell)]
+        if require_amg:
+            cmd.append('--require-amg')
+        record = dict(case=kind, parameter_mm=cell, status='running')
+        report['cases'].append(record)
+        save('running')
+        start = time.monotonic()
         try:
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, encoding='utf8', timeout=360)
         except subprocess.TimeoutExpired as exc:
+            record.update(status='timeout', wall_s=time.monotonic()-start)
             print('UNVERIFIED timeout', exc.stdout, flush=True)
             continue
+        record.update(wall_s=time.monotonic()-start, exit_code=proc.returncode)
         print(proc.stdout, flush=True)
         if proc.returncode == 2 and 'UNVERIFIED' in proc.stdout:
+            record.update(status='budget', reason=proc.stdout.strip())
             continue
-        proc.check_returncode()
+        if proc.returncode:
+            record['status'] = 'failed'
+            save('failed')
+            proc.check_returncode()
         result = results[kind, cell] = json.loads(proc.stdout.rsplit('RESULT ', 1)[1])
+        record['result'] = result
         if kind in ('fvm', 'window') and (kind, 2*cell) in results:
             previous = results[kind, 2*cell]
             if kind == 'fvm':
@@ -201,21 +310,44 @@ def main(full):
             else:
                 delta = max(abs(previous[q]['rise_K']-result[q]['rise_K']) for q in MOS)
             print('adjacent probe delta K', delta, flush=True)
-            assert delta <= 4
+            record['adjacent_delta_K'] = delta
+            if not delta <= 4:
+                record['status'] = 'failed'
+                save('failed')
+                raise AssertionError(record)
         if kind == 'adaptive' and ('regular', 2) in results:
             coarse = results['regular', 2]
-            assert abs(result['peak_C']-coarse['peak_C']) < 4
-            assert math.isclose(result['drop_mV'], coarse['drop_mV'], rel_tol=.02)
+            record['peak_delta_K'] = abs(result['peak_C']-coarse['peak_C'])
+            record['drop_rel'] = abs(result['drop_mV']/coarse['drop_mV']-1)
+            if not (record['peak_delta_K'] < 4 and record['drop_rel'] <= .02):
+                record['status'] = 'failed'
+                save('failed')
+                raise AssertionError(record)
+        record['status'] = 'pass'
+        save('running')
     if len(results) != len(cases):
+        save('unverified')
         print('UNVERIFIED', set(cases)-results.keys())
         return 2
-    print('V24 regression PASS', 'full' if full else 'smoke')
+    save('pass')
+    print('V24 regression PASS', 'seams' if seams_only else 'full' if full else 'smoke')
     return 0
 
 
 if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('V24 requires assertions; disable Python optimization')
     parser = argparse.ArgumentParser()
     parser.add_argument('--full', action='store_true')
+    parser.add_argument('--require-amg', action='store_true')
+    parser.add_argument('--seams-only', action='store_true')
+    parser.add_argument('--report', type=Path)
     parser.add_argument('--child', nargs=2)
     args = parser.parse_args()
-    sys.exit(child(args.child[0], float(args.child[1])) if args.child else main(args.full))
+    if args.seams_only and (args.full or args.require_amg):
+        parser.error('--seams-only cannot replace a full run')
+    if args.report and (args.report.suffix != '.json' or args.report.exists()):
+        parser.error('--report requires a new .json path')
+    if args.child:
+        sys.exit(child(args.child[0], float(args.child[1]), args.require_amg))
+    sys.exit(main(args.full or args.require_amg, args.require_amg, args.report, args.seams_only))

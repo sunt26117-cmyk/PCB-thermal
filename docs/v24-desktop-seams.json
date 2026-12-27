@@ -1,0 +1,325 @@
+{
+  "status": "pass",
+  "revision": "5f47c5330bb457ce57f5c7fb0fba9caedd95f493",
+  "solver_sha256": "84d79ced520f749a2512b3d1b91f5d12db39dffff62bba2aa3ce7b1c99e128d1",
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "python": "3.12.8",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cpu": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+  "versions": {
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "shapely": "2.2.0",
+    "pyamg": "5.4.1",
+    "pypardiso": "0.4.7",
+    "mkl": "2025.3.1",
+    "threadpoolctl": "3.8.0"
+  },
+  "native_limits": true,
+  "full": false,
+  "require_amg": false,
+  "seams_only": true,
+  "cases": [
+    {
+      "case": "margin",
+      "parameter_mm": 4,
+      "status": "pass",
+      "wall_s": 43.21900000004098,
+      "exit_code": 0,
+      "result": {
+        "trials": [
+          {
+            "round": 1,
+            "margin_mm": 4.0,
+            "bounds": [
+              [
+                18,
+                25,
+                21,
+                28
+              ]
+            ],
+            "skipped": false,
+            "quality": [
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 2.9113007934056583,
+                "max_cut_delta_W": 0.00014828877554073916,
+                "cut_pct_of_steady_power": 0.014828877554073916
+              }
+            ],
+            "sources": [
+              [
+                "Q3"
+              ]
+            ],
+            "input_W": [
+              1.0
+            ],
+            "error_W": [
+              -2.5557334026871104e-13
+            ],
+            "worst_K": 2.9113007934056583
+          }
+        ],
+        "stop": "fixed_complete",
+        "probes": {
+          "P_Q3": 65.10512154239409
+        },
+        "peak_bytes": 343838720.0,
+        "seconds": 42.686999999918044
+      }
+    },
+    {
+      "case": "margin",
+      "parameter_mm": 5,
+      "status": "pass",
+      "wall_s": 48.53099999995902,
+      "exit_code": 0,
+      "result": {
+        "trials": [
+          {
+            "round": 1,
+            "margin_mm": 5.0,
+            "bounds": [
+              [
+                18,
+                26,
+                21,
+                30
+              ]
+            ],
+            "skipped": false,
+            "quality": [
+              {
+                "rating": "pass",
+                "reasons": [],
+                "seam_max_K": 0.9311022565596403,
+                "max_cut_delta_W": 0.005099887096892908,
+                "cut_pct_of_steady_power": 0.5099887096892908
+              }
+            ],
+            "sources": [
+              [
+                "Q3"
+              ]
+            ],
+            "input_W": [
+              1.0
+            ],
+            "error_W": [
+              -1.1601830607332886e-13
+            ],
+            "worst_K": 0.9311022565596403
+          }
+        ],
+        "stop": "fixed_complete",
+        "probes": {
+          "P_Q3": 64.6915458403765
+        },
+        "peak_bytes": 432250880.0,
+        "seconds": 47.98399999993853
+      }
+    },
+    {
+      "case": "expand",
+      "parameter_mm": 4,
+      "status": "pass",
+      "wall_s": 67.68700000015087,
+      "exit_code": 0,
+      "result": {
+        "trials": [
+          {
+            "round": 1,
+            "margin_mm": 4.0,
+            "bounds": [
+              [
+                11,
+                20,
+                12,
+                19
+              ],
+              [
+                2,
+                9,
+                12,
+                19
+              ],
+              [
+                18,
+                26,
+                21,
+                28
+              ],
+              [
+                8,
+                15,
+                22,
+                29
+              ],
+              [
+                10,
+                18,
+                40,
+                48
+              ],
+              [
+                2,
+                9,
+                36,
+                43
+              ]
+            ],
+            "skipped": false,
+            "quality": [
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 1.275054312801572,
+                "max_cut_delta_W": 0.00010187904426772754,
+                "cut_pct_of_steady_power": 0.010187904426772754
+              },
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 3.250680138499284,
+                "max_cut_delta_W": 0.0013434773076845818,
+                "cut_pct_of_steady_power": 0.13434773076845818
+              },
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 2.1390505795087584,
+                "max_cut_delta_W": 0.00548020573756014,
+                "cut_pct_of_steady_power": 0.548020573756014
+              },
+              {
+                "rating": "pass",
+                "reasons": [],
+                "seam_max_K": 0.7624971310980726,
+                "max_cut_delta_W": 0.0011513380987564492,
+                "cut_pct_of_steady_power": 0.11513380987564492
+              },
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 1.7112543389550794,
+                "max_cut_delta_W": 0.0024527952688513377,
+                "cut_pct_of_steady_power": 0.24527952688513377
+              },
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 1.884653175702823,
+                "max_cut_delta_W": 0.00031761707015021123,
+                "cut_pct_of_steady_power": 0.03176170701502112
+              }
+            ],
+            "sources": [
+              [
+                "Q1"
+              ],
+              [
+                "Q2"
+              ],
+              [
+                "Q3"
+              ],
+              [
+                "Q4"
+              ],
+              [
+                "Q5"
+              ],
+              [
+                "Q6"
+              ]
+            ],
+            "input_W": [
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "error_W": [
+              8.748557434046234e-14,
+              9.270362255620057e-14,
+              3.7414515929867775e-14,
+              6.938893903907228e-14,
+              1.2312373343092986e-13,
+              8.01581023779363e-14
+            ],
+            "worst_K": 3.250680138499284
+          },
+          {
+            "round": 2,
+            "margin_mm": 6.4,
+            "bounds": [
+              [
+                0,
+                29,
+                11,
+                48
+              ]
+            ],
+            "skipped": false,
+            "quality": [
+              {
+                "rating": "review",
+                "reasons": [
+                  "seam_temperature"
+                ],
+                "seam_max_K": 2.5292931698591588,
+                "max_cut_delta_W": 0.023010618640093572,
+                "cut_pct_of_steady_power": 0.3835103106682262
+              }
+            ],
+            "sources": [
+              [
+                "Q1",
+                "Q2",
+                "Q3",
+                "Q4",
+                "Q5",
+                "Q6"
+              ]
+            ],
+            "input_W": [
+              6.0
+            ],
+            "error_W": [
+              9.894307595459395e-13
+            ],
+            "worst_K": 2.5292931698591588
+          }
+        ],
+        "stop": "max_trials_reached",
+        "probes": {
+          "P_Q1": 60.75708561882482,
+          "P_Q2": 64.43263787880522,
+          "P_Q3": 64.78662004137834,
+          "P_Q4": 62.42830194071554,
+          "P_Q5": 58.772799401028664,
+          "P_Q6": 64.55661403652884
+        },
+        "peak_bytes": 444260352.0,
+        "seconds": 67.13999999989755
+      }
+    }
+  ]
+}
