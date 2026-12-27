@@ -1,0 +1,404 @@
+{
+  "status": "seam_pass",
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "local_mm": 0.5,
+  "reference_mm": 0.5,
+  "pixel_mm": 0.05,
+  "cells": [
+    1.0
+  ],
+  "margins": [
+    32.0
+  ],
+  "preflight": {
+    "0.4": {
+      "status": "refused",
+      "reason": "预计 437500 个矩阵节点，内存 1.89 GB 超出预算 1.47 GB，请调粗网格"
+    },
+    "0.25": {
+      "status": "refused",
+      "reason": "预计 1120000 个矩阵节点，内存 5.95 GB 超出预算 1.47 GB，请调粗网格"
+    }
+  },
+  "focus": {
+    "layer": 4,
+    "x_mm": 45.25,
+    "y_mm": 1.75
+  },
+  "windows": [
+    {
+      "global_mm": 1.0,
+      "margin_mm": 32.0,
+      "window_count": 1,
+      "bounds_mm": [
+        0.0,
+        78.0,
+        0.0,
+        100.0
+      ],
+      "area_fraction": 0.78,
+      "local_nodes": 219800,
+      "quality": {
+        "rating": "pass",
+        "reasons": [],
+        "seam_max_K": 0.18499981447414982,
+        "seam_location": {
+          "phase": "steady_full",
+          "layer": 3,
+          "x_mm": 77.75,
+          "y_mm": 34.75,
+          "sides": [
+            "right"
+          ],
+          "local_rise_K": 14.046030146030834,
+          "coarse_rise_K": 14.231029960504983,
+          "delta_K": -0.18499981447414982
+        },
+        "seam_samples": 200,
+        "seam_lengths_mm": {
+          "left": 0.0,
+          "right": 100.0,
+          "bottom": 0.0,
+          "top": 0.0
+        },
+        "max_cut_delta_W": 0.0030053359438680927,
+        "cut_pct_of_steady_power": 0.050088932397801544
+      },
+      "energy": {
+        "input_W": 6.0,
+        "ambient_W": 5.375483442476214,
+        "cut_W": 0.624516557522271,
+        "shared_W": 0.0,
+        "storage_W": 0.0,
+        "error_W": 1.5151213617059511e-12
+      },
+      "sides_diff_W": {
+        "left": 0.0,
+        "right": -0.00301,
+        "bottom": 0.0,
+        "top": 0.0
+      },
+      "probe_diff_K": {
+        "P_Q1": -0.020984820624754263,
+        "P_Q2": 0.05287840912411923,
+        "P_Q3": -0.02096110186850808,
+        "P_Q4": -0.005797615086692076,
+        "P_Q5": 0.031160169771020207,
+        "P_Q6": -0.03883714492175727
+      },
+      "max_probe_K": 0.05287840912411923,
+      "windows": [
+        {
+          "bounds_mm": [
+            0.0,
+            78.0,
+            0.0,
+            100.0
+          ],
+          "area_fraction": 0.78,
+          "local_nodes": 219800,
+          "sources": [
+            "Q1",
+            "Q2",
+            "Q3",
+            "Q4",
+            "Q5",
+            "Q6"
+          ],
+          "quality": {
+            "rating": "pass",
+            "reasons": [],
+            "seam_max_K": 0.18499981447414982,
+            "seam_location": {
+              "phase": "steady_full",
+              "layer": 3,
+              "x_mm": 77.75,
+              "y_mm": 34.75,
+              "sides": [
+                "right"
+              ],
+              "local_rise_K": 14.046030146030834,
+              "coarse_rise_K": 14.231029960504983,
+              "delta_K": -0.18499981447414982
+            },
+            "seam_samples": 200,
+            "seam_lengths_mm": {
+              "left": 0.0,
+              "right": 100.0,
+              "bottom": 0.0,
+              "top": 0.0
+            },
+            "max_cut_delta_W": 0.0030053359438680927,
+            "cut_pct_of_steady_power": 0.050088932397801544
+          },
+          "energy": {
+            "input_W": 6.0,
+            "ambient_W": 5.375483442476214,
+            "cut_W": 0.624516557522271,
+            "shared_W": 0.0,
+            "storage_W": 0.0,
+            "error_W": 1.5151213617059511e-12
+          },
+          "sides_diff_W": {
+            "left": 0.0,
+            "right": -0.00301,
+            "bottom": 0.0,
+            "top": 0.0
+          },
+          "probe_diff_K": {
+            "P_Q1": -0.020984820624754263,
+            "P_Q2": 0.05287840912411923,
+            "P_Q3": -0.02096110186850808,
+            "P_Q4": -0.005797615086692076,
+            "P_Q5": 0.031160169771020207,
+            "P_Q6": -0.03883714492175727
+          },
+          "max_probe_K": 0.05287840912411923
+        }
+      ],
+      "field": {
+        "audit": {
+          "grid_mm": {
+            "mx": 2,
+            "my": 2,
+            "dx_g": 1.0,
+            "dy_g": 1.0,
+            "dx_f": 0.5,
+            "dy_f": 0.5,
+            "pad_l": 0,
+            "pad_r": 1,
+            "pad_b": 0,
+            "pad_t": 0,
+            "nx_f": 157,
+            "ny_f": 200,
+            "sub_x0": 0.0,
+            "sub_y0": 0.0,
+            "sub_x1": 78.5,
+            "sub_y1": 100.0,
+            "x_I_min": 0.0,
+            "y_I_min": 0.0,
+            "x_I_max": 78.0,
+            "y_I_max": 100.0
+          },
+          "reference_shape": [
+            4,
+            200,
+            200
+          ],
+          "local_shape_with_B": [
+            4,
+            200,
+            157
+          ],
+          "layer_order": "Engine first four board nodes, 1-based; reference labels assumed in same order",
+          "global_raster_mm": 0.05,
+          "local_raster_mm": 0.05,
+          "local": {
+            "active_mismatch_cells": 0,
+            "max_abs_cover": 0.0,
+            "common_cells": 31200,
+            "max_abs_fill": 0.08815687894821167,
+            "max_abs_fill_by_layer": [
+              0.0,
+              0.01627451181411743,
+              0.08815687894821167,
+              0.0
+            ],
+            "mean_abs_fill_by_layer": [
+              0.0,
+              5.216189684011997e-07,
+              2.8255409919298614e-06,
+              0.0
+            ],
+            "changed_samples": 2
+          },
+          "coarse": {
+            "active_mismatch_cells": 0,
+            "max_abs_cover": 0.0,
+            "common_cells": 10000,
+            "max_abs_fill": 4.470348358154297e-08,
+            "max_abs_fill_by_layer": [
+              4.470348358154297e-08,
+              4.470348358154297e-08,
+              3.725290298461914e-08,
+              4.470348358154297e-08
+            ],
+            "mean_abs_fill_by_layer": [
+              5.763524677604437e-09,
+              2.536631654947996e-09,
+              1.028698170557618e-09,
+              3.960658796131611e-09
+            ],
+            "changed_samples": 6131
+          },
+          "excluded_reference_cells": 0
+        },
+        "convention": "Steady rise model minus reference; cell centers; first layer/y/x tie. Interior excludes B, includes seam (first inner row/column at cuts). Outside uses cover-weighted reference means. Stitched extends coarse cells as constants outside on 0.5 mm grid. P95 is linear over common active layer-cells; location is nearest observed magnitude.",
+        "interior": {
+          "samples": 124800,
+          "worst_signed_K": 0.31287899516618367,
+          "max_abs_K": 0.31287899516618367,
+          "worst_at": {
+            "layer": 3,
+            "x_mm": 59.75,
+            "y_mm": 85.25
+          },
+          "p95_abs_K": 0.09430836494016676,
+          "p95_nearest_at": {
+            "layer": 1,
+            "x_mm": 59.75,
+            "y_mm": 99.75
+          },
+          "model_peak_K": 67.54992144259906,
+          "reference_peak_K": 67.54326629638672,
+          "model_peak_at": {
+            "layer": 1,
+            "x_mm": 21.75,
+            "y_mm": 51.75
+          },
+          "reference_peak_at": {
+            "layer": 1,
+            "x_mm": 21.75,
+            "y_mm": 51.75
+          },
+          "peak_delta_K": 0.006655146212338536,
+          "peak_shift_layers": 0,
+          "peak_shift_mm": 0.0
+        },
+        "seam": {
+          "samples": 800,
+          "worst_signed_K": 0.22773201765970086,
+          "max_abs_K": 0.22773201765970086,
+          "worst_at": {
+            "layer": 1,
+            "x_mm": 77.75,
+            "y_mm": 91.25
+          },
+          "p95_abs_K": 0.19148191442774198,
+          "p95_nearest_at": {
+            "layer": 4,
+            "x_mm": 77.75,
+            "y_mm": 93.75
+          },
+          "model_peak_K": 16.05070345198288,
+          "reference_peak_K": 15.898715019226074,
+          "model_peak_at": {
+            "layer": 3,
+            "x_mm": 77.75,
+            "y_mm": 90.25
+          },
+          "reference_peak_at": {
+            "layer": 3,
+            "x_mm": 77.75,
+            "y_mm": 90.25
+          },
+          "peak_delta_K": 0.15198843275680574,
+          "peak_shift_layers": 0,
+          "peak_shift_mm": 0.0
+        },
+        "outside": {
+          "samples": 8800,
+          "worst_signed_K": 0.7719240996664265,
+          "max_abs_K": 0.7719240996664265,
+          "worst_at": {
+            "layer": 1,
+            "x_mm": 85.5,
+            "y_mm": 98.5
+          },
+          "p95_abs_K": 0.17872202448827915,
+          "p95_nearest_at": {
+            "layer": 2,
+            "x_mm": 80.5,
+            "y_mm": 94.5
+          },
+          "model_peak_K": 16.00209415029685,
+          "reference_peak_K": 15.813387155532837,
+          "model_peak_at": {
+            "layer": 3,
+            "x_mm": 78.5,
+            "y_mm": 89.5
+          },
+          "reference_peak_at": {
+            "layer": 3,
+            "x_mm": 78.5,
+            "y_mm": 88.5
+          },
+          "peak_delta_K": 0.18870699476401143,
+          "peak_shift_layers": 0,
+          "peak_shift_mm": 1.0
+        },
+        "stitched": {
+          "samples": 160000,
+          "worst_signed_K": 1.4372101638143757,
+          "max_abs_K": 1.4372101638143757,
+          "worst_at": {
+            "layer": 1,
+            "x_mm": 85.75,
+            "y_mm": 98.25
+          },
+          "p95_abs_K": 0.12626065136637674,
+          "p95_nearest_at": {
+            "layer": 4,
+            "x_mm": 68.25,
+            "y_mm": 91.25
+          },
+          "model_peak_K": 67.54992144259906,
+          "reference_peak_K": 67.54326629638672,
+          "model_peak_at": {
+            "layer": 1,
+            "x_mm": 21.75,
+            "y_mm": 51.75
+          },
+          "reference_peak_at": {
+            "layer": 1,
+            "x_mm": 21.75,
+            "y_mm": 51.75
+          },
+          "peak_delta_K": 0.006655146212338536,
+          "peak_shift_layers": 0,
+          "peak_shift_mm": 0.0
+        },
+        "focus": {
+          "layer": 4,
+          "x_mm": 45.25,
+          "y_mm": 1.75,
+          "inside_window": true,
+          "active": true,
+          "model_K": 23.593468719697178,
+          "reference_K": 23.595596313476562,
+          "delta_K": -0.00212759377938454,
+          "local_K": 23.593468719697178,
+          "coarse_K": 20.936551867403644
+        }
+      },
+      "focus": {
+        "layer": 4,
+        "x_mm": 45.25,
+        "y_mm": 1.75,
+        "inside_window": true,
+        "active": true,
+        "model_K": 23.593468719697178,
+        "reference_K": 23.595596313476562,
+        "delta_K": -0.00212759377938454,
+        "local_K": 23.593468719697178,
+        "coarse_K": 20.936551867403644
+      },
+      "seconds": 83.92200000002049
+    }
+  ],
+  "reference": {
+    "probes_K": {
+      "P_Q1": 60.60483364173256,
+      "P_Q2": 64.24091707685147,
+      "P_Q3": 64.77293099402341,
+      "P_Q4": 62.32833649537175,
+      "P_Q5": 58.45745562741979,
+      "P_Q6": 64.42737403574353
+    },
+    "nodes": 280000,
+    "balance_W": 1.9184653865522705e-12,
+    "pixel_um": 50.0,
+    "peak_rise_K": 67.54326629638672
+  },
+  "peak_bytes": 933920768.0
+}

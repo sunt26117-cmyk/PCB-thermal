@@ -56,7 +56,7 @@ def _coverage(cover, expected, fill, target):
                 mean_abs_fill_by_layer=diff.mean(axis=1).tolist(), changed_samples=int((diff != 0).sum()))
 
 
-def compare(raw, ref_field, ref_active, ref_fill):
+def compare(raw, ref_field, ref_active, ref_fill, focus=None):
     """ref_active is fractional board cover. Input arrays follow engine [layer,y,x]."""
     w = raw['window']
     g, f = raw['_global_ctx']['net'], raw['_sub_ctx']['net']
@@ -120,7 +120,7 @@ def compare(raw, ref_field, ref_active, ref_fill):
                  local=_coverage(f.cover[inner], cover[patch], f.fill[(slice(4), *inner)], fill[(slice(None), *patch)]),
                  coarse=_coverage(g.cover, weight / k**2, g.fill[:4], restrict(fill)),
                  excluded_reference_cells=int(((cover > 0) & ~mask).sum()))
-    return dict(audit=audit, convention='Steady rise model minus reference; cell centers; first layer/y/x tie. '
+    result = dict(audit=audit, convention='Steady rise model minus reference; cell centers; first layer/y/x tie. '
                 'Interior excludes B, includes seam (first inner row/column at cuts). Outside uses cover-weighted '
                 'reference means. Stitched extends coarse cells as constants outside on 0.5 mm grid. '
                 'P95 is linear over common active layer-cells; location is nearest observed magnitude.',
@@ -128,6 +128,21 @@ def compare(raw, ref_field, ref_active, ref_fill):
                 seam=_stats(local, target, seam & valid, step, x, y),
                 outside=_stats(coarse, restrict(ref), outside, h),
                 stitched=_stats(stitched, ref, mask, step))
+    if focus is not None:
+        layer, fx, fy = focus['layer'], focus['x_mm'], focus['y_mm']
+        col, row = int(round(fx/step-.5)), int(round(fy/step-.5))
+        if not (1 <= layer <= 4 and 0 <= row < shape[0] and 0 <= col < shape[1]):
+            raise ValueError('Invalid focus point')
+        inside = b*k <= row < t*k and l*k <= col < r*k
+        local_index = (slice(None), row-b*k, col-l*k) if inside else None
+        result['focus'] = dict(
+            layer=layer, x_mm=fx, y_mm=fy, inside_window=inside,
+            active=bool(ref_active[row, col] > 0), model_K=float(stitched[layer-1, row, col]),
+            reference_K=float(ref[layer-1, row, col]),
+            delta_K=float(stitched[layer-1, row, col]-ref[layer-1, row, col]),
+            local_K=float(local[layer-1, row-b*k, col-l*k]) if inside and valid[row-b*k, col-l*k] else None,
+            coarse_K=float(coarse[layer-1, row//k, col//k]))
+    return result
 
 
 def _self_test():

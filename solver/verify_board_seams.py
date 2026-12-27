@@ -1,4 +1,4 @@
-﻿"""BLDC six-source study. Same-scale full-board FVM is NOT a continuum solution."""
+"""BLDC six-source study. Same-scale full-board FVM is NOT a continuum solution."""
 import argparse
 import gc
 import hashlib
@@ -56,7 +56,7 @@ def reference(report):
     return field, net.cover.copy(), net.fill[:4].copy()
 
 
-def measure(data, margin, ref, probes):
+def measure(data, margin, ref, probes, focus=None):
     from verify_board_metrics import compare
     d = dict(data, submodel=dict(window_strategy='fixed', multi_window=True, seam_tol_K=1., flux_tol_pct=5.))
     raw = submodel.run_submodel(d, margin_mm=margin, fine_cell_mm=.5, target_names=list(MOS), bidirectional_power=False)
@@ -87,19 +87,20 @@ def measure(data, margin, ref, probes):
                     max_probe_K=max(w['max_probe_K'] for w in windows), field=None,
                     field_note='multi_window: per-window seam diagnostics only; no combined stitched field metric')
     w = windows[0]
-    stats = compare(raw, *ref)
+    stats = compare(raw, *ref, focus=focus)
     return dict(global_mm=d['cell'], margin_mm=margin, window_count=1, bounds_mm=w['bounds_mm'],
                 area_fraction=w['area_fraction'], local_nodes=w['local_nodes'],
                 quality=w['quality'], energy=w['energy'], sides_diff_W=w['sides_diff_W'],
-                probe_diff_K=w['probe_diff_K'], max_probe_K=w['max_probe_K'], windows=windows, field=stats)
+                probe_diff_K=w['probe_diff_K'], max_probe_K=w['max_probe_K'], windows=windows, field=stats,
+                focus=stats.get('focus'))
 
 
-def run(path, cells=(2., 1.), margins=(6.4, 10.24, 16.384)):
+def run(path, cells=(2., 1.), margins=(6.4, 10.24, 16.384), focus=None):
     if not submodel._NATIVE_64 or np.dtype(np.intp).itemsize != 8:
         raise RuntimeError('Use the x64 desktop setting PCB_THERMAL_NATIVE_64BIT=1')
     report = dict(status='running', board_sha256=hashlib.sha256(BOARD.read_bytes()).hexdigest(),
                   local_mm=.5, reference_mm=.5, pixel_mm=.05, cells=list(cells), margins=list(margins),
-                  preflight={}, windows=[])
+                  preflight={}, focus=focus, windows=[])
 
     def save():
         path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+'\n', encoding='utf8')
@@ -114,7 +115,7 @@ def run(path, cells=(2., 1.), margins=(6.4, 10.24, 16.384)):
             print('global / margin', cell, margin, flush=True)
             start = time.monotonic()
             try:
-                result = measure(data, margin, ref, report['reference']['probes_K'])
+                result = measure(data, margin, ref, report['reference']['probes_K'], focus=focus)
             except ValueError as exc:
                 if not budget_refusal(exc):
                     raise
@@ -140,12 +141,19 @@ if __name__ == '__main__':
     parser.add_argument('--report', required=True, type=Path)
     parser.add_argument('--cells', default='2,1')
     parser.add_argument('--margins', default='6.4,10.24,16.384')
+    parser.add_argument('--focus', help='optional layer,x_mm,y_mm for a fixed comparison point')
     args = parser.parse_args()
     output = args.report
     cells = tuple(float(x) for x in args.cells.split(','))
     margins = tuple(float(x) for x in args.margins.split(','))
+    focus = None
+    if args.focus:
+        values = [float(x) for x in args.focus.split(',')]
+        if len(values) != 3:
+            parser.error('focus must be layer,x_mm,y_mm')
+        focus = dict(layer=int(values[0]), x_mm=values[1], y_mm=values[2])
     if not cells or not margins or any(c not in (2., 1., .5) for c in cells):
         parser.error('cells must be selected from 2,1,0.5')
     if not __debug__ or output.exists() or output.suffix != '.json':
         parser.error('Enable assertions and specify a new JSON report')
-    sys.exit(run(output, cells, margins))
+    sys.exit(run(output, cells, margins, focus))
