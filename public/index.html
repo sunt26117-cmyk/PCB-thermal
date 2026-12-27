@@ -19,48 +19,113 @@
 </head>
 <body>
   <div class="cae-shell">
-    <!-- Top 3-Zone CAE Workstation Header -->
+    <!-- Slim 44px Single-Row CAE Workstation Header -->
     <header class="cae-header">
       <div class="header-brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="3"/>
+          <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" fill-opacity="0.18"/>
+          <path d="M12 3v4M12 17v4M3 12h4M17 12h4"/>
+        </svg>
         <h1>BLDC PCB Thermal</h1>
-        <span class="ver-tag">CAE v1.0.0</span>
-        <span id="offline" class="engine-status" data-state="loading">引擎加载中…</span>
+        <span class="ver-tag">v1.0</span>
+        <div class="header-status-pill" aria-label="运行状态">
+          <span id="offline" class="engine-status" data-state="loading">引擎加载中…</span>
+          <span id="nativeMemory" class="header-meta-chip" hidden></span>
+          <span id="workOutcome" class="header-meta-chip"></span>
+        </div>
       </div>
 
-      <div class="header-tools">
-        <button id="btnOpenProject" type="button" class="btn btn-dark">打开工程</button>
-        <input id="fileOpenProject" type="file" accept=".json" hidden>
-        <button id="btnRecoverProject" type="button" class="btn btn-dark" disabled>恢复副本</button>
-        <button id="btnSaveProject" type="button" class="btn btn-dark">保存工程</button>
-        <button id="btnLoadSampleZip" type="button" class="btn btn-dark">示例 Gerber</button>
-        <button id="btnResetDemo" type="button" class="btn btn-dark">恢复默认</button>
-        <a id="btnDownloadHtml" href="/download/BLDC_PCB_Thermal_v1.0.html" download="BLDC_PCB_Thermal_v1.0.html" class="btn btn-dark" data-server-only="true">下载单文件 HTML</a>
-        <a id="btnDownloadExeKit" href="/download/BLDC_PCB_Thermal_Windows_EXE_Kit.zip" download="BLDC_PCB_Thermal_Windows_EXE_Kit.zip" class="btn btn-dark" data-server-only="true" title="包含原生 64 位 Python 高速求解器与一键打包 .exe 脚本">下载 Windows EXE 套件</a>
-        <button id="btnGuide" type="button" class="btn btn-dark">工程指南</button>
+      <div id="modeSwitch" class="header-mode-switch" role="tablist" aria-label="求解模式">
+        <button type="button" class="mode-btn active" role="tab" aria-selected="true" data-solve-mode="thermal">热分析</button>
+        <button type="button" class="mode-btn" role="tab" aria-selected="false" data-solve-mode="coupled">电热耦合</button>
+        <button type="button" class="mode-btn" role="tab" aria-selected="false" data-solve-mode="ampacity">载流评估</button>
       </div>
 
       <div class="header-actions">
-        <button id="cancelWork" type="button" class="btn btn-danger" style="display:none;">停止计算</button>
-        <button id="btnRunSolve" type="button" class="btn btn-primary">开始仿真</button>
-      </div>
-    </header>
+        <div id="workProgress" class="header-progress-inline" hidden>
+          <progress aria-label="处理进度"></progress>
+          <span id="workProgressText"></span>
+        </div>
 
-    <section class="runtime-strip" aria-label="运行状态">
-      <span id="nativeMemory" hidden></span>
-      <span id="workOutcome"></span>
-      <div id="workProgress" hidden>
-        <progress aria-label="处理进度"></progress>
-        <span id="workProgressText"></span>
+        <div class="popover-anchor">
+          <button id="btnProjectMenu" type="button" class="btn btn-dark" aria-haspopup="true" aria-expanded="false">工程 ▾</button>
+          <div id="projectMenuPopover" class="cae-popover" role="menu" hidden>
+            <button id="btnOpenProject" type="button" class="menu-item" role="menuitem">打开工程 JSON…</button>
+            <button id="btnRecoverProject" type="button" class="menu-item" role="menuitem" disabled>恢复本地副本</button>
+            <button id="btnSaveProject" type="button" class="menu-item" role="menuitem">保存工程 JSON</button>
+            <div class="menu-divider"></div>
+            <button id="btnLoadSampleZip" type="button" class="menu-item" role="menuitem">加载示例 Gerber</button>
+            <button id="btnResetDemo" type="button" class="menu-item" role="menuitem">恢复默认演示</button>
+            <div class="menu-divider"></div>
+            <a id="btnDownloadHtml" href="/download/BLDC_PCB_Thermal_v1.0.html" download="BLDC_PCB_Thermal_v1.0.html" class="menu-item" role="menuitem" data-server-only="true">下载单文件 HTML</a>
+            <a id="btnDownloadExeKit" href="/download/BLDC_PCB_Thermal_Windows_EXE_Kit.zip" download="BLDC_PCB_Thermal_Windows_EXE_Kit.zip" class="menu-item" role="menuitem" data-server-only="true" title="包含原生 64 位 Python 高速求解器与一键打包 .exe 脚本">下载 Windows EXE 套件</a>
+            <div class="menu-divider"></div>
+            <button id="btnGuide" type="button" class="menu-item" role="menuitem">工程指南与快捷键</button>
+          </div>
+          <input id="fileOpenProject" type="file" accept=".json" hidden>
+        </div>
+
+        <button id="btnQuickSave" type="button" class="btn btn-dark btn-icon" title="保存工程 (Ctrl+S)" aria-label="保存工程">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+        </button>
+
+        <button id="btnThemeToggle" type="button" class="btn btn-dark btn-icon" title="切换浅色精密主题" aria-label="切换主题" aria-pressed="false">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" style="display:none;"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+
+        <button id="cancelWork" type="button" class="btn btn-danger" style="display:none;">停止</button>
+        <button id="btnRunSolve" type="button" class="btn btn-primary" title="运行仿真 (Ctrl+Enter)">开始热仿真</button>
       </div>
-    </section>
+      <div class="header-progress-bar" aria-hidden="true"></div>
+    </header>
 
     <!-- Main Split Workspace -->
     <main class="cae-workspace">
-      <!-- Left Collapsible Engineering Parameter Tree -->
-      <aside id="leftTree" class="left-tree" aria-label="仿真参数树">
+      <!-- Left 46px 5-Step Icon Rail + Focused Parameter Drawer -->
+      <div id="leftShell" class="left-shell">
+        <nav id="leftRail" class="left-rail" aria-label="参数模块导航">
+          <div class="rail-top">
+            <button type="button" class="rail-btn active" data-rail="board" aria-pressed="true" title="1. 板卡结构与叠层">
+              <span id="railBadgeBoard" class="rail-badge">4L</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span>板卡</span>
+            </button>
+            <button type="button" class="rail-btn" data-rail="devices" aria-pressed="false" title="4/5. 热源、Cauer 结温与测点">
+              <span id="railBadgeDevices" class="rail-badge">7</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v5M15 1v5M9 18v5M15 18v5M1 9h5M1 15h5M18 9h5M18 15h5"/></svg>
+              <span>器件</span>
+            </button>
+            <button type="button" class="rail-btn" data-rail="boundary" aria-pressed="false" title="2/3. 材料、对流辐射与外壳散热">
+              <span id="railBadgeBoundary" class="rail-badge">裸</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>
+              <span>边界</span>
+            </button>
+            <button type="button" class="rail-btn" data-rail="electrical" aria-pressed="false" title="7. 铜皮/过孔电流注入与电热耦合">
+              <span id="railBadgeElec" class="rail-badge">关</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span>电热</span>
+            </button>
+            <button type="button" class="rail-btn" data-rail="solve" aria-pressed="false" title="6. 工况模式与网格精度">
+              <span id="railBadgeSolve" class="rail-badge">脉</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>求解</span>
+            </button>
+          </div>
+          <div class="rail-bottom">
+            <button id="btnRailAll" type="button" class="rail-btn util" aria-pressed="false" title="切换显示全部参数组">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            </button>
+            <button id="btnCollapseLeft" type="button" class="rail-btn util" aria-expanded="true" title="折叠参数栏 ([)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+          </div>
+        </nav>
 
-        <!-- 1. Gerber & PCB Stackup -->
-        <details class="param-group" open>
+        <aside id="leftTree" class="left-tree" aria-label="仿真参数树">
+          <!-- 1. Gerber & PCB Stackup -->
+        <details class="param-group" open data-nav-group="board">
           <summary>
             <span>1. 板卡结构与叠层 (2–12 层)</span>
             <span id="sumBoardMeta" class="summary-meta">100×72 mm · 4L</span>
@@ -86,7 +151,7 @@
                 <span>Gerber 元件 / 焊盘定位</span>
                 <span id="compCountBadge" class="unit">0 项</span>
               </div>
-              <input id="inCompSearch" type="text" placeholder="搜索位号或型号（如 Q1、Rs、MOSFET）…" style="width:100%;padding:4px 7px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;">
+              <input id="inCompSearch" type="text" placeholder="搜索位号或型号（如 Q1、Rs、MOSFET）…" class="cae-input">
               <select id="selComponentType" aria-label="按元件候选类型筛选">
                 <option value="all">全部元件与焊盘</option>
                 <option value="mos">MOS 候选</option>
@@ -164,7 +229,7 @@
         </details>
 
         <!-- 2. Materials & Electro-Thermal Nonlinear Compensation -->
-        <details class="param-group">
+        <details class="param-group" data-nav-group="boundary">
           <summary>
             <span>2. 材料属性与电热非线性</span>
             <span id="sumMatMeta" class="summary-meta">线性 FVM</span>
@@ -289,7 +354,7 @@
         </details>
 
         <!-- 3. Boundaries, Enclosure & PCB->Enclosure Heatsink Wizard -->
-        <details class="param-group" open>
+        <details class="param-group" open data-nav-group="boundary">
           <summary>
             <span>3. 散热边界、外壳与散热片向导</span>
             <span id="sumBndMeta" class="summary-meta">裸板 · 25°C</span>
@@ -407,7 +472,7 @@
         </details>
 
         <!-- 4. Heat Sources, P(T) Coupling, & Probes -->
-        <details class="param-group" open>
+        <details class="param-group" open data-nav-group="devices">
           <summary>
             <span>4. 热源、P(T) 温漂与测温点</span>
             <span id="sumSrcMeta" class="summary-meta">7 热源 · 6 测点</span>
@@ -473,7 +538,7 @@
         </details>
 
         <!-- 5. Cauer Package Models -->
-        <details class="param-group">
+        <details class="param-group" data-nav-group="devices">
           <summary>
             <span>5. 器件封装 Cauer 结温模型 (1~6 阶)</span>
             <span id="sumPkgMeta" class="summary-meta">3 器件</span>
@@ -508,7 +573,7 @@
         </details>
 
         <!-- 6. Operating Conditions & Solver Settings -->
-        <details class="param-group" open>
+        <details class="param-group" open data-nav-group="solve">
           <summary>
             <span>6. 工况模式与网格精度</span>
             <span id="sumRunMeta" class="summary-meta">单次脉冲 · 2s</span>
@@ -692,8 +757,8 @@
                     <option value="">全部热源</option>
                   </select>
                 </div>
-                <details id="submodelAdvanced" style="border:1px solid #e2e8f0;border-radius:6px;padding:4px 8px;background:#f8fafc;">
-                  <summary style="cursor:pointer;font-size:11.5px;color:#334155;font-weight:600;">高级参数（收敛容差与窗口选项）</summary>
+                <details id="submodelAdvanced" class="sub-box">
+                  <summary class="summary-sub">高级参数（收敛容差与窗口选项）</summary>
                   <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
                     <div class="form-grid-3">
                       <div class="field">
@@ -725,7 +790,7 @@
         </details>
 
         <!-- 7. Copper / Via Current Injection & Electrothermal Coupling -->
-        <details id="secElectrical" class="param-group">
+        <details id="secElectrical" class="param-group" data-nav-group="electrical">
           <summary>
             <span>7. 铜皮/过孔电流注入与电热耦合</span>
             <span id="sumElMeta" class="summary-meta">未启用</span>
@@ -870,7 +935,7 @@
 
               <!-- Electrical Mesh & Copper Resistivity -->
               <details class="sub-box" style="padding:5px 8px;">
-                <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#334155;">铜电阻率 ρ(T) 与网格精度</summary>
+                <summary class="summary-sub">铜电阻率 ρ(T) 与网格精度</summary>
                 <label title="用于电热耦合和载流反推。密集加密时自动回退到整板细网格。">
                   <input id="inElAdaptive" type="checkbox"> 自适应热网格（四叉树）
                 </label>
@@ -908,55 +973,37 @@
             </div>
           </div>
         </details>
-      </aside>
+      
+        </aside>
+      </div>
 
       <!-- Resizable Split Handle -->
       <div id="splitHandle" class="split-handle" role="separator" aria-orientation="vertical" aria-label="调整参数栏宽度"></div>
 
       <!-- Right Main CAE Stage -->
       <section class="right-stage" aria-label="仿真视图与结果工作台">
-        <!-- Stale Result Warning Banner -->
-        <div id="staleBanner" class="stale-banner" role="status">
-          <span>当前参数已修改，正在显示上一次仿真结果（换层/旋转视角不丢失结果）。</span>
-          <button id="btnReRunStale" type="button" class="btn btn-xs btn-primary">重新仿真</button>
-        </div>
-
-        <!-- Viewport Control Bar -->
+        <!-- Single-Row Viewport Control Bar (36px) -->
         <div class="viewport-bar">
           <div class="seg-tabs" role="tablist" aria-label="主视图切换">
-            <button id="tabView2D" type="button" role="tab" aria-selected="true" class="active">2D 精确编辑</button>
-            <button id="tabView3D" type="button" role="tab" aria-selected="false">3D 模型与热图</button>
-            <button id="tabViewMatrix" type="button" role="tab" aria-selected="false">热耦合矩阵</button>
+            <button id="tabView2D" type="button" role="tab" aria-selected="true" class="active">2D 编辑</button>
+            <button id="tabView3D" type="button" role="tab" aria-selected="false">3D 视图</button>
+            <button id="tabViewMatrix" type="button" role="tab" aria-selected="false">耦合矩阵</button>
           </div>
 
+          <div id="layerStrip" class="layer-strip" aria-label="铜层切换"></div>
+
           <div class="viewport-controls">
-            <div id="layerStrip" class="layer-strip" aria-label="铜层切换"></div>
-
-            <select id="selMoment" aria-label="仿真时刻">
-              <option value="0">持续发热稳态</option>
-            </select>
-
-            <select id="selCase" aria-label="热源工况" style="display:none;"></select>
-
             <select id="selFieldOverlayMode" aria-label="物理场云图类型">
               <option value="temperature">温度场 (°C)</option>
               <option value="J_A_mm2">电流密度 (A/mm²)</option>
               <option value="drop_mV">相对压降 (mV)</option>
             </select>
 
-            <select id="selColormap" aria-label="云图配色">
-              <option value="turbo">Turbo 配色</option>
-              <option value="inferno">Inferno 配色</option>
-              <option value="viridis">Viridis 配色</option>
-              <option value="engineering">工程蓝红</option>
+            <select id="selMoment" aria-label="仿真时刻">
+              <option value="0">持续发热稳态</option>
             </select>
 
-            <select id="selScaleMode" aria-label="色标范围">
-              <option value="timeline">全时程峰值色标</option>
-              <option value="unified">全层统一色标</option>
-              <option value="layer">当前层自适应</option>
-              <option value="locked">锁定上下限</option>
-            </select>
+            <select id="selCase" aria-label="热源工况" style="display:none;"></select>
           </div>
         </div>
 
@@ -982,39 +1029,97 @@
           </div>
         </div>
 
+        
+
         <!-- Main Canvas Stage + Colorbar -->
         <div class="viewport-main">
+          <!-- Floating Zero-Shift Stale Result Pill -->
+          <div id="staleBanner" class="stale-banner" role="status">
+            <span>⚠ 参数已修改，显示上次结果</span>
+            <button id="btnReRunStale" type="button" class="btn btn-xs btn-primary">重新仿真</button>
+          </div>
+
           <!-- 2D Editor Pane -->
           <div id="pane2D" class="pane active">
-            <div class="cad-toolbar-2d">
-              <div class="row-bar">
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn btn-active" data-tool="select">选择/拖动</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="source">框选热源</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="probe">框选测点</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="pad">框选导热垫</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn" data-tool="inspect">点选测温</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_pick" title="点击铜皮预览整个连通网络与过孔">选网</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_in" title="框选物理入口接触区，或直接点击过孔吸附">入口IN</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_out" title="框选物理出口接触区，或直接点击过孔吸附">出口OUT</button>
-                <button type="button" class="btn btn-xs btn-dark tool2d-btn el-tool-btn" data-tool="el_rect" title="无 Gerber 时在当前层手画铜皮条">画铜皮</button>
-                <button id="btnUndo" type="button" class="btn btn-xs btn-dark">撤销</button>
-                <button id="btnRedo" type="button" class="btn btn-xs btn-dark">重做</button>
-                <button id="btnPickCurve2D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 2D 热图点选发热点，再点击生成该点的完整温升曲线">生成曲线</button>
-              </div>
-              <div class="row-bar">
-                <label class="check-label" style="color:#cbd5e1;font-size:11.5px;">
-                  <input id="chkShowSilk2D" type="checkbox" checked> 显示丝印/元件
-                </label>
-                <label class="check-label" style="color:#cbd5e1;font-size:11.5px;">
-                  <input id="chkShowHeat2D" type="checkbox" checked> 叠加温度云图
-                </label>
-                <button id="btnZoomReset" type="button" class="btn btn-xs btn-dark">适配视野</button>
-              </div>
-            </div>
             <div class="canvas-wrap">
               <canvas id="canvas2d" data-testid="pcb-2d-canvas"></canvas>
+
+              <!-- Floating Left Vertical CAD Icon Rail -->
+              <div class="cad-toolbar-2d" aria-label="2D CAD 工具栏">
+                <button type="button" class="btn btn-icon tool2d-btn btn-active" data-tool="select" title="选择/拖动 (V)" aria-label="选择/拖动">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon tool2d-btn" data-tool="source" title="框选热源 (H)" aria-label="框选热源">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 8c-2 2-2 4 0 6 2-2 2-4 0-6z"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon tool2d-btn" data-tool="probe" title="框选测点 (P)" aria-label="框选测点">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon tool2d-btn" data-tool="pad" title="框选导热垫 TIM (T)" aria-label="框选导热垫">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="12" rx="1.5"/><path d="M3 10h18M3 14h18"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon tool2d-btn" data-tool="inspect" title="点选测温 (I)" aria-label="点选测温">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>
+                </button>
+                <div class="cad-rail-sep"></div>
+                <button type="button" class="btn btn-icon tool2d-btn el-tool-btn" data-tool="el_pick" title="选网预览连通铜皮与过孔 (N)" aria-label="选网">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 12h4l6-6M11 12l6 6"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon tool2d-btn el-tool-btn" data-tool="el_in" title="框选入口 IN 接触区（或点选过孔）" aria-label="入口IN">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon tool2d-btn el-tool-btn" data-tool="el_out" title="框选出口 OUT 接触区（或点选过孔）" aria-label="出口OUT">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 15V3"/><polyline points="7 8 12 3 17 8"/><path d="M5 20h14"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon tool2d-btn el-tool-btn" data-tool="el_rect" title="无 Gerber 时手画铜皮条" aria-label="画铜皮">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="7" width="18" height="10" rx="1" stroke-dasharray="3 2"/></svg>
+                </button>
+                <div class="cad-rail-sep"></div>
+                <button id="btnUndo" type="button" class="btn btn-icon" title="撤销 (Ctrl+Z)" aria-label="撤销">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+                </button>
+                <button id="btnRedo" type="button" class="btn btn-icon" title="重做 (Ctrl+Y)" aria-label="重做">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
+                </button>
+                <button id="btnZoomReset" type="button" class="btn btn-icon" title="适配视野 (F)" aria-label="适配视野">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                </button>
+              </div>
+
+              <!-- Floating Display Toggle Pill -->
+              <div class="canvas-top-pill">
+                <label class="check-label"><input id="chkShowSilk2D" type="checkbox" checked> 丝印/元件</label>
+                <label class="check-label"><input id="chkShowHeat2D" type="checkbox" checked> 温度云图</label>
+              </div>
+
+              <!-- Gerber 3-Step Onboarding Checklist -->
+              <div id="gerberGuideCard" class="gerber-guide-card" hidden>
+                <div class="gerber-guide-head">
+                  <span>Gerber 快速上手</span>
+                  <button id="btnCloseGerberGuide" type="button" class="gerber-guide-close" aria-label="关闭引导">×</button>
+                </div>
+                <ul class="gerber-guide-list">
+                  <li id="ggStep1">① 核对板厚与各层铜厚</li>
+                  <li id="ggStep2">② 添加热源或框选电端口</li>
+                  <li id="ggStep3">③ 点击右上角运行仿真</li>
+                </ul>
+              </div>
+
+              <!-- Contextual 2D Selection Micro-Editor -->
+              <div id="ctxEditBar" class="ctx-edit-bar" hidden>
+                <span id="ctxEditTag" class="ctx-tag">热源</span>
+                <input id="ctxEditName" type="text" class="ctx-name" aria-label="名称">
+                <label id="ctxEditValWrap" style="display:inline-flex;align-items:center;gap:3px;">
+                  <input id="ctxEditVal" type="number" class="ctx-num" aria-label="数值">
+                  <span id="ctxEditValLabel" class="unit">W</span>
+                </label>
+                <select id="ctxEditLayer" aria-label="铜层"></select>
+                <button id="ctxEditDel" type="button" class="btn btn-xs btn-danger">删除</button>
+              </div>
+
               <div class="pick-hud">
                 <div id="hoverBadge2D" class="pick-badge">滚轮指针缩放 · 右键/空白拖动平移 · 仿真后点击读取温度</div>
+                <button id="btnPickCurve2D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 2D 热图点选发热点，再点击生成该点的完整温升曲线">+ 追踪曲线</button>
               </div>
             </div>
           </div>
@@ -1030,37 +1135,41 @@
                 <span class="legend-item"><span class="swatch" style="background:#f472b6;"></span>TIM/散热片</span>
                 <span class="legend-item"><span class="swatch" style="background:#f43f5e;"></span>热源</span>
               </div>
+
+              <!-- Collapsible Top-Right 3D Layers & Section Popover -->
+              <div id="dock3dLayersPopover" class="dock3d-layers-popover" hidden>
+                <label>Z 放大 <span style="display:inline-flex;align-items:center;gap:5px;"><input id="rngZScale" type="range" min="1" max="15" step="0.5" value="3"> <span id="lblZScale" class="mono">3.0×</span></span></label>
+                <label>层爆炸 <span style="display:inline-flex;align-items:center;gap:5px;"><input id="rngExplode" type="range" min="0" max="14" step="0.5" value="0"> <span id="lblExplode" class="mono">0mm</span></span></label>
+                <div class="dock3d-check-grid">
+                  <label><input id="chk3dDiel" type="checkbox" checked> 介质</label>
+                  <label><input id="chk3dComp" type="checkbox" checked> 元件</label>
+                  <label><input id="chk3dVias" type="checkbox" checked> 过孔</label>
+                  <label><input id="chk3dBnd" type="checkbox" checked> 边界箭头</label>
+                  <label><input id="chk3dEnc" type="checkbox" checked> 外壳</label>
+                </div>
+              </div>
+
+              <!-- Compact Bottom-Center Floating 3D Capsule -->
+              <div class="dock-3d">
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="iso">ISO</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="top">顶</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="bottom">底</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="front">前</button>
+                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="side">侧</button>
+                <select id="sel3dMode" aria-label="3D 显示模式">
+                  <option value="hybrid">铜皮+热图</option>
+                  <option value="thermal">纯热图</option>
+                  <option value="solid">实体</option>
+                </select>
+                <select id="selSoloLayer" aria-label="单层独显">
+                  <option value="-1">全部层</option>
+                </select>
+                <button id="btn3dLayersToggle" type="button" class="btn btn-xs btn-dark" aria-expanded="false">图层/爆炸 ▾</button>
+              </div>
+
               <div class="pick-hud">
                 <div id="pickBadge3D" class="pick-badge">左键旋转 · 右键平移 · 滚轮缩放 · 点击铜层表面读取精确温度</div>
-              </div>
-            </div>
-
-            <!-- Compact 3D Control Dock -->
-            <div class="dock-3d">
-              <div class="row-bar">
-                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="iso">ISO</button>
-                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="top">顶视</button>
-                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="bottom">底视</button>
-                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="front">前视</button>
-                <button type="button" class="btn btn-xs btn-dark cam3d-btn" data-cam="side">侧视</button>
-                <button id="btnPickCurve3D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 3D 热图点击发热点，再点击生成该点的完整温升曲线">生成曲线</button>
-                <select id="sel3dMode" aria-label="3D 显示模式" style="background:#0b1220;color:#f1f5f9;border:1px solid #334155;border-radius:4px;padding:2px 6px;">
-                  <option value="hybrid">铜皮+热图混合</option>
-                  <option value="thermal">纯温度云图</option>
-                  <option value="solid">实体结构</option>
-                </select>
-                <select id="selSoloLayer" aria-label="单层独显" style="background:#0b1220;color:#f1f5f9;border:1px solid #334155;border-radius:4px;padding:2px 6px;">
-                  <option value="-1">全部铜层</option>
-                </select>
-              </div>
-              <div class="row-bar">
-                <label>Z放大 <input id="rngZScale" type="range" min="1" max="15" step="0.5" value="3"> <span id="lblZScale" class="mono">3.0×</span></label>
-                <label>爆炸 <input id="rngExplode" type="range" min="0" max="14" step="0.5" value="0"> <span id="lblExplode" class="mono">0mm</span></label>
-                <label><input id="chk3dDiel" type="checkbox" checked> 介质</label>
-                <label><input id="chk3dComp" type="checkbox" checked> 元件</label>
-                <label><input id="chk3dVias" type="checkbox" checked> 过孔</label>
-                <label><input id="chk3dBnd" type="checkbox" checked> 边界箭头</label>
-                <label><input id="chk3dEnc" type="checkbox" checked> 外壳</label>
+                <button id="btnPickCurve3D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 3D 热图点击发热点，再点击生成该点的完整温升曲线">+ 追踪曲线</button>
               </div>
             </div>
           </div>
@@ -1070,9 +1179,34 @@
             <div id="matrixHost"></div>
           </div>
 
-          <!-- Right Vertical Colorbar -->
+          <!-- Right Vertical Colorbar + Popover Settings -->
           <aside class="colorbar-rail" aria-label="物理场色标">
-            <span id="colorbarUnit" class="colorbar-title">°C</span>
+            <div class="colorbar-head">
+              <span id="colorbarUnit" class="colorbar-title">°C</span>
+              <button id="btnColorbarCfg" type="button" class="colorbar-cfg-btn" title="色标与配色设置" aria-label="色标设置" aria-expanded="false">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              </button>
+            </div>
+            <div id="colorbarPopover" class="cae-popover colorbar-popover" hidden>
+              <div class="field">
+                <label for="selColormap">云图配色</label>
+                <select id="selColormap" aria-label="云图配色">
+                  <option value="turbo">Turbo 配色</option>
+                  <option value="inferno">Inferno 配色</option>
+                  <option value="viridis">Viridis 配色</option>
+                  <option value="engineering">工程蓝红</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="selScaleMode">色标范围</label>
+                <select id="selScaleMode" aria-label="色标范围">
+                  <option value="timeline">全时程峰值色标</option>
+                  <option value="unified">全层统一色标</option>
+                  <option value="layer">当前层自适应</option>
+                  <option value="locked">锁定上下限</option>
+                </select>
+              </div>
+            </div>
             <div class="colorbar-body">
               <canvas id="colorbarCanvas"></canvas>
               <div id="colorbarTicks" class="colorbar-ticks">
@@ -1087,36 +1221,42 @@
           </aside>
         </div>
 
-        <!-- Result KPI Summary Strip -->
-        <div class="kpi-strip" aria-label="仿真核心指标">
-          <div class="kpi-cell">
-            <span class="kpi-label">板面最高温度 (当前时刻)</span>
-            <span id="kpiMaxBoard" class="kpi-val">—</span>
-          </div>
-          <div class="kpi-cell">
-            <span class="kpi-label">最高芯片结温 Tj</span>
-            <span id="kpiMaxTj" class="kpi-val">—</span>
-          </div>
-          <div class="kpi-cell">
-            <span class="kpi-label">总发热功耗 ΣP</span>
-            <span id="kpiTotalP" class="kpi-val">—</span>
-          </div>
-          <div class="kpi-cell">
-            <span class="kpi-label">环境温度 / 裕量 (vs 限值)</span>
-            <span id="kpiMargin" class="kpi-val">—</span>
-          </div>
-          <div class="kpi-cell">
-            <span class="kpi-label">热流守恒误差</span>
-            <span id="kpiBalance" class="kpi-val">—</span>
-          </div>
-          <div class="kpi-cell">
-            <span class="kpi-label">求解状态 / 迭代轮次</span>
-            <span id="kpiStatus" class="kpi-val">待仿真</span>
-          </div>
-        </div>
+        <!-- Horizontal Resizable Handle -->
+        <div id="hSplitHandle" class="h-split-handle" role="separator" aria-orientation="horizontal" aria-label="调整结果区高度"></div>
 
-        <!-- Bottom Analytical Result Tabs -->
-        <section class="results-dock" aria-label="详细分析结果">
+        <!-- Unified Resizable Results Dock with Merged KPI Verdict Bar -->
+        <section id="resultsDock" class="results-dock" aria-label="详细分析结果">
+          <div class="kpi-strip" aria-label="仿真核心指标">
+            <div class="kpi-cell kpi-status-cell">
+              <span id="kpiStatus" class="kpi-val">待仿真</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">板面最高</span>
+              <span id="kpiMaxBoard" class="kpi-val">—</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">结温 Tj</span>
+              <span id="kpiMaxTj" class="kpi-val">—</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">ΣP</span>
+              <span id="kpiTotalP" class="kpi-val">—</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">裕量</span>
+              <span id="kpiMargin" class="kpi-val">—</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">守恒</span>
+              <span id="kpiBalance" class="kpi-val">—</span>
+            </div>
+            <div class="dock-size-controls" aria-label="结果区高度">
+              <button id="btnDockCollapse" type="button" class="dock-size-btn" title="收起结果区 (])">收起</button>
+              <button id="btnDockNormal" type="button" class="dock-size-btn active" title="标准高度">标准</button>
+              <button id="btnDockExpand" type="button" class="dock-size-btn" title="展开结果区">放大</button>
+            </div>
+          </div>
+
           <div class="results-tabs">
             <div class="tab-list" role="tablist">
               <button type="button" class="tab-btn active" data-rtab="curves">温升曲线</button>
@@ -1129,8 +1269,8 @@
             <div class="row-bar">
               <button id="btnExportElCsv" type="button" class="btn btn-xs" style="display:none;">导出电热 CSV</button>
               <button id="btnExportCsv" type="button" class="btn btn-xs">导出曲线 CSV</button>
-              <button id="btnExportReport" type="button" class="btn btn-xs">导出计算报告 JSON</button>
-              <button id="btnPrintReport" type="button" class="btn btn-xs">打印报告 / PDF</button>
+              <button id="btnExportReport" type="button" class="btn btn-xs">导出报告 JSON</button>
+              <button id="btnPrintReport" type="button" class="btn btn-xs">打印 / PDF</button>
             </div>
           </div>
 
@@ -1140,10 +1280,10 @@
             </div>
 
             <div id="rpanel-hotspots" class="res-panel">
-              <div class="form-grid" style="gap:12px;">
-                <div>
-                  <div style="font-weight:600;font-size:12px;margin-bottom:4px;">当前层局部峰值热点 Top-5（点击跳转定位）</div>
-                  <div class="mini-table-wrap" style="max-height:145px;">
+              <div class="hotspots-split">
+                <div class="hotspots-col">
+                  <div style="font-weight:600;font-size:11.5px;margin-bottom:4px;color:var(--text-secondary);">当前层局部峰值热点 Top-5（点击跳转定位）</div>
+                  <div class="mini-table-wrap">
                     <table class="mini-table">
                       <thead>
                         <tr><th>#</th><th>层</th><th>X (mm)</th><th>Y (mm)</th><th>温度 (°C)</th><th>温升 (K)</th><th>来源</th><th>曲线</th></tr>
@@ -1152,9 +1292,9 @@
                     </table>
                   </div>
                 </div>
-                <div>
-                  <div style="font-weight:600;font-size:12px;margin-bottom:4px;">测点、结温与散热块节点读数</div>
-                  <div class="mini-table-wrap" style="max-height:145px;">
+                <div class="hotspots-col">
+                  <div style="font-weight:600;font-size:11.5px;margin-bottom:4px;color:var(--text-secondary);">测点、结温与散热块节点读数</div>
+                  <div class="mini-table-wrap">
                     <table class="mini-table">
                       <thead>
                         <tr><th>节点名称</th><th>当前/末刻 (°C)</th><th>稳态 (°C)</th><th>稳态温升 (K)</th></tr>
@@ -1190,6 +1330,7 @@
               <div id="verifyHost" class="note-hint">可在完成主仿真后运行网格或时间步敏感性检查，或叠加实测热电偶曲线对比误差。</div>
             </div>
           </div>
+
         </section>
       </section>
     </main>
@@ -1300,7 +1441,7 @@
           <button id="btnPickPowerCsvFile" type="button" class="btn btn-xs">选择 CSV 文件</button>
           <input id="filePowerCsv" type="file" accept=".csv,.txt" hidden>
         </div>
-        <textarea id="txtPowerCsv" rows="4" class="mono" style="width:100%;font-size:11.5px;padding:6px;border:1px solid #cbd5e1;border-radius:4px;" placeholder="示例 1 (参数表):&#10;Ref,P0_W,Tref_C,Alpha_per_K,TempNode&#10;Q1_UH,4.5,25,0.0045,Junction&#10;&#10;示例 2 (实测点拟合):&#10;Ref,Temperature_C,Power_W&#10;Q1_UH,25,4.5&#10;Q1_UH,85,5.7&#10;Q1_UH,125,6.5"></textarea>
+        <textarea id="txtPowerCsv" rows="4" class="mono" class="cae-textarea mono" placeholder="示例 1 (参数表):&#10;Ref,P0_W,Tref_C,Alpha_per_K,TempNode&#10;Q1_UH,4.5,25,0.0045,Junction&#10;&#10;示例 2 (实测点拟合):&#10;Ref,Temperature_C,Power_W&#10;Q1_UH,25,4.5&#10;Q1_UH,85,5.7&#10;Q1_UH,125,6.5"></textarea>
         <div class="row-between">
           <span id="csvFitSummary" class="note-hint">粘贴或导入 CSV 后点击「解析并应用」</span>
           <button id="btnApplyPowerCsv" type="button" class="btn btn-xs btn-primary">解析并应用 CSV</button>
@@ -1338,7 +1479,7 @@
         <div id="pmParamsGrid" class="form-grid-3"></div>
         <div id="pmKrWrap" class="field" style="display:none;">
           <label for="pmKrTable">分段归一化 Rds(on) 倍率表 (每行 T_C, Kr)</label>
-          <textarea id="pmKrTable" rows="3" class="mono" style="font-size:11.5px;padding:5px;border:1px solid #cbd5e1;border-radius:4px;">25, 1.00
+          <textarea id="pmKrTable" rows="3" class="mono" class="cae-textarea mono">25, 1.00
 75, 1.28
 125, 1.62
 150, 1.82
@@ -1362,7 +1503,7 @@
       <button type="button" class="btn btn-xs btn-dark modal-close">关闭</button>
     </div>
     <div class="modal-content" style="gap:10px;">
-      <div class="closure-bar" style="font-size:11.5px;line-height:1.5;background:#eff6ff;border-color:#bfdbfe;color:#1e3a8a;">
+      <div class="closure-bar info" style="font-size:11.5px;line-height:1.5;">
         绑定后，该元件的输入功率 <strong>100% 注入第 1 级结节点 Tj</strong>（已从铜皮节点移除），经 R₁/C₁ → … → Rₙ/Cₙ 逐级传导，末级 Rₙ 按焊盘有效铜面积并联到 PCB。
       </div>
       <div class="row-between" style="flex-wrap:wrap;gap:8px;">
@@ -1402,7 +1543,7 @@
         <summary style="cursor:pointer;font-weight:600;font-size:12px;">从规格书 Foster (Rᵢ, τᵢ) 一键转换为 Cauer</summary>
         <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
           <span class="note-hint">每行填一组 <span class="mono">R_i(K/W), tau_i(s)</span>（逗号/空格/Tab 分隔，1~6 行）。采用对称 Lanczos 正交化精确转换，保留总热阻与瞬态阻抗 ZthJC(t)。</span>
-          <textarea id="txtFosterInput" rows="4" class="mono" style="width:100%;font-size:11.5px;padding:6px;border:1px solid #cbd5e1;border-radius:4px;" placeholder="0.08, 0.0001&#10;0.22, 0.0012&#10;0.45, 0.015&#10;0.65, 0.12"></textarea>
+          <textarea id="txtFosterInput" rows="4" class="mono" class="cae-textarea mono" placeholder="0.08, 0.0001&#10;0.22, 0.0012&#10;0.45, 0.015&#10;0.65, 0.12"></textarea>
           <div class="row-between" style="flex-wrap:wrap;gap:6px;">
             <span id="fosterConvMsg" class="note-hint"></span>
             <button id="btnConvertFoster" type="button" class="btn btn-xs btn-primary">转换为 Cauer 并填入</button>
@@ -1456,6 +1597,7 @@
       <p style="margin:0;"><strong>2. 2~6 层叠层一键推荐：</strong>根据总板厚与各层铜厚自动计算满足厚闭约束的 Core/Prepreg 介质厚度，修改任一介质层后自动保持对称并按比例重分配其余介质。</p>
       <p style="margin:0;"><strong>3. 电热非线性耦合：</strong>勾选后自动进入实际功耗直算模式（关闭 1 W 线性叠加），通过 Picard 阻尼迭代联合求解器件 P(T)（含 MOS 导通/开关损耗拆分及实测 CSV 自动 OLS 拟合）、铜皮 k_Cu(T)、自然对流与辐射换热，并给出迭代残差与热失控判据。</p>
       <p style="margin:0;"><strong>4. PCB→外壳散热片：</strong>向导支持快速等效 h_eq 与动态热容 C_block=m·cp 两种模式，0~2 s 短时大电流瞬态推荐使用动态热容模式以计入铝块吸热缓冲效应。</p>
+    <p style="margin:6px 0 0;border-top:1px solid var(--border-subtle);padding-top:8px;"><strong>5. 常用快捷键：</strong><kbd>V</kbd> 选择 · <kbd>H</kbd> 热源 · <kbd>P</kbd> 测点 · <kbd>T</kbd> 导热垫 · <kbd>I</kbd> 测温 · <kbd>N</kbd> 选网 · <kbd>F</kbd> 适配视野 · <kbd>1</kbd>–<kbd>9</kbd> 切层 · <kbd>Alt+1/2/3</kbd> 2D/3D/矩阵 · <kbd>[</kbd> 折叠左栏 · <kbd>]</kbd> 切换底栏 · <kbd>Space</kbd> 播放/暂停 · <kbd>Ctrl+Z/Y</kbd> 撤销/重做 · <kbd>Ctrl+S</kbd> 保存 · <kbd>Ctrl+Enter</kbd> 运行仿真。</p>
     </div>
     <div class="modal-foot">
       <button type="button" class="btn btn-primary modal-close">知道了</button>

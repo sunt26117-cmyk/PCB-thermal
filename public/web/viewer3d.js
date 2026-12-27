@@ -222,7 +222,8 @@ export class PCBViewer3D {
 
     // Scene & subtle studio engineering lighting
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#0b1220');
+    const stageBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-stage').trim() || '#0d1015';
+    this.scene.background = new THREE.Color(stageBg);
 
     // Environment map via RoomEnvironment for realistic metallic copper & aluminum speculars
     try {
@@ -354,6 +355,13 @@ export class PCBViewer3D {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.requestRender();
+  }
+
+  updateTheme() {
+    if (this.disposed || !this.scene) return;
+    const stageBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-stage').trim() || '#0d1015';
+    this.scene.background = new THREE.Color(stageBg);
     this.requestRender();
   }
 

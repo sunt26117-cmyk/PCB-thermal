@@ -7,6 +7,7 @@ import { resultCsv, calculationReport, downloadResult } from './result-export.js
 import { PCBEditor2D } from './canvas2d.js';
 import { PCBViewer3D } from './viewer3d.js';
 import { renderColorbar, renderCouplingMatrix, renderTransientChart } from './charts.js';
+import { initUiShell } from './ui-shell.js';
 import {
   CONVECTION_PRESETS,
   ENCLOSURE_MATERIAL_PRESETS,
@@ -1140,7 +1141,7 @@ function renderElectricalPortsTable() {
     Array.from({ length: p.layers }, (_, i) => `<option value="${i + 1}" ${i + 1 === cur ? 'selected' : ''}>L${i + 1}</option>`).join('');
 
   if (!el.ports.length) {
-    tbody.innerHTML = `<tr><td colspan="${isSplit ? 7 : 6}" style="color:#64748b;">点击上方「+ 入口 / + 出口」或在 2D 使用「入口IN / 出口OUT」框选接触区或吸附过孔</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="${isSplit ? 7 : 6}" style="color:var(--text-muted);">点击上方「+ 入口 / + 出口」或在 2D 使用「入口IN / 出口OUT」框选接触区或吸附过孔</td></tr>`;
     if (hint && !store.state.electricalRuntime.networkHighlight) hint.style.display = 'none';
     return;
   }
@@ -1270,7 +1271,7 @@ function renderElectricalManualGeomTables() {
           </tr>`
         )
         .join('')
-    : '<tr><td colspan="6" style="color:#64748b;">未添加手动铜皮条（点击「+ 铜条」或在 2D 用「画铜皮」框画）</td></tr>';
+    : '<tr><td colspan="6" style="color:var(--text-muted);">未添加手动铜皮条（点击「+ 铜条」或在 2D 用「画铜皮」框画）</td></tr>';
 
   rBody.querySelectorAll('.el-rect-in').forEach((inp) => {
     inp.onchange = () => {
@@ -1317,7 +1318,7 @@ function renderElectricalManualGeomTables() {
           </tr>`
         )
         .join('')
-    : '<tr><td colspan="6" style="color:#64748b;">未配置手动过孔阵列（多层换层导通时点击「+ 过孔阵」）</td></tr>';
+    : '<tr><td colspan="6" style="color:var(--text-muted);">未配置手动过孔阵列（多层换层导通时点击「+ 过孔阵」）</td></tr>';
 
   vBody.querySelectorAll('.el-va-in').forEach((inp) => {
     inp.onchange = () => {
@@ -1618,7 +1619,7 @@ function renderHeatsinkList() {
       <div class="row-between" style="padding:4px 0;border-bottom:1px solid #e2e8f0;font-size:11.5px;">
         <div>
           <strong>${escapeHtml(blk.name)}</strong>
-          <span class="mono" style="color:#475569;">(${blk.dynamic ? `动态 C=${calc.cBlock} J/K` : `等效 h=${calc.hEq} W/m²K`} · R_tot=${calc.rTotal} K/W)</span>
+          <span class="mono" style="color:var(--text-secondary);">(${blk.dynamic ? `动态 C=${calc.cBlock} J/K` : `等效 h=${calc.hEq} W/m²K`} · R_tot=${calc.rTotal} K/W)</span>
         </div>
         <button type="button" class="btn btn-xs del-hs-btn" data-idx="${idx}">删除</button>
       </div>
@@ -1721,7 +1722,7 @@ function renderSourcesTable() {
 
   if (!p.sources.length) {
     tbody.innerHTML =
-      '<tr><td colspan="9" style="color:#64748b;text-align:center;padding:8px;">当前无发热源（点击「+ 热源」或从 Gerber 元件列表添加；仿真至少需要 1 个热源）</td></tr>';
+      '<tr><td colspan="9" style="color:var(--text-muted);text-align:center;padding:8px;">当前无发热源（点击「+ 热源」或从 Gerber 元件列表添加；仿真至少需要 1 个热源）</td></tr>';
     return;
   }
 
@@ -1817,10 +1818,10 @@ function renderSourceAuditSummary() {
   }
   const warnCount = rows.filter((r) => r.warnings.length > 0).length;
   const header = warnCount > 0
-    ? `<div style="color:#b45309;font-weight:600;margin-bottom:2px;">热源覆盖校验（${warnCount} 项需关注 · 上次求解）：</div>`
-    : `<div style="color:#0f766e;font-weight:600;margin-bottom:2px;">热源覆盖校验（${rows.length} 项均无明显异常 · 上次求解）：</div>`;
+    ? `<div style="color:var(--warn-text);font-weight:600;margin-bottom:2px;">热源覆盖校验（${warnCount} 项需关注 · 上次求解）：</div>`
+    : `<div style="color:var(--accent);font-weight:600;margin-bottom:2px;">热源覆盖校验（${rows.length} 项均无明显异常 · 上次求解）：</div>`;
   const items = rows.map((r) => {
-    const warnTxt = r.warnings.length ? ` <span style="color:#b91c1c;">⚠ ${escapeHtml(r.warnings.join('、'))}</span>` : '';
+    const warnTxt = r.warnings.length ? ` <span style="color:var(--danger-text);">⚠ ${escapeHtml(r.warnings.join('、'))}</span>` : '';
     const modeTag = r.copperOnly ? '仅铜焊盘' : '几何面';
     return `<div class="mono" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">` +
       `<strong>${escapeHtml(r.name)}</strong> L${r.layer} ${r.powerW}W · 铜覆盖 ${r.rawPct ?? '—'}% / 网格 ${r.fillPct ?? '—'}% · ${modeTag} · 过孔 ${r.viaCount ?? 0}${warnTxt}` +
@@ -1836,7 +1837,7 @@ function renderProbesTable() {
 
   if (!p.probes.length) {
     tbody.innerHTML =
-      '<tr><td colspan="6" style="color:#64748b;text-align:center;padding:8px;">当前无测温点（允许 0 测点直接运行全板热场仿真）</td></tr>';
+      '<tr><td colspan="6" style="color:var(--text-muted);text-align:center;padding:8px;">当前无测温点（允许 0 测点直接运行全板热场仿真）</td></tr>';
     return;
   }
 
@@ -1900,7 +1901,7 @@ function renderPackagesTable() {
     const emptyMsg = noSrc
       ? '当前无发热源，封装绑定已同步清空（重新添加热源后可再配置）'
       : '尚未配置器件封装（未绑定时功率直接加在铜皮上；点击「+ 4阶封装」或热源表「铜皮」按钮改为结注热）';
-    tbody.innerHTML = `<tr><td colspan="6" style="color:#64748b;text-align:center;padding:8px;">${emptyMsg}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--text-muted);text-align:center;padding:8px;">${emptyMsg}</td></tr>`;
     return;
   }
 
@@ -1944,7 +1945,7 @@ function renderMultistageEditor() {
     .map((st, idx) => {
       const sumP = Object.values(st.powers || {}).reduce((a, b) => a + Number(b || 0), 0);
       return `
-        <div class="row-between" style="background:#fff;border:1px solid #e2e8f0;border-radius:4px;padding:4px 6px;">
+        <div class="row-between" style="background:var(--bg-card);border:1px solid var(--border-subtle);border-radius:4px;padding:4px 6px;">
           <label style="font-size:11px;">t=<input type="number" class="ms-t mono" data-idx="${idx}" step="0.5" min="0" value="${st.t}" style="width:52px;"> s</label>
           <label style="font-size:11px;">比例缩放 <input type="number" class="ms-scale mono" data-idx="${idx}" step="0.1" min="0" value="${
             p.sources.reduce((s, r) => s + Number(r[6]), 0) > 0
@@ -2283,7 +2284,7 @@ function renderResultTabs() {
             <td class="mono">L${hs.layer}</td>
             <td class="mono">${hs.xMm.toFixed(1)}</td>
             <td class="mono">${hs.yMm.toFixed(1)}</td>
-            <td class="mono" style="font-weight:700;color:#b91c1c;">${hs.tempC.toFixed(2)}</td>
+            <td class="mono" style="font-weight:700;color:var(--danger-text);">${hs.tempC.toFixed(2)}</td>
             <td class="mono">+${hs.riseK.toFixed(2)}</td>
             <td class="mono" style="font-size:10.5px;color:${hs.source === 'submodel' ? '#0369a1' : '#64748b'};">${hs.source === 'submodel' ? `细 ${hs.cellMm}mm` : `粗 ${hs.cellMm}mm`}</td>
             <td><button type="button" class="btn btn-xs hs-curve-btn" data-layer="${hs.layer}" data-x="${hs.xMm}" data-y="${hs.yMm}" data-rank="${hs.rank}" ${hasTr ? '' : 'disabled'} title="生成该热点的瞬态温升曲线">+ 曲线</button></td>
@@ -2291,7 +2292,7 @@ function renderResultTabs() {
         `
           )
           .join('')
-      : '<tr><td colspan="8" style="color:#64748b;">当前层无显著热点</td></tr>';
+      : '<tr><td colspan="8" style="color:var(--text-muted);">当前层无显著热点</td></tr>';
 
     hsBody.querySelectorAll('.hotspot-row').forEach((tr) => {
       tr.onclick = () => {
@@ -2323,7 +2324,7 @@ function renderResultTabs() {
       };
     });
   } else {
-    hsBody.innerHTML = '<tr><td colspan="8" style="color:#64748b;">仿真后自动列出 Top-5 热点</td></tr>';
+    hsBody.innerHTML = '<tr><td colspan="8" style="color:var(--text-muted);">仿真后自动列出 Top-5 热点</td></tr>';
   }
 
   if (res.data) {
@@ -2348,9 +2349,9 @@ function renderResultTabs() {
               `<tr><td class="mono">${escapeHtml(r[0])}</td><td class="mono">${r[1].toFixed(2)}</td><td class="mono">${r[2].toFixed(2)}</td><td class="mono">+${r[3].toFixed(2)}</td></tr>`
           )
           .join('')
-      : '<tr><td colspan="4" style="color:#64748b;">未配置测温点与封装节点（可在 2D/3D 热图或左侧热点榜查看全板温度）</td></tr>';
+      : '<tr><td colspan="4" style="color:var(--text-muted);">未配置测温点与封装节点（可在 2D/3D 热图或左侧热点榜查看全板温度）</td></tr>';
   } else {
-    prbBody.innerHTML = '<tr><td colspan="4" style="color:#64748b;">待仿真</td></tr>';
+    prbBody.innerHTML = '<tr><td colspan="4" style="color:var(--text-muted);">待仿真</td></tr>';
   }
 
   // Tab 3: Multi-device Superposition Mix (only in linear 1W unit mode)
@@ -2377,7 +2378,7 @@ function renderResultTabs() {
         ${probeTemps
           .map(
             (pt) =>
-              `<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:4px;padding:4px 8px;" class="mono">${escapeHtml(pt.name)}: <strong>${pt.temp.toFixed(1)}°C</strong> (+${pt.rise.toFixed(1)}K)</div>`
+              `<div style="background:var(--bg-card-elev);border:1px solid var(--border-subtle);border-radius:4px;padding:4px 8px;" class="mono">${escapeHtml(pt.name)}: <strong>${pt.temp.toFixed(1)}°C</strong> (+${pt.rise.toFixed(1)}K)</div>`
           )
           .join('')}
       </div>
@@ -2465,7 +2466,7 @@ function renderResultTabs() {
           const glbV = Number(qc?.global_sides?.[k] ?? 0);
           const difV = Number(qc?.sides_diff_W?.[k] ?? 0);
           return `<tr>
-            <td>${lbl} ${isCut ? '<span style="color:#0284c7;">[截断边]</span>' : '<span style="color:#64748b;">[实边]</span>'}</td>
+            <td>${lbl} ${isCut ? '<span style="color:var(--accent-elec);">[截断边]</span>' : '<span style="color:var(--text-muted);">[实边]</span>'}</td>
             <td class="mono">${locV.toFixed(4)}</td>
             <td class="mono">${glbV.toFixed(4)}</td>
             <td class="mono">${difV >= 0 ? '+' : ''}${difV.toFixed(4)}</td>
@@ -2545,9 +2546,9 @@ function renderResultTabs() {
         <div class="sub-box" style="grid-column:1 / -1;">
           <div class="sub-box-title">
             <span>Adaptive Thermal Submodeling 工程诊断（${escapeHtml(stratLabel)} · ${escapeHtml(subStopTxt)}）</span>
-            <span class="mono" style="color:#0369a1;">${escapeHtml(sub.coupling_mode || '')}</span>
+            <span class="mono" style="color:var(--info-text);">${escapeHtml(sub.coupling_mode || '')}</span>
           </div>
-          <div class="mono" style="font-size:11px;line-height:1.65;color:#1e293b;">
+          <div class="mono" style="font-size:11px;line-height:1.65;color:var(--text-primary);">
             ${qualityRows ? `<ul>${qualityRows}</ul>` : ''}
             ${picardRows}
             ${sub.local_eff_h ? `局部稳态换热 · h_top=${sub.local_eff_h.h_top_eff.toFixed(2)} · h_bot=${sub.local_eff_h.h_bot_eff.toFixed(2)} W/(m²·K)<br>` : ''}
@@ -2573,19 +2574,19 @@ function renderResultTabs() {
               </thead>
               <tbody>
                 ${sideRows}
-                <tr style="background:#f8fafc;">
+                <tr style="background:var(--bg-card-elev);">
                   <td>铜层导热分项 (Copper)</td>
                   <td class="mono">${cuLoc.toFixed(4)}</td>
                   <td class="mono">${cuGlb.toFixed(4)}</td>
                   <td class="mono">${cuDif >= 0 ? '+' : ''}${cuDif.toFixed(4)}</td>
                 </tr>
-                <tr style="background:#f8fafc;">
+                <tr style="background:var(--bg-card-elev);">
                   <td>介质导热分项 (Dielectric)</td>
                   <td class="mono">${diLoc.toFixed(4)}</td>
                   <td class="mono">${diGlb.toFixed(4)}</td>
                   <td class="mono">${diDif >= 0 ? '+' : ''}${diDif.toFixed(4)}</td>
                 </tr>
-                <tr style="font-weight:700;background:#eff6ff;">
+                <tr style="font-weight:700;background:var(--info-bg);color:var(--info-text);">
                   <td>净总截断热流 (净差 ${qc.net_rel_pct}% · Σ|单边差| ${qc.sum_abs_side_rel_pct}%)</td>
                   <td class="mono">${Number(qc.local_total_W ?? 0).toFixed(4)}</td>
                   <td class="mono">${Number(qc.global_total_W ?? 0).toFixed(4)}</td>
@@ -2818,7 +2819,7 @@ function renderElectricalResults() {
                       </tr>`
                     )
                     .join('')
-                : '<tr><td colspan="4" style="color:#64748b;">暂无端口结果</td></tr>'
+                : '<tr><td colspan="4" style="color:var(--text-muted);">暂无端口结果</td></tr>'
             }
           </tbody>
         </table>
@@ -2852,7 +2853,7 @@ function renderElectricalResults() {
                       </tr>`
                     )
                     .join('')
-                : '<tr><td colspan="6" style="color:#64748b;">当前网络无导通负载过孔</td></tr>'
+                : '<tr><td colspan="6" style="color:var(--text-muted);">当前网络无导通负载过孔</td></tr>'
             }
           </tbody>
         </table>
@@ -2913,7 +2914,7 @@ function renderElectricalResults() {
             })
             .join('')}
         </div>`
-      : `<div style="font-size:11.5px;color:#64748b;padding:2px 0;">${
+      : `<div style="font-size:11.5px;color:var(--text-muted);padding:2px 0;">${
           allFindings.length ? '当前筛选类别无诊断项，可切换「全部」查看。' : '当前铜皮宽度、过孔负载与散热分布均处于正常区间，未检出明显瓶颈。'
         }</div>`;
 
@@ -3029,10 +3030,10 @@ function renderCauerStagesEditor() {
       return `
         <tr data-idx="${i}">
           <td class="mono" style="text-align:center;">${i + 1}</td>
-          <td style="font-size:11.5px;color:#475569;">${escapeHtml(labels[i] || `第 ${i + 1} 级`)}</td>
+          <td style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(labels[i] || `第 ${i + 1} 级`)}</td>
           <td><input type="number" class="cauer-in" data-idx="${i}" data-col="0" step="0.01" min="0.0001" value="${r}" style="width:92px;"></td>
           <td><input type="number" class="cauer-in" data-idx="${i}" data-col="1" step="0.0001" min="0.000001" value="${c}" style="width:96px;"></td>
-          <td class="mono" style="font-size:11px;color:#334155;">${tauTxt}</td>
+          <td class="mono" style="font-size:11px;color:var(--text-secondary);">${tauTxt}</td>
           <td><button type="button" class="btn btn-xs cauer-del-stage" data-idx="${i}" ${n <= 1 ? 'disabled' : ''} aria-label="删除第 ${i + 1} 级">×</button></td>
         </tr>
       `;
@@ -4714,13 +4715,14 @@ function bindEvents() {
     handle.classList.add('dragging');
     handle.setPointerCapture(e.pointerId);
   };
-  handle.onpointermove = (e) => {
-    if (!resizing) return;
-    const w = Math.max(310, Math.min(560, e.clientX));
-    tree.style.width = `${w}px`;
-    if (editor2d) editor2d.render();
-    if (viewer3d) viewer3d.resize();
-  };
+    handle.onpointermove = (e) => {
+      if (!resizing) return;
+      const railW = 46;
+      const w = Math.max(280, Math.min(540, e.clientX - railW));
+      tree.style.width = `${w}px`;
+      if (editor2d) editor2d.render();
+      if (viewer3d) viewer3d.resize();
+    };
   handle.onpointerup = () => {
     resizing = false;
     handle.classList.remove('dragging');
@@ -4932,6 +4934,19 @@ function init() {
   });
   syncFormFromState();
   renderAllViews();
+
+  initUiShell({
+    store,
+    getEditor2d: () => editor2d,
+    getViewer3d: () => viewer3d,
+    syncFormFromState,
+    renderAllViews,
+    renderResultTabs,
+    runSimulation,
+    runElectricalAction,
+    showToast,
+    ensureElectrical,
+  });
 
   // Trigger initial FVM preview as soon as Pyodide finishes booting
   refreshPreview({ resetCamera: true });

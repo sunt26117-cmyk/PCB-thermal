@@ -30,6 +30,33 @@ function escapeSvgText(text) {
     .replaceAll('"', '&quot;');
 }
 
+function getChartTheme() {
+  if (typeof document === 'undefined' || typeof getComputedStyle === 'undefined') {
+    return {
+      grid: '#252b37',
+      gridSub: '#1c212b',
+      axis: '#8b95a7',
+      empty: '#697386',
+      pointStroke: '#171a21',
+      measFill: '#f1f5f9',
+      textPrimary: '#e6eaf2',
+      textSecondary: '#9aa4b5',
+    };
+  }
+  const cs = getComputedStyle(document.documentElement);
+  const v = (k, fb) => cs.getPropertyValue(k).trim() || fb;
+  return {
+    grid: v('--chart-grid', '#252b37'),
+    gridSub: v('--chart-grid-sub', '#1c212b'),
+    axis: v('--chart-axis-text', '#8b95a7'),
+    empty: v('--chart-empty-text', '#697386'),
+    pointStroke: v('--chart-point-stroke', '#171a21'),
+    measFill: v('--chart-meas-fill', '#f1f5f9'),
+    textPrimary: v('--text-primary', '#e6eaf2'),
+    textSecondary: v('--text-secondary', '#9aa4b5'),
+  };
+}
+
 function interpSeriesAt(times, values, targetT) {
   if (!Array.isArray(times) || !Array.isArray(values) || !times.length) return null;
   if (targetT <= times[0]) return values[0];
@@ -91,9 +118,10 @@ export function renderTransientChart(
   callbacks = {}
 ) {
   if (!host) return;
+  const ct = getChartTheme();
   if (!resultData || !Array.isArray(resultData.t) || resultData.t.length < 2) {
     host.innerHTML =
-      '<div style="height:100%;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px;">点击右上角「开始仿真」后，此处将显示测点、结温、散热块与任意选点瞬态温升曲线</div>';
+      `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:${ct.empty};font-size:12px;">点击右上角「开始仿真」后，此处将显示测点、结温、散热块与任意选点瞬态温升曲线</div>`;
     return;
   }
 
@@ -157,7 +185,7 @@ export function renderTransientChart(
 
   if (!series.length && !pickedSeries.length && (!measuredSeries || !measuredSeries.length)) {
     host.innerHTML =
-      '<div style="height:100%;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px;">当前未配置测温点或结温节点；可在 2D/3D 热图点选发热点后点击「生成曲线」，或查看「热点 Top-5」</div>';
+      `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:${ct.empty};font-size:12px;">当前未配置测温点或结温节点；可在 2D/3D 热图点选发热点后点击「+ 追踪曲线」，或查看「热点 Top-5」</div>`;
     return;
   }
 
@@ -232,14 +260,14 @@ export function renderTransientChart(
   for (let i = 0; i <= 4; i++) {
     const yv = yMin + ((yMax - yMin) * i) / 4;
     const py = sy(yv);
-    gridSvg += `<line x1="${ml}" y1="${py.toFixed(1)}" x2="${W - mr}" y2="${py.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`;
-    gridSvg += `<text x="${ml - 6}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" fill="#64748b" font-size="10" font-family="IBM Plex Mono, monospace">${yv.toFixed(1)}</text>`;
+    gridSvg += `<line x1="${ml}" y1="${py.toFixed(1)}" x2="${W - mr}" y2="${py.toFixed(1)}" stroke="${ct.grid}" stroke-width="1"/>`;
+    gridSvg += `<text x="${ml - 6}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" fill="${ct.axis}" font-size="10" font-family="IBM Plex Mono, monospace">${yv.toFixed(1)}</text>`;
   }
   for (let i = 0; i <= 5; i++) {
     const tv = (maxT * i) / 5;
     const px = sx(tv);
-    gridSvg += `<line x1="${px.toFixed(1)}" y1="${mt}" x2="${px.toFixed(1)}" y2="${mt + ph}" stroke="#f1f5f9" stroke-width="1"/>`;
-    gridSvg += `<text x="${px.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#64748b" font-size="10" font-family="IBM Plex Mono, monospace">${formatTimeLabel(tv)}</text>`;
+    gridSvg += `<line x1="${px.toFixed(1)}" y1="${mt}" x2="${px.toFixed(1)}" y2="${mt + ph}" stroke="${ct.gridSub}" stroke-width="1"/>`;
+    gridSvg += `<text x="${px.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="${ct.axis}" font-size="10" font-family="IBM Plex Mono, monospace">${formatTimeLabel(tv)}</text>`;
   }
 
   let pathsSvg = '';
@@ -252,7 +280,7 @@ export function renderTransientChart(
     }/>`;
     if (s.isPicked && s.times.length <= 45) {
       for (let i = 0; i < s.times.length; i++) {
-        pathsSvg += `<circle cx="${sx(s.times[i]).toFixed(1)}" cy="${sy(s.values[i]).toFixed(1)}" r="2.5" fill="${s.color}" stroke="#ffffff" stroke-width="0.9"/>`;
+        pathsSvg += `<circle cx="${sx(s.times[i]).toFixed(1)}" cy="${sy(s.values[i]).toFixed(1)}" r="2.5" fill="${s.color}" stroke="${ct.pointStroke}" stroke-width="0.9"/>`;
       }
     }
   }
@@ -261,9 +289,9 @@ export function renderTransientChart(
   let emptyOverlaySvg = '';
   if (!allSeries.length && (!measuredSeries || !measuredSeries.length)) {
     const msg = hideDefaults
-      ? '已隐藏默认曲线 · 点「显示默认曲线」，或在 2D/3D 热图选点后点「生成曲线」'
+      ? '已隐藏默认曲线 · 点「显示默认曲线」，或在 2D/3D 热图选点后点「+ 追踪曲线」'
       : '当前曲线已全部隐藏 · 点击上方图例重新显示';
-    emptyOverlaySvg = `<text x="${(ml + pw / 2).toFixed(1)}" y="${(mt + ph / 2 + 4).toFixed(1)}" text-anchor="middle" fill="#64748b" font-size="12">${msg}</text>`;
+    emptyOverlaySvg = `<text x="${(ml + pw / 2).toFixed(1)}" y="${(mt + ph / 2 + 4).toFixed(1)}" text-anchor="middle" fill="${ct.empty}" font-size="12">${msg}</text>`;
   }
 
   // Measured CSV points overlay
@@ -271,7 +299,7 @@ export function renderTransientChart(
   if (measuredSeries && measuredSeries.length) {
     for (const pt of measuredSeries) {
       if (pt.t <= maxT * 1.05) {
-        measSvg += `<circle cx="${sx(Math.min(maxT, pt.t)).toFixed(1)}" cy="${sy(pt.tempC).toFixed(1)}" r="3" fill="#0f172a" stroke="#ffffff" stroke-width="1"/>`;
+        measSvg += `<circle cx="${sx(Math.min(maxT, pt.t)).toFixed(1)}" cy="${sy(pt.tempC).toFixed(1)}" r="3" fill="${ct.measFill}" stroke="${ct.pointStroke}" stroke-width="1"/>`;
       }
     }
   }
@@ -281,13 +309,13 @@ export function renderTransientChart(
   let readoutHtml = '';
   if (cursorT !== null && Number.isFinite(cursorT)) {
     const cx = sx(cursorT);
-    const lineColor = isBound ? '#d97706' : '#0284c7';
+    const lineColor = isBound ? '#f59e0b' : '#38bdf8';
     cursorSvg += `<line x1="${cx.toFixed(1)}" y1="${mt}" x2="${cx.toFixed(1)}" y2="${mt + ph}" stroke="${lineColor}" stroke-width="1.5" stroke-dasharray="4 2"/>`;
     const items = [];
     for (const s of allSeries.slice(0, 8)) {
       const yv = interpSeriesAt(s.times, s.values, cursorT);
       if (yv !== null && Number.isFinite(yv)) {
-        cursorSvg += `<circle cx="${cx.toFixed(1)}" cy="${sy(yv).toFixed(1)}" r="3.2" fill="${s.color}" stroke="#ffffff" stroke-width="1.1"/>`;
+        cursorSvg += `<circle cx="${cx.toFixed(1)}" cy="${sy(yv).toFixed(1)}" r="3.2" fill="${s.color}" stroke="${ct.pointStroke}" stroke-width="1.1"/>`;
         items.push(`<span class="mono" style="color:${s.color};font-weight:600;">${escapeSvgText(s.name)} ${yv.toFixed(1)}°C</span>`);
       }
     }
@@ -299,7 +327,7 @@ export function renderTransientChart(
     : '';
 
   const legendHtml = hideDefaults
-    ? `${toggleBtnHtml}<span style="font-size:11px;color:#64748b;margin-left:4px;">已隐藏 ${defaultSeries.length} 条默认曲线</span>`
+    ? `${toggleBtnHtml}<span style="font-size:11px;color:${ct.empty};margin-left:4px;">已隐藏 ${defaultSeries.length} 条默认曲线</span>`
     : `${toggleBtnHtml}${defaultSeries
         .map((s) => {
           const isHidden = hiddenSet.has(s.name);
@@ -310,7 +338,7 @@ export function renderTransientChart(
 
   const pickedChipsHtml = pickedSeries.length
     ? `<div class="picked-curves-bar">
-        <span style="font-size:11px;font-weight:600;color:#334155;">选点温升曲线：</span>
+        <span style="font-size:11px;font-weight:600;color:${ct.textSecondary};">选点温升曲线：</span>
         ${pickedSeries
           .map((ps) => {
             const peakVal = Math.max(...ps.values);
@@ -330,7 +358,7 @@ export function renderTransientChart(
     : '<span class="chart-sync-pill">未绑定联动 · 仅曲线游标（点「绑定联动」可同步云图）</span>';
 
   host.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;margin-bottom:2px;color:#334155;">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;margin-bottom:2px;color:${ct.textSecondary};">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;">${legendHtml}</div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${readoutHtml}${syncHint}</div>
     </div>
@@ -342,7 +370,7 @@ export function renderTransientChart(
       ${emptyOverlaySvg}
       ${cursorSvg}
       <rect x="${ml}" y="${mt}" width="${pw}" height="${ph}" fill="transparent" data-plot-area="1"/>
-      <text x="${ml - 6}" y="11" text-anchor="end" fill="#475569" font-size="10" font-weight="600" font-family="IBM Plex Mono, monospace">°C</text>
+      <text x="${ml - 6}" y="11" text-anchor="end" fill="${ct.axis}" font-size="10" font-weight="600" font-family="IBM Plex Mono, monospace">°C</text>
     </svg>
   `;
 

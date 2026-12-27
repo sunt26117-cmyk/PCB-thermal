@@ -635,7 +635,8 @@ export class PCBEditor2D {
 
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#0b1220';
+    const stageBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-stage').trim() || '#0d1015';
+    ctx.fillStyle = stageBg;
     ctx.fillRect(0, 0, cssW, cssH);
 
     const w = st.board?.w || st.project.w || 100;
