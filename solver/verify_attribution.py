@@ -17,7 +17,7 @@ def compare():
     map_to_heat = Circuit.map_to_heat
 
     def fine_mesh(problem, mesh, iterative, display):
-        return original_net(problem, coupled.build(problem, .25, 0), iterative, display)
+        return original_net(problem, coupled.build(problem, .25, 0, max_extra_level=0), iterative, display)
 
     def matched_sheet(problem, mesh, metal_area):
         links = interfaces(problem, mesh, metal_area)
@@ -38,7 +38,7 @@ def compare():
 
     def average_only(net, state):
         layers = net.problem.board.layers
-        return resample(net.mesh, state.T).reshape(-1, layers, *shape).astype(np.float32)
+        return resample(net.mesh, state.T, shape=shape).reshape(-1, layers, *shape).astype(np.float32)
 
     for name, fine, sheet, mapping in [('original', False, False, False),
                                         ('reconstructed', False, False, False),
@@ -64,7 +64,7 @@ def compare():
         if name == 'original':
             layer, row, col = np.unravel_index(abs(error[0, 0]).argmax(), field.shape[2:])
             mesh = net.mesh
-            ids = resample(mesh, np.arange(len(mesh.size)))[0]
+            ids = resample(mesh, np.arange(len(mesh.size)), shape=shape)[0]
             point = field[0, 0, layer, row, col]
             mean = field[0, 0, layer][ids == ids[row, col]].mean()
             report('worst_pixel', layer=int(layer)+1, x_mm=float((col+.5)*.25),

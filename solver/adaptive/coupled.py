@@ -6,7 +6,7 @@ from pcbthermal import blocks, fvm, geometry, memory, laminate, copper
 from .assembly import Network
 from .boundaries import Boundary, contacts
 from .projection import copper_area, rectangle_area, _squares
-from .quadtree import build
+from .quadtree import build, residual_tier_check
 
 
 class JacobiCG:
@@ -215,8 +215,13 @@ def prepare(problem, d, circuit, info, artwork):
              for _, _, x, y, w, h, _ in pads]
     seeds = _hotspots(circuit, board.ambient, fine)
     meta.update(hotspot_seeds=len(seeds), refine_radius_mm=radius)
+    shared_topology = getattr(getattr(circuit, 'topology', None), 'raster_topology', None)
     mesh = build(problem, fine*(1 << level), level, cfg.get('halo', 2), seeds,
-                 max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes)
+                 max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes,
+                 artwork=artwork, raster_topology=shared_topology)
+    residual_message = residual_tier_check(mesh, getattr(circuit, 'net_tier', 'power'))
+    if residual_message:
+        info.setdefault('notes', []).append(residual_message)
     cells = len(mesh.size)
     n = cells * layers
     ref_dof = exact_regular_dof(problem, fine)

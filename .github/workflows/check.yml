@@ -29,6 +29,7 @@ jobs:
       - run: npm run test:geometry4d1
       - run: npm run test:stage1
       - run: npm run test:stage2
+      - run: npm run test:stage2a
       - run: npm run test:stage3
       - run: npm run test:adaptive
       - run: npm run test:v15:quadtree
@@ -68,6 +69,7 @@ jobs:
       - run: npm run test:geometry4d1
       - run: npm run test:stage1
       - run: npm run test:stage2
+      - run: npm run test:stage2a
       - run: npm run test:stage3
       - run: npm run test:adaptive
       - run: npm run test:v15:quadtree

@@ -356,7 +356,8 @@ def plan_submodel_window(
     )
 
 
-def _build_submodel_gerber_copper(gerber_layers, edge_outline, board_box_mm, win_info, fine_cell_mm, notes):
+def _build_submodel_gerber_copper(gerber_layers, edge_outline, board_box_mm, win_info, fine_cell_mm, notes,
+                                  main_topology=None):
     """Re-rasterize raw Gerber layers directly on the local submodel window.
 
     Uses verified Gerber Y-up coordinate mapping:
@@ -384,10 +385,13 @@ def _build_submodel_gerber_copper(gerber_layers, edge_outline, board_box_mm, win
         inside = copper._inside_mask(edge_outline.polygons, win, pix_mm, rows, cols)
 
     packed = []
-    for lay in gerber_layers:
+    from pcbthermal.raster_topology import inherited_cut_mask
+    for k, lay in enumerate(gerber_layers):
         cov = gerber.rasterize(lay, win, pix_mm, supersample)
         if inside is not None:
             cov[~inside] = 0
+        if main_topology is not None:
+            inherited_cut_mask(main_topology, cov, win_info['sub_x0'], win_info['sub_y0'], pix_mm, k)
         packed.append(copper.pack_coverage(cov))
         del cov
 
@@ -426,6 +430,7 @@ def _build_submodel_network(
     board_box_mm=None,
     notes=None,
     retained=0,
+    main_topology=None,
 ):
     """Construct the local fine FVM Network and shifted sub-problem."""
     notes = notes if notes is not None else []
@@ -454,7 +459,8 @@ def _build_submodel_network(
     sub_raster_shape = (0, 0)
     if gerber_layers:
         imp_cu, sub_pix_mm, sub_raster_shape = _build_submodel_gerber_copper(
-            gerber_layers, edge_outline, board_box_mm, win_info, min(dx_f, dy_f), notes
+            gerber_layers, edge_outline, board_box_mm, win_info, min(dx_f, dy_f), notes,
+            main_topology=main_topology,
         )
         sub_p.imported = imp_cu
     elif master_prob.zones:
@@ -1780,6 +1786,16 @@ def _setup_window(d, g_ctx, win_info, notes, retained):
     notes.extend(win_info['warnings'])
     copper_seam_jump = _check_copper_seam_warning(net_g, win_info, notes)
 
+    main_topology = g_ctx.get('raster_topology')
+    if main_topology is None and g_ctx.get('gerber_layers'):
+        from pcbthermal.raster_topology import RasterTopology
+        main_topology = RasterTopology(
+            g_ctx['prob'],
+            dict(gerber_layers=g_ctx['gerber_layers'], board_box_mm=g_ctx['board_box_mm'],
+                 non_plated=g_ctx.get('non_plated', [])),
+        )
+        g_ctx['raster_topology'] = main_topology
+
     # Build local fine submodel once (reused across outer power feedback iterations!)
     sub_ctx = _build_submodel_network(
         d,
@@ -1790,6 +1806,7 @@ def _setup_window(d, g_ctx, win_info, notes, retained):
         board_box_mm=g_ctx['board_box_mm'],
         retained=retained,
         notes=notes,
+        main_topology=main_topology,
     )
     net_f = sub_ctx['net']
 

@@ -1,0 +1,777 @@
+"""Shared topology of imported raster copper.
+
+This module is preprocessing only: it turns one imported coverages raster
+(rows from the bottom, matching the electrical topology) into the corrected
+binary copper, edge-aware island labels, blocked four-neighbour edges and the
+set of unresolved pixels.  The electrical network, the adaptive thermal mesh
+and the local submodel all consume the same decisions.
+"""
+from dataclasses import dataclass, field
+import math
+
+import numpy as np
+from scipy import ndimage
+import scipy.sparse as sp
+from scipy.sparse.csgraph import connected_components
+import shapely
+from shapely import STRtree, LineString, Polygon, box as shapely_box
+from shapely.ops import unary_union
+
+from . import copper, geometry
+from .geometry import axis_segments_blocked_by_rings, points_in_rings
+
+
+@dataclass
+class RasterTopology:
+    """Topology of the imported copper at its native raster."""
+
+    pitch: float                      # mm, native source pixel
+    nx: int
+    ny: int
+    x: np.ndarray                     # mm, bottom-up centres
+    y: np.ndarray
+    raw: np.ndarray                   # (layers, ny, nx) uint8, bottom-up
+    foil: np.ndarray                  # (layers, ny, nx) bool, corrected
+    labels: np.ndarray                # (layers, ny, nx) int32, pre-via islands
+    blocked_x: np.ndarray             # (layers, ny, nx-1)
+    blocked_y: np.ndarray             # (layers, ny-1, nx)
+    cut_blocked_x: np.ndarray         # topology cuts inherited by submodels
+    cut_blocked_y: np.ndarray
+    cut_pixels: np.ndarray            # whole pixels removed by 4x adjudication
+    unresolved_mask: np.ndarray       # (layers, ny, nx), unresolved pixels
+    conflicts: list = field(default_factory=list)
+    spurious_connections_removed: int = 0
+    source_layers: tuple = ()
+    has_vector: bool = False
+
+    @property
+    def layers(self):
+        return self.foil.shape[0]
+
+    def pixel_centres(self):
+        """Physical centres of the native pixels in mm, bottom-up."""
+        return self.x, self.y
+
+    # ------------------------------------------------------------------
+    # Construction helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _span(axis, centre, width):
+        return slice(*np.searchsorted(axis, [centre - width / 2.0, centre + width / 2.0]))
+
+    def _drill(self, foil, x_mm, y_mm, diameter_mm, *, require_hit=False):
+        sx = self._span(self.x, x_mm, diameter_mm + 4.0 * self.pitch)
+        sy = self._span(self.y, y_mm, diameter_mm + 4.0 * self.pitch)
+        disk = ((self.x[sx][None, :] - x_mm) ** 2 +
+                (self.y[sy][:, None] - y_mm) ** 2) <= (diameter_mm / 2.0) ** 2
+        if not disk.any():
+            if require_hit:
+                raise ValueError('钻孔超出板框或分辨率不足')
+            return
+        foil[:, sy, sx] &= ~disk
+
+    def _sever_ring_edges(self, foil, rings_mm):
+        ring_segs = []
+        for ring in rings_mm:
+            p = np.asarray(ring, dtype=float)
+            if len(p) >= 3:
+                q = np.roll(p, -1, axis=0)
+                for a, b in zip(p, q):
+                    if abs(a[0] - b[0]) > 1e-12 or abs(a[1] - b[1]) > 1e-12:
+                        ring_segs.append(LineString([a, b]))
+        if not ring_segs:
+            return
+        rtree = STRtree(ring_segs)
+        any_foil = foil.any(axis=0)
+        if self.nx > 1:
+            rr, cc = np.nonzero(any_foil[:, :-1] & any_foil[:, 1:])
+            if rr.size:
+                eps = 1e-9 * self.pitch
+                boxes = shapely_box(self.x[cc], self.y[rr] - eps, self.x[cc + 1], self.y[rr] + eps)
+                hit = np.unique(rtree.query(boxes, predicate='intersects')[0])
+                if hit.size:
+                    hr, hc = rr[hit], cc[hit]
+                    blk = axis_segments_blocked_by_rings(self.y[hr], self.x[hc], self.x[hc + 1], 0, rings_mm)
+                    if np.any(blk):
+                        br, bc = hr[blk], hc[blk]
+                        self.spurious_connections_removed += int((foil[:, br, bc] & foil[:, br, bc + 1]).sum())
+                        self.blocked_x[:, br, bc] = True
+        if self.ny > 1:
+            rr, cc = np.nonzero(any_foil[:-1, :] & any_foil[1:, :])
+            if rr.size:
+                eps = 1e-9 * self.pitch
+                boxes = shapely_box(self.x[cc] - eps, self.y[rr], self.x[cc] + eps, self.y[rr + 1])
+                hit = np.unique(rtree.query(boxes, predicate='intersects')[0])
+                if hit.size:
+                    hr, hc = rr[hit], cc[hit]
+                    blk = axis_segments_blocked_by_rings(self.x[hc], self.y[hr], self.y[hr + 1], 1, rings_mm)
+                    if np.any(blk):
+                        br, bc = hr[blk], hc[blk]
+                        self.spurious_connections_removed += int((foil[:, br, bc] & foil[:, br + 1, bc]).sum())
+                        self.blocked_y[:, br, bc] = True
+
+    def _block_x(self, k, r, c, *, cut=True):
+        if not (0 <= r < self.ny and 0 <= c < self.nx - 1):
+            return
+        if cut:
+            self.cut_blocked_x[k, r, c] = True
+        if not self.blocked_x[k, r, c]:
+            if self.foil[k, r, c] and self.foil[k, r, c + 1]:
+                self.spurious_connections_removed += 1
+            self.blocked_x[k, r, c] = True
+
+    def _block_y(self, k, r, c, *, cut=True):
+        if not (0 <= r < self.ny - 1 and 0 <= c < self.nx):
+            return
+        if cut:
+            self.cut_blocked_y[k, r, c] = True
+        if not self.blocked_y[k, r, c]:
+            if self.foil[k, r, c] and self.foil[k, r + 1, c]:
+                self.spurious_connections_removed += 1
+            self.blocked_y[k, r, c] = True
+
+    def _block_all_neighbours(self, k, r, c):
+        self._block_x(k, r, c - 1)
+        self._block_x(k, r, c)
+        self._block_y(k, r - 1, c)
+        self._block_y(k, r, c)
+
+    def _mark_unresolved(self, k, r, c):
+        self.unresolved_mask[k, r, c] = True
+
+    def _labels_from_foil(self, foil):
+        labels = np.zeros(foil.shape, np.int32)
+        offset = 0
+        for k in range(self.layers):
+            active = np.flatnonzero(foil[k])
+            if not active.size:
+                continue
+            node_id = np.full((self.ny, self.nx), -1, dtype=np.int32)
+            node_id.ravel()[active] = np.arange(active.size, dtype=np.int32)
+            rows_e, cols_e = [], []
+            if self.nx > 1:
+                ok_x = foil[k, :, :-1] & foil[k, :, 1:] & ~self.blocked_x[k]
+                ry, rx = np.nonzero(ok_x)
+                if ry.size:
+                    rows_e.append(node_id[ry, rx])
+                    cols_e.append(node_id[ry, rx + 1])
+            if self.ny > 1:
+                ok_y = foil[k, :-1, :] & foil[k, 1:, :] & ~self.blocked_y[k]
+                ry, rx = np.nonzero(ok_y)
+                if ry.size:
+                    rows_e.append(node_id[ry, rx])
+                    cols_e.append(node_id[ry + 1, rx])
+            if rows_e:
+                r_arr = np.concatenate(rows_e)
+                c_arr = np.concatenate(cols_e)
+                n_act = active.size
+                adj = sp.csr_matrix((np.ones(len(r_arr), dtype=np.int8), (r_arr, c_arr)),
+                                    shape=(n_act, n_act))
+                n_comp, comp = connected_components(adj, directed=False)
+            else:
+                n_comp = active.size
+                comp = np.arange(n_comp, dtype=np.int32)
+            labels[k].ravel()[active] = comp + (offset + 1)
+            offset += int(n_comp)
+        return labels
+
+    # ------------------------------------------------------------------
+    # Gray / sub-pixel adjudication
+    # ------------------------------------------------------------------
+    def _apply_bridge_rules(self, artwork, rings_mm):
+        struct4 = ndimage.generate_binary_structure(2, 1)
+        gerber_layers = artwork.get('gerber_layers')
+        board_box = artwork.get('board_box_mm')
+        self.has_vector = bool(gerber_layers is not None and board_box is not None and
+                               len(gerber_layers) == self.layers)
+        npth = artwork.get('non_plated', ())
+        for k in range(self.layers):
+            raw = self.raw[k]
+            if self.has_vector:
+                self._mark_subresolution_regions(k, gerber_layers[k])
+            # Copper-classified gray only: values below 128 do not conduct, but
+            # their capacity is still counted by copper_area.
+            gray = (raw >= 128) & (raw < 255) & self.foil[k]
+            if not np.any(gray):
+                continue
+            core = (raw == 255) & self.foil[k]
+            core_lbl, _ = ndimage.label(core, struct4)
+            gray_lbl, n_gray = ndimage.label(gray, struct4)
+            if n_gray == 0:
+                continue
+            objects = ndimage.find_objects(gray_lbl)
+            suspect = []
+            all_gray = []
+            for gid, sl in enumerate(objects, 1):
+                if sl is None:
+                    continue
+                r0, r1 = max(0, sl[0].start - 1), min(self.ny, sl[0].stop + 1)
+                c0, c1 = max(0, sl[1].start - 1), min(self.nx, sl[1].stop + 1)
+                g_sub = gray_lbl[r0:r1, c0:c1] == gid
+                touch = ndimage.binary_dilation(g_sub, struct4) & ~g_sub
+                adj_cores = np.unique(core_lbl[r0:r1, c0:c1][touch])
+                adj_cores = adj_cores[adj_cores > 0]
+                if self.has_vector:
+                    # With vectors, adjudicate genuine bridges and isolated
+                    # all-gray copper; a one-core anti-alias border is benign.
+                    if adj_cores.size != 1:
+                        suspect.append(gid)
+                else:
+                    if adj_cores.size >= 2:
+                        suspect.append(gid)
+                    elif adj_cores.size == 0:
+                        all_gray.append(gid)
+            if self.has_vector:
+                if suspect:
+                    layer = gerber_layers[k]
+                    thin = None
+                    try:
+                        thin = layer.thinnest_feature_mm()
+                    except Exception:
+                        thin = None
+                    self._resolve_gerber_gray_bridges(
+                        k, gray_lbl, suspect, layer, board_box, rings_mm, npth, thin
+                    )
+                # No vector: handled below.
+            else:
+                for gid in sorted(suspect):
+                    self._block_raw_gray_bridge(k, gray_lbl, gid)
+                for gid in sorted(all_gray):
+                    self._mark_all_gray_unverified(k, gray_lbl, gid)
+        # Vectorless all-gray components with a single core are ordinary
+        # anti-alias borders and remain connected without a conflict.
+
+    def _mark_subresolution_regions(self, k, layer):
+        """Flag region gaps narrower than two 4x sub-pixels.
+
+        ``Layer.thinnest_feature_mm`` counts strokes and flashes only; region
+        polygons have no single width.  Their separation is measured here so
+        a 0.02 mm region gap at a 0.10 mm raster cannot silently pass as solid
+        copper just because the coarse 4x samples missed it.
+        """
+        if getattr(layer, 'negative', False):
+            return
+        polys = []
+        for kind, dark, args in getattr(layer, 'ops', ()):
+            if kind != 'region' or not dark:
+                continue
+            pts = np.asarray(args, dtype=float)
+            if pts.ndim == 2 and len(pts) >= 3:
+                p = Polygon(pts)
+                if p.is_valid and p.area > 0.0:
+                    polys.append(p)
+        if len(polys) < 2:
+            return
+        merged = unary_union(polys)
+        comps = [g for g in getattr(merged, 'geoms', [merged]) if g.geom_type == 'Polygon' and g.area > 0.0]
+        if len(comps) < 2:
+            return
+        limit = 0.5 * self.pitch
+        tree = STRtree(comps)
+        for a in range(len(comps)):
+            for b in tree.query(comps[a].buffer(limit), predicate='intersects'):
+                b = int(b)
+                if b <= a:
+                    continue
+                d = comps[a].distance(comps[b])
+                if not (0.0 < d < limit):
+                    continue
+                band = comps[a].buffer(limit).intersection(comps[b].buffer(limit))
+                if band.is_empty:
+                    continue
+                # Mark raster pixels around the band conservatively; this is
+                # local to the sub-resolution gap, not the whole layer.
+                band = band.buffer(0.5 * self.pitch)
+                x0, y0, x1, y1 = band.bounds
+                c0 = max(0, int(math.floor((x0 - self.pitch) / self.pitch)))
+                c1 = min(self.nx, int(math.ceil((x1 + self.pitch) / self.pitch)))
+                r0 = max(0, int(math.floor((y0 - self.pitch) / self.pitch)))
+                r1 = min(self.ny, int(math.ceil((y1 + self.pitch) / self.pitch)))
+                if c1 <= c0 or r1 <= r0:
+                    continue
+                cc = np.arange(c0, c1)
+                rr = np.arange(r0, r1)
+                xx = (cc + 0.5) * self.pitch
+                yy = (rr + 0.5) * self.pitch
+                gx, gy = np.meshgrid(xx, yy)
+                inside = shapely.contains_xy(band, gx, gy)
+                if not np.any(inside):
+                    # A sub-pixel band can miss all pixel centres; mark the
+                    # pixel(s) nearest to its representative point.
+                    px, py = band.representative_point().x, band.representative_point().y
+                    ci = min(self.nx - 1, max(0, int(px / self.pitch)))
+                    ri = min(self.ny - 1, max(0, int(py / self.pitch)))
+                    self.unresolved_mask[k, ri, ci] = True
+                    rep = (ri, ci)
+                else:
+                    self.unresolved_mask[k, r0:r1, c0:c1] |= inside
+                    ir, ic = np.nonzero(inside)
+                    rep = (r0 + int(ir[0]), c0 + int(ic[0]))
+                self.conflicts.append(dict(
+                    layer=k + 1, x_mm=float(self.x[rep[1]]), y_mm=float(self.y[rep[0]]),
+                    kind='gerber_subresolution', unresolved=True,
+                    pixel=(k, rep[0], rep[1]),
+                    detail='Gerber 区域间隙低于 4x 分辨下限 (0.5 pixel)',
+                ))
+
+    def _block_raw_gray_bridge(self, k, gray_lbl, gid):
+        gy, gx = np.nonzero(gray_lbl == gid)
+        for r, c in zip(gy.tolist(), gx.tolist()):
+            self._block_all_neighbours(k, r, c)
+            self._mark_unresolved(k, r, c)
+            self.conflicts.append(dict(
+                layer=k + 1,
+                x_mm=float(self.x[c]),
+                y_mm=float(self.y[r]),
+                kind='gray_bridge',
+                unresolved=True,
+                pixel=(k, r, c),
+                detail='灰度边界像素疑似桥接多个铜岛且无矢量复核',
+            ))
+
+    def _mark_all_gray_unverified(self, k, gray_lbl, gid):
+        gy, gx = np.nonzero(gray_lbl == gid)
+        if not gy.size:
+            return
+        self.unresolved_mask[k][gray_lbl == gid] = True
+        r, c = int(gy[0]), int(gx[0])
+        self.conflicts.append(dict(
+            layer=k + 1,
+            x_mm=float(self.x[c]),
+            y_mm=float(self.y[r]),
+            kind='unverified_all_gray',
+            unresolved=True,
+            pixel=(k, r, c),
+            detail='无255实心核的全灰连通块，无法几何区分细铜与灰桥',
+        ))
+
+    def _resolve_gerber_gray_bridges(self, k, gray_lbl, suspect, gerber_layer,
+                                     board_box, rings_mm, npth, thin_mm):
+        """Locally re-rasterize suspect gray clusters at 4x resolution."""
+        from pcbthermal.gerber.raster import Window, rasterize
+        struct4 = ndimage.generate_binary_structure(2, 1)
+        suspect_mask = np.isin(gray_lbl, list(suspect))
+        cluster_lbl, _ = ndimage.label(
+            ndimage.binary_dilation(suspect_mask, np.ones((3, 3), dtype=bool), iterations=2),
+            np.ones((3, 3), dtype=bool),
+        )
+        factor = 4
+        sub_pix = self.pitch / factor
+        bx0, _, _, by_top = board_box
+        too_fine = thin_mm is not None and float(thin_mm) < 0.5 * self.pitch
+        for cid, sl in enumerate(ndimage.find_objects(cluster_lbl), 1):
+            if sl is None:
+                continue
+            r0, r1 = sl[0].start, sl[0].stop
+            c0, c1 = sl[1].start, sl[1].stop
+            sub_mask_c = suspect_mask[r0:r1, c0:c1]
+            if not np.any(sub_mask_c):
+                continue
+            win = Window(
+                x_left=bx0 + c0 * self.pitch,
+                y_top=by_top - (self.ny - r1) * self.pitch,
+                width=(c1 - c0) * self.pitch,
+                height=(r1 - r0) * self.pitch,
+            )
+            fine = rasterize(gerber_layer, win, sub_pix, supersample=1)[::-1] >= 128
+            fy_coords = self.y[r0] - 0.5 * self.pitch + (np.arange(fine.shape[0]) + 0.5) * sub_pix
+            fx_coords = self.x[c0] - 0.5 * self.pitch + (np.arange(fine.shape[1]) + 0.5) * sub_pix
+            if rings_mm:
+                fxx, fyy = np.meshgrid(fx_coords, fy_coords)
+                fine &= points_in_rings(fxx, fyy, rings_mm)
+            for hx, hy, hd in npth:
+                if hd <= 0:
+                    continue
+                if (hx + hd * 0.5 < fx_coords[0] or hx - hd * 0.5 > fx_coords[-1] or
+                        hy + hd * 0.5 < fy_coords[0] or hy - hd * 0.5 > fy_coords[-1]):
+                    continue
+                fxx, fyy = np.meshgrid(fx_coords, fy_coords)
+                fine &= (fxx - hx) ** 2 + (fyy - hy) ** 2 > (hd * 0.5) ** 2
+            fine_lbl, _ = ndimage.label(fine, struct4)
+            sr, sc = np.nonzero(sub_mask_c)
+            for lr, lc in zip(sr.tolist(), sc.tolist()):
+                r, c = r0 + lr, c0 + lc
+                if too_fine:
+                    self._mark_unresolved(k, r, c)
+                    if not any(rec.get('kind') == 'gerber_subresolution' and
+                               rec.get('pixel') == (k, r, c) for rec in self.conflicts):
+                        self.conflicts.append(dict(
+                            layer=k + 1, x_mm=float(self.x[c]), y_mm=float(self.y[r]),
+                            kind='gerber_subresolution', unresolved=True, pixel=(k, r, c),
+                            detail='Gerber 最细特征低于 4x 重光栅分辨下限',
+                        ))
+                block_lbl = fine_lbl[lr * factor:(lr + 1) * factor, lc * factor:(lc + 1) * factor]
+                own_comps = np.unique(block_lbl[block_lbl > 0])
+                if own_comps.size >= 2:
+                    self.foil[k, r, c] = False
+                    self.cut_pixels[k, r, c] = True
+                    self._block_all_neighbours(k, r, c)
+                    self._mark_unresolved(k, r, c)
+                    self.conflicts.append(dict(
+                        layer=k + 1, x_mm=float(self.x[c]), y_mm=float(self.y[r]),
+                        kind='subpixel_gap', unresolved=True, pixel=(k, r, c),
+                        detail='Gerber 4x 局部复核发现单像素内存在多个断开的铜岛',
+                    ))
+                    continue
+                if own_comps.size == 0:
+                    self.foil[k, r, c] = False
+                    continue
+                for dr, dc in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                    nr, nc = r + dr, c + dc
+                    if not (0 <= nr < self.ny and 0 <= nc < self.nx) or not self.foil[k, nr, nc]:
+                        continue
+                    lnr, lnc = nr - r0, nc - c0
+                    if not (0 <= lnr < r1 - r0 and 0 <= lnc < c1 - c0):
+                        continue
+                    n_block = fine_lbl[lnr * factor:(lnr + 1) * factor, lnc * factor:(lnc + 1) * factor]
+                    if dc == -1:
+                        pair_ok = np.any((block_lbl[:, 0] > 0) & (block_lbl[:, 0] == n_block[:, -1]))
+                        if not pair_ok:
+                            self._block_x(k, r, nc)
+                    elif dc == 1:
+                        pair_ok = np.any((block_lbl[:, -1] > 0) & (block_lbl[:, -1] == n_block[:, 0]))
+                        if not pair_ok:
+                            self._block_x(k, r, c)
+                    elif dr == -1:
+                        pair_ok = np.any((block_lbl[0, :] > 0) & (block_lbl[0, :] == n_block[-1, :]))
+                        if not pair_ok:
+                            self._block_y(k, nr, c)
+                    else:
+                        pair_ok = np.any((block_lbl[-1, :] > 0) & (block_lbl[-1, :] == n_block[0, :]))
+                        if not pair_ok:
+                            self._block_y(k, r, c)
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+    @classmethod
+    def of(cls, problem, artwork=None):
+        source = copper.CopperSource.of(problem)
+        return cls(problem, artwork=artwork) if source is not None else None
+
+    def __init__(self, problem, artwork=None):
+        artwork = artwork or {}
+        source = copper.CopperSource.of(problem)
+        if source is None:
+            raise ValueError('RasterTopology requires imported copper')
+        board = problem.board
+        self.problem = problem
+        self.source = source
+        self.layers_count = board.layers
+        self.width = board.width * 1000.0
+        self.height = board.height * 1000.0
+        self.pitch = source.pix * 1000.0
+        shape = source.raster(source.layers[0]).shape
+        self.ny, self.nx = int(shape[0]), int(shape[1])
+        self.x = (np.arange(self.nx) + 0.5) * self.pitch
+        self.y = self.height - (self.ny - np.arange(self.ny) - 0.5) * self.pitch
+        raw = np.zeros((board.layers, self.ny, self.nx), dtype=np.uint8)
+        for k in source.layers:
+            raw[k] = source.raster(k)[::-1]
+        self.raw = raw
+        foil = raw >= 128
+        rings = board.rings()
+        rings_mm = tuple(np.asarray(r, dtype=float) * 1000.0 for r in rings) if rings else ()
+        if rings_mm:
+            for start in range(0, self.ny, 64):
+                ys = self.y[start:start + 64]
+                xx, yy = np.meshgrid(self.x, ys)
+                on_board = points_in_rings(xx, yy, rings_mm)
+                foil[:, start:start + len(ys)] &= on_board
+        for x, y, diameter in artwork.get('non_plated', ()):
+            self._drill(foil, x, y, diameter, require_hit=False)
+        self.foil = foil
+        self.blocked_x = np.zeros((board.layers, self.ny, max(self.nx - 1, 0)), dtype=bool)
+        self.blocked_y = np.zeros((board.layers, max(self.ny - 1, 0), self.nx), dtype=bool)
+        self.cut_blocked_x = np.zeros_like(self.blocked_x)
+        self.cut_blocked_y = np.zeros_like(self.blocked_y)
+        self.cut_pixels = np.zeros((board.layers, self.ny, self.nx), dtype=bool)
+        self.unresolved_mask = np.zeros((board.layers, self.ny, self.nx), dtype=bool)
+        self.conflicts = []
+        self.spurious_connections_removed = 0
+        self.source_layers = tuple(source.layers)
+        if rings_mm:
+            self._sever_ring_edges(self.foil, rings_mm)
+        self._apply_bridge_rules(artwork, rings_mm)
+        self.labels = self._labels_from_foil(self.foil)
+        self.has_vector = bool(artwork.get('gerber_layers') and artwork.get('board_box_mm') is not None and
+                               len(artwork.get('gerber_layers')) == board.layers)
+
+    # ------------------------------------------------------------------
+    # Thermal-face integration
+    # ------------------------------------------------------------------
+    def face_crossing_widths(self, mesh):
+        """Length (m) of allowed same-island copper crossing every mesh face.
+
+        ``mesh.faces`` follows interfaces.py: i is the coarse (or first) leaf,
+        j the fine leaf, axis the normal axis.  The shared face spans leaf j.
+        Blocked and different-island raster intervals contribute exactly zero;
+        the remaining intervals keep their exact overlap length.
+        """
+        fi, fj, faxis = np.asarray(mesh.faces, dtype=np.intp).T
+        n = len(fi)
+        out = np.zeros((self.layers, n), dtype=float)
+        if not n:
+            return out
+        p = self.pitch * 1e-3
+        origin = mesh.origin
+        size = mesh.size
+        pitch = mesh.pitch
+        axis = faxis
+        a0 = axis == 0
+        a1 = axis == 1
+        normal_coord = np.maximum(origin[fi, axis], origin[fj, axis]) * pitch[axis]
+        tangential = 1 - axis
+        lo_t = origin[fj, tangential] * pitch[tangential]
+        width_t = size[fj] * pitch[tangential]
+        tol = 1e-7 * p
+        units_n = normal_coord / p
+        units_lo = lo_t / p
+        aligned_n = np.abs(units_n - np.rint(units_n)) * p <= tol
+        one = (aligned_n & (np.abs(units_lo - np.rint(units_lo)) * p <= tol) &
+               (np.abs(width_t - p) <= tol))
+        for k in range(self.layers):
+            lab = self.labels[k]
+            bx = self.blocked_x[k]
+            by = self.blocked_y[k]
+            # Fast path: faces exactly one native pixel wide and grid-aligned.
+            sel = one & a0
+            if np.any(sel):
+                ids = np.flatnonzero(sel)
+                row = np.rint(units_lo[ids]).astype(np.intp)
+                col = np.rint(units_n[ids]).astype(np.intp)
+                valid = (row >= 0) & (row < self.ny) & (col > 0) & (col < self.nx)
+                if np.any(valid):
+                    v = np.flatnonzero(valid)
+                    r, c = row[v], col[v]
+                    left = lab[r, c - 1]
+                    right = lab[r, c]
+                    allow = (left > 0) & (left == right) & ~bx[r, c - 1]
+                    out[k, ids[v]] = np.where(allow, width_t[ids[v]], 0.0)
+            sel = one & a1
+            if np.any(sel):
+                ids = np.flatnonzero(sel)
+                col = np.rint(units_lo[ids]).astype(np.intp)
+                row = np.rint(units_n[ids]).astype(np.intp)
+                valid = (row > 0) & (row < self.ny) & (col >= 0) & (col < self.nx)
+                if np.any(valid):
+                    v = np.flatnonzero(valid)
+                    r, c = row[v], col[v]
+                    lower = lab[r - 1, c]
+                    upper = lab[r, c]
+                    allow = (lower > 0) & (lower == upper) & ~by[r - 1, c]
+                    out[k, ids[v]] = np.where(allow, width_t[ids[v]], 0.0)
+            # General path for wider or unaligned faces.
+            for f in np.flatnonzero(~one).tolist():
+                a = int(axis[f])
+                if a == 0:
+                    u = normal_coord[f] / p
+                    ci = int(round(u))
+                    on_boundary = abs(u - ci) * p <= tol
+                    if on_boundary:
+                        c_left, c_right = ci - 1, ci
+                        x_block = ci - 1
+                    else:
+                        c_left = c_right = int(math.floor(u))
+                        x_block = None
+                    t0, t1 = lo_t[f] / p, (lo_t[f] + width_t[f]) / p
+                    r_lo = max(0, int(math.floor(t0 + 1e-12)))
+                    r_hi = min(self.ny, int(math.ceil(t1 - 1e-12)))
+                    total = 0.0
+                    for r in range(r_lo, r_hi):
+                        if not (0 <= r < self.ny):
+                            continue
+                        if c_left < 0 or c_right >= self.nx:
+                            continue
+                        left, right = lab[r, c_left], lab[r, c_right]
+                        if left <= 0 or left != right:
+                            continue
+                        if x_block is not None and not (0 <= x_block < self.nx - 1 and not bx[r, x_block]):
+                            continue
+                        overlap = min(t1, r + 1.0) - max(t0, float(r))
+                        if overlap > 0.0:
+                            total += overlap
+                    out[k, f] = total * p
+                else:
+                    v = normal_coord[f] / p
+                    ri = int(round(v))
+                    on_boundary = abs(v - ri) * p <= tol
+                    if on_boundary:
+                        r_lower, r_upper = ri - 1, ri
+                        y_block = ri - 1
+                    else:
+                        r_lower = r_upper = int(math.floor(v))
+                        y_block = None
+                    t0, t1 = lo_t[f] / p, (lo_t[f] + width_t[f]) / p
+                    c_lo = max(0, int(math.floor(t0 + 1e-12)))
+                    c_hi = min(self.nx, int(math.ceil(t1 - 1e-12)))
+                    total = 0.0
+                    for c in range(c_lo, c_hi):
+                        if r_lower < 0 or r_upper >= self.ny:
+                            continue
+                        if not (0 <= c < self.nx):
+                            continue
+                        lower, upper = lab[r_lower, c], lab[r_upper, c]
+                        if lower <= 0 or lower != upper:
+                            continue
+                        if y_block is not None and not (0 <= y_block < self.ny - 1 and not by[y_block, c]):
+                            continue
+                        overlap = min(t1, c + 1.0) - max(t0, float(c))
+                        if overlap > 0.0:
+                            total += overlap
+                    out[k, f] = total * p
+        return out
+
+    def refinement_targets(self, step_base_mm, width_mm, height_mm, max_levels=2):
+        """Extra local refinement levels per base cell (raster R1-R4).
+
+        R1: a base cell contains >=2 copper island labels.
+        R2: it contains a blocked edge or an unresolved pixel.
+        R3/R4: copper and empty pixels share a cell (boundary or narrow slot).
+        """
+        nx_b = max(1, int(math.ceil(width_mm / step_base_mm - 1e-10)))
+        ny_b = max(1, int(math.ceil(height_mm / step_base_mm - 1e-10)))
+        target = np.zeros((ny_b, nx_b), dtype=np.uint8)
+        if max_levels <= 0:
+            return target
+        xs = (np.arange(self.nx) + 0.5) * self.pitch
+        ys = (np.arange(self.ny) + 0.5) * self.pitch
+        bc = np.clip((xs / step_base_mm).astype(np.intp), 0, nx_b - 1)
+        br = np.clip((ys / step_base_mm).astype(np.intp), 0, ny_b - 1)
+        all_ids = (br[:, None] * nx_b + bc[None, :]).ravel()
+        total_per_cell = np.bincount(all_ids, minlength=nx_b * ny_b)
+        max_label = int(self.labels.max()) if self.labels.size else 0
+        mult = max_label + 1
+        for k in range(self.layers):
+            foil = self.foil[k]
+            if not np.any(foil):
+                continue
+            rr, cc = np.nonzero(foil)
+            cell = br[rr] * nx_b + bc[cc]
+            copper_per_cell = np.bincount(cell, minlength=nx_b * ny_b)
+            cut = (copper_per_cell > 0) & (copper_per_cell < total_per_cell)
+            if np.any(cut):
+                target.ravel()[cut] = np.maximum(target.ravel()[cut], 1)
+            # R1: number of distinct positive labels per base cell.
+            labels = self.labels[k][rr, cc]
+            pairs = (cell.astype(np.int64) * mult + labels.astype(np.int64))
+            uniq = np.unique(pairs)
+            cells_with_label = uniq // mult
+            label_counts = np.bincount(cells_with_label, minlength=nx_b * ny_b)
+            multi = label_counts > 1
+            if np.any(multi):
+                target.ravel()[multi] = np.maximum(target.ravel()[multi], 2)
+            # R2: unresolved pixels.
+            ur, uc = np.nonzero(self.unresolved_mask[k])
+            if ur.size:
+                ids = br[ur] * nx_b + bc[uc]
+                target.ravel()[ids] = np.maximum(target.ravel()[ids], 2)
+            # R2: blocked four-neighbour edges (both adjacent base cells).
+            er, ec = np.nonzero(self.blocked_x[k])
+            if er.size:
+                ids_l = br[er] * nx_b + bc[ec]
+                ids_r = br[er] * nx_b + bc[np.minimum(ec + 1, self.nx - 1)]
+                target.ravel()[ids_l] = np.maximum(target.ravel()[ids_l], 2)
+                target.ravel()[ids_r] = np.maximum(target.ravel()[ids_r], 2)
+            er, ec = np.nonzero(self.blocked_y[k])
+            if er.size:
+                ids_l = br[er] * nx_b + bc[ec]
+                ids_u = br[np.minimum(er + 1, self.ny - 1)] * nx_b + bc[ec]
+                target.ravel()[ids_l] = np.maximum(target.ravel()[ids_l], 2)
+                target.ravel()[ids_u] = np.maximum(target.ravel()[ids_u], 2)
+        np.clip(target, 0, int(max_levels), out=target)
+        return target
+
+    def topology_seed(self, step_base_mm, width_mm, height_mm):
+        """Base cells that must resolve to native pixels for a correct face graph.
+
+        This is deliberately separate from the extra-level R1-R4 targets: even
+        while the production ``source.pix`` lock is active, a leaf coarser than
+        one raster pixel would hide a blocked edge or an unresolved pixel.
+        """
+        nx_b = max(1, int(math.ceil(width_mm / step_base_mm - 1e-10)))
+        ny_b = max(1, int(math.ceil(height_mm / step_base_mm - 1e-10)))
+        seed = np.zeros((ny_b, nx_b), dtype=bool)
+        xs = (np.arange(self.nx) + 0.5) * self.pitch
+        ys = (np.arange(self.ny) + 0.5) * self.pitch
+        bc = np.clip((xs / step_base_mm).astype(np.intp), 0, nx_b - 1)
+        br = np.clip((ys / step_base_mm).astype(np.intp), 0, ny_b - 1)
+        for k in range(self.layers):
+            er, ec = np.nonzero(self.blocked_x[k])
+            if er.size:
+                seed[br[er], bc[ec]] = True
+                seed[br[er], bc[np.minimum(ec + 1, self.nx - 1)]] = True
+            er, ec = np.nonzero(self.blocked_y[k])
+            if er.size:
+                seed[br[er], bc[ec]] = True
+                seed[br[np.minimum(er + 1, self.ny - 1)], bc[ec]] = True
+            ur, uc = np.nonzero(self.unresolved_mask[k])
+            if ur.size:
+                seed[br[ur], bc[uc]] = True
+        return seed
+
+    def residual_multi_island(self, mesh):
+        """Number of thermal leaves still containing >=2 positive copper labels."""
+        origin = mesh.origin
+        size = mesh.size
+        p = self.pitch
+        pitch = mesh.pitch
+        count = 0
+        for idx in range(len(size)):
+            x0 = origin[idx, 0] * pitch[0] / (p * 1e-3)
+            x1 = (origin[idx, 0] + size[idx]) * pitch[0] / (p * 1e-3)
+            y0 = origin[idx, 1] * pitch[1] / (p * 1e-3)
+            y1 = (origin[idx, 1] + size[idx]) * pitch[1] / (p * 1e-3)
+            c0, c1 = max(0, int(math.ceil(x0 - 1e-9))), min(self.nx, int(math.floor(x1 + 1e-9)))
+            r0, r1 = max(0, int(math.ceil(y0 - 1e-9))), min(self.ny, int(math.floor(y1 + 1e-9)))
+            if c1 <= c0 or r1 <= r0:
+                continue
+            multi = False
+            for k in range(self.layers):
+                block = self.labels[k, r0:r1, c0:c1]
+                uniq = np.unique(block[block > 0])
+                if uniq.size >= 2:
+                    multi = True
+                    break
+            count += int(multi)
+        return count
+
+
+def inherited_cut_mask(topology, coverage, x0_mm, y0_mm, pix_mm, layer):
+    """Apply the main topology's topology cuts to a local top-down coverage.
+
+    ``coverage`` is modified in place; its rows run top-down over a local
+    window whose lower-left board coordinate is (x0_mm, y0_mm).  A narrow
+    strip along every main blocked edge is cleared so the finer local raster
+    cannot silently bridge a decision the main topology made.
+    """
+    if topology is None or coverage.size == 0:
+        return coverage
+    rows, cols = coverage.shape
+    x = x0_mm + (np.arange(cols) + 0.5) * pix_mm
+    y = y0_mm + (rows - np.arange(rows) - 0.5) * pix_mm
+    xx, yy = np.meshgrid(x, y)
+    p = topology.pitch
+    half = 0.5 * p
+    cut = topology.cut_pixels[layer]
+    if np.any(cut):
+        cr, cc = np.nonzero(cut)
+        for r, c in zip(cr.tolist(), cc.tolist()):
+            inside = ((xx > (c * p - 0.5 * p)) & (xx < ((c + 1) * p + 0.5 * p)) &
+                      (yy > (r * p - 0.5 * p)) & (yy < ((r + 1) * p + 0.5 * p)))
+            coverage[inside] = 0
+    # Vertical barriers: blocked edge between column c and c+1 at row r.
+    er, ec = np.nonzero(topology.cut_blocked_x[layer])
+    for r, c in zip(er.tolist(), ec.tolist()):
+        xb = (c + 1) * p
+        y0, y1 = r * p, (r + 1) * p
+        strip = ((np.abs(xx - xb) <= half) & (yy >= y0 - half) & (yy <= y1 + half))
+        coverage[strip] = 0
+    # Horizontal barriers: blocked edge between row r and r+1 at column c.
+    er, ec = np.nonzero(topology.cut_blocked_y[layer])
+    for r, c in zip(er.tolist(), ec.tolist()):
+        yb = (r + 1) * p
+        x0, x1 = c * p, (c + 1) * p
+        strip = ((np.abs(yy - yb) <= half) & (xx >= x0 - half) & (xx <= x1 + half))
+        coverage[strip] = 0
+    return coverage

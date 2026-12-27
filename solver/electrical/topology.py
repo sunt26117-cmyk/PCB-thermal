@@ -96,57 +96,67 @@ class Topology:
         self.layers = board.layers
         self.width, self.height = board.width * 1000, board.height * 1000
         source = copper.CopperSource.of(problem)
-        self.pitch = source.pix * 1000 if source else cfg['pixel_mm']
-        self.nx = math.ceil(self.width/self.pitch - 1e-8)
-        self.ny = math.ceil(self.height/self.pitch - 1e-8)
-        raw_layers = None
-        if source:
-            self.ny, self.nx = source.raster(0).shape
+        self.raster_topology = None
+        self._conflict_mask = None
+        rings = board.rings()
+        rings_mm = tuple(np.asarray(ring, dtype=float) * 1000.0 for ring in rings) if rings else ()
+        if source is not None:
+            # One shared truth for the electrical network, the adaptive
+            # thermal mesh and the local submodel.
+            from pcbthermal.raster_topology import RasterTopology
+            rt = RasterTopology(problem, artwork)
+            self.raster_topology = rt
+            self.pitch = rt.pitch
+            self.nx, self.ny = rt.nx, rt.ny
+            self.x, self.y = rt.x, rt.y
+            foil = rt.foil.copy()
+            self.blocked_x = rt.blocked_x.copy()
+            self.blocked_y = rt.blocked_y.copy()
+            self.conflicts = [dict(c) for c in rt.conflicts]
+            self._conflict_mask = rt.unresolved_mask.copy()
+            self.spurious_connections_removed = int(rt.spurious_connections_removed)
+        else:
+            self.pitch = cfg['pixel_mm']
+            self.nx = math.ceil(self.width/self.pitch - 1e-8)
+            self.ny = math.ceil(self.height/self.pitch - 1e-8)
+            self.x = (np.arange(self.nx) + .5) * self.pitch
+            self.y = self.height - (self.ny - np.arange(self.ny) - .5) * self.pitch
+            foil = np.zeros((self.layers, self.ny, self.nx), bool)
+            if cfg.get('rects'):
+                for rect in cfg['rects']:
+                    k, x, y, w, h = rectangle(rect, self.layers, self.width, self.height)
+                    foil[k, self.span(self.y, y, h), self.span(self.x, x, w)] = True
+            else:
+                foil.fill(True)
+            foil[:, self.y < 0] = False
+            foil[:, :, self.x > self.width] = False
+            if rings_mm:
+                for start in range(0, self.ny, 64):
+                    ys = self.y[start:start+64]
+                    xx, yy = np.meshgrid(self.x, ys)
+                    on_board = points_in_rings(xx, yy, rings_mm)
+                    foil[:, start:start+len(ys)] &= on_board
+            for x, y, diameter in artwork.get('non_plated', ()):
+                self.drill(foil, x, y, diameter, require_hit=False)
+            self.blocked_x = np.zeros((self.layers, self.ny, max(self.nx - 1, 0)), dtype=bool)
+            self.blocked_y = np.zeros((self.layers, max(self.ny - 1, 0), self.nx), dtype=bool)
+            self.conflicts = []
+            self.spurious_connections_removed = 0
+            # A. Sever any 4-neighbor foil edge crossing an air slot, cutout, or concave notch.
+            if rings_mm:
+                self._sever_ring_edges(foil, rings_mm)
+            # B. Vector copper topology enforcement for manual rectangles / zones.
+            if cfg.get('rects') or any(z.fill for z in problem.zones):
+                self._enforce_vector_copper(foil, cfg, rings_mm, artwork)
+
         pixels = self.layers * self.ny * self.nx
         require(pixels * 18 < memory.limit_bytes() and pixels <= 50000000,
                 '电气掩膜超出预算，请增大 pixel_mm 或减小模型')
-        self.x = (np.arange(self.nx) + .5) * self.pitch
-        self.y = self.height - (self.ny - np.arange(self.ny) - .5) * self.pitch
-        foil = np.zeros((self.layers, self.ny, self.nx), bool)
-        if source:
-            raw_layers = [source.raster(k)[::-1] for k in range(self.layers)]
-            for k in range(self.layers):
-                foil[k] = raw_layers[k] >= 128
-        elif cfg.get('rects'):
-            for rect in cfg['rects']:
-                k, x, y, w, h = rectangle(rect, self.layers, self.width, self.height)
-                foil[k, self.span(self.y, y, h), self.span(self.x, x, w)] = True
-        else:
-            foil.fill(True)
-        foil[:, self.y < 0] = False
-        foil[:, :, self.x > self.width] = False
-        rings = board.rings()
-        rings_mm = tuple(np.asarray(ring, dtype=float) * 1000.0 for ring in rings) if rings else ()
-        if rings_mm:
-            for start in range(0, self.ny, 64):
-                ys = self.y[start:start+64]
-                xx, yy = np.meshgrid(self.x, ys)
-                on_board = points_in_rings(xx, yy, rings_mm)
-                foil[:, start:start+len(ys)] &= on_board
-        for x, y, diameter in artwork.get('non_plated', ()):
-            self.drill(foil, x, y, diameter, require_hit=False)
-
-        self.blocked_x = np.zeros((self.layers, self.ny, max(self.nx - 1, 0)), dtype=bool)
-        self.blocked_y = np.zeros((self.layers, max(self.ny - 1, 0), self.nx), dtype=bool)
-        self.conflicts = []
         self.warnings = []
-        self.spurious_connections_removed = 0
-
-        # A. Sever any 4-neighbor foil edge crossing an air slot, cutout, or concave notch.
-        if rings_mm:
-            self._sever_ring_edges(foil, rings_mm)
-
-        # B. Vector copper topology enforcement for manual rectangles / zones.
-        if source is None and (cfg.get('rects') or any(z.fill for z in problem.zones)):
-            self._enforce_vector_copper(foil, cfg, rings_mm, artwork)
-        # C. Imported Gerber / raw raster bridge detection and 4x local re-rasterization.
-        elif source is not None and raw_layers is not None:
-            self._enforce_raster_bridges(foil, raw_layers, artwork, rings_mm)
+        if self._conflict_mask is None:
+            self._conflict_mask = np.zeros(foil.shape, dtype=bool)
+            for conflict in self.conflicts:
+                self._conflict_mask[conflict['pixel']] = True
 
         self.rims = []
         vias = problem.vias
@@ -370,6 +380,40 @@ class Topology:
                     self.blocked_y[k, cy, cx] = True
                     severed_px[cy, cx] = True
                     severed_px[cy + 1, cx] = True
+
+            # A narrow slot or concave notch inside one vector island can
+            # pass between two pixel centres without putting either centre
+            # outside the copper.  The midpoint of such a centre-to-centre
+            # edge lies in the slot; sever it.  This is the same geometric
+            # rule the adaptive mesh uses, applied on the electrical grid.
+            if self.nx > 1:
+                both = foil[k, :, :-1] & foil[k, :, 1:]
+                rr, cc = np.nonzero(both)
+                if rr.size:
+                    mx = 0.5 * (self.x[cc] + self.x[cc + 1])
+                    my = self.y[rr]
+                    cut = ~shapely.contains_xy(merged, mx, my)
+                    if np.any(cut):
+                        br, bc = rr[cut], cc[cut]
+                        new_cut = ~self.blocked_x[k, br, bc]
+                        self.spurious_connections_removed += int(new_cut.sum())
+                        self.blocked_x[k, br, bc] = True
+                        severed_px[br, bc] = True
+                        severed_px[br, bc + 1] = True
+            if self.ny > 1:
+                both = foil[k, :-1, :] & foil[k, 1:, :]
+                rr, cc = np.nonzero(both)
+                if rr.size:
+                    mx = self.x[cc]
+                    my = 0.5 * (self.y[rr] + self.y[rr + 1])
+                    cut = ~shapely.contains_xy(merged, mx, my)
+                    if np.any(cut):
+                        br, bc = rr[cut], cc[cut]
+                        new_cut = ~self.blocked_y[k, br, bc]
+                        self.spurious_connections_removed += int(new_cut.sum())
+                        self.blocked_y[k, br, bc] = True
+                        severed_px[br, bc] = True
+                        severed_px[br + 1, bc] = True
 
             # Record unresolved conflicts where a single pixel box overlaps >= 2 islands with positive area.
             if len(islands) > 1:
@@ -606,7 +650,7 @@ class Topology:
             else:
                 tier = 'passive'
 
-        if not self.conflicts:
+        if not self.conflicts or not np.any(self._conflict_mask):
             return tier, [], []
         touch_mask = mask.copy()
         for k, iy, ix in contacts:
@@ -615,12 +659,23 @@ class Topology:
         for k in range(self.layers):
             if np.any(touch_mask[k]):
                 touch_mask[k] = ndimage.binary_dilation(touch_mask[k], struct4)
+        hit_mask = touch_mask & self._conflict_mask
+        if not np.any(hit_mask):
+            return tier, [], []
+        # The conflict list may aggregate a whole all-gray component into one
+        # record while the mask holds every pixel; report a representative
+        # record on a layer that actually touches the selected net.
         hits = [
             c for c in self.conflicts
             if c.get('unresolved') and touch_mask[c['pixel']]
         ]
         if not hits:
-            return tier, [], []
+            hits = [
+                c for c in self.conflicts
+                if c.get('unresolved') and hit_mask[int(c['layer']) - 1].any()
+            ]
+        if not hits:
+            hits = [c for c in self.conflicts if c.get('unresolved')][:1]
         first = hits[0]
         summary = (
             f"检测到 {len(hits)} 处未解析亚像素/灰度桥接冲突"

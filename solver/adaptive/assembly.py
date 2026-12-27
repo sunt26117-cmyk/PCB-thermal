@@ -91,12 +91,14 @@ class Network:
     side_temperature(axis, sign, x, y) receives SI face centres and returns
     degrees C or None for the board film. Heater powers enter their board layer.
     """
-    def __init__(self, problem, cell_mm=4., max_level=3, halo=2, refine=(), side_temperature=None, *, mesh=None, metal_area=None):
+    def __init__(self, problem, cell_mm=4., max_level=3, halo=2, refine=(), side_temperature=None, *,
+                 mesh=None, metal_area=None, artwork=None, raster_topology=None, allow_coarse_raster=False):
         if (problem.heatsinks and metal_area is None) or any(h.has_top_path() or h.power_tc for h in problem.heaters):
             raise ValueError('Adaptive steady solver requires fixed board loads without heatsinks')
         self.ambient = problem.board.ambient
         if mesh is None:
-            mesh = build(problem, cell_mm, max_level, halo, refine)
+            mesh = build(problem, cell_mm, max_level, halo, refine, artwork=artwork,
+                         raster_topology=raster_topology, allow_coarse_raster=allow_coarse_raster)
         self.mesh = mesh
         links = self.links = interfaces(problem, mesh, metal_area)
         self.C = links.capacity

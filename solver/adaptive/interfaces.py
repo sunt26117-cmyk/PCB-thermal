@@ -218,9 +218,11 @@ def _make_tan_line(axis, normal_coord, lo_t, hi_t):
     return shapely.LineString([(lo_t, normal_coord), (hi_t, normal_coord)])
 
 
-def shared_copper_width(problem, mesh):
+def shared_copper_width(problem, mesh, raster_topology=None):
     """Preprocess and cache exact 1D same-island crossing copper width per (layer, face)."""
-    key = (id(problem), len(problem.zones))
+    if raster_topology is None:
+        raster_topology = getattr(mesh, 'raster_topology', None)
+    key = (id(problem), len(problem.zones), id(raster_topology))
     cached = getattr(mesh, '_copper_width_cache', None)
     if cached is not None and cached[0] == key:
         return cached[1], cached[2]
@@ -319,6 +321,28 @@ def shared_copper_width(problem, mesh):
                     np.asarray(ex_di, dtype=float),
                     np.asarray(ex_dj, dtype=float),
                 ))
+    if raster_topology is not None and n_faces:
+        # Raster copper uses the topology-corrected face intervals: blocked
+        # and different-island intervals contribute zero, while the remaining
+        # intervals keep their exact overlap length.  The 1D straight-through
+        # effective conductance is the same parallel copper/resin model used
+        # for straight vector faces; slanted fine copper is refined in 2B.
+        rw = raster_topology.face_crossing_widths(mesh)
+        a = normal
+        half = pitch[a] / 2.0
+        di_all = half * mesh.size[i]
+        dj_all = half * mesh.size[j]
+        width_all = pitch[1 - a] * mesh.size[j]
+        all_ids = np.arange(n_faces, dtype=np.intp)
+        for layer in raster_topology.source_layers:
+            cw[layer, :] = rw[layer]
+            exact_entries.append((
+                int(layer), all_ids,
+                np.asarray(rw[layer], dtype=float),
+                np.asarray(width_all, dtype=float),
+                np.asarray(di_all, dtype=float),
+                np.asarray(dj_all, dtype=float),
+            ))
     if mesh.face_aperture is not None:
         cw = cw * mesh.face_aperture[None, :]
         cw[:, mesh.face_aperture <= 0.0] = 0.0
@@ -383,7 +407,8 @@ def interfaces(problem, mesh, metal_area=None):
     metal = cu * thickness[:, None]
     dielectric = slab[:, None] - metal
     capacity = mesh.area * (metal * mat.rho_copper * mat.cp_copper + dielectric * rho_cp[:, None])
-    if metal_area is None and mesh.cut_copper:
+    has_raster = getattr(mesh, 'raster_topology', None) is not None
+    if metal_area is None and (mesh.cut_copper or has_raster):
         exact_cu = copper_area(problem, mesh)
         cu_t = thickness[:board.layers, None]
         capacity[:board.layers] = (
@@ -401,7 +426,7 @@ def interfaces(problem, mesh, metal_area=None):
     foil_k = np.where(cu, mat.k_copper, k[:, None])
     foil = thickness[:, None] * width / (di/foil_k[:, i] + dj/foil_k[:, j])
     foil_copper = np.where(cu[:, i] & cu[:, j], foil, 0.0)
-    cw, exact_span = shared_copper_width(problem, mesh)
+    cw, exact_span = shared_copper_width(problem, mesh, getattr(mesh, 'raster_topology', None))
     rays = tuple(cut_rays(problem, mesh)) if mesh.cut_copper else ()
     cu_k_full = np.broadcast_to(mat.k_copper, cu.shape)
     if rays:

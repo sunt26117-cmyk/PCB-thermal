@@ -8,6 +8,7 @@ import shapely
 from shapely import LineString, Point, STRtree, box as shapely_box
 from shapely.ops import nearest_points, unary_union
 from pcbthermal import copper, geometry
+from pcbthermal.raster_topology import RasterTopology
 
 
 @dataclass
@@ -25,6 +26,8 @@ class Mesh:
     extra_level: int = 0
     base_size: int = 1
     root_size: int = 1
+    raster_topology: object = None
+    residual_multi_island: int = 0
 
     @property
     def centers(self):
@@ -108,6 +111,18 @@ def _children(x, y, size):
             yield i, j, half
 
 
+def residual_tier_check(mesh, tier='power'):
+    """Enforce the residual multi-island policy after local refinement ends."""
+    count = int(getattr(mesh, 'residual_multi_island', 0) or 0)
+    if count <= 0:
+        return None
+    msg = (f'{count} 个热叶单元在耗尽局部下潜后仍含多个铜岛；'
+           '跨岛边界尚未解析')
+    if str(tier).lower() == 'power':
+        raise ValueError(msg + '：高功耗/主回路已阻断，请缩小单元或增加局部下潜')
+    return msg + '：弱电网络已警告放行，请复核'
+
+
 def _ring_segments(rings_list):
     """Extract boundary LineStrings and outward-from-solid unit normals."""
     segs = []
@@ -178,11 +193,40 @@ def _narrow_gap_boxes(rings_list, domain_poly, step_base):
         shapely.prepare(domain_poly)
     for a, b in zip(qa.tolist(), qb.tolist()):
         ea, eb = endpoints[a], endpoints[b]
-        # Skip segments sharing an endpoint vertex.
-        if (math.hypot(ea[0] - eb[0], ea[1] - eb[1]) <= vtol or
-                math.hypot(ea[0] - eb[2], ea[1] - eb[3]) <= vtol or
-                math.hypot(ea[2] - eb[0], ea[3] - eb[1]) <= vtol or
-                math.hypot(ea[2] - eb[2], ea[3] - eb[3]) <= vtol):
+        # Consecutive edges sharing a sharp concave vertex form a V-shaped
+        # notch or copper wedge; handle them before the parallel-edge test.
+        shared = []
+        if math.hypot(ea[0] - eb[0], ea[1] - eb[1]) <= vtol:
+            shared.append((0, 0))
+        if math.hypot(ea[0] - eb[2], ea[1] - eb[3]) <= vtol:
+            shared.append((0, 1))
+        if math.hypot(ea[2] - eb[0], ea[3] - eb[1]) <= vtol:
+            shared.append((1, 0))
+        if math.hypot(ea[2] - eb[2], ea[3] - eb[3]) <= vtol:
+            shared.append((1, 1))
+        if shared:
+            if normals[a, 0] * normals[b, 0] + normals[a, 1] * normals[b, 1] < -0.5:
+                a0, a1 = np.array(ea[:2]), np.array(ea[2:])
+                b0, b1 = np.array(eb[:2]), np.array(eb[2:])
+                la = float(np.hypot(*(a1 - a0)))
+                lb = float(np.hypot(*(b1 - b0)))
+                s = min(step_base, 0.999 * la, 0.999 * lb)
+                if s > 0.0:
+                    ia, ib = shared[0]
+                    va = a0 if ia == 0 else a1
+                    vb = b0 if ib == 0 else b1
+                    pa = va + (a1 - a0) / la * s if ia == 0 else va + (a0 - a1) / la * s
+                    pb = vb + (b1 - b0) / lb * s if ib == 0 else vb + (b0 - b1) / lb * s
+                    mid = Point(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]))
+                    if not domain_poly.contains(mid):
+                        opening = float(np.hypot(*(pa - pb)))
+                        if 0.0 < opening < thresh1:
+                            lo = np.minimum(np.minimum(va, pa), pb) - pad
+                            hi = np.maximum(np.maximum(va, pa), pb) + pad
+                            if opening < thresh2:
+                                boxes_l2.append((lo, hi))
+                            else:
+                                boxes_l1.append((lo, hi))
             continue
         # Require opposing outward normals so circle chords and ordinary corners are ignored.
         if normals[a, 0] * normals[b, 0] + normals[a, 1] * normals[b, 1] >= -0.5:
@@ -253,6 +297,41 @@ def _detect_narrow_features(rings, zones, step_base, max_extra_level=2):
         boxes_l1.extend(boxes_l2)
         boxes_l2 = []
     return extra, boxes_l1, boxes_l2
+
+
+def _vector_boundary_targets(zones, step_base, width, height):
+    """Base cells whose box touches a drawn copper boundary (one extra level)."""
+    nx_b = max(1, int(math.ceil(width / step_base - 1e-10)))
+    ny_b = max(1, int(math.ceil(height / step_base - 1e-10)))
+    target = np.zeros((ny_b, nx_b), dtype=np.uint8)
+    by_layer = {}
+    for z in zones:
+        by_layer.setdefault(z.layer, []).append(shapely.Polygon(z.polygon))
+    for polys in by_layer.values():
+        merged = unary_union(polys)
+        segs, _, _ = _ring_segments(_polygon_rings(merged))
+        if not segs:
+            continue
+        x0, y0, x1, y1 = merged.bounds
+        c0 = max(0, int(math.floor(x0 / step_base)))
+        c1 = min(nx_b, int(math.ceil(x1 / step_base)))
+        r0 = max(0, int(math.floor(y0 / step_base)))
+        r1 = min(ny_b, int(math.ceil(y1 / step_base)))
+        if c1 <= c0 or r1 <= r0:
+            continue
+        xs = np.arange(c0, c1) * step_base
+        ys = np.arange(r0, r1) * step_base
+        gx, gy = np.meshgrid(xs, ys)
+        boxes = shapely_box(gx.ravel(), gy.ravel(),
+                            gx.ravel() + step_base, gy.ravel() + step_base)
+        tree = STRtree(segs)
+        hit, _ = tree.query(boxes, predicate='intersects')
+        if hit.size:
+            cells = np.unique(hit).astype(np.intp)
+            rr = r0 + cells // (c1 - c0)
+            cc = c0 + cells % (c1 - c0)
+            target[rr, cc] = np.maximum(target[rr, cc], 1)
+    return target
 
 
 def _eval_cu_at(points_xy, board, source, masks, zones):
@@ -387,7 +466,7 @@ def _mark_boxes(grid, boxes, x_coords, y_coords):
 
 def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, max_leaves,
                     refine_radius, contact_boxes, source, masks, rings, edge_boxes, ring_tree,
-                    zones, boxes_l1, boxes_l2):
+                    zones, boxes_l1, boxes_l2, local_targets=None, raster_seed=None):
     board = problem.board
     extent = np.array([board.width, board.height], dtype=float)
     nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
@@ -477,6 +556,19 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
         for lo, hi in bounds[nearby]:
             start, end = (np.asarray(lo) - pitch * (0.5 * sub)), (np.asarray(hi) + pitch * (0.5 * sub))
             seed |= (x >= start[0]) & (x <= end[0]) & (y >= start[1]) & (y <= end[1])
+        if raster_seed is not None:
+            b_left = left // sub
+            b_bot = bottom // sub
+            b_right = (right + sub - 1) // sub
+            b_top = (top + sub - 1) // sub
+            rb = raster_seed[b_bot:b_top, b_left:b_right]
+            if rb.size:
+                expanded = np.repeat(np.repeat(rb, sub, axis=0), sub, axis=1)[:th, :tw]
+                if expanded.shape != (th, tw):
+                    padded = np.zeros((th, tw), dtype=bool)
+                    padded[:expanded.shape[0], :expanded.shape[1]] = expanded
+                    expanded = padded
+                seed |= expanded
 
         if sub == 1:
             fine = binary_dilation(seed, np.ones((3, 3), bool), iterations=halo)
@@ -510,6 +602,20 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                 if np.any(m2):
                     m2 = binary_dilation(m2, np.ones((3, 3), bool), iterations=1)
                     target_size[m2] = 1
+            if local_targets is not None and np.any(local_targets):
+                levels = local_targets[b_bot:b_top, b_left:b_right]
+                if levels.size:
+                    expanded = np.repeat(np.repeat(levels, sub, axis=0), sub, axis=1)[:th, :tw]
+                    # The tile can be shorter at a non-power-of-two board edge.
+                    if expanded.shape != (th, tw):
+                        padded = np.zeros((th, tw), dtype=np.uint8)
+                        padded[:expanded.shape[0], :expanded.shape[1]] = expanded
+                        expanded = padded
+                    chosen = expanded > 0
+                    if np.any(chosen):
+                        clamped = np.minimum(expanded, extra_level)
+                        sizes = np.maximum(1, sub >> clamped)
+                        target_size[chosen] = np.minimum(target_size[chosen], sizes[chosen])
             fine = None
 
         def visit(i, j, size):
@@ -675,7 +781,8 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
 
 
 def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
-          refine_radius=0., contact_boxes=(), max_extra_level=2):
+          refine_radius=0., contact_boxes=(), max_extra_level=2,
+          artwork=None, raster_topology=None, allow_coarse_raster=False):
     """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
 
     Resolve imported copper at least at native pixel resolution. An input coverage
@@ -698,8 +805,16 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
     source = copper.resolve(None, problem)
     masks = {}
     if source is not None:
-        step_base = min(step_base, source.pix)
-        masks = {k: source.raster(k) for k in source.layers}
+        if raster_topology is None:
+            raster_topology = RasterTopology(problem, artwork or {})
+        if not allow_coarse_raster:
+            step_base = min(step_base, source.pix)
+        # Corrected topology, transposed to the top-down raster layout used
+        # by _eval_cu_at and the mask tiling below.
+        masks = {
+            k: (raster_topology.foil[k][::-1].astype(np.uint8) * 255)
+            for k in source.layers
+        }
     rings = board.rings()
     edge_boxes, _, ring_tree = _ring_edge_boxes(rings) if rings else (None, (), None)
     zones = [z for z in problem.zones if z.layer not in masks and z.fill]
@@ -710,6 +825,39 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
     extra_level, boxes_l1, boxes_l2 = _detect_narrow_features(
         rings, zones, step_base, max_extra_level=allowed_extra
     )
+    local_targets = None
+    raster_seed = None
+    if source is not None and raster_topology is not None:
+        nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
+        ny_base = max(1, int(math.ceil(board.height / step_base - 1e-10)))
+        raster_seed = raster_topology.topology_seed(
+            step_base * 1000.0, board.width * 1000.0, board.height * 1000.0,
+        )
+        if raster_seed.shape != (ny_base, nx_base):
+            fitted = np.zeros((ny_base, nx_base), dtype=bool)
+            r = min(ny_base, raster_seed.shape[0])
+            c = min(nx_base, raster_seed.shape[1])
+            fitted[:r, :c] = raster_seed[:r, :c]
+            raster_seed = fitted
+    if allowed_extra > 0 and (zones or (source is not None and raster_topology is not None and allow_coarse_raster)):
+        nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
+        ny_base = max(1, int(math.ceil(board.height / step_base - 1e-10)))
+        local_targets = np.zeros((ny_base, nx_base), dtype=np.uint8)
+        if zones:
+            vt = _vector_boundary_targets(zones, step_base, board.width, board.height)
+            nr = min(ny_base, vt.shape[0])
+            nc = min(nx_base, vt.shape[1])
+            local_targets[:nr, :nc] = np.maximum(local_targets[:nr, :nc], vt[:nr, :nc])
+        if source is not None and raster_topology is not None and allow_coarse_raster:
+            rt_targets = raster_topology.refinement_targets(
+                step_base * 1000.0, board.width * 1000.0, board.height * 1000.0,
+                max_levels=allowed_extra,
+            )
+            nr = min(ny_base, rt_targets.shape[0])
+            nc = min(nx_base, rt_targets.shape[1])
+            local_targets[:nr, :nc] = np.maximum(local_targets[:nr, :nc], rt_targets[:nr, :nc])
+        if np.any(local_targets):
+            extra_level = max(extra_level, min(allowed_extra, int(local_targets.max())))
     while True:
         use_l1 = boxes_l1 if extra_level >= 1 else []
         use_l2 = boxes_l2 if extra_level >= 2 else []
@@ -717,14 +865,20 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
             use_l1 = list(boxes_l1) + list(boxes_l2)
             use_l2 = []
         try:
-            return _build_at_level(
+            mesh = _build_at_level(
                 problem, step_base, max_level, extra_level, halo, refine,
                 max_leaves, refine_radius, contact_boxes, source, masks,
                 rings, edge_boxes, ring_tree, zones, use_l1, use_l2,
+                local_targets=local_targets, raster_seed=raster_seed,
             )
+            if source is not None and raster_topology is not None and allow_coarse_raster:
+                mesh.raster_topology = raster_topology
+                mesh.residual_multi_island = raster_topology.residual_multi_island(mesh)
+            elif source is not None:
+                mesh.raster_topology = raster_topology
+            return mesh
         except ValueError as exc:
             if max_leaves and extra_level > 0 and '内存预算' in str(exc):
                 extra_level -= 1
                 continue
             raise
-
