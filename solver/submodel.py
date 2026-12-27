@@ -2132,6 +2132,48 @@ def _solve_windows(
                              outer_status, outer_log) for w in windows]
 
 
+def _seam_quality(info, active_I, steady_I, end_I, recorder, global_res):
+    """Count each active I corner once spatially but on both incident cuts."""
+    dx, dy = info['dx_f'], info['dy_f']
+    x0, y0 = info['sub_x0'], info['sub_y0']
+    if not np.isfinite([dx, dy, x0, y0]).all() or min(dx, dy) <= 0:
+        raise ValueError('Invalid seam geometry')
+    i0, j0 = info['pad_b'], info['pad_l']
+    h, w = active_I.shape
+    seam = np.zeros_like(active_I, dtype=bool)
+    if j0: seam[:, 0] = True
+    if info['pad_r']: seam[:, -1] = True
+    if i0: seam[0] = True
+    if info['pad_t']: seam[-1] = True
+    seam &= active_I
+    rows, cols = np.nonzero(seam)
+    sides = dict(left=(cols == 0) & bool(j0), right=(cols == w-1) & bool(info['pad_r']),
+                 bottom=(rows == 0) & bool(i0), top=(rows == h-1) & bool(info['pad_t']))
+    lengths = {s: float(mask.sum() * (dy if s in ('left', 'right') else dx))
+               for s, mask in sides.items()}
+    result = dict(seam_max_K=0., seam_location=None, seam_samples=int(rows.size),
+                  seam_lengths_mm=lengths)
+    if not rows.size:
+        return result
+    for key, fine in [('steady_full', steady_I), ('end_full', end_I)]:
+        coarse = recorder.extract_init_fine(global_res[key])[:fine.shape[0], i0:i0+h, j0:j0+w]
+        with np.errstate(invalid='ignore', over='ignore'):
+            diff = fine[:, seam] - coarse[:, seam]
+        if not np.isfinite(diff).all():
+            raise ValueError(f'Non-finite seam temperature difference in {key}')
+        layer, k = divmod(int(np.abs(diff).argmax()), int(rows.size))
+        delta = float(diff[layer, k])
+        if result['seam_location'] is not None and abs(delta) <= result['seam_max_K']:
+            continue
+        i, j = int(rows[k]), int(cols[k])
+        result['seam_max_K'] = abs(delta)
+        result['seam_location'] = dict(
+            phase=key, layer=layer+1, x_mm=float(x0 + (j0+j+.5)*dx), y_mm=float(y0 + (i0+i+.5)*dy),
+            sides=[s for s, mask in sides.items() if mask[k]], local_rise_K=float(fine[layer, i, j]),
+            coarse_rise_K=float(coarse[layer, i, j]), delta_K=delta)
+    return result
+
+
 def _describe_window(d, g_ctx, w, notes, elapsed_ms, peak_local_bytes, peak_os_bytes, do_outer, outer_status, outer_log):
     sub_ctx, win_info, recorder, copper_seam_jump = w.sub, w.info, w.recorder, w.jump
     local_res, global_res = w.local, w.coarse
@@ -2170,17 +2212,8 @@ def _describe_window(d, g_ctx, w, notes, elapsed_ms, peak_local_bytes, peak_os_b
         for k in range(len(sub_src_names))
     }
 
-    seam = np.zeros_like(act_I)
-    if i0: seam[0] = True
-    if j0: seam[:, 0] = True
-    if i1 < ny_f: seam[-1] = True
-    if j1 < nx_f: seam[:, -1] = True
-    seam &= act_I
-    delta_K = 0.
-    for key, fine in [('steady_full', steady_board_f), ('end_full', end_board_f)]:
-        if seam.any():
-            coarse = recorder.extract_init_fine(global_res[key])[:L, i0:i1, j0:j1]
-            delta_K = max(delta_K, float(np.max(np.abs((fine - coarse)[:, seam]))))
+    seam_quality = _seam_quality(win_info, act_I, steady_board_f, end_board_f, recorder, global_res)
+    delta_K = seam_quality['seam_max_K']
     differences = [abs(local_res['q_cut_steady']['total_W'] - global_res['q_cut_steady']['total_W'])]
     differences.extend(abs(row['delta_W']) for row in local_res['cut_history'])
     mismatch = 100 * max(differences) / max(abs(p_in_sub), 1e-6)
@@ -2206,7 +2239,7 @@ def _describe_window(d, g_ctx, w, notes, elapsed_ms, peak_local_bytes, peak_os_b
         issues.append('energy')
     return dict(
         quality=dict(rating='review' if issues else 'pass', reasons=sorted(set(issues)),
-                     seam_max_K=delta_K, max_cut_delta_W=max(differences), cut_pct_of_steady_power=mismatch),
+                     **seam_quality, max_cut_delta_W=max(differences), cut_pct_of_steady_power=mismatch),
         coupling_mode=COUPLING_MODE_LABEL if do_outer else "单向热边界（无外层功耗反馈）",
         shell_boundary_note=SHELL_BOUNDARY_LABEL if sub_ctx['env_mode'] != 'bare' else "裸板对流边界",
         window=win_info,

@@ -27,6 +27,8 @@
     "test:memory": "python -B -X utf8 solver/verify_memory_pardiso.py",
     "test:stage4": "python -B solver/verify_stage4_v25.py",
     "test:stage4:v24": "python -B -X utf8 solver/verify_stage4_v24.py",
+    "test:seam-location": "python -B -X utf8 solver/verify_seam_location.py",
+    "test:board-metrics": "python -B -X utf8 solver/verify_board_metrics.py",
     "test:adaptive": "python -B solver/verify_adaptive.py",
     "test:v15:quadtree": "python -B solver/verify_adaptive.py quadtree",
     "test:v15:full_fine": "python -B solver/verify_adaptive.py full_fine",

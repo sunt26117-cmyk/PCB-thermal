@@ -35,6 +35,8 @@ jobs:
       - run: npm run test:stage3h
       - run: npm run test:memory
       - run: python -B -X utf8 solver/verify_seam_status.py
+      - run: npm run test:seam-location
+      - run: npm run test:board-metrics
       - run: npm run test:stage4:v24
       - run: npm run test:adaptive
       - run: npm run test:v15:quadtree
@@ -71,6 +73,8 @@ jobs:
       - run: npm run check:solver-bundle
       - run: npm run test:stage4
       - run: python -B -X utf8 solver/verify_seam_status.py
+      - run: npm run test:seam-location
+      - run: npm run test:board-metrics
       - run: npm run test:stage4:v24
       - if: github.event_name == 'workflow_dispatch'
         env:
