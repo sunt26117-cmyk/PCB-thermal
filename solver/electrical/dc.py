@@ -69,6 +69,15 @@ class Circuit:
         board = topology.problem.board
         pitch = topology.pitch
         mask, contacts, selected = topology.select(cfg['ports'])
+        tier, conflicts, warnings = topology.check_net_conflicts(
+            mask, contacts, cfg,
+            action=cfg.get('action', 'dc'),
+            current_A=cfg.get('current_A', 0.0),
+            sources=cfg.get('_sources', ()),
+        )
+        self.net_tier = tier
+        self.topology_conflicts = conflicts
+        self.topology_warnings = warnings
         self.mask, self.selected = mask, selected
         protected = np.zeros_like(mask)
         for c in contacts:
@@ -76,6 +85,14 @@ class Circuit:
         for i in selected:
             iy, ix = topology.rims[i]
             protected[:, iy, ix] = True
+        if topology.blocked_x.any():
+            bx = topology.blocked_x
+            protected[:, :, :-1] |= bx
+            protected[:, :, 1:] |= bx
+        if topology.blocked_y.any():
+            by = topology.blocked_y
+            protected[:, :-1, :] |= by
+            protected[:, 1:, :] |= by
         cell = number(cfg.get('cell_mm', max(.2, pitch)), pitch, 2, '电单元尺寸')
         nodes = tile(mask, protected, min(16, int(cell/pitch + 1e-9)))
         self.pixel_node = nodes[mask]
@@ -93,7 +110,8 @@ class Circuit:
         edges = []
         for axis in (2, 1):
             a, b = (nodes[:, :, :-1], nodes[:, :, 1:]) if axis == 2 else (nodes[:, :-1], nodes[:, 1:])
-            k, y, x = np.nonzero((a >= 0) & (b >= 0) & (a != b))
+            blocked = topology.blocked_x if axis == 2 else topology.blocked_y
+            k, y, x = np.nonzero((a >= 0) & (b >= 0) & (a != b) & ~blocked)
             left, right = a[k,y,x], b[k,y,x]
             edges.append((left, right, (self.side[left]+self.side[right])*.5,
                           pitch*self.thickness[k]))
@@ -286,4 +304,6 @@ class Circuit:
             result['diagnostics'] = diagnose_circuit(
                 self, sol, jx, jy, density, via_rows, current, temperatures, thermal_ctx=thermal_ctx
             )
+        if self.topology_warnings:
+            result['topology_warnings'] = list(self.topology_warnings)
         return result

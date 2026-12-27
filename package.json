@@ -18,6 +18,7 @@
     "build:release": "npm run build:html && npm run build:desktop",
     "test:core": "python -B solver/verify_core.py",
     "test:stage1": "python -B solver/verify_geometry_stage1.py",
+    "test:stage2": "python -B solver/verify_geometry_stage2.py",
     "test:desktop": "python -B desktop/verify_runtime.py"
   },
   "dependencies": {

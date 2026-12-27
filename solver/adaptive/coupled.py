@@ -174,7 +174,7 @@ def prepare(problem, d, circuit, info, artwork):
     cells = len(mesh.size)
     n = cells * layers
     ref_cells = max(2, round(info['w']/fine))*max(2, round(info['h']/fine))
-    coverage = float(mesh.area[mesh.size < (1 << level)].sum()/mesh.area.sum())
+    coverage = float(mesh.area[mesh.size < mesh.root_size].sum()/mesh.area.sum())
     ratio = cells / ref_cells
     factor = 1.3 if d['runMode'] == 'pulse' else 1.
     via_cells = memory.via_cells(problem, float(mesh.pitch.min()*1000))

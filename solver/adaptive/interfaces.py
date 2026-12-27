@@ -15,6 +15,7 @@ class Interfaces:
     capacity: np.ndarray
     layer_pairs: np.ndarray
     sides: np.ndarray      # (leaf, normal axis, sign)
+    foil_copper: np.ndarray = None  # direct continuous Cu-Cu conductance; strictly 0.0 across gaps/slots
 
 
 def _exposed(mesh):
@@ -92,50 +93,77 @@ def _copper_intervals(polygons, axis, tangent):
 
 
 def cut_rays(problem, mesh):
-    """Yield copper lengths in each half of four parallel rays. Include every
-    resin gap in series, even a gap narrower than a finest lattice cell.
+    """Yield copper lengths in each half of four parallel rays across shared and 2:1 hanging faces.
+
+    Includes every resin gap in series, even a gap narrower than a finest lattice cell,
+    and reports a boolean continuity flag per ray so direct copper conductance is
+    strictly 0.0 whenever any FR-4 gap separates the two leaf centres.
     """
     i, j, normal = mesh.faces.T
     centers = mesh.centers
     for layer, cells in mesh.cut_copper.items():
         polygons = [z.polygon for z in problem.zones if z.layer == layer and z.fill]
+        if not polygons:
+            continue
         touched = np.zeros(len(mesh.size), bool)
         touched[cells] = True
         for axis in (0, 1):
             faces = np.flatnonzero((normal == axis) & (touched[i] | touched[j]))
-            # The halo makes every cut face a pair of finest-level neighbours.
-            tangent = 1-axis
-            lines = mesh.origin[i[faces], tangent]
-            order = np.argsort(lines)
-            groups = np.flatnonzero(np.diff(lines[order])) + 1
+            if not faces.size:
+                continue
+            # j is always the finer (or equal) leaf, so (origin[j, tangent], size[j])
+            # uniquely identifies the tangential span of each shared or hanging subface.
+            tangent = 1 - axis
+            t_origins = mesh.origin[j[faces], tangent].astype(np.int64)
+            t_sizes = mesh.size[j[faces]].astype(np.int64)
+            keys = (t_origins << 20) | t_sizes
+            order = np.argsort(keys, kind='stable')
+            sorted_keys = keys[order]
+            groups = np.flatnonzero(np.diff(sorted_keys)) + 1
             for group in np.split(order, groups):
                 if not group.size:
                     continue
                 ids = faces[group]
-                left = np.minimum(centers[i[ids], axis], centers[j[ids], axis])
-                length = mesh.pitch[axis]
-                width = mesh.pitch[tangent]
-                middle = left + length/2
-                forward = centers[i[ids], axis] < centers[j[ids], axis]
-                first = np.zeros((4, len(ids)))
+                si, sj = i[ids], j[ids]
+                t_orig = float(t_origins[group[0]])
+                t_size = float(t_sizes[group[0]])
+                width = t_size * float(mesh.pitch[tangent])
+                ci, cj = centers[si, axis], centers[sj, axis]
+                di = 0.5 * mesh.size[si] * float(mesh.pitch[axis])
+                dj = 0.5 * mesh.size[sj] * float(mesh.pitch[axis])
+                length = di + dj
+                x_face = np.maximum(mesh.origin[si, axis], mesh.origin[sj, axis]) * float(mesh.pitch[axis])
+                i_lo, i_hi = np.minimum(ci, x_face), np.maximum(ci, x_face)
+                j_lo, j_hi = np.minimum(cj, x_face), np.maximum(cj, x_face)
+                seg_lo, seg_hi = np.minimum(ci, cj), np.maximum(ci, cj)
+                first = np.zeros((4, len(ids)), dtype=float)
                 second = np.zeros_like(first)
-                for ray, offset in enumerate((.125, .375, .625, .875)):
-                    y = (lines[group[0]] + offset) * width
+                continuous = np.zeros((4, len(ids)), dtype=bool)
+                for ray, offset in enumerate((0.125, 0.375, 0.625, 0.875)):
+                    y = (t_orig + offset * t_size) * float(mesh.pitch[tangent])
                     for a, b in _copper_intervals(polygons, axis, y):
-                        first[ray] += np.maximum(0., np.minimum(middle, b) - np.maximum(left, a))
-                        second[ray] += np.maximum(0., np.minimum(left+length, b) - np.maximum(middle, a))
-                yield (layer, ids, width, length,
-                       np.where(forward, first, second), np.where(forward, second, first))
+                        first[ray] += np.maximum(0.0, np.minimum(i_hi, b) - np.maximum(i_lo, a))
+                        second[ray] += np.maximum(0.0, np.minimum(j_hi, b) - np.maximum(j_lo, a))
+                        continuous[ray] |= (a <= seg_lo + 1e-15) & (b >= seg_hi - 1e-15)
+                yield layer, ids, width, length, first, second, continuous
 
 
-def apply_cut_rays(mesh, rays, foil, thickness, k, copper_k):
+def apply_cut_rays(mesh, rays, foil, thickness, k, copper_k, foil_copper=None):
     """Put metal and resin in series per ray, then sum in parallel."""
     i, j, _ = mesh.faces.T
-    for layer, ids, width, length, first, second in rays:
-        resin = np.maximum(0., length - (first + second))
-        resistance = (first/copper_k[layer, i[ids]] + second/copper_k[layer, j[ids]]
-                      + resin/k[layer])
-        foil[layer, ids] = (thickness[layer] * width / (4 * resistance)).sum(axis=0)
+    for entry in rays:
+        if len(entry) == 7:
+            layer, ids, width, length, first, second, continuous = entry
+        else:
+            layer, ids, width, length, first, second = entry
+            continuous = np.maximum(0.0, length - (first + second)) <= 0.0
+        resin = np.maximum(0.0, length - (first + second))
+        resistance = (first / copper_k[layer, i[ids]] + second / copper_k[layer, j[ids]]
+                      + resin / k[layer])
+        g_ray = thickness[layer] * width / (4.0 * resistance)
+        foil[layer, ids] = g_ray.sum(axis=0)
+        if foil_copper is not None:
+            foil_copper[layer, ids] = np.where(continuous, g_ray, 0.0).sum(axis=0)
 
 
 def interfaces(problem, mesh, metal_area=None):
@@ -172,9 +200,10 @@ def interfaces(problem, mesh, metal_area=None):
     # channel add normally, the two channels conduct in parallel.
     foil_k = np.where(cu, mat.k_copper, k[:, None])
     foil = thickness[:, None] * width / (di/foil_k[:, i] + dj/foil_k[:, j])
+    foil_copper = np.where(cu[:, i] & cu[:, j], foil, 0.0)
     if mesh.cut_copper:
         apply_cut_rays(mesh, cut_rays(problem, mesh), foil, thickness, k,
-                       np.broadcast_to(mat.k_copper, cu.shape))
+                       np.broadcast_to(mat.k_copper, cu.shape), foil_copper=foil_copper)
     substrate = (k * (slab-thickness))[:, None] * width / (di+dj)
     vertical = (kz/gap)[:, None] * mesh.area
     vias = _via_links(problem, mesh, sheet)
@@ -221,8 +250,11 @@ def interfaces(problem, mesh, metal_area=None):
             sheet = np.vstack((sheet, np.broadcast_to(extra, (len(th), len(mesh.size)))))
             substrate = np.vstack((substrate, extra*width/(di+dj)))
             foil = np.pad(foil, ((0, len(th)), (0, 0)))
+            foil_copper = np.pad(foil_copper, ((0, len(th)), (0, 0)))
     if mesh.face_aperture is not None:
         foil = foil * mesh.face_aperture[None, :]
+        foil_copper = foil_copper * mesh.face_aperture[None, :]
         substrate = substrate * mesh.face_aperture[None, :]
     return Interfaces(foil, substrate, vertical, vias, slab, sheet, capacity,
-                      np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh))
+                      np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh),
+                      foil_copper=foil_copper)

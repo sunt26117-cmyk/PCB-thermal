@@ -150,12 +150,19 @@ def run_electrical(project, fine=False):
     problem, notes = engine.board(d, artwork=artwork)
     topo = Topology(problem, artwork, cfg)
     if action == 'pick':
-        mask, _, selected = topo.select(ports, point=True)
-        return dict(electrical=dict(network=topo.describe(mask, selected)), notes=notes)
+        mask, contacts, selected = topo.select(ports, point=True)
+        _, _, pick_warnings = topo.check_net_conflicts(mask, contacts, cfg, action='pick')
+        notes.extend(pick_warnings)
+        elec_out = dict(network=topo.describe(mask, selected))
+        if pick_warnings:
+            elec_out['topology_warnings'] = pick_warnings
+        return dict(electrical=elec_out, notes=notes)
 
     require(len(ports) >= 2, '需要一个入口和至少一个出口')
     rated = number(cfg.get('current_A', 0), 1e-9, 1e6, '入口电流')
-    circuit = Circuit(topo, cfg)
+    circuit_cfg = dict(cfg, _sources=d['sources']) if d['sources'] else cfg
+    circuit = Circuit(topo, circuit_cfg)
+    notes.extend(circuit.topology_warnings)
     maps = bool(cfg.get('maps', True)) and d.get('fields') is not False
     if action == 'dc':
         temperature = number(cfg.get('temperature_C', d['ambient']), -100, 2000, '铜温')

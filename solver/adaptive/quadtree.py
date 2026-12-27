@@ -1,8 +1,12 @@
 """Shared XY forest. All integer coordinates count finest pixels from the lower left."""
 from dataclasses import dataclass
+import math
 
 import numpy as np
 from scipy.ndimage import binary_dilation
+import shapely
+from shapely import LineString, Point, STRtree, box as shapely_box
+from shapely.ops import nearest_points, unary_union
 from pcbthermal import copper, geometry
 
 
@@ -18,6 +22,9 @@ class Mesh:
     cover: np.ndarray = None          # optional per-leaf board fraction in (0, 1]
     edge_length: np.ndarray = None    # optional per-leaf sidewall length in m
     face_aperture: np.ndarray = None  # optional per-face open fraction in (0, 1]
+    extra_level: int = 0
+    base_size: int = 1
+    root_size: int = 1
 
     @property
     def centers(self):
@@ -29,12 +36,16 @@ class Mesh:
         return full if self.cover is None else full * self.cover
 
 
-def _neighbors(leaves, root):
+def _neighbors(leaves, root, nx=None, ny=None):
     # The smaller leaf finds a same-size or larger neighbour by ancestor lookup.
     lookup = {cell: i for i, cell in enumerate(leaves)}
+    limits = (nx, ny)
     for i, (x, y, size) in enumerate(leaves):
         for axis, (u, v) in enumerate(((x, y), (y, x))):
+            limit = limits[axis]
             for edge in (u - 1, u + size):
+                if limit is not None and (edge < 0 or edge >= limit):
+                    continue
                 side = size
                 while side <= root:
                     a, b = edge // side * side, v // side * side
@@ -47,6 +58,49 @@ def _neighbors(leaves, root):
                     side *= 2
 
 
+def validate_mesh_topology(mesh):
+    """Verify dyadic alignment, non-overlap, 2:1 balance, and unique shared faces."""
+    ny, nx = mesh.shape
+    origin = np.asarray(mesh.origin, dtype=np.intp)
+    size = np.asarray(mesh.size, dtype=np.intp)
+    faces = np.asarray(mesh.faces, dtype=np.intp).reshape(-1, 3)
+    n = len(size)
+    if n == 0:
+        raise ValueError('Empty mesh')
+    root = int(mesh.root_size) if mesh.root_size >= 1 else int(size.max())
+    if np.any(size <= 0) or np.any(size > root) or np.any((size & (size - 1)) != 0):
+        raise ValueError('Invalid leaf size (must be power of 2 in [1, root_size])')
+    if (np.any(origin[:, 0] < 0) or np.any(origin[:, 1] < 0) or
+            np.any(origin[:, 0] >= nx) or np.any(origin[:, 1] >= ny)):
+        raise ValueError('Leaf origin out of bounds')
+    if np.any(origin[:, 0] % size != 0) or np.any(origin[:, 1] % size != 0):
+        raise ValueError('Leaf not dyadically aligned')
+    seen_cells = set()
+    for x, y, s in zip(origin[:, 0].tolist(), origin[:, 1].tolist(), size.tolist()):
+        key = (x, y, s)
+        if key in seen_cells:
+            raise ValueError(f'Duplicate leaf {key}')
+        seen_cells.add(key)
+    seen_pairs = set()
+    for fi, fj, f_axis in faces.tolist():
+        if fi == fj or not (0 <= fi < n and 0 <= fj < n) or f_axis not in (0, 1):
+            raise ValueError('Invalid face entry')
+        if size[fi] < size[fj] or size[fi] > 2 * size[fj]:
+            raise ValueError(f'2:1 balance violation: sizes {size[fi]} vs {size[fj]}')
+        pair = (fi, fj) if fi < fj else (fj, fi)
+        if pair in seen_pairs:
+            raise ValueError(f'Duplicate face between leaves {pair}')
+        seen_pairs.add(pair)
+    # Verify non-overlap via ancestor lookup.
+    for x, y, s in seen_cells:
+        parent = s * 2
+        while parent <= root:
+            if (x // parent * parent, y // parent * parent, parent) in seen_cells:
+                raise ValueError(f'Overlapping ancestor leaf for {(x, y, s)}')
+            parent *= 2
+    return True
+
+
 def _children(x, y, size):
     half = size // 2
     for j in (y, y + half):
@@ -54,28 +108,252 @@ def _children(x, y, size):
             yield i, j, half
 
 
-def _balance(leaves, root, max_leaves):
+def _ring_segments(rings_list):
+    """Extract boundary LineStrings and outward-from-solid unit normals."""
+    segs = []
+    normals = []
+    endpoints = []
+    for ring, is_hole in rings_list:
+        p = np.asarray(ring, dtype=float)
+        if len(p) < 3:
+            continue
+        # Remove closing duplicate vertex if present.
+        if len(p) > 3 and np.allclose(p[0], p[-1], rtol=0.0, atol=1e-15):
+            p = p[:-1]
+        if len(p) < 3:
+            continue
+        area = geometry.polygon_area_signed(p)
+        if abs(area) <= 1e-30:
+            continue
+        # Outer rings must be CCW (area > 0), holes CW (area < 0), so (dy, -dx)/L
+        # always points outward from the solid region.
+        if (not is_hole and area < 0.0) or (is_hole and area > 0.0):
+            p = p[::-1]
+        q = np.roll(p, -1, axis=0)
+        d = q - p
+        lengths = np.hypot(d[:, 0], d[:, 1])
+        keep = lengths > 1e-15
+        p, q, d, lengths = p[keep], q[keep], d[keep], lengths[keep]
+        for a, b, vec, ln in zip(p, q, d, lengths):
+            segs.append(LineString([a, b]))
+            normals.append((vec[1] / ln, -vec[0] / ln))
+            endpoints.append((float(a[0]), float(a[1]), float(b[0]), float(b[1])))
+    return segs, np.asarray(normals, dtype=float).reshape(-1, 2), np.asarray(endpoints, dtype=float).reshape(-1, 4)
+
+
+def _polygon_rings(geom):
+    """Collect (ring_coords, is_hole) pairs from a Shapely Polygon/MultiPolygon/GeometryCollection."""
+    out = []
+    if geom is None or geom.is_empty:
+        return out
+    gtype = geom.geom_type
+    if gtype == 'Polygon':
+        out.append((np.asarray(geom.exterior.coords, dtype=float), False))
+        for interior in geom.interiors:
+            out.append((np.asarray(interior.coords, dtype=float), True))
+    elif hasattr(geom, 'geoms'):
+        for sub in geom.geoms:
+            out.extend(_polygon_rings(sub))
+    return out
+
+
+def _narrow_gap_boxes(rings_list, domain_poly, step_base):
+    """Find bboxes of narrow air slots/notches or FR-4 copper gaps strictly smaller than step_base."""
+    boxes_l1 = []
+    boxes_l2 = []
+    if domain_poly is None or domain_poly.is_empty or not rings_list:
+        return boxes_l1, boxes_l2
+    segs, normals, endpoints = _ring_segments(rings_list)
+    if len(segs) < 2:
+        return boxes_l1, boxes_l2
+    thresh1 = step_base * (1.0 - 1e-6)
+    thresh2 = 0.5 * step_base * (1.0 - 1e-6)
+    tree = STRtree(segs)
+    qa, qb = tree.query(segs, predicate='dwithin', distance=thresh1)
+    mask = qa < qb
+    qa, qb = qa[mask], qb[mask]
+    pad = 0.25 * step_base
+    vtol = 1e-12
+    if hasattr(shapely, 'prepare'):
+        shapely.prepare(domain_poly)
+    for a, b in zip(qa.tolist(), qb.tolist()):
+        ea, eb = endpoints[a], endpoints[b]
+        # Skip segments sharing an endpoint vertex.
+        if (math.hypot(ea[0] - eb[0], ea[1] - eb[1]) <= vtol or
+                math.hypot(ea[0] - eb[2], ea[1] - eb[3]) <= vtol or
+                math.hypot(ea[2] - eb[0], ea[3] - eb[1]) <= vtol or
+                math.hypot(ea[2] - eb[2], ea[3] - eb[3]) <= vtol):
+            continue
+        # Require opposing outward normals so circle chords and ordinary corners are ignored.
+        if normals[a, 0] * normals[b, 0] + normals[a, 1] * normals[b, 1] >= -0.5:
+            continue
+        sa, sb = segs[a], segs[b]
+        d = sa.distance(sb)
+        if not (0.0 < d < thresh1):
+            continue
+        pa, pb = nearest_points(sa, sb)
+        mid = Point(0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y))
+        if domain_poly.contains(mid):
+            continue
+        # Compute tight overlap strip bbox between the opposing segments.
+        clip_a = sa.intersection(sb.buffer(step_base, cap_style=2))
+        clip_b = sb.intersection(sa.buffer(step_base, cap_style=2))
+        parts = [g for g in (clip_a, clip_b) if not g.is_empty]
+        if parts:
+            bounds = np.array([g.bounds for g in parts], dtype=float)
+            lo = bounds[:, :2].min(axis=0) - pad
+            hi = bounds[:, 2:].max(axis=0) + pad
+        else:
+            lo = np.array([min(pa.x, pb.x) - pad, min(pa.y, pb.y) - pad], dtype=float)
+            hi = np.array([max(pa.x, pb.x) + pad, max(pa.y, pb.y) + pad], dtype=float)
+        if d < thresh2:
+            boxes_l2.append((lo, hi))
+        else:
+            boxes_l1.append((lo, hi))
+    return boxes_l1, boxes_l2
+
+
+def _detect_narrow_features(rings, zones, step_base, max_extra_level=2):
+    """Detect narrow air slots/notches, narrow copper gaps, and diagonal corner contacts."""
+    if max_extra_level <= 0:
+        return 0, [], []
+    boxes_l1, boxes_l2 = [], []
+    if rings:
+        domain = geometry.board_region(rings)
+        ring_pairs = [(rings[0], False)] + [(r, True) for r in rings[1:]]
+        b1, b2 = _narrow_gap_boxes(ring_pairs, domain, step_base)
+        boxes_l1.extend(b1)
+        boxes_l2.extend(b2)
+    if zones:
+        by_layer = {}
+        for z in zones:
+            by_layer.setdefault(z.layer, []).append(shapely.Polygon(z.polygon))
+        for polys in by_layer.values():
+            merged = unary_union(polys)
+            ring_pairs = _polygon_rings(merged)
+            b1, b2 = _narrow_gap_boxes(ring_pairs, merged, step_base)
+            boxes_l1.extend(b1)
+            boxes_l2.extend(b2)
+            # Detect zero-distance vertex-to-vertex point contacts (diagonal corner touch).
+            if merged.geom_type == 'MultiPolygon' and len(merged.geoms) > 1:
+                comps = list(merged.geoms)
+                ctree = STRtree(comps)
+                ca, cb = ctree.query(comps, predicate='dwithin', distance=1e-12)
+                for a, b in zip(ca.tolist(), cb.tolist()):
+                    if a >= b:
+                        continue
+                    inter = comps[a].intersection(comps[b])
+                    if not inter.is_empty:
+                        x0, y0, x1, y1 = inter.bounds
+                        half = 0.5 * step_base
+                        boxes_l2.append((np.array([x0 - half, y0 - half]), np.array([x1 + half, y1 + half])))
+    extra = 2 if boxes_l2 else (1 if boxes_l1 else 0)
+    extra = min(extra, max_extra_level)
+    if extra == 1 and boxes_l2:
+        boxes_l1.extend(boxes_l2)
+        boxes_l2 = []
+    return extra, boxes_l1, boxes_l2
+
+
+def _eval_cu_at(points_xy, board, source, masks, zones):
+    """Evaluate boolean copper occupancy (layers, M) at arbitrary SI (x, y) points."""
+    m = len(points_xy)
+    cu = np.zeros((board.layers, m), dtype=bool)
+    if m == 0:
+        return cu
+    x, y = points_xy[:, 0], points_xy[:, 1]
+    for k, mask in masks.items():
+        row = ((board.height - y) / source.pix).astype(np.intp)
+        col = (x / source.pix).astype(np.intp)
+        ok = (row >= 0) & (row < mask.shape[0]) & (col >= 0) & (col < mask.shape[1])
+        cu[k, ok] = mask[row[ok], col[ok]] >= 128
+    for z in zones:
+        p = z.polygon
+        lo, hi = p.min(axis=0), p.max(axis=0)
+        cand = (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1])
+        if np.any(cand):
+            cu[z.layer, cand] |= geometry.points_in_polygon(x[cand], y[cand], p)
+    return cu
+
+
+def _balance(leaves, root, max_leaves, *, nx=None, ny=None, pitch=None, sub=1,
+             rings=None, leaf_cover=None, leaf_edge=None, board=None,
+             source=None, masks=None, zones=None):
     while True:
-        faces = list(_neighbors(leaves, root))
+        faces = list(_neighbors(leaves, root, nx=nx, ny=ny))
         sizes = [cell[2] for cell in leaves]
         split = {j for j, i, _ in faces if sizes[j] > 2 * sizes[i]}
         if not split:
             return leaves, np.asarray(faces, dtype=np.intp).reshape(-1, 3)
-        if max_leaves and len(leaves)+3*len(split) > max_leaves:
+        if max_leaves and len(leaves) + 3 * len(split) > max_leaves:
             raise ValueError('四叉树平衡加密超出内存预算')
         updated = {}
         for index, (cell, material) in enumerate(leaves.items()):
-            if index in split:
-                updated.update(dict.fromkeys(_children(*cell), material))
-            else:
+            if index not in split:
                 updated[cell] = material
+                continue
+            x, y, size = cell
+            half = size // 2
+            children = list(_children(x, y, size))
+            if sub > 1 and size <= sub and pitch is not None:
+                had_geom = bool(rings) and (
+                    (leaf_cover is not None and cell in leaf_cover) or
+                    (leaf_edge is not None and cell in leaf_edge)
+                )
+                if had_geom:
+                    origin = np.array([x, y], dtype=float) * pitch
+                    c_dx, c_dy = half * float(pitch[0]), half * float(pitch[1])
+                    cov2 = geometry.rings_coverage(rings, 2, 2, c_dx, c_dy, origin=origin)
+                    act2 = cov2 > 0.0
+                    edg2 = geometry.rings_edge_lengths(rings, 2, 2, c_dx, c_dy, act2, origin=origin)
+                    if leaf_cover is not None:
+                        leaf_cover.pop(cell, None)
+                    if leaf_edge is not None:
+                        leaf_edge.pop(cell, None)
+                    kept = []
+                    for r in range(2):
+                        for c in range(2):
+                            if not act2[r, c]:
+                                continue
+                            ck = (x + c * half, y + r * half, half)
+                            kept.append(ck)
+                            cv = float(cov2[r, c])
+                            if leaf_cover is not None and cv < 1.0:
+                                leaf_cover[ck] = cv
+                            el = float(edg2[r, c])
+                            if leaf_edge is not None and el > 0.0:
+                                leaf_edge[ck] = el
+                    if kept:
+                        if board is not None:
+                            pts = np.array([[(cx + 0.5 * half) * pitch[0], (cy + 0.5 * half) * pitch[1]]
+                                            for cx, cy, _ in kept], dtype=float)
+                            cu_k = _eval_cu_at(pts, board, source, masks or {}, zones or ())
+                            for m_i, ck in enumerate(kept):
+                                updated[ck] = cu_k[:, m_i]
+                        else:
+                            for ck in kept:
+                                updated[ck] = material.copy()
+                else:
+                    if board is not None and zones:
+                        pts = np.array([[(cx + 0.5 * half) * pitch[0], (cy + 0.5 * half) * pitch[1]]
+                                        for cx, cy, _ in children], dtype=float)
+                        cu_k = _eval_cu_at(pts, board, source, masks or {}, zones)
+                        for m_i, ck in enumerate(children):
+                            updated[ck] = cu_k[:, m_i]
+                    else:
+                        for ck in children:
+                            updated[ck] = material.copy()
+            else:
+                for ck in children:
+                    updated[ck] = material.copy()
         leaves = updated
 
 
 def _ring_edge_boxes(rings):
-    """Precompute axis-aligned bounding boxes of all ring edges for fast tile skipping."""
+    """Precompute axis-aligned bounding boxes and LineStrings of all ring edges."""
     xlo, xhi, ylo, yhi = [], [], [], []
     ring_boxes = []
+    segs = []
     for r in rings:
         p = np.asarray(r, dtype=float)
         if len(p) < 3:
@@ -87,66 +365,61 @@ def _ring_edge_boxes(rings):
         ylo.append(np.minimum(p[:, 1], q[:, 1]))
         yhi.append(np.maximum(p[:, 1], q[:, 1]))
         ring_boxes.append((p, p.min(axis=0), p.max(axis=0)))
+        for a, b in zip(p, q):
+            if abs(a[0] - b[0]) > 1e-15 or abs(a[1] - b[1]) > 1e-15:
+                segs.append(LineString([a, b]))
     if not xlo:
         empty = np.empty(0, dtype=float)
-        return (empty, empty, empty, empty), ring_boxes
+        return (empty, empty, empty, empty), ring_boxes, None
     return (np.concatenate(xlo), np.concatenate(xhi),
-            np.concatenate(ylo), np.concatenate(yhi)), ring_boxes
+            np.concatenate(ylo), np.concatenate(yhi)), ring_boxes, (STRtree(segs) if segs else None)
 
 
-def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, refine_radius=0., contact_boxes=()):
-    """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
+def _mark_boxes(grid, boxes, x_coords, y_coords):
+    for lo, hi in boxes:
+        if lo[0] > x_coords[-1] or hi[0] < x_coords[0] or lo[1] > y_coords[-1] or hi[1] < y_coords[0]:
+            continue
+        ix = (x_coords >= lo[0]) & (x_coords <= hi[0])
+        iy = (y_coords >= lo[1]) & (y_coords <= hi[1])
+        if np.any(ix) and np.any(iy):
+            grid[np.ix_(iy, ix)] = True
 
-    Resolve imported copper at least at native pixel resolution. An input coverage
-    byte >=128 means copper per the project's binary mask convention. Drawn
-    polygons are rasterised at finest pixel centres; irregular board outlines,
-    cutouts, routed slots and NPTH holes use exact union-safe multi-ring coverage,
-    exact sidewall lengths and zero-conduction face apertures across air gaps.
-    """
-    if not isinstance(max_level, int) or not 0 <= max_level <= 10 or halo not in (1, 2):
-        raise ValueError('Expected levels 0..10 and one or two halo rings')
-    if not np.isfinite(cell_mm) or cell_mm <= 0:
-        raise ValueError('Invalid cell_mm')
+
+def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, max_leaves,
+                    refine_radius, contact_boxes, source, masks, rings, edge_boxes, ring_tree,
+                    zones, boxes_l1, boxes_l2):
     board = problem.board
-    root = 1 << max_level
-    step = cell_mm * 1e-3 / root
-    source = copper.resolve(None, problem)
-    masks = {}
-    if source is not None:
-        step = min(step, source.pix)
-        masks = {k: source.raster(k) for k in source.layers}
-    extent = np.array([board.width, board.height])
-    counts = np.ceil(extent / step - 1e-10).clip(min=1)
-    if not np.isfinite(counts).all() or counts.max() > 2**30:
+    extent = np.array([board.width, board.height], dtype=float)
+    nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
+    ny_base = max(1, int(math.ceil(board.height / step_base - 1e-10)))
+    if not np.isfinite(nx_base) or not np.isfinite(ny_base):
         raise ValueError('Mesh exceeds index range')
-    nx, ny = map(int, counts)
-    pitch = extent / counts
-    rings = board.rings()
-    edge_boxes, ring_boxes = _ring_edge_boxes(rings) if rings else (None, ())
-    zones = [z for z in problem.zones if z.layer not in masks and z.fill]
-    if any(z.fill != 1 for z in zones):
-        raise ValueError('Fractional drawn copper requires a resolved mask')
+    sub = 1 << extra_level
+    nx, ny = nx_base * sub, ny_base * sub
+    if max(nx, ny) > 2**30:
+        raise ValueError('Mesh exceeds index range')
+    root = 1 << (max_level + extra_level)
+    pitch = extent / np.array([nx, ny], dtype=float)
     boxes = [(h.polygon.min(axis=0), h.polygon.max(axis=0)) for h in problem.heaters]
     boxes.extend(contact_boxes)
     for via in problem.vias:
         center = np.array([via.x, via.y])
         boxes.append((center - via.diameter / 2, center + via.diameter / 2))
-    boxes.extend((np.asarray(p)-refine_radius, np.asarray(p)+refine_radius) for p in refine)
-    bounds = np.asarray(boxes).reshape(-1, 2, 2)
+    boxes.extend((np.asarray(p) - refine_radius, np.asarray(p) + refine_radius) for p in refine)
+    bounds = np.asarray(boxes, dtype=float).reshape(-1, 2, 2)
     block = max(64, root)
     leaves = {}
     leaf_cover = {}
     leaf_edge = {}
-    cuts = {z.layer: set() for z in zones}
 
     def tile(x0, y0):
-        # Include one extra pixel beyond the halo for edge detection across roots.
-        pad = halo + 1
-        left, bottom = max(0, x0-pad), max(0, y0-pad)
-        right, top = min(nx, x0+block+pad), min(ny, y0+block+pad)
+        # Include one extra base cell beyond the halo for edge detection across roots.
+        pad = (halo + 1) * sub
+        left, bottom = max(0, x0 - pad), max(0, y0 - pad)
+        right, top = min(nx, x0 + block + pad), min(ny, y0 + block + pad)
         tw, th = right - left, top - bottom
-        offset = np.array([left, bottom]) * pitch
-        upper = offset + np.array([tw, th]) * pitch
+        offset = np.array([left, bottom], dtype=float) * pitch
+        upper = offset + np.array([tw, th], dtype=float) * pitch
 
         tile_cover = None
         tile_edge = None
@@ -154,7 +427,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
             active = np.ones((th, tw), dtype=bool)
         else:
             ex0, ex1, ey0, ey1 = edge_boxes
-            pad_x, pad_y = pitch[0], pitch[1]
+            pad_x, pad_y = pitch[0] * sub, pitch[1] * sub
             touches_edge = bool(np.any(
                 (ex1 >= offset[0] - pad_x) & (ex0 <= upper[0] + pad_x) &
                 (ey1 >= offset[1] - pad_y) & (ey0 <= upper[1] + pad_y)
@@ -168,16 +441,17 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
             else:
                 tile_cover = geometry.rings_coverage(rings, tw, th, pitch[0], pitch[1], origin=offset)
                 # rings_coverage already removes numerical roundoff. Keep every
-                # physical sliver as a finest leaf, with its own capacity and wall.
-                active = tile_cover > 0.
+                # physical sliver with its own capacity and wall.
+                active = tile_cover > 0.0
                 tile_edge = geometry.rings_edge_lengths(
                     rings, tw, th, *pitch, active, origin=offset)
 
-        x, y = np.meshgrid((np.arange(left, right) + .5) * pitch[0],
-                           (np.arange(bottom, top) + .5) * pitch[1])
+        xs = (np.arange(left, right) + 0.5) * pitch[0]
+        ys = (np.arange(bottom, top) + 0.5) * pitch[1]
+        x, y = np.meshgrid(xs, ys)
         cu = np.zeros((board.layers, th, tw), bool)
         for k, mask in masks.items():
-            row = ((board.height-y) / source.pix).astype(np.intp)
+            row = ((board.height - y) / source.pix).astype(np.intp)
             col = (x / source.pix).astype(np.intp)
             ok = (row >= 0) & (row < mask.shape[0]) & (col >= 0) & (col < mask.shape[1])
             cu[k, ok] = mask[row[ok], col[ok]] >= 128
@@ -190,12 +464,9 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
                 continue
             cu[z.layer] |= geometry.points_in_polygon(x, y, z.polygon)
             # A narrow gap can fall between two occupied pixel centres.
-            # Force these cells and their halo to the finest level even then.
-            fraction = geometry.exact_coverage(z.polygon-offset, tw, th, *pitch)
+            fraction = geometry.exact_coverage(z.polygon - offset, tw, th, *pitch)
             partial = (fraction > 0) & (fraction < 1)
             seed |= partial
-            for row_i, col_i in zip(*np.nonzero(partial & active)):
-                cuts[z.layer].add((left+col_i, bottom+row_i, 1))
         for field in (active, *cu):
             dy, dx = field[1:] != field[:-1], field[:, 1:] != field[:, :-1]
             seed[1:] |= dy
@@ -204,29 +475,84 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
             seed[:, :-1] |= dx
         nearby = ((bounds[:, 0] <= upper) & (bounds[:, 1] >= offset)).all(axis=1)
         for lo, hi in bounds[nearby]:
-            start, end = (np.asarray(lo)-pitch/2), (np.asarray(hi)+pitch/2)
+            start, end = (np.asarray(lo) - pitch * (0.5 * sub)), (np.asarray(hi) + pitch * (0.5 * sub))
             seed |= (x >= start[0]) & (x <= end[0]) & (y >= start[1]) & (y <= end[1])
-        fine = binary_dilation(seed, np.ones((3, 3), bool), iterations=halo)
+
+        if sub == 1:
+            fine = binary_dilation(seed, np.ones((3, 3), bool), iterations=halo)
+            target_size = None
+        else:
+            # Dilate standard seeds at the base-cell stride, then dive locally at narrow features.
+            b_left = left // sub
+            b_bot = bottom // sub
+            b_right = (right + sub - 1) // sub
+            b_top = (top + sub - 1) // sub
+            bw, bh = b_right - b_left, b_top - b_bot
+            seed_base = np.zeros((bh, bw), dtype=bool)
+            sr, sc = np.nonzero(seed)
+            if sr.size:
+                seed_base[(bottom + sr) // sub - b_bot, (left + sc) // sub - b_left] = True
+            fine_base_coarse = binary_dilation(seed_base, np.ones((3, 3), bool), iterations=halo)
+            row_idx = (np.arange(bottom, top) // sub) - b_bot
+            col_idx = (np.arange(left, right) // sub) - b_left
+            fine_base = fine_base_coarse[np.ix_(row_idx, col_idx)]
+            target_size = np.full((th, tw), root, dtype=np.int32)
+            target_size[fine_base] = sub
+            if boxes_l1:
+                m1 = np.zeros((th, tw), dtype=bool)
+                _mark_boxes(m1, boxes_l1, xs, ys)
+                if np.any(m1):
+                    m1 = binary_dilation(m1, np.ones((3, 3), bool), iterations=max(1, sub // 2))
+                    target_size[m1] = np.minimum(target_size[m1], max(1, sub // 2))
+            if boxes_l2:
+                m2 = np.zeros((th, tw), dtype=bool)
+                _mark_boxes(m2, boxes_l2, xs, ys)
+                if np.any(m2):
+                    m2 = binary_dilation(m2, np.ones((3, 3), bool), iterations=1)
+                    target_size[m2] = 1
+            fine = None
 
         def visit(i, j, size):
             if i >= nx or j >= ny:
                 return
-            a, b = j-bottom, i-left
-            if size > 1 and (i+size > nx or j+size > ny or fine[a:a+size, b:b+size].any()):
+            a, b = j - bottom, i - left
+            if sub == 1:
+                should_split = size > 1 and (
+                    i + size > nx or j + size > ny or fine[a:a + size, b:b + size].any())
+            else:
+                a1, b1 = min(th, a + size), min(tw, b + size)
+                should_split = size > 1 and (
+                    i + size > nx or j + size > ny or int(target_size[a:a1, b:b1].min()) < size)
+            if should_split:
                 for child in _children(i, j, size):
                     visit(*child)
-            elif active[a, b]:
-                leaves[i, j, size] = cu[:, a, b].copy()
-                if tile_cover is not None and size == 1:
+            elif tile_cover is not None:
+                a1, b1 = min(th, a + size), min(tw, b + size)
+                if size == 1:
                     cv = float(tile_cover[a, b])
+                    if cv <= 0.0:
+                        return
+                    leaves[i, j, 1] = cu[:, a, b].copy()
                     if cv < 1.0:
                         leaf_cover[(i, j, 1)] = cv
                     el = float(tile_edge[a, b])
                     if el > 0.0:
                         leaf_edge[(i, j, 1)] = el
+                else:
+                    cv = float(tile_cover[a:a1, b:b1].mean())
+                    if cv <= 0.0:
+                        return
+                    leaves[i, j, size] = cu[:, a + size // 2, b + size // 2].copy()
+                    if cv < 1.0:
+                        leaf_cover[(i, j, size)] = cv
+                    el = float(tile_edge[a:a1, b:b1].sum())
+                    if el > 0.0:
+                        leaf_edge[(i, j, size)] = el
+            elif active[a, b]:
+                leaves[i, j, size] = cu[:, a, b].copy()
 
-        for j in range(y0, min(ny, y0+block), root):
-            for i in range(x0, min(nx, x0+block), root):
+        for j in range(y0, min(ny, y0 + block), root):
+            for i in range(x0, min(nx, x0 + block), root):
                 visit(i, j, root)
 
     for y in range(0, ny, block):
@@ -236,20 +562,56 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
                 raise ValueError('四叉树加密超出内存预算')
     if not leaves:
         raise ValueError('Empty board at selected resolution')
-    leaves, faces = _balance(leaves, root, max_leaves)
+
+    leaves, faces = _balance(
+        leaves, root, max_leaves, nx=nx, ny=ny, pitch=pitch, sub=sub,
+        rings=rings, leaf_cover=leaf_cover, leaf_edge=leaf_edge,
+        board=board, source=source, masks=masks, zones=zones,
+    )
     cells = np.asarray(list(leaves), dtype=np.intp)
-    index = {cell: i for i, cell in enumerate(leaves)}
+    n_leaves = len(leaves)
+    centers = (cells[:, :2] + cells[:, 2:3] * 0.5) * pitch
+    lo_all = cells[:, :2] * pitch
+    hi_all = (cells[:, :2] + cells[:, 2:3]) * pitch
+
+    # Compute cut_copper after balancing using exact segment-vs-leaf-box checks.
     cut_copper = {}
-    if any(cuts.values()):
-        for layer, keys in cuts.items():
-            if keys:
-                cut_copper[layer] = np.array(sorted(index[cell] for cell in keys), dtype=np.intp)
+    if zones:
+        by_layer = {}
+        for z in zones:
+            by_layer.setdefault(z.layer, []).append(z.polygon)
+        for layer, polys in by_layer.items():
+            seg_list = []
+            for p in polys:
+                arr = np.asarray(p, dtype=float)
+                if len(arr) >= 3:
+                    nxt = np.roll(arr, -1, axis=0)
+                    for a, b in zip(arr, nxt):
+                        if abs(a[0] - b[0]) > 1e-15 or abs(a[1] - b[1]) > 1e-15:
+                            seg_list.append(LineString([a, b]))
+            if not seg_list:
+                continue
+            z_lo = np.min([p.min(axis=0) for p in polys], axis=0)
+            z_hi = np.max([p.max(axis=0) for p in polys], axis=0)
+            cand = np.flatnonzero(
+                (hi_all[:, 0] >= z_lo[0]) & (lo_all[:, 0] <= z_hi[0]) &
+                (hi_all[:, 1] >= z_lo[1]) & (lo_all[:, 1] <= z_hi[1])
+            )
+            if not cand.size:
+                continue
+            leaf_boxes = shapely_box(
+                lo_all[cand, 0], lo_all[cand, 1], hi_all[cand, 0], hi_all[cand, 1]
+            )
+            ztree = STRtree(seg_list)
+            hit_leaf, _ = ztree.query(leaf_boxes, predicate='intersects')
+            if hit_leaf.size:
+                cut_copper[layer] = np.sort(cand[np.unique(hit_leaf)]).astype(np.intp)
 
     cover_arr = None
     edge_arr = None
     face_aperture = None
     if rings:
-        n_leaves = len(leaves)
+        index = {cell: i for i, cell in enumerate(leaves)}
         cover_arr = np.ones(n_leaves, dtype=float)
         edge_arr = np.zeros(n_leaves, dtype=float)
         for key, cv in leaf_cover.items():
@@ -265,18 +627,18 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
             fi, fj, f_axis = faces.T
             ap = np.ones(len(faces), dtype=float)
             cand = (cover_arr[fi] < 1.0) | (cover_arr[fj] < 1.0) | (edge_arr[fi] > 0.0) | (edge_arr[fj] > 0.0)
-            centers = (cells[:, :2] + cells[:, 2:3] * 0.5) * pitch
-            # Also check any face whose center-to-center segment bbox overlaps an interior hole/slot.
-            if len(ring_boxes) > 1:
-                seg_xlo = np.minimum(centers[fi, 0], centers[fj, 0])
-                seg_xhi = np.maximum(centers[fi, 0], centers[fj, 0])
-                seg_ylo = np.minimum(centers[fi, 1], centers[fj, 1])
-                seg_yhi = np.maximum(centers[fi, 1], centers[fj, 1])
-                for entry in ring_boxes[1:]:
-                    if entry is None:
-                        continue
-                    _, h_lo, h_hi = entry
-                    cand |= (seg_xhi >= h_lo[0]) & (seg_xlo <= h_hi[0]) & (seg_yhi >= h_lo[1]) & (seg_ylo <= h_hi[1])
+            # Check any face whose center-to-center segment box touches ANY ring edge
+            # (catches concave outer notches as well as razor-thin interior slots/holes).
+            if ring_tree is not None:
+                seg_boxes = shapely_box(
+                    np.minimum(centers[fi, 0], centers[fj, 0]),
+                    np.minimum(centers[fi, 1], centers[fj, 1]),
+                    np.maximum(centers[fi, 0], centers[fj, 0]),
+                    np.maximum(centers[fi, 1], centers[fj, 1]),
+                )
+                hit_face, _ = ring_tree.query(seg_boxes, predicate='intersects')
+                if hit_face.size:
+                    cand[hit_face] = True
 
             if np.any(cand):
                 for axis in (0, 1):
@@ -291,9 +653,13 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
                     frac = geometry.segments_open_fraction(coord_norm, lo_t, hi_t, axis, rings, eps=1e-9 * pitch[axis])
                     lo_v = np.minimum(centers[si, axis], centers[sj, axis])
                     hi_v = np.maximum(centers[si, axis], centers[sj, axis])
-                    c_fix = centers[sj, tangent]
-                    blocked = geometry.axis_segments_blocked_by_rings(c_fix, lo_v, hi_v, axis, rings)
-                    frac[blocked] = 0.0
+                    blocked_count = np.zeros(len(sel), dtype=np.int32)
+                    for off in (0.125, 0.375, 0.625, 0.875):
+                        c_ray = lo_t + off * (hi_t - lo_t)
+                        blocked_count += geometry.axis_segments_blocked_by_rings(c_ray, lo_v, hi_v, axis, rings)
+                    open_rays = (4 - blocked_count) * 0.25
+                    frac = np.minimum(frac, open_rays)
+                    frac[frac < 1e-12] = 0.0
                     ap[sel] = frac
 
             keep = ap > 0.0
@@ -304,5 +670,61 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
 
     return Mesh((ny, nx), pitch, cells[:, :2], cells[:, 2],
                 np.stack(list(leaves.values()), axis=1), faces, cut_copper,
-                cover=cover_arr, edge_length=edge_arr, face_aperture=face_aperture)
+                cover=cover_arr, edge_length=edge_arr, face_aperture=face_aperture,
+                extra_level=extra_level, base_size=sub, root_size=root)
+
+
+def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
+          refine_radius=0., contact_boxes=(), max_extra_level=2):
+    """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
+
+    Resolve imported copper at least at native pixel resolution. An input coverage
+    byte >=128 means copper per the project's binary mask convention. Drawn
+    polygons are rasterised at finest pixel centres; irregular board outlines,
+    cutouts, routed slots and NPTH holes use exact union-safe multi-ring coverage,
+    exact sidewall lengths and zero-conduction face apertures across air gaps.
+    Narrow air slots/notches and copper gaps strictly narrower than the base
+    finest pitch automatically trigger up to ``max_extra_level`` (0..2) local
+    refinement levels while maintaining global 2:1 balance.
+    """
+    if not isinstance(max_level, int) or not 0 <= max_level <= 10 or halo not in (1, 2):
+        raise ValueError('Expected levels 0..10 and one or two halo rings')
+    if not isinstance(max_extra_level, int) or not 0 <= max_extra_level <= 2:
+        raise ValueError('Expected max_extra_level in 0..2')
+    if not np.isfinite(cell_mm) or cell_mm <= 0:
+        raise ValueError('Invalid cell_mm')
+    board = problem.board
+    step_base = cell_mm * 1e-3 / (1 << max_level)
+    source = copper.resolve(None, problem)
+    masks = {}
+    if source is not None:
+        step_base = min(step_base, source.pix)
+        masks = {k: source.raster(k) for k in source.layers}
+    rings = board.rings()
+    edge_boxes, _, ring_tree = _ring_edge_boxes(rings) if rings else (None, (), None)
+    zones = [z for z in problem.zones if z.layer not in masks and z.fill]
+    if any(z.fill != 1 for z in zones):
+        raise ValueError('Fractional drawn copper requires a resolved mask')
+
+    allowed_extra = min(max_extra_level, max(0, 10 - max_level))
+    extra_level, boxes_l1, boxes_l2 = _detect_narrow_features(
+        rings, zones, step_base, max_extra_level=allowed_extra
+    )
+    while True:
+        use_l1 = boxes_l1 if extra_level >= 1 else []
+        use_l2 = boxes_l2 if extra_level >= 2 else []
+        if extra_level == 1 and boxes_l2:
+            use_l1 = list(boxes_l1) + list(boxes_l2)
+            use_l2 = []
+        try:
+            return _build_at_level(
+                problem, step_base, max_level, extra_level, halo, refine,
+                max_leaves, refine_radius, contact_boxes, source, masks,
+                rings, edge_boxes, ring_tree, zones, use_l1, use_l2,
+            )
+        except ValueError as exc:
+            if max_leaves and extra_level > 0 and '内存预算' in str(exc):
+                extra_level -= 1
+                continue
+            raise
 

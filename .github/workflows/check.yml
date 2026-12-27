@@ -27,6 +27,7 @@ jobs:
       - run: npm test
       - run: npm run test:core
       - run: npm run test:stage1
+      - run: npm run test:stage2
       - run: npm run test:desktop
       - run: npm run build:release
       - uses: actions/upload-artifact@v4
