@@ -248,7 +248,7 @@ class PicardStepper:
         self.interior = interior
         self.boundary = boundary
         self.master = master
-        self.fixed_matrix = not (self.cfg.get('autoNaturalConv')
+        self.fixed_matrix = hasattr(net, 'mesh') or not (self.cfg.get('autoNaturalConv')
                                  or (self.cfg.get('copperK') or {}).get('enabled')
                                  or (self.cfg.get('radiation') or {}).get('enabled'))
         self.system = None
@@ -298,18 +298,33 @@ class PicardStepper:
         if forced is not None:
             indices, values = forced
             power[indices] = values
+        hanging = signature = None
         K, C, Q, ground, border, cross = self.system
         rhs = Q @ power
         if hasattr(net, 'mesh'):
+            K, ground, _, hanging, signature = net.boundary.system(K, ground, state)
             # Evaluate both R(T) and the tangential flux at the implicit stage.
-            rhs[:net.C.size] += net.correction_rhs(state)
+            rhs[:net.C.size] += net.correction_rhs(state, hanging)
         if self.joule is not None:
             heat, watts = self.joule(state, scale)
             rhs[:len(heat)] += heat
             power = np.append(power, watts)
-        return K, C, rhs, ground, border, power, cross
+        return K, C, rhs, ground, border, power, cross, hanging, signature
 
-    def _solve(self, matrix, rhs, border, factor_scale):
+    def _solve(self, matrix, rhs, border, factor_scale, signature, initial):
+        if hasattr(self.net, 'mesh'):
+            from adaptive.boundaries import FrozenFactor
+            if self.factor is None or self.factor_scale != factor_scale:
+                self.factor = FrozenFactor(self.net, border)
+                self.factor_scale = factor_scale
+            iterations = self.factor.cg_iterations
+            count, retries = self.factor.count, self.factor.retries
+            solution = self.factor.solve(matrix, rhs[:, None], signature, None if initial is None else initial[:, None])
+            self.log['cg_iterations'] = self.log.get('cg_iterations', 0) + self.factor.cg_iterations-iterations
+            self.log['cg_max_residual_W'] = max(self.log.get('cg_max_residual_W', 0.), self.factor.cg_residual)
+            self.log['factorizations'] += self.factor.count-count
+            self.log['factor_retries'] += self.factor.retries-retries
+            return solution[:, 0]
         # Reuse a nearby factor only as a preconditioner; fall back cleanly on failure.
         if self.factor is not None and self.factor_scale == factor_scale:
             try:
@@ -383,13 +398,14 @@ class PicardStepper:
         for iteration in range(1, max(1, int(cfg.get('maxIter', 50))) + 1):
             self.log['iterations'] += 1
             film_state = (1 - weight) * before + weight * guess
-            K, C, source, ground, border, power, cross = self._assemble(film_state, scale, forced)
+            K, C, source, ground, border, power, cross, hanging, signature = self._assemble(film_state, scale, forced)
             # Solve for the temperature increment to avoid cancellation at very small dt.
             rhs = source - K @ before[idx]
             if cross is not None:
                 rhs -= cross @ film_state[self.boundary]
             matrix = (sp.diags(C / dt) + weight * K).tocsc()
-            increment = self._solve(matrix, rhs, border, dt * weight)
+            initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None
+            increment = self._solve(matrix, rhs, border, (dt, weight), signature, initial)
             candidate = before[idx] + increment
             peak = float(candidate.max()) + self.ambient
             status = thermal_status(peak, cfg)
@@ -420,7 +436,7 @@ class PicardStepper:
                 log['max_dP_pct'] = max(log['max_dP_pct'], 100 * dp)
                 residual = matrix @ increment - rhs
                 if hasattr(self.net, 'mesh'):
-                    change = self.net.correction_rhs(average - film_state)
+                    change = self.net.correction_rhs(average - film_state, hanging)
                     residual[:len(change)] -= change
                     log['max_deferred_change_W'] = max(log.get('max_deferred_change_W', 0.),
                                                        float(np.max(abs(change))))

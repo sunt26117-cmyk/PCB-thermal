@@ -50,13 +50,36 @@ def display_field(net, state):
         from .projection import _overlap
         ny, nx = net.ny, net.nx
         y, x = np.divmod(np.arange(ny*nx), nx)
-        step = np.array(net.mesh.shape[::-1]) / [nx, ny]
-        low = np.column_stack((x, y))*step
-        chunks = list(_overlap(net.mesh, low, low+step))
+        mesh = net.mesh
+        step = np.array(mesh.shape[::-1]) / [nx, ny]
+        pixels = np.column_stack((x, y))
+        low, high = pixels*step, (pixels+1)*step
+        chunks = list(_overlap(mesh, low, high))
         rows, cols, area = (np.concatenate(v) for v in zip(*chunks))
+        del chunks, pixels, x, y
         total = np.bincount(rows, area, minlength=nx*ny)
-        net.display = sp.csr_matrix((area/total[rows], (rows, cols)),
-                                    shape=(ny*nx, len(net.mesh.size)))
+        area /= total[rows]
+        shape = (ny*nx, len(mesh.size))
+        display = sp.csr_matrix((area, (rows, cols)), shape=shape)
+
+        # Integrate each leaf's linear reconstruction at intersection centroids.
+        # Whole leaves have zero first moment, so aligned coarse grids need
+        # neither gradients nor any extra sparse storage.
+        split = np.flatnonzero(np.bincount(cols, minlength=shape[1])[cols] > 1)
+        if split.size:
+            r, c = rows[split], cols[split]
+            weight = area[split]
+            del rows, cols, area, split
+            for axis, gradient in enumerate(gradient_operators(mesh)):
+                origin = mesh.origin[c, axis]
+                size = mesh.size[c]
+                left = np.maximum(low[r, axis] - origin, 0.)
+                right = np.minimum(high[r, axis] - origin, size)
+                delta = (left + right - size) * (.5 * mesh.pitch[axis])
+                moment = sp.csr_matrix((weight * delta, (r, c)), shape=shape)
+                moment.eliminate_zeros()
+                display = display + moment @ gradient
+        net.display = display
     layers = net.problem.board.layers
     values = state.T.reshape(-1, len(net.mesh.size))
     return (net.display @ values.T).T.reshape(-1, layers, net.ny, net.nx).astype(np.float32)

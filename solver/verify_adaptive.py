@@ -46,16 +46,33 @@ def v08():
     np.testing.assert_allclose(net.correction_flux(constant), 0., atol=1e-12, rtol=0)
     result = net.solve()
     local = 0.
+    balance_error = 0.
+    cells = len(mesh.size)
+    # Remove one complete coarse face from the flux ledger. Reconstruct the
+    # missing outflow at each endpoint independently by local heat balance.
+    required = (net.Q-result.boundary_W).ravel()
     faces = mesh.faces[net.hanging]
     side = np.sign(mesh.origin[fine, axis]-mesh.origin[coarse, axis])
     for face, direction in set(zip(map(tuple, faces[:, (0, 2)]), side)):
         selected = np.flatnonzero((faces[:, 0] == face[0]) & (axis == face[1]) & (side == direction))
         assert len(selected) == 2
-        flux = result.flux[net.hanging[selected]]
-        local = max(local, abs((flux.sum()+(-flux).sum())))
+        for layer in range(net.C.shape[0]):
+            edges = layer*len(mesh.faces)+net.hanging[selected]
+            parent = layer*cells+face[0]
+            children = layer*cells+fine[selected]
+            retained = result.flux.copy()
+            retained[edges] = 0.
+            missing = required-net.divergence(retained)
+            balance_error = max(balance_error, abs(missing[parent]+missing[children].sum()))
+            isolated = np.zeros_like(result.flux)
+            isolated[edges] = result.flux[edges]
+            outgoing = net.divergence(isolated)
+            assert np.count_nonzero(outgoing) <= 3
+            np.testing.assert_allclose(outgoing[children], -result.flux[edges], atol=0, rtol=0)
+            local = max(local, abs(outgoing[parent]+outgoing[children].sum()))
     error = abs(result.boundary_W.sum()-net.Q.sum())/net.Q.sum()
-    assert error <= 1e-10 and local == 0.
-    report('V08', relative_energy=float(error), local_W=local, symmetry=diff,
+    assert error <= 1e-10 and local == 0. and balance_error < 1e-10
+    report('V08', relative_energy=float(error), local_W=local, cell_balance_W=float(balance_error), symmetry=diff,
            dominance_margin=margin, minimum_ground_W_K=ground, hanging_subfaces=len(coarse))
 
 
@@ -150,6 +167,11 @@ def comparisons():
         assert test_e['thermal_mesh'] == 'quadtree'
         assert ref_field.shape == test_field.shape
         error = abs(ref_field-test_field)
+        # Reconstructing inside a leaf must preserve its integral and constants.
+        operator = test_net.display
+        np.testing.assert_allclose(np.asarray(operator.sum(axis=1)), 1., atol=1e-12, rtol=0.)
+        volumes = np.asarray(operator.sum(axis=0)).ravel() * (.25e-3)**2
+        np.testing.assert_allclose(volumes, test_net.mesh.area, rtol=1e-12, atol=1e-20)
         if mode == 'pulse':
             error = error[1:]  # Frame zero is the continuous steady reference.
         hotspot = abs(ref_e['peak_C']-test_e['peak_C'])

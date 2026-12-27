@@ -1,0 +1,181 @@
+"""Bare-board and enclosed films and rectangular TIM contacts on a shared XY mesh."""
+import numpy as np
+import scipy.sparse as sp
+
+from physics_nonlinear import film_coefficients
+from thermal_ports import Bordered
+from .materials import CopperLaw
+from .projection import rectangle_area
+
+
+def contacts(data, board):
+    """Yield validated, non-overlapping contacts and their dynamic block index."""
+    groups = [(None, data.get('pads', []))]
+    for index, block in enumerate(data.get('heatsinkBlocks', [])):
+        groups.append((index if block.get('dynamic') else None, block.get('pads', [])))
+    seen = []
+    for owner, rows in groups:
+        for pad in rows:
+            layer, x, y, w, h, coefficient = map(float, pad)
+            if (not np.isfinite([layer, x, y, w, h, coefficient]).all()
+                    or layer not in (1, board.layers) or min(w, h, coefficient) <= 0
+                    or x < w/2 or x+w/2 > board.width*1000+1e-8
+                    or y < h/2 or y+h/2 > board.height*1000+1e-8):
+                raise ValueError('散热接触区尺寸、层号或换热系数无效')
+            for k, u, v, a, b in seen:
+                if k == layer and abs(x-u) < (w+a)/2-1e-7 and abs(y-v) < (h+b)/2-1e-7:
+                    raise ValueError('同层散热接触区重叠')
+            seen.append((layer, x, y, w, h))
+            yield owner, int(layer)-1, x, y, w, h, coefficient
+
+
+class Boundary:
+    def __init__(self, net, data, pads):
+        self.board = net.problem.board
+        self.config = data['nonlinear']
+        self.area = net.mesh.area
+        self.bottom = self.board.layers-1 if self.board.layers > 1 else -1
+        self.open = np.stack((self.area, self.area))
+        self.sink = np.zeros_like(net.C)
+        self.blocks = {}
+        for owner, layer, x, y, w, h, coefficient in pads:
+            area = rectangle_area(net.mesh, x, y, w, h)
+            if not np.isclose(area.sum(), w*h*1e-6, rtol=1e-8, atol=1e-18):
+                raise ValueError('导热垫超出有效板框')
+            if self.config.get('deductTimOcclusion', True):
+                self.open[int(layer != 0)] -= area
+            if owner is None:
+                self.sink[layer] += coefficient*area
+            else:
+                ids = np.flatnonzero(area)
+                self.blocks.setdefault(owner, []).append((layer*len(area)+ids, coefficient*area[ids]))
+        np.maximum(self.open, 0., out=self.open)
+        cell, normal, _ = net.links.sides.T
+        length = np.bincount(cell, net.mesh.size[cell]*net.mesh.pitch[1-normal],
+                             minlength=len(self.area))
+        self.side = net.links.slab[:, None]*length
+        self.variable = bool(self.config.get('autoNaturalConv') or (
+            self.config.get('convectionInputMode') == 'conv_only' and
+            (self.config.get('radiation') or {}).get('enabled')))
+
+        self.enclosed = (data.get('environment') or {}).get('mode', 'bare') != 'bare'
+        cfg = self.config.get('copperK') or {}
+        self.law = CopperLaw(net, cfg) if cfg.get('enabled') else None
+        self.initial = self.coefficients(np.zeros(net.C.size+3))
+        self.air = self.conductance(self.initial[:3])
+        self.radiation = self.conductance(self.initial[3:])
+        self.ground = self.air + self.radiation + self.sink
+
+    def means(self, rise):
+        fields = rise[:self.sink.size].reshape(self.sink.shape)
+        return self.board.ambient + fields[[0, self.bottom]] @ self.area / self.area.sum()
+
+    def coefficients(self, rise):
+        top, bottom = self.means(rise)
+        air, wall = rise[-3:-1] if self.enclosed else (0., 0.)
+        ambient = self.board.ambient
+        return np.asarray(film_coefficients(self.board, self.config, top, bottom,
+                                            ambient+air, ambient+wall))
+
+    def conductance(self, coeff):
+        top, bottom, side = coeff
+        g = self.side*side
+        g[0] += self.open[0]*top
+        g[self.bottom] += self.open[1]*bottom
+        if not np.all(np.isfinite(g) & (g >= 0)):
+            raise ValueError('边界热导无效')
+        return g
+
+    def system(self, matrix, ground, rise):
+        """Rebuild changes from the same reference, including both ends of each link."""
+        coeff = self.coefficients(rise) if self.variable else self.initial
+        top, bottom, side = coeff[:3]+coeff[3:]
+        info = dict(h_top_eff=top, h_bot_eff=bottom, h_side_eff=side,
+                    h_rad_top=coeff[3], h_rad_bot=coeff[4])
+        hanging = None
+        if self.law is not None:
+            delta, hanging = self.law.update(rise)
+            delta.resize(matrix.shape)
+            matrix = matrix + delta
+        if self.variable:
+            conv = (self.conductance(coeff[:3])-self.air).ravel()
+            rad = (self.conductance(coeff[3:])-self.radiation).ravel()
+            diag = np.zeros_like(ground)
+            diag[:self.sink.size] = conv + rad
+            if self.enclosed:
+                # Air, inner wall and outer wall follow the package and block nodes.
+                diag[-3:-1] = conv.sum(), rad.sum()
+                for target, g in ((len(diag)-3, conv), (len(diag)-2, rad)):
+                    ids = np.flatnonzero(g)
+                    col = sp.csc_matrix((-g[ids], (ids, np.full_like(ids, target))),
+                                        shape=matrix.shape)
+                    matrix = matrix + (col + col.T)
+            else:
+                ground = ground + diag
+            matrix = matrix + sp.diags(diag, format='csc')
+        return matrix, ground, info, hanging, coeff
+
+    def flux(self, rise):
+        fields = rise[:self.sink.size].reshape(self.sink.shape)
+        top, bottom = self.means(rise)
+        coeff = self.coefficients(rise)
+        air, wall = rise[-3:-1] if self.enclosed else (0., 0.)
+        sink = self.sink.ravel() @ (fields.ravel()-wall)
+        end = len(rise) - (3 if self.enclosed else 0)
+        for (owner, pads), temp in zip(self.blocks.items(), rise[end-len(self.blocks):end]):
+            for ids, g in pads:
+                sink += g @ (rise[ids]-temp)
+
+        def flows(target, h):
+            return h * np.array([self.open[0] @ (fields[0]-target),
+                                 self.open[1] @ (fields[self.bottom]-target),
+                                 self.side.ravel() @ (fields.ravel()-target)])
+
+        conv = flows(air, coeff[:3])
+        rad = flows(wall, coeff[3:])
+        up, down, side = conv + rad
+        return dict(top_W=float(up), bottom_W=float(down), side_W=float(side),
+                    convection_W=float(conv.sum()), radiation_W=float(rad.sum()),
+                    heatsink_W=float(sink), T_top_mean_C=float(top), T_bot_mean_C=float(bottom))
+
+
+class FrozenFactor:
+    """Use a reference direct factor for defect correction with the current operator."""
+    def __init__(self, net, border):
+        self.net = net
+        self.border = border
+        self.factor = None
+        self.count = 0
+        self.retries = 0
+        self.cg_iterations = 0
+        self.cg_residual = 0.
+
+    def solve(self, matrix, rhs, signature, initial=None):
+        if self.net.iterative:
+            solver = self.net.factor(matrix)
+            solution = solver.solve(rhs, initial)
+            self.cg_iterations += solver.iterations
+            self.cg_residual = max(self.cg_residual, solver.residual)
+            return solution
+        if self.factor is not None:
+            change = abs(signature-self.reference)
+            if np.all(change <= .25*np.maximum(self.reference, 1e-18)):
+                if not change.any() and self.net.boundary.law is None:
+                    return self.factor.solve(rhs)
+                solution = np.zeros_like(rhs) if initial is None else initial.copy()
+                previous = np.inf
+                for _ in range(6):
+                    residual = rhs-matrix @ solution
+                    norm = np.sum(abs(residual))
+                    if norm <= 1e-11 + 1e-11*np.sum(abs(rhs)):
+                        return solution
+                    if norm >= .9*previous:
+                        break
+                    previous = norm
+                    solution += self.factor.solve(residual)
+            self.retries += 1
+        self.factor = None
+        self.factor = Bordered(matrix, self.border) if self.border else self.net.factor(matrix)
+        self.reference = signature.copy()
+        self.count += 1
+        return self.factor.solve(rhs)

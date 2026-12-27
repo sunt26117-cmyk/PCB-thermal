@@ -68,7 +68,7 @@ def _balance(leaves, root, max_leaves):
         leaves = updated
 
 
-def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, refine_radius=0.):
+def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, refine_radius=0., contact_boxes=()):
     """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
 
     Resolve imported copper at least at native pixel resolution. An input coverage
@@ -98,6 +98,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
     if any(z.fill != 1 for z in zones):
         raise ValueError('Fractional drawn copper requires a resolved mask')
     boxes = [(h.polygon.min(axis=0), h.polygon.max(axis=0)) for h in problem.heaters]
+    boxes.extend(contact_boxes)
     for via in problem.vias:
         center = np.array([via.x, via.y])
         boxes.append((center - via.diameter / 2, center + via.diameter / 2))

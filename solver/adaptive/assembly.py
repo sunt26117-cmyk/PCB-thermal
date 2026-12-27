@@ -85,7 +85,7 @@ class Network:
     degrees C or None for the board film. Heater powers enter their board layer.
     """
     def __init__(self, problem, cell_mm=4., max_level=3, halo=2, refine=(), side_temperature=None, *, mesh=None, metal_area=None):
-        if problem.heatsinks or any(h.has_top_path() or h.power_tc for h in problem.heaters):
+        if (problem.heatsinks and metal_area is None) or any(h.has_top_path() or h.power_tc for h in problem.heaters):
             raise ValueError('Adaptive steady solver requires fixed board loads without heatsinks')
         self.ambient = problem.board.ambient
         if mesh is None:

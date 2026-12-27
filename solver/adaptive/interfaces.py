@@ -91,8 +91,8 @@ def _copper_intervals(polygons, axis, tangent):
     return merged
 
 
-def _cut_channels(problem, mesh, foil, thickness, k):
-    """Integrate parallel rays across drawn edges. Each ray includes every
+def cut_rays(problem, mesh):
+    """Yield copper lengths in each half of four parallel rays. Include every
     resin gap in series, even a gap narrower than a finest lattice cell.
     """
     i, j, normal = mesh.faces.T
@@ -115,15 +115,27 @@ def _cut_channels(problem, mesh, foil, thickness, k):
                 left = np.minimum(centers[i[ids], axis], centers[j[ids], axis])
                 length = mesh.pitch[axis]
                 width = mesh.pitch[tangent]
-                foil[layer, ids] = 0
-                for offset in (.125, .375, .625, .875):
+                middle = left + length/2
+                forward = centers[i[ids], axis] < centers[j[ids], axis]
+                first = np.zeros((4, len(ids)))
+                second = np.zeros_like(first)
+                for ray, offset in enumerate((.125, .375, .625, .875)):
                     y = (lines[group[0]] + offset) * width
-                    metal = np.zeros_like(left)
                     for a, b in _copper_intervals(polygons, axis, y):
-                        metal += np.maximum(0., np.minimum(left+length, b) - np.maximum(left, a))
-                    resin = np.maximum(0., length-metal)
-                    resistance = metal / problem.board.materials.k_copper + resin / k[layer]
-                    foil[layer, ids] += thickness[layer] * width / (4 * resistance)
+                        first[ray] += np.maximum(0., np.minimum(middle, b) - np.maximum(left, a))
+                        second[ray] += np.maximum(0., np.minimum(left+length, b) - np.maximum(middle, a))
+                yield (layer, ids, width, length,
+                       np.where(forward, first, second), np.where(forward, second, first))
+
+
+def apply_cut_rays(mesh, rays, foil, thickness, k, copper_k):
+    """Put metal and resin in series per ray, then sum in parallel."""
+    i, j, _ = mesh.faces.T
+    for layer, ids, width, length, first, second in rays:
+        resin = np.maximum(0., length - (first + second))
+        resistance = (first/copper_k[layer, i[ids]] + second/copper_k[layer, j[ids]]
+                      + resin/k[layer])
+        foil[layer, ids] = (thickness[layer] * width / (4 * resistance)).sum(axis=0)
 
 
 def interfaces(problem, mesh, metal_area=None):
@@ -161,7 +173,8 @@ def interfaces(problem, mesh, metal_area=None):
     foil_k = np.where(cu, mat.k_copper, k[:, None])
     foil = thickness[:, None] * width / (di/foil_k[:, i] + dj/foil_k[:, j])
     if mesh.cut_copper:
-        _cut_channels(problem, mesh, foil, thickness, k)
+        apply_cut_rays(mesh, cut_rays(problem, mesh), foil, thickness, k,
+                       np.broadcast_to(mat.k_copper, cu.shape))
     substrate = (k * (slab-thickness))[:, None] * width / (di+dj)
     vertical = (kz/gap)[:, None] * mesh.area
     vias = _via_links(problem, mesh, sheet)

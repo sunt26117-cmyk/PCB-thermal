@@ -173,6 +173,40 @@ def build_tim_occlusion_masks(net, d):
     return top_occ, bot_occ
 
 
+def film_coefficients(b, nl_cfg, T_top_mean, T_bot_mean, air, T_rad_ref, master_board=None):
+    """Temperature inputs in °C. Air and radiative wall can be distinct nodes."""
+    geometry = master_board or b
+    # 2. Convection & radiation update
+    conv_mode = nl_cfg.get('convectionInputMode', 'combined')  # 'conv_only' | 'combined'
+    auto_nat = bool(nl_cfg.get('autoNaturalConv', False))
+    rad_cfg = nl_cfg.get('radiation') or {}
+    rad_on = bool(rad_cfg.get('enabled', False)) and (conv_mode == 'conv_only')
+    emissivity = float(rad_cfg.get('emissivity', 0.9))
+    orient = nl_cfg.get('orientation', 'horizontal')
+    T_side_mean = 0.5 * (T_top_mean + T_bot_mean)
+
+    area_m2 = geometry.width * geometry.height
+    perim_m = 2.0 * (geometry.width + geometry.height)
+    if auto_nat:
+        if orient == 'vertical':
+            h_top_conv = h_natural_vertical(T_top_mean, air, geometry.height)
+            h_bot_conv = h_natural_vertical(T_bot_mean, air, geometry.height)
+        else:
+            h_top_conv = h_natural_horizontal(T_top_mean, air, area_m2, perim_m, face='top')
+            h_bot_conv = h_natural_horizontal(T_bot_mean, air, area_m2, perim_m, face='bottom')
+        h_side_conv = h_natural_vertical(T_side_mean, air, max(geometry.total_thickness(), 0.005))
+    else:
+        h_top_conv = float(b.h_top)
+        h_bot_conv = float(b.h_bottom)
+        h_side_conv = float(b.h_side)
+
+    h_rad_top = h_radiation(T_top_mean, T_rad_ref, emissivity) if rad_on else 0.0
+    h_rad_bot = h_radiation(T_bot_mean, T_rad_ref, emissivity) if rad_on else 0.0
+    h_rad_side = h_radiation(T_side_mean, T_rad_ref, emissivity) if rad_on else 0.0
+
+    return h_top_conv, h_bot_conv, h_side_conv, h_rad_top, h_rad_bot, h_rad_side
+
+
 def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, master_board=None, air_C=None):
     """Update net.S, net.g_top, net.g_bottom, net.g_side, net.g_amb and reassemble net.K."""
     b = net.problem.board
@@ -216,40 +250,13 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
             net._face_context = base_state['face_context']
             net._lateral = None
 
-    # 2. Convection & radiation update
-    conv_mode = nl_cfg.get('convectionInputMode', 'combined')  # 'conv_only' | 'combined'
-    auto_nat = bool(nl_cfg.get('autoNaturalConv', False))
-    rad_cfg = nl_cfg.get('radiation') or {}
-    rad_on = bool(rad_cfg.get('enabled', False)) and (conv_mode == 'conv_only')
-    emissivity = float(rad_cfg.get('emissivity', 0.9))
-    orient = nl_cfg.get('orientation', 'horizontal')
     deduct_tim = bool(nl_cfg.get('deductTimOcclusion', True))
-
     T_top_mean = float(T_layers_C[0][net.active].mean()) if net.active.any() else amb
     T_bot_mean = float(T_layers_C[L - 1][net.active].mean()) if net.active.any() else amb
-    T_side_mean = 0.5 * (T_top_mean + T_bot_mean)
-    T_rad_ref = float(shell_in_C) if (env_mode != 'bare' and shell_in_C is not None) else amb
-
-    geometry = master_board or b
-    area_m2 = geometry.width * geometry.height
-    perim_m = 2.0 * (geometry.width + geometry.height)
-    air = amb if air_C is None else air_C
-    if auto_nat:
-        if orient == 'vertical':
-            h_top_conv = h_natural_vertical(T_top_mean, air, geometry.height)
-            h_bot_conv = h_natural_vertical(T_bot_mean, air, geometry.height)
-        else:
-            h_top_conv = h_natural_horizontal(T_top_mean, air, area_m2, perim_m, face='top')
-            h_bot_conv = h_natural_horizontal(T_bot_mean, air, area_m2, perim_m, face='bottom')
-        h_side_conv = h_natural_vertical(T_side_mean, air, max(geometry.total_thickness(), 0.005))
-    else:
-        h_top_conv = float(b.h_top)
-        h_bot_conv = float(b.h_bottom)
-        h_side_conv = float(b.h_side)
-
-    h_rad_top = h_radiation(T_top_mean, T_rad_ref, emissivity) if rad_on else 0.0
-    h_rad_bot = h_radiation(T_bot_mean, T_rad_ref, emissivity) if rad_on else 0.0
-    h_rad_side = h_radiation(T_side_mean, T_rad_ref, emissivity) if rad_on else 0.0
+    target = float(shell_in_C) if env_mode != 'bare' and shell_in_C is not None else amb
+    h_top_conv, h_bot_conv, h_side_conv, h_rad_top, h_rad_bot, h_rad_side = film_coefficients(
+        b, nl_cfg, T_top_mean, T_bot_mean, amb if air_C is None else air_C, target, master_board)
+    rad_on = any((h_rad_top, h_rad_bot, h_rad_side))
 
     cell_area = net.cover * (net.dx * net.dy) * net.active
     top_open = (1.0 - base_state['top_occ']) if deduct_tim else np.ones((ny, nx))

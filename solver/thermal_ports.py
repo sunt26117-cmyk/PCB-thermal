@@ -87,40 +87,46 @@ def extend(net, d, Q, info):
     block_ground = {}
 
     # Dynamic heatsink blocks (shared thermal capacitance C_block = m * cp)
-    dyn_blocks = [blk for blk in d.get('heatsinkBlocks', []) if blk.get('dynamic') and blk.get('pads')]
+    dyn_blocks = [(i, blk) for i, blk in enumerate(d.get('heatsinkBlocks', []))
+                  if blk.get('dynamic') and blk.get('pads')]
     block_nodes = []
     b = net.problem.board
-    if dyn_blocks:
+    if dyn_blocks and not hasattr(net, 'mesh'):
         cell_area = net.cover * (net.dx * net.dy)
-    for bi, blk in enumerate(dyn_blocks):
+    for bi, (owner, blk) in enumerate(dyn_blocks):
         bname = str(blk.get('name') or f'HS{bi + 1}')
         mass_kg = positive(blk.get('mass_g', 20.0), '散热块质量') * 1e-3
         cp = positive(blk.get('cp', 900.0), '散热块比热')
         bnode = node(mass_kg * cp, 'HS_' + bname)
         block_nodes.append((bnode, blk))
         border += 1
-        for pad in blk['pads']:
-            l, x, y, a, c, h_tim = (
-                int(pad[0]),
-                float(pad[1]),
-                float(pad[2]),
-                float(pad[3]),
-                float(pad[4]),
-                positive(pad[5], '导热垫等效h'),
-            )
-            if l not in (1, b.layers):
-                raise ValueError('散热块导热垫仅支持顶层或底层')
-            poly = np.array([
-                [x - a / 2, y - c / 2],
-                [x + a / 2, y - c / 2],
-                [x + a / 2, y + c / 2],
-                [x - a / 2, y + c / 2],
-            ]) * 0.001
-            cov = coverage_fraction(poly, net.nx, net.ny, net.dx, net.dy, samples=4) * net.active
-            g_pad = h_tim * cell_area * cov
-            offset = (l - 1) * net.ny * net.nx
-            for cell_idx in np.flatnonzero(g_pad.ravel()):
-                link(offset + int(cell_idx), bnode, float(g_pad.ravel()[cell_idx]))
+        if hasattr(net, 'mesh'):
+            for ids, conductance in net.boundary.blocks[owner]:
+                for i, g in zip(ids, conductance):
+                    link(int(i), bnode, float(g))
+        else:
+            for pad in blk['pads']:
+                l, x, y, a, c, h_tim = (
+                    int(pad[0]),
+                    float(pad[1]),
+                    float(pad[2]),
+                    float(pad[3]),
+                    float(pad[4]),
+                    positive(pad[5], '导热垫等效h'),
+                )
+                if l not in (1, b.layers):
+                    raise ValueError('散热块导热垫仅支持顶层或底层')
+                poly = np.array([
+                    [x - a / 2, y - c / 2],
+                    [x + a / 2, y - c / 2],
+                    [x + a / 2, y + c / 2],
+                    [x - a / 2, y + c / 2],
+                ]) * 0.001
+                cov = coverage_fraction(poly, net.nx, net.ny, net.dx, net.dy, samples=4) * net.active
+                g_pad = h_tim * cell_area * cov
+                offset = (l - 1) * net.ny * net.nx
+                for cell_idx in np.flatnonzero(g_pad.ravel()):
+                    link(offset + int(cell_idx), bnode, float(g_pad.ravel()[cell_idx]))
         if mode == 'bare':
             r_sink = positive(blk.get('r_sink_K_W', 5.0), '散热块到环境热阻')
             g_sink = 1.0 / r_sink
@@ -187,12 +193,14 @@ def extend(net, d, Q, info):
         cols.append(outside)
         data.append(gou)
         pad = net.g_heatsink.ravel()
-        g_rad_shell = getattr(net, 'g_rad_shell', np.zeros_like(net.g_top)).ravel()
-        ground = net.g_pin.ravel().copy()
-        for target, g in [
-            (air, (net.g_top + net.g_bottom + net.g_side).ravel()),
-            (inside, pad + g_rad_shell),
-        ]:
+        if hasattr(net, 'mesh'):
+            ground = np.zeros(n)
+            films = net.boundary.air.ravel(), net.boundary.radiation.ravel()
+        else:
+            ground = net.g_pin.ravel().copy()
+            films = ((net.g_top + net.g_bottom + net.g_side).ravel(),
+                     getattr(net, 'g_rad_shell', np.zeros_like(net.g_top)).ravel())
+        for target, g in ((air, films[0]), (inside, pad + films[1])):
             ids = np.flatnonzero(g)
             rows.extend(ids)
             cols.extend([target] * len(ids))

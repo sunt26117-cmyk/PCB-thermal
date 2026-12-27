@@ -597,6 +597,16 @@ def solve_prepared(d, context, observer=None):
 
     K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board)
     aux_map = {name: idx for name, idx in zip(info['aux_names'], aux)}
+    if adaptive:
+        from adaptive.boundaries import FrozenFactor
+        base_matrix, base_ground = K, ambient_g
+        if 'thermal_factor' not in context:
+            context['thermal_factor'] = FrozenFactor(net, border)
+        # Occluded surfaces and shared block nodes change the grounding paths.
+        if not np.all(ambient_g > 0):
+            _, component = sp.csgraph.connected_components(K, directed=False)
+            check(np.all(np.bincount(component, weights=ambient_g) > 0),
+                  '存在没有散热路径的热网络连通分量')
 
     def factor(A, bdr=border):
         if adaptive:
@@ -653,8 +663,7 @@ def solve_prepared(d, context, observer=None):
             nonlocal K, C, Q, ambient_g, aux, border, W, Q_ext_unit
             T_vec_C = cur_theta[:, 0] + amb
             if adaptive:
-                eff_h_step = dict(h_top_eff=b.h_top, h_bot_eff=b.h_bottom, h_side_eff=b.h_side,
-                                  h_rad_top=0., h_rad_bot=0.)
+                K, ambient_g, eff_h_step, hanging, signature = net.boundary.system(base_matrix, base_ground, cur_theta[:, 0])
             else:
                 T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
                 shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
@@ -670,7 +679,7 @@ def solve_prepared(d, context, observer=None):
             saved_notes = len(info['notes'])
             if adaptive:
                 Q = Q_ext_unit @ powers[:, None]
-                deferred = net.correction_rhs(cur_theta)
+                deferred = net.correction_rhs(cur_theta, hanging)
                 Q[:size, 0] += deferred
             else:
                 K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board, powers)
@@ -681,9 +690,7 @@ def solve_prepared(d, context, observer=None):
             del info['notes'][saved_notes:]
 
             if adaptive:
-                if 'thermal_factor' not in context:
-                    context['thermal_factor'] = net.factor(K)
-                theta_new = context['thermal_factor'].solve(Q)
+                theta_new = context['thermal_factor'].solve(K, Q, signature, cur_theta)
             elif joule is not None and run_mode == 'steady' and not border:
                 # Reuse only identical thermal operators within this electrical search.
                 cached = context.get('thermal_lu')
@@ -697,6 +704,7 @@ def solve_prepared(d, context, observer=None):
             return dict(
                 theta_new=theta_new,
                 deferred=deferred if adaptive else None,
+                hanging=hanging if adaptive else None,
                 powers=powers,
                 q_sum=max(float(Q.sum()), 1e-9),
                 fb_temps=fb_t,
@@ -709,17 +717,21 @@ def solve_prepared(d, context, observer=None):
             if bal_err > max(1e-8, 0.001 * step_info['q_sum']):
                 return False
             if adaptive:
-                change = net.correction_rhs(relaxed_theta) - step_info['deferred']
+                change = net.correction_rhs(relaxed_theta, step_info['hanging']) - step_info['deferred']
                 return np.max(abs(change)) <= max(1e-12, 1e-5 * step_info['q_sum'])
             return True
 
         pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv)
         steady = pic_res['theta']
         if adaptive:
+            info['cg_iterations'] = context['thermal_factor'].cg_iterations
+            info['cg_max_residual_W'] = context['thermal_factor'].cg_residual
+            info['boundary_factorizations'] = context['thermal_factor'].count
+            info['boundary_refactors'] = context['thermal_factor'].retries
             if run_mode != 'steady':
                 context.pop('thermal_factor', None)
             # Report the flux at the accepted state, including tangential correction.
-            change = net.correction_rhs(steady) - pic_res['info']['deferred']
+            change = net.correction_rhs(steady, pic_res['info']['hanging']) - pic_res['info']['deferred']
             Q[:size, 0] += change
             info['deferred_change_W'] = float(np.max(abs(change)))
         final_powers = pic_res['powers'].tolist()
@@ -787,7 +799,8 @@ def solve_prepared(d, context, observer=None):
         if adaptive:
             from adaptive.recovery import display_field
             arr = display_field(net, full[:board_size])
-            return arr, [net.flux(full[:size, j]) for j in range(full.shape[1])]
+            return arr, [net.boundary.flux(column)
+                         for column in full.T]
         arr = full[:size].reshape(net.nl, ny, nx, -1)[:b.layers].transpose(3, 0, 1, 2).astype(np.float32)
         fluxes = [_compute_boundary_flux(net, full[:size, j], b, amb) for j in range(full.shape[1])]
         return arr, fluxes

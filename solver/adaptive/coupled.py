@@ -4,6 +4,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import cg
 from pcbthermal import fvm, memory, laminate, copper
 from .assembly import Network
+from .boundaries import Boundary, contacts
 from .projection import copper_area, rectangle_area, _squares
 from .quadtree import build
 
@@ -11,19 +12,27 @@ from .quadtree import build
 class JacobiCG:
     """SuperLU-compatible solve interface for memory-limited SPD systems."""
 
-    def __init__(self, matrix):
+    def __init__(self, matrix, preconditioner=None):
         self.matrix = matrix.tocsr()
         diag = self.matrix.diagonal()
         if not np.all(np.isfinite(diag) & (diag > 0)):
             raise ValueError('CG 需要正对角元')
-        self.preconditioner = sp.diags(1./diag)
+        self.preconditioner = sp.diags(1./diag) if preconditioner is None else preconditioner
+        self.iterations = 0
+        self.residual = 0.
 
-    def solve(self, rhs):
+    def _count(self, _):
+        self.iterations += 1
+
+    def solve(self, rhs, initial=None):
         if rhs.ndim == 2:
-            return np.column_stack([self.solve(b) for b in rhs.T])
-        x, status = cg(self.matrix, rhs, M=self.preconditioner, atol=1e-14, rtol=1e-11,
-                       maxiter=5000)
-        if status or not np.all(np.isfinite(x)):
+            return np.column_stack([self.solve(b, None if initial is None else initial[:, i])
+                                    for i, b in enumerate(rhs.T)])
+        x, status = cg(self.matrix, rhs, x0=initial, M=self.preconditioner, atol=1e-14, rtol=1e-11,
+                       maxiter=5000, callback=self._count)
+        residual = float(np.linalg.norm(rhs-self.matrix @ x))
+        self.residual = max(self.residual, residual)
+        if status or not np.isfinite(residual) or residual > 1e-10*(1+np.linalg.norm(rhs)):
             raise ValueError(f'热矩阵 CG 未收敛 ({status})')
         return x
 
@@ -35,6 +44,7 @@ class CoupledNetwork(Network):
         self.metal_area = copper_area(problem, mesh)
         super().__init__(problem, mesh=mesh, metal_area=self.metal_area)
         self.problem = problem
+        self.iterative = iterative
         self.factor = JacobiCG if iterative else fvm.lu_factor
         self.nl = len(self.C)
         self.ny, self.nx = display_shape
@@ -42,21 +52,18 @@ class CoupledNetwork(Network):
         self.dx, self.dy = board.width/self.nx, board.height/self.ny
         self.board_size = board.layers * len(mesh.size)
         self.g_amb = self.g
-        area = mesh.area
         if not np.all(np.isfinite(self.C) & (self.C > 0)):
             raise ValueError('四叉树热容无效')
-        self.top = board.face_film_h(board.h_top, 0, mesh.copper[0])*area
-        self.bottom = board.face_film_h(board.h_bottom, board.layers-1, mesh.copper[-1])*area
         self.display = None
 
-    def correction_rhs(self, state):
+    def correction_rhs(self, state, hanging=None):
         if self.correction is None:
             return np.zeros(self.C.size)
         # Touch hanging faces only, without a full horizontal and vertical flux buffer.
         t = state[:self.C.size].reshape(self.C.shape)
         jump = (self.correction @ t.T).T
         edges = self.hanging + np.arange(self.nl)[:, None]*self.links.foil.shape[1]
-        flux = (jump*self.G[edges]).ravel()
+        flux = (jump*(self.G[edges] if hanging is None else hanging)).ravel()
         return (np.bincount(self.end[edges].ravel(), flux, minlength=self.C.size)
                 - np.bincount(self.start[edges].ravel(), flux, minlength=self.C.size))
 
@@ -69,14 +76,12 @@ class CoupledNetwork(Network):
         return dict(kind='board', layer=layer+1, x_mm=float(x), y_mm=float(y),
                     via_indices_in_cell=vias)
 
-    def flux(self, state):
-        t = state.reshape(self.C.shape)
-        last = self.problem.board.layers-1 if self.problem.board.layers > 1 else -1
-        top, bottom = self.top @ t[0], self.bottom @ t[last]
-        avg = np.average(t[[0, last]], axis=1, weights=self.mesh.area) + self.ambient
-        return dict(top_W=float(top), bottom_W=float(bottom),
-                    side_W=float(self.g.ravel() @ state-top-bottom), heatsink_W=0.,
-                    T_top_mean_C=float(avg[0]), T_bot_mean_C=float(avg[-1]))
+    def attach_boundary(self, data, pads):
+        self.boundary = Boundary(self, data, pads)
+        self.g_heatsink = self.boundary.sink
+        self.g_amb = self.boundary.ground
+        self.K += sp.diags((self.g_amb-self.g).ravel(), format='csr')
+        self.g = self.g_amb
 
 
 def _ports(net, d, info):
@@ -136,12 +141,7 @@ def prepare(problem, d, circuit, info, artwork):
         fine = min(fine, max(.1, source.pix*1000))
     meta = dict(mode='full_fine', fine_cell_mm=fine, max_level=level)
     nl = d['nonlinear']
-    if (problem.heatsinks or d.get('heatsinkBlocks') or
-            (d.get('environment') or {}).get('mode', 'bare') != 'bare' or
-            nl.get('autoNaturalConv') or (nl.get('copperK') or {}).get('enabled') or
-            (nl.get('radiation') or {}).get('enabled')):
-        meta['reason'] = 'thermal_boundary_model'
-        return None, meta
+    enclosed = (d.get('environment') or {}).get('mode', 'bare') != 'bare'
     board = problem.board
     available = memory.available_bytes(include_commit=True)
     limit = min(memory.limit_bytes(), (available or 8e9)*.8)
@@ -151,6 +151,8 @@ def prepare(problem, d, circuit, info, artwork):
     if d.get('fields') is not False and not d.get('checkOnly'):
         overhead += info['nx']*info['ny']*board.layers*48
     per_node = 1152 + 24*len(d['sources'])
+    if (nl.get('copperK') or {}).get('enabled'):
+        per_node += 512  # copper link work arrays and sparse Laplacian
     layers = board.layers + sum(laminate.n_for_gap(dz, *laminate.parameters())-1
                                 for dz in board.gap_thicknesses())
     if board.layers == 1:
@@ -162,10 +164,13 @@ def prepare(problem, d, circuit, info, artwork):
     radius = float(cfg.get('refine_radius_mm', fine))
     if not np.isfinite(radius) or radius < 0:
         raise ValueError('加密半径必须为非负有限数')
+    pads = list(contacts(d, board))
+    boxes = [(np.array([x-w/2, y-h/2])*1e-3, np.array([x+w/2, y+h/2])*1e-3)
+             for _, _, x, y, w, h, _ in pads]
     seeds = _hotspots(circuit, board.ambient, fine)
     meta.update(hotspot_seeds=len(seeds), refine_radius_mm=radius)
     mesh = build(problem, fine*(1 << level), level, cfg.get('halo', 2), seeds,
-                 max_leaves=max_leaves, refine_radius=radius*1e-3)
+                 max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes)
     cells = len(mesh.size)
     n = cells * layers
     ref_cells = max(2, round(info['w']/fine))*max(2, round(info['h']/fine))
@@ -175,6 +180,7 @@ def prepare(problem, d, circuit, info, artwork):
     via_cells = memory.via_cells(problem, float(mesh.pitch.min()*1000))
     direct = memory.estimate_bytes('fvm', n, cells, factor=factor,
                                    via_footprint_cells=via_cells) + overhead + n*per_node
+    direct += 24*n*(3*enclosed + len({owner for owner, *_ in pads if owner is not None}))
     baseline = memory.estimate_bytes('fvm', ref_cells*layers, ref_cells,
                                      factor=factor, via_footprint_cells=memory.via_cells(problem, fine))
     baseline += overhead + ref_cells*layers*(24*len(d['sources'])+36)
@@ -195,6 +201,7 @@ def prepare(problem, d, circuit, info, artwork):
     meta.update(mode='quadtree', solver='cg' if iterative else 'direct',
                 minimum_pitch_mm=(mesh.pitch*1000).tolist(), reason=None)
     net = CoupledNetwork(problem, mesh, iterative, (info['ny'], info['nx']))
+    net.attach_boundary(d, pads)
     unit, probes = _ports(net, d, info)
     meta.update(candidate_nodes=net.C.size, dof_ratio=net.C.size/meta["reference_nodes"])
     info.update(nodes=net.C.size, estimated_bytes=int(estimate), adaptive_mesh=meta)
