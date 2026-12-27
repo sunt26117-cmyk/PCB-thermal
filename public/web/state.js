@@ -69,6 +69,8 @@ export function createInitialState() {
       stale: false,
       solvedAt: null,
       highlightViaIndex: null,
+      highlightDiagnosticId: null,
+      diagFilter: 'all',
     },
     history: {
       undo: [],
@@ -326,6 +328,8 @@ export class StateStore {
       stale: false,
       solvedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       highlightViaIndex: null,
+      highlightDiagnosticId: null,
+      diagFilter: 'all',
     };
     this.emit('electrical');
   }
@@ -339,6 +343,8 @@ export class StateStore {
       stale: false,
       solvedAt: null,
       highlightViaIndex: null,
+      highlightDiagnosticId: null,
+      diagFilter: 'all',
     };
     if (this.state.view.fieldOverlayMode !== 'temperature') {
       this.state.view.fieldOverlayMode = 'temperature';

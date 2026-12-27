@@ -1241,6 +1241,48 @@ export class PCBEditor2D {
           ctx.fillText(`Via #${hlVia}`, sx + 16, sy - 4);
         }
       }
+
+      // Automatic Bottleneck Diagnostics Overlay & Active Finding Highlight (Task B)
+      const diagFindings = st.electricalRuntime?.data?.diagnostics?.findings;
+      if (Array.isArray(diagFindings) && diagFindings.length > 0) {
+        const hlDiagId = st.electricalRuntime?.highlightDiagnosticId;
+        diagFindings.forEach((f) => {
+          const isSelected = hlDiagId && f.id === hlDiagId;
+          const onThisLayer = f.layer == null || f.layer === activeL1;
+          if (!onThisLayer && !isSelected) return;
+          if (!isSelected && f.severity === 'info') return;
+          const bb = Array.isArray(f.bbox_mm) && f.bbox_mm.length === 4 ? f.bbox_mm : [f.x_mm - 1.5, f.y_mm - 1.5, f.x_mm + 1.5, f.y_mm + 1.5];
+          const [bx0, by1] = this.pcbToScreen(bb[0], bb[3]);
+          const bw = Math.max(12, (bb[2] - bb[0]) * scale);
+          const bh = Math.max(12, (bb[3] - bb[1]) * scale);
+          const sevColor = f.severity === 'critical' ? '#f43f5e' : f.severity === 'warning' ? '#f59e0b' : '#38bdf8';
+          ctx.save();
+          if (isSelected) {
+            ctx.fillStyle = f.severity === 'critical' ? 'rgba(244, 63, 94, 0.22)' : 'rgba(245, 158, 11, 0.22)';
+            ctx.fillRect(bx0, by1, bw, bh);
+            ctx.strokeStyle = '#fef08a';
+            ctx.lineWidth = 3.2;
+            ctx.strokeRect(bx0 - 2, by1 - 2, bw + 4, bh + 4);
+            ctx.strokeStyle = sevColor;
+            ctx.lineWidth = 2.0;
+            ctx.strokeRect(bx0, by1, bw, bh);
+          } else {
+            ctx.strokeStyle = sevColor;
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(bx0, by1, bw, bh);
+            ctx.setLineDash([]);
+          }
+          const tag = `${f.id} ${f.category_label || f.category}`;
+          ctx.font = isSelected ? '700 11px "IBM Plex Mono", sans-serif' : '600 10px "IBM Plex Mono", sans-serif';
+          const tw = ctx.measureText(tag).width + 8;
+          ctx.fillStyle = isSelected ? sevColor : 'rgba(15, 23, 42, 0.78)';
+          ctx.fillRect(bx0, by1 - 16, tw, 15);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(tag, bx0 + 4, by1 - 5);
+          ctx.restore();
+        });
+      }
     }
 
     // 7b. Adaptive Thermal Submodel Window Frame (cyan dashed = cut edge, solid = real PCB edge)

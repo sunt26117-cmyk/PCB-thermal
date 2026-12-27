@@ -137,15 +137,36 @@ test('decodeElectricalMaps unpacks little-endian bitmask and sparse Float32 fiel
   assert.equal(s3.J, 42.25);
 });
 
-test('buildElectricalCsv exports ports, vias, history, and ampacity trials safely', () => {
+test('buildElectricalCsv exports ports, vias, history, ampacity trials, and diagnostics safely', () => {
   const csv = buildElectricalCsv({
     ports: [{ name: '=IN', current_A: 20, potential_mV: 0, drop_mV: 0 }],
     vias: [{ via_index: 0, x_mm: 10, y_mm: 5, peak_A: 4.5, peak_A_mm2: 32.1, copper_W: 0.04, segments_A: [4.5], layer_C: [65.2, 63.1] }],
     history: [[0, 1.0, 20.0], [1.0, 1.12, 22.4]],
     ampacity: { trials: [{ current_A: 25, resolved: true, exceeded: false, peak_C: 90, limit_C: 105, max_drop_mV: 40, status: 'ok' }] },
+    diagnostics: {
+      findings: [
+        {
+          id: 'D1',
+          category: 'copper_necking',
+          category_label: '铜线缩颈',
+          severity: 'critical',
+          score: 82.5,
+          layer: 1,
+          x_mm: 16.0,
+          y_mm: 8.0,
+          title: 'L1 铜皮缩颈',
+          reason: '有效宽缩窄',
+          suggestion: '加宽至 3.2 mm',
+          estimated_gain: '铜损降低 50%',
+          co_causes: ['电流拥挤'],
+        },
+      ],
+    },
   });
   assert.match(csv, /^\uFEFF/);
   assert.match(csv, /"'=IN"/);
   assert.match(csv, /\[Vias\]/);
   assert.match(csv, /\[AmpacityTrials\]/);
+  assert.match(csv, /\[Diagnostics\]/);
+  assert.match(csv, /"D1","铜线缩颈","critical"/);
 });

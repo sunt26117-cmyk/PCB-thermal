@@ -1451,3 +1451,171 @@ dialog.cae-modal::backdrop {
   color: #075985;
 }
 
+/* Task B: Automatic Copper Necking & Via Bottleneck Diagnostics */
+.el-diag-section {
+  border: 1px solid var(--border-light);
+  border-radius: 6px;
+  background: #f8fafc;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.el-diag-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.el-diag-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.el-diag-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.el-diag-filter-btn {
+  border: 1px solid var(--border-mid);
+  background: #ffffff;
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.el-diag-filter-btn.active {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.el-diag-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 6px;
+}
+
+.el-diag-card {
+  border: 1px solid var(--border-light);
+  border-left: 3.5px solid #94a3b8;
+  border-radius: 5px;
+  background: #ffffff;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: border-color 0.12s, background-color 0.12s;
+}
+
+.el-diag-card:hover {
+  background: #f0f9ff;
+}
+
+.el-diag-card.active {
+  background: #eff6ff;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.25);
+}
+
+.el-diag-card.critical {
+  border-left-color: #dc2626;
+}
+
+.el-diag-card.warning {
+  border-left-color: #d97706;
+}
+
+.el-diag-card.info {
+  border-left-color: #0284c7;
+}
+
+.el-diag-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.el-diag-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.el-diag-badge {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.el-diag-badge.critical {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.el-diag-badge.warning {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.el-diag-badge.info {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.el-diag-badge.cat {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.el-diag-badge.cocause {
+  background: #f3e8ff;
+  color: #6b21a8;
+}
+
+.el-diag-loc {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #2563eb;
+}
+
+.el-diag-card-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.el-diag-reason {
+  color: var(--text-secondary);
+}
+
+.el-diag-suggestion {
+  color: #0f172a;
+}
+
+.el-diag-gain {
+  color: #15803d;
+  font-size: 11px;
+}
+
+

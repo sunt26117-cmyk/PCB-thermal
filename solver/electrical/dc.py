@@ -210,7 +210,23 @@ class Circuit:
             self._fixed = q/current**2, watts/current**2
         return q, watts
 
-    def report(self, current, temperatures, maps):
+    def _current_density_vectors(self, sol):
+        """Recover in-plane (Jx, Jy) and magnitude |J| (A/mm²) per foil node from signed face fluxes."""
+        u, v, amps = self.u, self.v, sol['amps']
+        axes = []
+        start = 0
+        for size in self.face_counts:
+            s = slice(start, start + size)
+            start += size
+            def flux_sum(ids, values):
+                return np.bincount(ids[s], values[s], minlength=self.foil_count)
+            total = flux_sum(u, amps) + flux_sum(v, amps)
+            cross = flux_sum(u, self.area) + flux_sum(v, self.area)
+            axes.append(np.divide(total, cross, out=np.zeros_like(total), where=cross > 0))
+        jx, jy = axes[0], axes[1]
+        return jx, jy, np.hypot(jx, jy)
+
+    def report(self, current, temperatures, maps, thermal_ctx=None):
         sol = self.solve(current, temperatures)
         u, v, amps = self.u, self.v, sol['amps']
         power = sol['power_W']
@@ -238,22 +254,19 @@ class Circuit:
                 result['drop_mV'] = ports[1]['drop_mV']
         if self.mapping is not None:
             result['projected_W'] = float((self.mapping @ sol['heat']).sum())
+        run_diag = bool(self.cfg.get('diagnostics', True)) and bool(current)
+        jx = jy = density = None
+        if maps or run_diag:
+            jx, jy, density = self._current_density_vectors(sol)
         if maps:
-            # Recover the two in-plane components from signed face fluxes.
-            axes = []
-            start = 0
-            for size in self.face_counts:
-                s = slice(start, start+size)
-                start += size
-                def flux_sum(ids, values):
-                    return np.bincount(ids[s], values[s], minlength=self.foil_count)
-                total = flux_sum(u, amps) + flux_sum(v, amps)
-                cross = flux_sum(u, self.area) + flux_sum(v, self.area)
-                axes.append(np.divide(total, cross, out=np.zeros_like(total), where=cross > 0))
-            density = np.hypot(*axes)
             result['network'] = self.topology.describe(self.mask, self.selected)
             result['fields'] = dict(
                 J_A_mm2=encoded(density[self.pixel_node], '<f4'),
                 drop_mV=encoded((sol['port_v'][0]-voltage[self.pixel_node])*1000, '<f4'),
                 copper_W=encoded(sol['heat'][self.pixel_node]/np.bincount(self.pixel_node)[self.pixel_node], '<f4'))
+        if run_diag:
+            from .diagnostics import diagnose_circuit
+            result['diagnostics'] = diagnose_circuit(
+                self, sol, jx, jy, density, via_rows, current, temperatures, thermal_ctx=thermal_ctx
+            )
         return result

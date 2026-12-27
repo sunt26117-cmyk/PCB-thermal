@@ -2851,13 +2851,124 @@ function renderElectricalResults() {
     </div>
   `;
 
-  host.innerHTML = `${cardsHtml}${eventHtml}${pulseBannerHtml}${ampHtml}${warnHtml}<div class="el-tables-grid">${portsTableHtml}${viasTableHtml}</div>`;
+  // Automatic Copper Necking & Via Bottleneck Diagnostics (Task B)
+  let diagHtml = '';
+  const diag = el.diagnostics;
+  if (diag && typeof diag === 'object') {
+    const allFindings = Array.isArray(diag.findings) ? diag.findings : [];
+    const ds = diag.summary || {};
+    const activeFilter = rt.diagFilter || 'all';
+    const visibleFindings =
+      activeFilter === 'all' ? allFindings : allFindings.filter((f) => f.category === activeFilter);
+    const sevLabels = { critical: '严重', warning: '警告', info: '提示' };
+    const filterDefs = [
+      { key: 'all', label: `全部 (${allFindings.length})` },
+      { key: 'copper_necking', label: `铜线缩颈 (${ds.counts_by_category?.copper_necking || 0})` },
+      { key: 'via_bottleneck', label: `过孔瓶颈 (${ds.counts_by_category?.via_bottleneck || 0})` },
+      { key: 'current_crowding', label: `电流拥挤 (${ds.counts_by_category?.current_crowding || 0})` },
+      { key: 'thermal_bottleneck', label: `散热瓶颈 (${ds.counts_by_category?.thermal_bottleneck || 0})` },
+    ];
+    const summaryBadges = [
+      ds.critical ? `<span class="el-diag-badge critical">严重 ${ds.critical}</span>` : '',
+      ds.warning ? `<span class="el-diag-badge warning">警告 ${ds.warning}</span>` : '',
+      ds.info ? `<span class="el-diag-badge info">提示 ${ds.info}</span>` : '',
+      !allFindings.length ? '<span class="el-diag-badge info">未检出明显瓶颈</span>' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const cardsListHtml = visibleFindings.length
+      ? `<div class="el-diag-list">
+          ${visibleFindings
+            .map((f) => {
+              const isSelected = rt.highlightDiagnosticId === f.id;
+              const locTxt = f.layer != null
+                ? `L${f.layer} (${Number(f.x_mm).toFixed(1)}, ${Number(f.y_mm).toFixed(1)}) mm`
+                : `跨层 (${Number(f.x_mm).toFixed(1)}, ${Number(f.y_mm).toFixed(1)}) mm`;
+              const coHtml = (f.co_causes || []).length
+                ? `<span class="el-diag-badge cocause">伴随：${escapeHtml(f.co_causes.join(' / '))}</span>`
+                : '';
+              return `<div class="el-diag-card ${escapeHtml(f.severity || 'info')} ${isSelected ? 'active' : ''}" data-diag-id="${escapeHtml(f.id)}">
+                <div class="el-diag-card-top">
+                  <div class="el-diag-badges">
+                    <span class="el-diag-badge ${escapeHtml(f.severity || 'info')}">${escapeHtml(f.id)} · ${escapeHtml(sevLabels[f.severity] || f.severity)}</span>
+                    <span class="el-diag-badge cat">${escapeHtml(f.category_label || f.category)}</span>
+                    ${coHtml}
+                  </div>
+                  <span class="el-diag-loc">定位 ${escapeHtml(locTxt)} ↗</span>
+                </div>
+                <div class="el-diag-card-title">${escapeHtml(f.title || '')}</div>
+                <div class="el-diag-reason">${escapeHtml(f.reason || '')}</div>
+                <div class="el-diag-suggestion"><strong>建议：</strong>${escapeHtml(f.suggestion || '')}</div>
+                ${f.estimated_gain ? `<div class="el-diag-gain"><strong>预期收益：</strong>${escapeHtml(f.estimated_gain)}</div>` : ''}
+              </div>`;
+            })
+            .join('')}
+        </div>`
+      : `<div style="font-size:11.5px;color:#64748b;padding:2px 0;">${
+          allFindings.length ? '当前筛选类别无诊断项，可切换「全部」查看。' : '当前铜皮宽度、过孔负载与散热分布均处于正常区间，未检出明显瓶颈。'
+        }</div>`;
+
+    diagHtml = `
+      <div class="el-diag-section">
+        <div class="el-diag-header">
+          <div class="el-diag-title">
+            <span>铜线缩颈与过孔瓶颈自动诊断</span>
+            ${summaryBadges}
+          </div>
+          <div class="el-diag-filters">
+            ${filterDefs
+              .map(
+                (fd) => `<button type="button" class="el-diag-filter-btn ${activeFilter === fd.key ? 'active' : ''}" data-diag-filter="${fd.key}">${escapeHtml(fd.label)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+        ${cardsListHtml}
+      </div>
+    `;
+  }
+
+  host.innerHTML = `${cardsHtml}${eventHtml}${pulseBannerHtml}${ampHtml}${warnHtml}${diagHtml}<div class="el-tables-grid">${portsTableHtml}${viasTableHtml}</div>`;
+
+  host.querySelectorAll('.el-diag-filter-btn').forEach((btn) => {
+    btn.onclick = () => {
+      store.state.electricalRuntime.diagFilter = btn.dataset.diagFilter || 'all';
+      renderElectricalResults();
+    };
+  });
+
+  host.querySelectorAll('.el-diag-card').forEach((card) => {
+    card.onclick = () => {
+      const diagId = card.dataset.diagId;
+      const found = (el.diagnostics?.findings || []).find((f) => f.id === diagId);
+      if (!found) return;
+      store.state.electricalRuntime.highlightDiagnosticId = found.id;
+      store.state.electricalRuntime.highlightViaIndex =
+        Array.isArray(found.via_indices) && found.via_indices.length === 1 ? found.via_indices[0] : null;
+      if (store.state.view.viewportTab !== '2d') {
+        $('tabView2D')?.click();
+      }
+      if (found.layer != null) {
+        const layerIdx = Math.max(0, Math.min(store.state.project.layers - 1, Number(found.layer) - 1));
+        store.updateView({ activeLayer: layerIdx });
+      }
+      if (editor2d && Number.isFinite(found.x_mm) && Number.isFinite(found.y_mm)) {
+        const bb = Array.isArray(found.bbox_mm) && found.bbox_mm.length === 4 ? found.bbox_mm : null;
+        const spanW = bb ? Math.max(4, bb[2] - bb[0] + 4) : 6;
+        const spanH = bb ? Math.max(4, bb[3] - bb[1] + 4) : 6;
+        editor2d.focusOnPoint(found.x_mm, found.y_mm, spanW, spanH, { animate: true });
+      }
+      $('hoverBadge2D').textContent = `已定位诊断 ${found.id} · ${found.title}`;
+      renderAllViews();
+    };
+  });
 
   host.querySelectorAll('.el-via-row').forEach((row) => {
     row.onclick = () => {
       const viaIdx = Number(row.dataset.via);
       const vx = Number(row.dataset.x);
       const vy = Number(row.dataset.y);
+      store.state.electricalRuntime.highlightDiagnosticId = null;
       store.state.electricalRuntime.highlightViaIndex = viaIdx;
       if (store.state.view.viewportTab !== '2d') {
         $('tabView2D')?.click();

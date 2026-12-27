@@ -186,7 +186,14 @@ def run_electrical(project, fine=False):
         if not report:
             return summary
         temperatures = circuit.mapping.T @ load.powered_state[:circuit.mapping.shape[0]] + load.ambient
-        electrical = circuit.report(current, temperatures, maps)
+        thermal_ctx = dict(
+            net=ctx['net'],
+            state=load.powered_state,
+            ambient=load.ambient,
+            limit_C=load.limit,
+            sources=d.get('sources') or [],
+        )
+        electrical = circuit.report(current, temperatures, maps, thermal_ctx=thermal_ctx)
         electrical.update(summary, sample_s=load.powered_time, history=load.power_history,
                           thermal_mesh='full_fine' if fine else 'board', thermal_cell_mm=d['cell'])
         result['electrical'] = electrical

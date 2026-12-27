@@ -465,6 +465,42 @@ export function buildElectricalCsv(electrical) {
     for (const t of amp.trials) {
       rows.push(['trial', t.current_A, t.resolved, t.exceeded, t.peak_C, t.limit_C, t.max_drop_mV, t.status]);
     }
+    rows.push([]);
+  }
+  const findings = electrical.diagnostics?.findings;
+  if (Array.isArray(findings) && findings.length > 0) {
+    rows.push([
+      '[Diagnostics]',
+      'id',
+      'category',
+      'severity',
+      'score',
+      'layer',
+      'x_mm',
+      'y_mm',
+      'title',
+      'reason',
+      'suggestion',
+      'estimated_gain',
+      'co_causes',
+    ]);
+    for (const f of findings) {
+      rows.push([
+        'finding',
+        f.id,
+        f.category_label || f.category,
+        f.severity,
+        f.score,
+        f.layer ?? 'all',
+        f.x_mm,
+        f.y_mm,
+        f.title,
+        f.reason,
+        f.suggestion,
+        f.estimated_gain,
+        (f.co_causes || []).join(';'),
+      ]);
+    }
   }
   return '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
