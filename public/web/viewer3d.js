@@ -222,8 +222,8 @@ export class PCBViewer3D {
 
     // Scene & subtle studio engineering lighting
     this.scene = new THREE.Scene();
-    const stageBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-stage').trim() || '#0d1015';
-    this.scene.background = new THREE.Color(stageBg);
+    const { bgColor, isLight } = this._getStageBgStyle();
+    this.scene.background = new THREE.Color(bgColor);
 
     // Environment map via RoomEnvironment for realistic metallic copper & aluminum speculars
     try {
@@ -245,15 +245,16 @@ export class PCBViewer3D {
     this.scene.add(rimLight);
 
     // Subtle engineering reference floor grid
-    this.gridHelper = new THREE.GridHelper(240, 24, 0x24344d, 0x162235);
-    this.gridHelper.position.y = -24;
+    this._gridIsLight = isLight;
+    this.gridHelper = this._makeGridHelper(isLight);
     this.scene.add(this.gridHelper);
 
-    // Camera & OrbitControls
+    // Camera & OrbitControls (tight natural front-left ISO tilt matching Image 1 framing)
     const w = Math.max(1, container.clientWidth);
     const h = Math.max(1, container.clientHeight);
     this.camera = new THREE.PerspectiveCamera(40, w / h, 0.2, 2500);
-    this.camera.position.set(85, 92, 105);
+    this.camera.position.set(-35, 74, 81);
+    this._hasAutoFramed = false;
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
@@ -358,10 +359,44 @@ export class PCBViewer3D {
     this.requestRender();
   }
 
+  _getStageBgStyle() {
+    const cs = getComputedStyle(document.documentElement);
+    const bgColor =
+      cs.getPropertyValue('--stage-bg').trim() ||
+      cs.getPropertyValue('--bg-stage').trim() ||
+      '#1e2430';
+    const stageKey = document.documentElement.dataset.stageBg || 'slate';
+    const isLight = stageKey === 'midgray' || stageKey === 'light';
+    return { bgColor, isLight };
+  }
+
+  _makeGridHelper(isLight) {
+    const major = isLight ? 0x94a3b8 : 0x32425c;
+    const minor = isLight ? 0xcbd5e1 : 0x222d40;
+    const grid = new THREE.GridHelper(240, 24, major, minor);
+    grid.position.y = -24;
+    return grid;
+  }
+
   updateTheme() {
     if (this.disposed || !this.scene) return;
-    const stageBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-stage').trim() || '#0d1015';
-    this.scene.background = new THREE.Color(stageBg);
+    const { bgColor, isLight } = this._getStageBgStyle();
+    this.scene.background = new THREE.Color(bgColor);
+    if (this._gridIsLight !== isLight || !this.gridHelper) {
+      const oldY = this.gridHelper ? this.gridHelper.position.y : -24;
+      if (this.gridHelper) {
+        this.scene.remove(this.gridHelper);
+        this.gridHelper.geometry?.dispose?.();
+        const mats = Array.isArray(this.gridHelper.material)
+          ? this.gridHelper.material
+          : [this.gridHelper.material];
+        mats.forEach((m) => m?.dispose?.());
+      }
+      this.gridHelper = this._makeGridHelper(isLight);
+      this.gridHelper.position.y = oldY;
+      this.scene.add(this.gridHelper);
+      this._gridIsLight = isLight;
+    }
     this.requestRender();
   }
 
@@ -396,8 +431,10 @@ export class PCBViewer3D {
     } else if (preset === 'side') {
       this.camera.position.set(d * 1.15, span * 0.12, 0);
     } else {
-      // iso / reset
-      this.camera.position.set(d * 0.62, d * 0.68, d * 0.72);
+      // iso / reset: preserve natural board orientation with ~23° yaw, ~40° elevation & tight framing
+      const r = span * 1.16;
+      this.controls.target.set(0, -span * 0.02, 0);
+      this.camera.position.set(-r * 0.30, r * 0.64, r * 0.70);
     }
     this.controls.update();
     this.requestRender();
@@ -621,7 +658,12 @@ export class PCBViewer3D {
     // Apply current Z-scale & explode transform
     this.applyViewOptions(this.viewRef);
     this.gridHelper.position.y = -Math.max(18, total * 4 + 10);
-    this.requestRender();
+    if (!this._hasAutoFramed) {
+      this._hasAutoFramed = true;
+      this.setCameraPreset('iso');
+    } else {
+      this.requestRender();
+    }
   }
 
   _buildComponentsAndHardware(project, w, h, L, layerY) {

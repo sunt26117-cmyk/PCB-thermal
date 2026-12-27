@@ -7,7 +7,8 @@ import { resultCsv, calculationReport, downloadResult } from './result-export.js
 import { PCBEditor2D } from './canvas2d.js';
 import { PCBViewer3D } from './viewer3d.js';
 import { renderColorbar, renderCouplingMatrix, renderTransientChart } from './charts.js';
-import { initUiShell } from './ui-shell.js';
+import { initUiShell, unlockAudio, playSolveSound } from './ui-shell.js';
+import { parseProfileFile, buildMultistageFromTable } from './profile-import.js';
 import {
   CONVECTION_PRESETS,
   ENCLOSURE_MATERIAL_PRESETS,
@@ -492,6 +493,168 @@ async function refreshPreview({ resetCamera = false } = {}) {
   }
 }
 
+const LOCATE_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>';
+
+function focusTargetOnCanvas({ kind, index = -1, layer = 1, x = 0, y = 0, w = 4, h = 4, label = '' }) {
+  const L = store.state.board?.layers || store.state.project.layers || 2;
+  const lIdx = Math.max(0, Math.min(L - 1, Math.round(Number(layer) || 1) - 1));
+  const patch = { activeLayer: lIdx };
+  if (kind === 'source' || kind === 'probe') {
+    patch.selectedItem = { kind, index };
+  }
+  store.updateView(patch);
+  renderLayerStrip();
+  const is3d = store.state.view.viewportTab === '3d';
+  if (is3d && viewer3d) {
+    if (store.state.view.view3d.soloLayer >= 0 && store.state.view.view3d.soloLayer !== lIdx) {
+      store.updateView3D({ soloLayer: -1 });
+      if ($('selSoloLayer')) $('selSoloLayer').value = '-1';
+    }
+    viewer3d.applyViewOptions(store.state.view);
+    viewer3d.focusPoint(lIdx, x, y);
+  } else if (editor2d) {
+    if (store.state.view.viewportTab !== '2d') $('tabView2D')?.click();
+    editor2d.focusOnPoint(x, y, Math.max(w || 4, 4), Math.max(h || 4, 4), {
+      animate: true,
+      overlay: kind === 'el_port' ? { layer: lIdx + 1, x, y, w: w || 3, h: h || 3 } : null,
+    });
+  }
+  renderAllViews();
+  if ($('hoverBadge2D')) {
+    $('hoverBadge2D').textContent = `已定位 ${label || kind} · L${lIdx + 1} (${Number(x).toFixed(1)}, ${Number(y).toFixed(1)}) mm`;
+  }
+}
+
+let _profileImportState = null;
+
+function renderProfileSparklineSvg(svgEl, schedule) {
+  if (!svgEl) return;
+  const W = 540;
+  const H = 112;
+  const padL = 38;
+  const padR = 10;
+  const padT = 10;
+  const padB = 22;
+  if (!Array.isArray(schedule) || schedule.length < 2) {
+    svgEl.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="var(--text-muted)" font-size="11">暂无预览数据</text>`;
+    return;
+  }
+  const totals = schedule.map((st) =>
+    Object.values(st.powers || {}).reduce((acc, v) => acc + Math.max(0, Number(v || 0)), 0)
+  );
+  const tMax = Math.max(1e-6, schedule[schedule.length - 1].t);
+  const pMax = Math.max(1, ...totals) * 1.1;
+  const xOf = (t) => padL + (t / tMax) * (W - padL - padR);
+  const yOf = (p) => H - padB - (p / pMax) * (H - padT - padB);
+
+  const pts = schedule.map((st, i) => `${xOf(st.t).toFixed(1)},${yOf(totals[i]).toFixed(1)}`).join(' ');
+  const areaPts = `${xOf(schedule[0].t).toFixed(1)},${(H - padB).toFixed(1)} ${pts} ${xOf(schedule[schedule.length - 1].t).toFixed(1)},${(H - padB).toFixed(1)}`;
+  svgEl.innerHTML = `
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="var(--chart-grid)" stroke-width="1"/>
+    <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--chart-grid)" stroke-width="1"/>
+    <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--chart-grid-sub)" stroke-width="1" stroke-dasharray="3 3"/>
+    <polygon points="${areaPts}" fill="var(--accent-soft)"/>
+    <polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"/>
+    <text x="${padL - 4}" y="${padT + 4}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">${pMax.toFixed(0)}W</text>
+    <text x="${padL - 4}" y="${H - padB}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">0</text>
+    <text x="${padL}" y="${H - 6}" text-anchor="start" fill="var(--chart-axis-text)" font-size="9.5">0 s</text>
+    <text x="${W - padR}" y="${H - 6}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">${tMax.toFixed(tMax >= 10 ? 1 : 2)} s</text>
+  `;
+}
+
+function refreshProfileImportPreview() {
+  if (!_profileImportState) return null;
+  const p = store.state.project;
+  const timeUnit = $('selProfileTimeUnit')?.value || _profileImportState.detectedUnit || 's';
+  const twoColMode = $('selProfileTwoColMode')?.value || 'proportional';
+  const decimate = Boolean($('chkProfileDecimate')?.checked);
+  const maxPoints = Math.max(10, Math.min(200, Math.round(Number($('inProfileMaxPts')?.value) || 40)));
+
+  let res;
+  try {
+    res = buildMultistageFromTable(_profileImportState.rows, p.sources, {
+      timeUnit,
+      twoColMode,
+      decimate,
+      maxPoints,
+    });
+  } catch (err) {
+    if ($('profileImportWarnings')) {
+      $('profileImportWarnings').style.display = 'block';
+      $('profileImportWarnings').textContent = err.message;
+    }
+    if ($('btnConfirmProfileImport')) $('btnConfirmProfileImport').disabled = true;
+    return null;
+  }
+
+  _profileImportState.lastResult = res;
+  if ($('btnConfirmProfileImport')) $('btnConfirmProfileImport').disabled = false;
+  if ($('wrapProfileTwoColMode')) $('wrapProfileTwoColMode').style.display = res.isTwoCol ? 'flex' : 'none';
+  if ($('profileMappingWrap')) $('profileMappingWrap').style.display = !res.isTwoCol ? 'flex' : 'none';
+  if (!res.isTwoCol && $('profileMappingList')) {
+    $('profileMappingList').innerHTML = res.columnMapping
+      .map((m) =>
+        `<span class="profile-map-chip ${m.matched ? 'matched' : ''}">${escapeHtml(m.header)} → ${escapeHtml(m.target || '忽略')}</span>`
+      )
+      .join('');
+  }
+  if ($('profileDecimateRow')) {
+    $('profileDecimateRow').style.display = res.rawRowCount > 40 ? 'flex' : 'none';
+  }
+  if ($('profileFileMeta')) {
+    $('profileFileMeta').textContent = `${_profileImportState.fileName} · ${res.isTwoCol ? '2 列' : `${res.dataCols + 1} 列`} · 共 ${res.rawRowCount} 个节点`;
+  }
+  if ($('profilePreviewStats')) {
+    const decTxt = res.decimated ? `抽稀后 ${res.schedule.length}/${res.rawRowCount} 点 · ` : `${res.schedule.length} 点 · `;
+    $('profilePreviewStats').textContent = `${decTxt}时长 ${formatTimeLabel(res.totalDurationS)} · 峰值 ${res.peakTotalW.toFixed(1)} W`;
+  }
+  renderProfileSparklineSvg($('profilePreviewChart'), res.schedule);
+  if ($('profileImportWarnings')) {
+    if (res.warnings.length) {
+      $('profileImportWarnings').style.display = 'block';
+      $('profileImportWarnings').textContent = res.warnings.join('；');
+    } else {
+      $('profileImportWarnings').style.display = 'none';
+    }
+  }
+  return res;
+}
+
+async function openProfileImportFile(file) {
+  if (!file) return;
+  const p = store.state.project;
+  if (!p.sources || !p.sources.length) {
+    showToast('当前工程没有发热源，请先添加至少 1 个热源后再导入功率曲线', 4500);
+    return;
+  }
+  try {
+    const parsed = await parseProfileFile(file, file.name);
+    const initial = buildMultistageFromTable(parsed.rows, p.sources, { decimate: false });
+    _profileImportState = {
+      fileName: parsed.fileName,
+      format: parsed.format,
+      rows: parsed.rows,
+      detectedUnit: initial.detectedUnit,
+      lastResult: initial,
+    };
+    if ($('selProfileTimeUnit')) $('selProfileTimeUnit').value = initial.detectedUnit;
+    if ($('selProfileTwoColMode')) {
+      $('selProfileTwoColMode').innerHTML =
+        `<option value="proportional">按额定功率比例分配总功率 (W)</option>` +
+        `<option value="scale">作为倍率缩放所有热源 (×P)</option>` +
+        p.sources.map((s) => `<option value="target:${escapeHtml(s[0])}">仅作用于 ${escapeHtml(s[0])} (W)</option>`).join('');
+      $('selProfileTwoColMode').value = 'proportional';
+    }
+    if ($('chkProfileDecimate')) $('chkProfileDecimate').checked = initial.rawRowCount > 40;
+    if ($('inProfileMaxPts')) $('inProfileMaxPts').value = '40';
+    refreshProfileImportPreview();
+    $('dlgProfileImport')?.showModal();
+  } catch (err) {
+    showToast('功率文档导入失败: ' + err.message, 6000);
+  }
+}
+
 async function runElectricalAction(action, { portsOverride = null } = {}) {
   if (store.state.busy) return;
   const p = store.state.project;
@@ -502,6 +665,7 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     syncFormFromState();
     return runSimulation();
   }
+  if (action !== 'pick') unlockAudio();
   let elPayload;
   try {
     elPayload = buildElectricalPayload(p, action, portsOverride);
@@ -567,6 +731,7 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
       const pTxt = pCu != null ? `P_cu=${Number(pCu).toFixed(3)} W` : '';
       const dTxt = dropMv != null ? `ΔV=${Number(dropMv).toFixed(2)} mV` : '';
       $('workOutcome').textContent = `冷态直流完成 · ${[rTxt, pTxt, dTxt].filter(Boolean).join(' · ')}`;
+      playSolveSound('success');
       showToast(`冷态直流完成：${[rTxt, pTxt, dTxt].filter(Boolean).join(' · ')}`);
     } else if (action === 'ampacity') {
       if (decoded?.J_A_mm2) {
@@ -580,9 +745,13 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
           ? `允许电流 ≈ ${Number(amp.allowable_A).toFixed(2)} A（区间 [${Number(amp.lower_A).toFixed(2)}, ${Number(amp.upper_A).toFixed(2)}] A）`
           : `状态：${amp.status || 'undetermined'}${amp.reason ? `（${amp.reason}）` : ''}，不报告单一允许电流`;
       $('workOutcome').textContent = `载流反推完成 · ${statusTxt}`;
+      playSolveSound('success');
       showToast(`载流反推完成：${statusTxt}`, 5000);
     }
   } catch (err) {
+    if (action !== 'pick' && !/已取消|abort/i.test(String(err?.message || ''))) {
+      playSolveSound('error');
+    }
     showToast('电学求解失败: ' + err.message, 6000);
   } finally {
     setBusy(false);
@@ -591,6 +760,7 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
 
 async function runSimulation() {
   if (store.state.busy) return;
+  unlockAudio();
   const p = store.state.project;
   const el = ensureElectrical();
 
@@ -682,8 +852,8 @@ async function runSimulation() {
     const cuW = res.electrical?.copper_W;
     const cuTxt = cuW != null ? ` · 铜耗 ${Number(cuW).toFixed(2)} W` : '';
     $('workOutcome').textContent = `上次完成 · ${(lastSolve.duration / 1000).toFixed(1)} 秒${Number.isFinite(rounds) ? ` · 稳态 Picard ${rounds} 轮` : ''}${cuTxt}`;
-    $('hoverBadge2D').textContent = '仿真完成 · 点击热图读取温度，再点工具栏「生成曲线」';
-    if ($('pickBadge3D')) $('pickBadge3D').textContent = '仿真完成 · 点击 3D 铜层测温，再点下方「生成曲线」';
+    $('hoverBadge2D').textContent = '仿真完成 · 点击热图读取温度，再点「+ 追踪曲线」';
+    if ($('pickBadge3D')) $('pickBadge3D').textContent = '仿真完成 · 点击 3D 铜层测温，再点「+ 追踪曲线」';
 
     if (viewer3d) {
       viewer3d.setBoard(prevData, store.state.project, store.state.view);
@@ -699,8 +869,12 @@ async function runSimulation() {
     const frameTag = trCnt > 1 ? ` · 已生成 ${trCnt} 帧瞬态云图` : '';
     const feTime = res.electrical?.first_exceeded?.time_s;
     const exceedTag = feTime != null ? ` · 首次越限 @ ${formatTimeLabel(feTime)}` : '';
+    playSolveSound('success');
     showToast(`仿真完成${subTag}${frameTag} · 最高板温 ${summary.maxBoardC.toFixed(1)} °C${cuTxt}${exceedTag}`);
   } catch (err) {
+    if (!/已取消|abort/i.test(String(err?.message || ''))) {
+      playSolveSound('error');
+    }
     showToast('仿真失败: ' + err.message, 6000);
   } finally {
     setBusy(false);
@@ -949,7 +1123,8 @@ function syncFormFromState() {
   // Nonlinear settings
   const nl = p.nonlinear;
   $('chkNonlinear').checked = Boolean(nl.enabled);
-  $('nonlinearFields').style.opacity = nl.enabled ? '1' : '0.62';
+  $('nonlinearFields').style.display = nl.enabled ? 'flex' : 'none';
+  $('nonlinearFields').style.opacity = '1';
   $('chkCopperK').checked = Boolean(nl.copperK?.enabled);
   $('inKRef').value = nl.copperK?.kRef ?? 398;
   $('inAK').value = nl.copperK?.aK ?? -0.13;
@@ -998,8 +1173,18 @@ function syncFormFromState() {
     $('enclosureClearanceHint').textContent = showEnc
       ? (clr.ok ? `净高 ${clr.innerHeightMm} mm · 净空有效` : `⚠ ${clr.message}`)
       : '';
-    $('enclosureClearanceHint').style.color = clr.ok ? '#475569' : '#b91c1c';
+    $('enclosureClearanceHint').style.color = clr.ok ? 'var(--text-secondary)' : 'var(--danger-text)';
   }
+
+  // Highlight active convection preset button
+  const eqH = (pr) =>
+    pr &&
+    Math.abs(Number(p.topH) - pr.topH) < 1e-6 &&
+    Math.abs(Number(p.botH) - pr.botH) < 1e-6 &&
+    Math.abs(Number(p.sideH) - pr.sideH) < 1e-6;
+  $('btnConvBare')?.classList.toggle('btn-preset-active', eqH(CONVECTION_PRESETS.bare_natural));
+  $('btnConvSealed')?.classList.toggle('btn-preset-active', eqH(CONVECTION_PRESETS.sealed_cavity));
+  $('btnConvFan')?.classList.toggle('btn-preset-active', eqH(CONVECTION_PRESETS.mild_airflow));
 
   // Run Mode & Mesh
   $('selRunMode').value = p.runMode || 'pulse';
@@ -1007,6 +1192,9 @@ function syncFormFromState() {
   $('modePulsePanel').style.display = p.runMode === 'pulse' ? 'flex' : 'none';
   $('modeMultistagePanel').style.display = p.runMode === 'multistage' ? 'flex' : 'none';
   $('modePeriodicPanel').style.display = p.runMode === 'periodic' ? 'flex' : 'none';
+  if ($('periodicPwmHint')) {
+    $('periodicPwmHint').style.display = Number(p.periodic?.period_s ?? 1) < 0.005 ? 'block' : 'none';
+  }
   $('inHeatS').value = p.heat;
   $('inCoolS').value = p.cool;
   $('inPerPeriod').value = p.periodic.period_s;
@@ -1040,7 +1228,8 @@ function syncFormFromState() {
     : (sub.adaptive ? 'adaptive' : 'fixed');
   if ($('chkSubmodel')) {
     $('chkSubmodel').checked = Boolean(sub.enabled);
-    $('submodelFields').style.opacity = sub.enabled ? '1' : '0.62';
+    $('submodelFields').style.display = sub.enabled ? 'flex' : 'none';
+    $('submodelFields').style.opacity = '1';
     if ($('selSubStrategy')) $('selSubStrategy').value = subStrat;
     $('selSubMargin').value = String(sub.margin_mm ?? 15);
     $('selSubFineCell').value = String(sub.fine_cell_mm ?? 0.5);
@@ -1141,7 +1330,7 @@ function renderElectricalPortsTable() {
     Array.from({ length: p.layers }, (_, i) => `<option value="${i + 1}" ${i + 1 === cur ? 'selected' : ''}>L${i + 1}</option>`).join('');
 
   if (!el.ports.length) {
-    tbody.innerHTML = `<tr><td colspan="${isSplit ? 7 : 6}" style="color:var(--text-muted);">点击上方「+ 入口 / + 出口」或在 2D 使用「入口IN / 出口OUT」框选接触区或吸附过孔</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="${isSplit ? 8 : 7}" style="color:var(--text-muted);text-align:center;padding:8px;">在 2D 左侧工具栏使用「入口 IN / 出口 OUT」框选接触区或吸附过孔</td></tr>`;
     if (hint && !store.state.electricalRuntime.networkHighlight) hint.style.display = 'none';
     return;
   }
@@ -1149,6 +1338,7 @@ function renderElectricalPortsTable() {
   let hasPointOnly = false;
   let hasLargeElectrode = false;
   const boardArea = Math.max(1, (p.w || 100) * (p.h || 72));
+  const vias = store.state.board?.vias || p.vias || [];
 
   tbody.innerHTML = el.ports
     .map((pt, idx) => {
@@ -1177,6 +1367,7 @@ function renderElectricalPortsTable() {
         : '';
       return `
         <tr>
+          <td><button type="button" class="btn btn-locate locate-el-port-btn" data-idx="${idx}" title="在画布居中高亮定位 ${escapeHtml(pt.name)}" aria-label="定位端口 ${escapeHtml(pt.name)}">${LOCATE_SVG}</button></td>
           <td><input type="text" class="el-pt-in" data-idx="${idx}" data-field="name" value="${escapeHtml(pt.name)}" style="width:48px;"></td>
           <td>
             <select class="el-pt-in" data-idx="${idx}" data-field="role" style="width:48px;">
@@ -1193,6 +1384,25 @@ function renderElectricalPortsTable() {
       `;
     })
     .join('');
+
+  tbody.querySelectorAll('.locate-el-port-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const pt = el.ports[Number(btn.dataset.idx)];
+      if (!pt) return;
+      const viaPt = pt.via_index != null ? vias[pt.via_index] : null;
+      const px = viaPt ? viaPt[0] : Number(pt.x_mm || 0);
+      const py = viaPt ? viaPt[1] : Number(pt.y_mm || 0);
+      focusTargetOnCanvas({
+        kind: 'el_port',
+        layer: pt.layer || 1,
+        x: px,
+        y: py,
+        w: Math.max(pt.w_mm || 3, 3),
+        h: Math.max(pt.h_mm || 3, 3),
+        label: pt.name,
+      });
+    };
+  });
 
   tbody.querySelectorAll('.el-pt-in').forEach((inp) => {
     inp.onchange = () => {
@@ -1616,7 +1826,7 @@ function renderHeatsinkList() {
       rSinkKW: blk.r_sink_K_W,
     });
     items.push(`
-      <div class="row-between" style="padding:4px 0;border-bottom:1px solid #e2e8f0;font-size:11.5px;">
+      <div class="row-between" style="padding:4px 0;border-bottom:1px solid var(--border-subtle);font-size:11.5px;">
         <div>
           <strong>${escapeHtml(blk.name)}</strong>
           <span class="mono" style="color:var(--text-secondary);">(${blk.dynamic ? `动态 C=${calc.cBlock} J/K` : `等效 h=${calc.hEq} W/m²K`} · R_tot=${calc.rTotal} K/W)</span>
@@ -1628,7 +1838,7 @@ function renderHeatsinkList() {
 
   (p.pads || []).forEach((pad, idx) => {
     items.push(`
-      <div class="row-between" style="padding:4px 0;border-bottom:1px solid #e2e8f0;font-size:11.5px;">
+      <div class="row-between" style="padding:4px 0;border-bottom:1px solid var(--border-subtle);font-size:11.5px;">
         <span class="mono">TIM${idx + 1} · L${pad[0]} (${pad[1]},${pad[2]})</span>
         <div class="region-size">${[[3, '宽度'], [4, '高度'], [5, '换热系数']].map(([col, label]) =>
           `<input type="number" step="0.1" value="${pad[col]}" class="pad-dim" data-idx="${idx}" data-col="${col}" aria-label="TIM ${label}">`).join('')}</div>
@@ -1637,7 +1847,7 @@ function renderHeatsinkList() {
     `);
   });
 
-  host.innerHTML = items.length ? items.join('') : '尚未配置导热垫或铝散热块。';
+  host.innerHTML = items.length ? items.join('') : '暂未配置';
   host.querySelectorAll('.del-hs-btn').forEach((btn) => {
     btn.onclick = () => {
       store.pushUndo();
@@ -1722,7 +1932,7 @@ function renderSourcesTable() {
 
   if (!p.sources.length) {
     tbody.innerHTML =
-      '<tr><td colspan="9" style="color:var(--text-muted);text-align:center;padding:8px;">当前无发热源（点击「+ 热源」或从 Gerber 元件列表添加；仿真至少需要 1 个热源）</td></tr>';
+      '<tr><td colspan="10" style="color:var(--text-muted);text-align:center;padding:8px;">当前无热源</td></tr>';
     return;
   }
 
@@ -1747,22 +1957,41 @@ function renderSourcesTable() {
       const escName = escapeHtml(name);
       return `
         <tr class="${isSel ? 'selected' : ''}" data-idx="${idx}">
+          <td><button type="button" class="btn btn-locate locate-src-btn" data-idx="${idx}" title="在画布居中高亮定位 ${escName}" aria-label="定位热源 ${escName}">${LOCATE_SVG}</button></td>
           <td><input class="name-in src-f" data-col="0" value="${escName}"></td>
+          <td><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}" style="width:52px;"></td>
+          <td><button type="button" class="${injCls}" data-name="${escName}" title="${escapeHtml(injTitle)}">${injLabel}</button></td>
           <td><input type="number" class="src-f" data-col="1" min="1" max="${p.layers}" value="${l}" style="width:36px;"></td>
+          <td><button type="button" class="btn btn-xs edit-pm-btn" data-name="${escName}">${pmLabel}</button></td>
           <td><input type="number" class="src-f" data-col="2" step="0.5" value="${x}"></td>
           <td><input type="number" class="src-f" data-col="3" step="0.5" value="${y}"></td>
           <td><div class="region-size">
             <input type="number" class="src-f" data-col="4" min="0.001" step="0.1" value="${a}" aria-label="区域宽度">
             <input type="number" class="src-f" data-col="5" min="0.001" step="0.1" value="${c}" aria-label="区域高度">
           </div></td>
-          <td><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}"></td>
-          <td><button type="button" class="btn btn-xs edit-pm-btn" data-name="${escName}">${pmLabel}</button></td>
-          <td><button type="button" class="${injCls}" data-name="${escName}" title="${escapeHtml(injTitle)}">${injLabel}</button></td>
           <td><button type="button" class="btn btn-xs del-src-btn" data-idx="${idx}" aria-label="删除热源 ${escName}">×</button></td>
         </tr>
       `;
     })
     .join('');
+
+  tbody.querySelectorAll('.locate-src-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.idx);
+      const row = p.sources[idx];
+      if (!row) return;
+      focusTargetOnCanvas({
+        kind: 'source',
+        index: idx,
+        layer: row[1],
+        x: row[2],
+        y: row[3],
+        w: row[4],
+        h: row[5],
+        label: row[0],
+      });
+    };
+  });
 
   tbody.querySelectorAll('.src-f').forEach((inp) => {
     inp.onchange = () => {
@@ -1837,7 +2066,7 @@ function renderProbesTable() {
 
   if (!p.probes.length) {
     tbody.innerHTML =
-      '<tr><td colspan="6" style="color:var(--text-muted);text-align:center;padding:8px;">当前无测温点（允许 0 测点直接运行全板热场仿真）</td></tr>';
+      '<tr><td colspan="7" style="color:var(--text-muted);text-align:center;padding:8px;">当前无测点</td></tr>';
     return;
   }
 
@@ -1848,6 +2077,7 @@ function renderProbesTable() {
       const escName = escapeHtml(name);
       return `
         <tr class="${isSel ? 'selected' : ''}" data-idx="${idx}">
+          <td><button type="button" class="btn btn-locate locate-prb-btn" data-idx="${idx}" title="在画布居中高亮定位 ${escName}" aria-label="定位测点 ${escName}">${LOCATE_SVG}</button></td>
           <td><input class="name-in prb-f" data-col="0" value="${escName}"></td>
           <td><input type="number" class="prb-f" data-col="1" min="1" max="${p.layers}" value="${l}" style="width:36px;"></td>
           <td><input type="number" class="prb-f" data-col="2" step="0.5" value="${x}"></td>
@@ -1861,6 +2091,24 @@ function renderProbesTable() {
       `;
     })
     .join('');
+
+  tbody.querySelectorAll('.locate-prb-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.idx);
+      const row = p.probes[idx];
+      if (!row) return;
+      focusTargetOnCanvas({
+        kind: 'probe',
+        index: idx,
+        layer: row[1],
+        x: row[2],
+        y: row[3],
+        w: Math.max(row[4] || 3, 3),
+        h: Math.max(row[5] || 3, 3),
+        label: row[0],
+      });
+    };
+  });
 
   tbody.querySelectorAll('.prb-f').forEach((inp) => {
     inp.onchange = () => {
@@ -1940,23 +2188,38 @@ function renderPackagesTable() {
 function renderMultistageEditor() {
   const p = store.state.project;
   const host = $('multistageList');
+  const sumEl = $('multistageSummary');
   if (!host) return;
-  host.innerHTML = (p.multistage || [])
+  const schedule = p.multistage || [];
+  const baseSum = p.sources.reduce((s, r) => s + Number(r[6] || 0), 0);
+
+  if (sumEl) {
+    if (schedule.length > 0) {
+      const maxP = Math.max(...schedule.map((st) => Object.values(st.powers || {}).reduce((a, b) => a + Number(b || 0), 0)));
+      const dur = schedule[schedule.length - 1]?.t ?? 0;
+      sumEl.style.display = schedule.length > 10 ? 'block' : 'none';
+      sumEl.textContent = `共 ${schedule.length} 个时间节点 · 总时长 ${formatTimeLabel(dur)} · 峰值 ${maxP.toFixed(1)} W`;
+    } else {
+      sumEl.style.display = 'none';
+    }
+  }
+
+  const headHtml = `<div class="ms-head"><span>t (s)</span><span>倍率 ×P</span><span style="text-align:right;">总功率</span><span></span></div>`;
+  const rowsHtml = schedule
     .map((st, idx) => {
       const sumP = Object.values(st.powers || {}).reduce((a, b) => a + Number(b || 0), 0);
+      const scaleVal = baseSum > 0 ? (sumP / baseSum).toFixed(2) : '1.00';
       return `
-        <div class="row-between" style="background:var(--bg-card);border:1px solid var(--border-subtle);border-radius:4px;padding:4px 6px;">
-          <label style="font-size:11px;">t=<input type="number" class="ms-t mono" data-idx="${idx}" step="0.5" min="0" value="${st.t}" style="width:52px;"> s</label>
-          <label style="font-size:11px;">比例缩放 <input type="number" class="ms-scale mono" data-idx="${idx}" step="0.1" min="0" value="${
-            p.sources.reduce((s, r) => s + Number(r[6]), 0) > 0
-              ? (sumP / p.sources.reduce((s, r) => s + Number(r[6]), 0)).toFixed(2)
-              : 1
-          }" style="width:48px;">×P (${sumP.toFixed(1)}W)</label>
-          <button type="button" class="btn btn-xs del-ms-btn" data-idx="${idx}">×</button>
+        <div class="ms-row">
+          <input type="number" class="ms-t mono" data-idx="${idx}" step="0.5" min="0" value="${st.t}" aria-label="时间节点 s">
+          <input type="number" class="ms-scale mono" data-idx="${idx}" step="0.1" min="0" value="${scaleVal}" aria-label="功率倍率">
+          <span class="ms-total">${sumP.toFixed(1)} W</span>
+          <button type="button" class="btn btn-xs del-ms-btn" data-idx="${idx}" aria-label="删除节点">×</button>
         </div>
       `;
     })
     .join('');
+  host.innerHTML = headHtml + rowsHtml;
 
   host.querySelectorAll('.ms-t').forEach((inp) => {
     inp.onchange = () => {
@@ -3265,8 +3528,8 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     ], !parsed.edge || !parsed.drill);
     const compCnt = prev.components?.length || 0;
     $('gerberStatus').textContent = `已导入 ${displayName} (${p.w}×${p.h} mm · ${p.layers}L · ${prev.vias?.length || 0} 过孔${compCnt ? ` · ${compCnt} 元件` : ''})`;
-    $('hoverBadge2D').textContent = `已加载 ${displayName} · 滚轮以指针居中缩放，右键/空白拖动平移`;
-    $('pickBadge3D').textContent = `已加载 ${displayName} · 拖曳旋转，仿真后点击表面测温`;
+    $('hoverBadge2D').textContent = `${displayName} · 就绪`;
+    $('pickBadge3D').textContent = `${displayName} · 3D 就绪`;
 
     if (viewer3d) {
       viewer3d.setBoard(prev, p, store.state.view);
@@ -3368,9 +3631,9 @@ function bindEvents() {
     stopTimelinePlayback();
     store.loadProject(null);
     showGerberReport([]);
-    $('gerberStatus').textContent = '支持拖放 ZIP，免 BOM / STEP 即可建模';
-    $('hoverBadge2D').textContent = '移动鼠标定位，仿真后显示精确浮点温度';
-    $('pickBadge3D').textContent = '左键拖曳旋转 · 滚轮缩放 · 点击板面读取精确浮点温度';
+    $('gerberStatus').textContent = '拖放 Gerber + 钻孔 ZIP';
+    $('hoverBadge2D').textContent = 'L1 · 就绪';
+    $('pickBadge3D').textContent = '3D · 就绪';
     syncMomentAndCaseSelectors();
     syncFormFromState();
     await refreshPreview({ resetCamera: true });
@@ -4011,18 +4274,44 @@ function bindEvents() {
     syncFormFromState();
   };
 
-  document.querySelectorAll('.pulse-preset').forEach((btn) => {
-    btn.onclick = () => {
-      store.state.project.heat = Number(btn.dataset.heat);
-      store.state.project.cool = Number(btn.dataset.cool);
-      store.markProjectDirty();
-      syncFormFromState();
-    };
-  });
-
   bindNum('inHeatS', (v) => { store.state.project.heat = Math.max(0.01, v); syncSnapshotControls(); });
   bindNum('inCoolS', (v) => { store.state.project.cool = Math.max(0, v); syncSnapshotControls(); });
-  bindNum('inPerPeriod', (v) => { store.state.project.periodic.period_s = v; syncSnapshotControls(); });
+  bindNum('inPerPeriod', (v) => {
+    store.state.project.periodic.period_s = v;
+    if ($('periodicPwmHint')) $('periodicPwmHint').style.display = v < 0.005 ? 'block' : 'none';
+    syncSnapshotControls();
+  });
+
+  // TXT / CSV / Excel Power Profile Import Wiring
+  const triggerProfilePick = () => $('fileProfile')?.click();
+  if ($('btnImportProfile')) $('btnImportProfile').onclick = triggerProfilePick;
+  if ($('btnImportProfileQuick')) $('btnImportProfileQuick').onclick = triggerProfilePick;
+  if ($('fileProfile')) {
+    $('fileProfile').onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (f) await openProfileImportFile(f);
+      e.target.value = '';
+    };
+  }
+  ['selProfileTimeUnit', 'selProfileTwoColMode', 'chkProfileDecimate', 'inProfileMaxPts'].forEach((id) => {
+    const node = $(id);
+    if (node) node.onchange = () => refreshProfileImportPreview();
+  });
+  if ($('btnConfirmProfileImport')) {
+    $('btnConfirmProfileImport').onclick = () => {
+      const res = refreshProfileImportPreview();
+      if (!res || !res.schedule?.length) return;
+      const p = store.state.project;
+      store.pushUndo();
+      p.multistage = res.schedule;
+      p.runMode = 'multistage';
+      if (p.mode === 'unit') p.mode = 'load';
+      store.markProjectDirty();
+      syncFormFromState();
+      $('dlgProfileImport')?.close();
+      showToast(`已导入 ${_profileImportState?.fileName || '功率曲线'}（${res.schedule.length} 节点 · 峰值 ${res.peakTotalW.toFixed(1)} W）`, 4200);
+    };
+  }
   bindNum('inPerDuty', (v) => (store.state.project.periodic.duty_pct = v));
   bindNum('inPerPeak', (v) => (store.state.project.periodic.peak_scale = v));
   bindNum('inPerValley', (v) => (store.state.project.periodic.valley_scale = v));
@@ -4277,58 +4566,6 @@ function bindEvents() {
       set2dTool('el_pick');
       syncElectricalForm();
       showToast('请在 2D 铜皮或过孔上点击预览连通网络');
-    };
-    $('btnElAddIn').onclick = () => {
-      const p = store.state.project;
-      const el = ensureElectrical();
-      el.enabled = true;
-      store.pushUndo();
-      const firstRect = el.rects?.[0];
-      const cx = firstRect ? Number((firstRect.x_mm - firstRect.w_mm / 2 + 1).toFixed(2)) : Number((p.w * 0.15).toFixed(2));
-      const cy = firstRect ? firstRect.y_mm : Number((p.h * 0.5).toFixed(2));
-      const existingIn = el.ports.findIndex((pt) => pt.role === 'in');
-      const nextPort = {
-        name: 'IN',
-        role: 'in',
-        mode: 'rect',
-        layer: store.state.view.activeLayer + 1,
-        x_mm: cx,
-        y_mm: cy,
-        w_mm: 2,
-        h_mm: firstRect ? Math.min(firstRect.h_mm, 4) : 4,
-        via_index: null,
-        share: null,
-      };
-      if (existingIn >= 0) el.ports[existingIn] = nextPort;
-      else el.ports.unshift(nextPort);
-      store.markProjectDirty();
-      syncElectricalForm();
-      renderAllViews();
-    };
-    $('btnElAddOut').onclick = () => {
-      const p = store.state.project;
-      const el = ensureElectrical();
-      el.enabled = true;
-      store.pushUndo();
-      const firstRect = el.rects?.[0];
-      const outIdx = el.ports.filter((pt) => pt.role !== 'in').length + 1;
-      const cx = firstRect ? Number((firstRect.x_mm + firstRect.w_mm / 2 - 1).toFixed(2)) : Number((p.w * 0.85).toFixed(2));
-      const cy = firstRect ? firstRect.y_mm : Number((p.h * 0.5).toFixed(2));
-      el.ports.push({
-        name: `OUT${outIdx}`,
-        role: 'out',
-        mode: 'rect',
-        layer: store.state.view.activeLayer + 1,
-        x_mm: cx,
-        y_mm: cy,
-        w_mm: 2,
-        h_mm: firstRect ? Math.min(firstRect.h_mm, 4) : 4,
-        via_index: null,
-        share: null,
-      });
-      store.markProjectDirty();
-      syncElectricalForm();
-      renderAllViews();
     };
     $('btnElClearPorts').onclick = () => {
       const el = ensureElectrical();

@@ -2,8 +2,69 @@
 // resizable results dock, contextual 2D micro-editor, Gerber 3-step guide, and shortcuts.
 
 const THEME_KEY = 'pcb_thermal_theme';
+const STAGE_BG_KEY = 'pcb_thermal_stage_bg';
+const SOUND_KEY = 'pcb_thermal_sound';
 const DOCK_DEFAULT_H = 232;
 const DOCK_EXPAND_RATIO = 0.52;
+
+let _audioCtx = null;
+let _soundEnabled = true;
+try {
+  _soundEnabled = localStorage.getItem(SOUND_KEY) !== 'off';
+} catch {
+  _soundEnabled = true;
+}
+
+function getAudioContext() {
+  if (_audioCtx) return _audioCtx;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  try {
+    _audioCtx = new Ctx();
+  } catch {
+    return null;
+  }
+  return _audioCtx;
+}
+
+export function unlockAudio() {
+  if (!_soundEnabled) return;
+  const ctx = getAudioContext();
+  if (ctx && ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+}
+
+export function playSolveSound(kind = 'success', { force = false } = {}) {
+  if (!force && !_soundEnabled) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  try {
+    const now = ctx.currentTime + 0.01;
+    const notes = kind === 'error' ? [330, 247] : [784, 1046.5];
+    const stepDur = kind === 'error' ? 0.14 : 0.11;
+    const tail = kind === 'error' ? 0.2 : 0.26;
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = kind === 'error' ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * stepDur);
+      const t0 = now + idx * stepDur;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.24, t0 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + tail);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + tail + 0.02);
+    });
+  } catch {
+    // Audio playback blocked or unavailable; fail silently
+  }
+}
 
 function el(id) {
   return document.getElementById(id);
@@ -74,6 +135,62 @@ export function initUiShell(ctx) {
   if (themeBtn) {
     themeBtn.onclick = () => {
       applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+    };
+  }
+
+  // 1b. Independent 2D/3D Canvas Background Switcher
+  const stageBgSel = el('selStageBg');
+  const applyStageBg = (bgKey) => {
+    const allowed = ['slate', 'midgray', 'light', 'black'];
+    const next = allowed.includes(bgKey) ? bgKey : 'slate';
+    document.documentElement.dataset.stageBg = next;
+    if (stageBgSel && stageBgSel.value !== next) stageBgSel.value = next;
+    try {
+      localStorage.setItem(STAGE_BG_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    getEditor2d()?.render?.();
+    getViewer3d()?.updateTheme?.();
+  };
+  let savedStageBg = 'slate';
+  try {
+    savedStageBg = localStorage.getItem(STAGE_BG_KEY) || 'slate';
+  } catch {
+    savedStageBg = 'slate';
+  }
+  applyStageBg(savedStageBg);
+  if (stageBgSel) {
+    stageBgSel.onchange = () => applyStageBg(stageBgSel.value);
+  }
+
+  // 1c. Completion Sound Toggle (volume follows OS system mixer)
+  const soundBtn = el('btnSoundToggle');
+  const syncSoundBtn = () => {
+    if (!soundBtn) return;
+    soundBtn.setAttribute('aria-pressed', String(_soundEnabled));
+    soundBtn.title = _soundEnabled ? '仿真完成提示音：开（音量跟随系统）' : '仿真完成提示音：已静音';
+    const onIcon = soundBtn.querySelector('.icon-sound-on');
+    const offIcon = soundBtn.querySelector('.icon-sound-off');
+    if (onIcon && offIcon) {
+      onIcon.style.display = _soundEnabled ? 'block' : 'none';
+      offIcon.style.display = _soundEnabled ? 'none' : 'block';
+    }
+  };
+  syncSoundBtn();
+  if (soundBtn) {
+    soundBtn.onclick = () => {
+      _soundEnabled = !_soundEnabled;
+      try {
+        localStorage.setItem(SOUND_KEY, _soundEnabled ? 'on' : 'off');
+      } catch {
+        // ignore storage errors
+      }
+      syncSoundBtn();
+      if (_soundEnabled) {
+        unlockAudio();
+        playSolveSound('success', { force: true });
+      }
     };
   }
 
@@ -170,7 +287,7 @@ export function initUiShell(ctx) {
     paramGroups.forEach((g) => {
       const match = g.dataset.navGroup === key;
       g.dataset.railHidden = match ? 'false' : 'true';
-      if (match) g.open = true;
+      if (match) g.open = g.dataset.defaultCollapsed !== 'true';
     });
     if (leftTree) leftTree.scrollTop = 0;
   };

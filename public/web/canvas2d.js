@@ -33,6 +33,7 @@ export class PCBEditor2D {
     this.focusAnimId = 0;
     this.pulseAnimId = 0;
     this.highlightPulseUntil = 0;
+    this.focusedOverlay = null;
     this.lutCache = { name: '', lut: null };
     this.heatOffscreen = document.createElement('canvas');
     this.subHeatOffscreen = document.createElement('canvas');
@@ -175,7 +176,7 @@ export class PCBEditor2D {
    * Smoothly center & zoom the 2D canvas onto a PCB point or component outline
    * with a brief animated highlight pulse.
    */
-  focusOnPoint(xMm, yMm, targetW = 6, targetH = 6, { animate = true } = {}) {
+  focusOnPoint(xMm, yMm, targetW = 6, targetH = 6, { animate = true, overlay = null } = {}) {
     const st = this.stateRef;
     if (!st) return;
     this._cancelFocusAnim();
@@ -199,12 +200,14 @@ export class PCBEditor2D {
       maxZoom: 20.0,
     });
 
+    this.focusedOverlay = overlay;
     this.highlightPulseUntil = performance.now() + 1800;
 
     if (!animate) {
       st.view.zoom2d = target.zoom;
       st.view.pan2d = target.pan;
       this.render();
+      this._kickPulseLoop();
       return;
     }
 
@@ -235,15 +238,41 @@ export class PCBEditor2D {
   _kickPulseLoop() {
     if (this.pulseAnimId) return;
     const step = (now) => {
-      if (now < this.highlightPulseUntil && this.stateRef?.view?.selectedComponentRef) {
+      const hasTarget = Boolean(
+        this.stateRef?.view?.selectedComponentRef ||
+          this.stateRef?.view?.selectedItem ||
+          this.focusedOverlay
+      );
+      if (now < this.highlightPulseUntil && hasTarget) {
         this.render();
         this.pulseAnimId = requestAnimationFrame(step);
       } else {
         this.pulseAnimId = 0;
+        this.focusedOverlay = null;
         this.render();
       }
     };
     this.pulseAnimId = requestAnimationFrame(step);
+  }
+
+  _drawPillLabel(ctx, text, x, y, { bg = 'rgba(15, 23, 42, 0.84)', fg = '#f8fafc', border = null, font = '600 10.5px "JetBrains Mono", "Consolas", monospace' } = {}) {
+    ctx.save();
+    ctx.font = font;
+    const padX = 4;
+    const h = 15;
+    const tw = ctx.measureText(text).width;
+    const bx = x;
+    const by = y - h + 3;
+    ctx.fillStyle = bg;
+    ctx.fillRect(bx, by, tw + padX * 2, h);
+    if (border) {
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx, by, tw + padX * 2, h);
+    }
+    ctx.fillStyle = fg;
+    ctx.fillText(text, bx + padX, y);
+    ctx.restore();
   }
 
   _bindEvents() {
@@ -635,7 +664,13 @@ export class PCBEditor2D {
 
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const stageBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-stage').trim() || '#0d1015';
+    const rootStyle = getComputedStyle(document.documentElement);
+    const stageBg =
+      rootStyle.getPropertyValue('--stage-bg').trim() ||
+      rootStyle.getPropertyValue('--bg-stage').trim() ||
+      '#1e2430';
+    const stageKey = document.documentElement.dataset.stageBg || 'slate';
+    const isLightBg = stageKey === 'midgray' || stageKey === 'light';
     ctx.fillStyle = stageBg;
     ctx.fillRect(0, 0, cssW, cssH);
 
@@ -650,7 +685,7 @@ export class PCBEditor2D {
     this.lastTransform = { scale, ox, oy, w, h, cssW, cssH };
 
     // Subtle CAD background grid
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    ctx.strokeStyle = isLightBg ? 'rgba(15, 23, 42, 0.11)' : 'rgba(148, 163, 184, 0.09)';
     ctx.lineWidth = 1;
     const stepMm = w > 120 ? 20 : 10;
     for (let gx = 0; gx <= w; gx += stepMm) {
@@ -932,8 +967,8 @@ export class PCBEditor2D {
     }
 
     // 3. Board outline / boundary border
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = isLightBg ? '#0284c7' : '#38bdf8';
+    ctx.lineWidth = 1.6;
     if (st.board?.outline && st.board.outline.length >= 3) {
       ctx.beginPath();
       st.board.outline.forEach((pt, idx) => {
@@ -998,8 +1033,10 @@ export class PCBEditor2D {
       if (Array.isArray(silkSegs) && silkSegs.length > 0) {
         ctx.strokeStyle =
           st.view.showThermalOverlay && res?.fieldData
-            ? 'rgba(248, 250, 252, 0.48)'
-            : 'rgba(226, 232, 240, 0.72)';
+            ? 'rgba(248, 250, 252, 0.52)'
+            : isLightBg
+              ? 'rgba(15, 23, 42, 0.68)'
+              : 'rgba(226, 232, 240, 0.78)';
         ctx.lineWidth = Math.max(0.8, Math.min(1.8, 0.14 * scale));
         ctx.beginPath();
         for (let i = 0; i < silkSegs.length; i++) {
@@ -1080,20 +1117,34 @@ export class PCBEditor2D {
     });
 
     // 6. Heat Sources (MOS / Shunt)
+    const nowMs = performance.now();
+    const isPulsing = nowMs < this.highlightPulseUntil;
+    const pulseWave = isPulsing ? 0.5 + 0.5 * Math.sin(((this.highlightPulseUntil - nowMs) / 140) * Math.PI) : 0;
+
     (st.project.sources || []).forEach((row, idx) => {
       const [name, l, x, y, a, c, pw] = row;
       const isHere = l === activeL1;
       const sel = st.view.selectedItem?.kind === 'source' && st.view.selectedItem?.index === idx;
       const [sx, sy] = this.pcbToScreen(x - a / 2, y + c / 2);
-      ctx.fillStyle = isHere ? 'rgba(244, 63, 94, 0.22)' : 'rgba(244, 63, 94, 0.06)';
-      ctx.strokeStyle = sel ? '#ffffff' : isHere ? '#fb7185' : 'rgba(251, 113, 133, 0.4)';
-      ctx.lineWidth = sel ? 2.2 : isHere ? 1.6 : 1;
-      ctx.fillRect(sx, sy, a * scale, c * scale);
-      ctx.strokeRect(sx, sy, a * scale, c * scale);
+      const sw = a * scale;
+      const sh = c * scale;
+      ctx.fillStyle = isHere ? 'rgba(244, 63, 94, 0.24)' : 'rgba(244, 63, 94, 0.06)';
+      ctx.strokeStyle = sel ? '#fde047' : isHere ? '#fb7185' : 'rgba(251, 113, 133, 0.42)';
+      ctx.lineWidth = sel ? 2.4 : isHere ? 1.6 : 1;
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.strokeRect(sx, sy, sw, sh);
+      if (sel && isHere && isPulsing) {
+        const g = 3 + pulseWave * 6;
+        ctx.strokeStyle = `rgba(250, 204, 21, ${(0.45 + 0.5 * pulseWave).toFixed(2)})`;
+        ctx.lineWidth = 2.6;
+        ctx.strokeRect(sx - g, sy - g, sw + g * 2, sh + g * 2);
+      }
       if (isHere) {
-        ctx.fillStyle = '#ffffff';
-        ctx.font = '600 11px "IBM Plex Mono", monospace';
-        ctx.fillText(`${name} (${pw}W)`, sx + 3, sy - 4);
+        this._drawPillLabel(ctx, `${name} (${pw}W)`, sx + 2, sy - 5, {
+          bg: sel ? 'rgba(15, 23, 42, 0.92)' : isLightBg ? 'rgba(255, 255, 255, 0.92)' : 'rgba(15, 23, 42, 0.84)',
+          fg: sel ? '#fef08a' : isLightBg ? '#0f172a' : '#f8fafc',
+          border: sel ? '#fde047' : '#fb7185',
+        });
       }
     });
 
@@ -1105,8 +1156,8 @@ export class PCBEditor2D {
       const [sx, sy] = this.pcbToScreen(x, y);
       const halfW = Math.max(4, (a * scale) / 2);
       const halfH = Math.max(4, (c * scale) / 2);
-      ctx.strokeStyle = sel ? '#fde047' : '#f8fafc';
-      ctx.lineWidth = sel ? 2 : 1.4;
+      ctx.strokeStyle = sel ? '#fde047' : isLightBg && !(st.view.showThermalOverlay && res?.fieldData) ? '#0f172a' : '#f8fafc';
+      ctx.lineWidth = sel ? 2.2 : 1.5;
       ctx.strokeRect(sx - halfW, sy - halfH, halfW * 2, halfH * 2);
       ctx.beginPath();
       ctx.moveTo(sx - halfW - 3, sy);
@@ -1114,9 +1165,20 @@ export class PCBEditor2D {
       ctx.moveTo(sx, sy - halfH - 3);
       ctx.lineTo(sx, sy + halfH + 3);
       ctx.stroke();
-      ctx.fillStyle = '#e0f2fe';
-      ctx.font = '10px "IBM Plex Mono", monospace';
-      ctx.fillText(name, sx + halfW + 4, sy + 3);
+      if (sel && isPulsing) {
+        const r = Math.max(halfW, halfH) + 4 + pulseWave * 7;
+        ctx.strokeStyle = `rgba(56, 189, 248, ${(0.5 + 0.45 * pulseWave).toFixed(2)})`;
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      this._drawPillLabel(ctx, name, sx + halfW + 4, sy + 4, {
+        bg: sel ? 'rgba(15, 23, 42, 0.92)' : isLightBg ? 'rgba(255, 255, 255, 0.92)' : 'rgba(15, 23, 42, 0.82)',
+        fg: sel ? '#fef08a' : isLightBg ? '#0f172a' : '#e0f2fe',
+        border: sel ? '#fde047' : isLightBg ? '#94a3b8' : 'rgba(148, 163, 184, 0.45)',
+        font: '600 10px "JetBrains Mono", "Consolas", monospace',
+      });
     });
 
     // 7a. Manual Electrical Copper Rects, Via Arrays & Current Injection Ports
@@ -1181,7 +1243,7 @@ export class PCBEditor2D {
           ctx.fill();
           ctx.stroke();
           ctx.fillStyle = textCol;
-          ctx.font = '700 10.5px "IBM Plex Mono", monospace';
+          ctx.font = '700 10.5px "JetBrains Mono", "Consolas", monospace';
           ctx.fillText(`${port.name}(V${port.via_index})`, sx + 8, sy - 4);
         } else if (port.w_mm > 0 && port.h_mm > 0) {
           const [sx, sy] = this.pcbToScreen(port.x_mm - port.w_mm / 2, port.y_mm + port.h_mm / 2);
@@ -1191,9 +1253,11 @@ export class PCBEditor2D {
           ctx.fillRect(sx, sy, port.w_mm * scale, port.h_mm * scale);
           ctx.strokeRect(sx, sy, port.w_mm * scale, port.h_mm * scale);
           if (isHere) {
-            ctx.fillStyle = textCol;
-            ctx.font = '700 10.5px "IBM Plex Mono", monospace';
-            ctx.fillText(port.name, sx + 3, sy - 4);
+            this._drawPillLabel(ctx, port.name, sx + 2, sy - 5, {
+              bg: 'rgba(15, 23, 42, 0.86)',
+              fg: textCol,
+              border: strokeCol,
+            });
           }
         } else if (isHere) {
           const [sx, sy] = this.pcbToScreen(port.x_mm, port.y_mm);
@@ -1403,6 +1467,20 @@ export class PCBEditor2D {
       ctx.fillText(tagText, tx + 5, ty - 3);
     }
 
+    // 8c. Pulsing focus halo for located electrical port / arbitrary rect
+    if (this.focusedOverlay && isPulsing && this.focusedOverlay.layer === activeL1) {
+      const fo = this.focusedOverlay;
+      const fw = Math.max(3, fo.w || 3);
+      const fh = Math.max(3, fo.h || 3);
+      const [fx, fy] = this.pcbToScreen(fo.x - fw / 2, fo.y + fh / 2);
+      const grow = 4 + pulseWave * 7;
+      ctx.save();
+      ctx.strokeStyle = `rgba(56, 189, 248, ${(0.5 + 0.48 * pulseWave).toFixed(2)})`;
+      ctx.lineWidth = 2.8;
+      ctx.strokeRect(fx - grow, fy - grow, fw * scale + grow * 2, fh * scale + grow * 2);
+      ctx.restore();
+    }
+
     // 9. Active draw rubber-band box
     if (this.dragState && this.dragState.type === 'draw') {
       const [x0, y0] = this.pcbToScreen(this.dragState.x0, this.dragState.y0);
@@ -1417,8 +1495,8 @@ export class PCBEditor2D {
     }
 
     // Ruler / dimensions + zoom caption (bottom-right, clear of bottom-left pick badge)
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '11px "IBM Plex Mono", monospace';
+    ctx.fillStyle = isLightBg ? '#334155' : '#cbd5e1';
+    ctx.font = '600 11px "JetBrains Mono", "Consolas", monospace';
     ctx.textAlign = 'right';
     ctx.fillText(
       `L${activeL1}/${totalLayers} · ${w.toFixed(1)} × ${h.toFixed(1)} mm · ${(st.view.zoom2d || 1).toFixed(2)}×`,
