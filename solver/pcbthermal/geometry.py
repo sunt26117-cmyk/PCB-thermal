@@ -1343,11 +1343,21 @@ def points_in_rings(px, py, rings):
     return inside
 
 
+def board_region(rings):
+    """Physical board polygon, clipping intersecting cutouts only once."""
+    import shapely
+    outer = shapely.Polygon(rings[0])
+    if len(rings) == 1:
+        return outer
+    holes = shapely.union_all([shapely.Polygon(ring) for ring in rings[1:]])
+    return outer.difference(holes)
+
+
 def rings_coverage(rings, nx, ny, dx, dy, origin=(0.0, 0.0)):
     """!
     @brief Exact board coverage fraction in [0, 1] for (outer, *holes) on an (ny, nx) grid starting at `origin`.
     @details Holes are evaluated on their local bounding slices and subtracted safely. Any cell simultaneously cut
-             by the outer contour and a hole (or two overlapping holes) is resolved with sub-cell union sampling.
+             by the outer contour and a hole (or two overlapping holes) is clipped against the actual board.
     """
     if not rings:
         return np.ones((ny, nx), dtype=float)
@@ -1375,21 +1385,18 @@ def rings_coverage(rings, nx, ny, dx, dy, origin=(0.0, 0.0)):
         h_cov = exact_coverage(hole - np.array([c0 * dx, r0 * dy]), c1 - c0, r1 - r0, dx, dy)
         sub = cov[r0:r1, c0:c1]
         hit = h_cov > 0.0
-        # Flag cells cut by both outer & hole, or hit by two holes, for exact union sub-sampling.
+        # Additive subtraction is insufficient when two boundaries share a cell.
         doubly_cut[r0:r1, c0:c1] |= (((sub > 0.0) & (sub < 1.0) & hit) | (hole_hit[r0:r1, c0:c1] & hit))
         hole_hit[r0:r1, c0:c1] |= hit
         cov[r0:r1, c0:c1] = np.maximum(0.0, sub - h_cov)
     if np.any(doubly_cut):
-        # Resolve only the few doubly-cut cells via 8x8 union sampling (zero full-board allocation).
-        n_sub = BOARD_SAMPLES
-        sub_off = (np.arange(n_sub) + 0.5) / n_sub
+        import shapely
+        region = board_region((outer, *holes))
         rs, cs = np.nonzero(doubly_cut)
-        sx = (cs[:, None] + sub_off[None, :]) * dx
-        sy = (rs[:, None] + sub_off[None, :]) * dy
-        gx = np.broadcast_to(sx[:, None, :], (rs.size, n_sub, n_sub))
-        gy = np.broadcast_to(sy[:, :, None], (rs.size, n_sub, n_sub))
-        shifted_rings = (outer, *holes)
-        cov[rs, cs] = points_in_rings(gx, gy, shifted_rings).mean(axis=(1, 2))
+        for start in range(0, len(rs), 4096):
+            r, c = rs[start:start+4096], cs[start:start+4096]
+            cells = shapely.box(c*dx, r*dy, (c+1)*dx, (r+1)*dy)
+            cov[r, c] = shapely.area(shapely.intersection(cells, region)) / (dx*dy)
     cov[cov < _EXACT_SNAP] = 0.0
     cov[cov > 1.0 - _EXACT_SNAP] = 1.0
     return cov

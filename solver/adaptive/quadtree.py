@@ -3,7 +3,6 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.ndimage import binary_dilation
-from scipy.spatial import cKDTree
 from pcbthermal import copper, geometry
 
 
@@ -138,7 +137,6 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
     leaves = {}
     leaf_cover = {}
     leaf_edge = {}
-    lost_edges = []
     cuts = {z.layer: set() for z in zones}
 
     def tile(x0, y0):
@@ -169,30 +167,11 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
                 active = np.ones((th, tw), dtype=bool)
             else:
                 tile_cover = geometry.rings_coverage(rings, tw, th, pitch[0], pitch[1], origin=offset)
-                active = tile_cover >= 0.01
-                tile_edge = np.zeros((th, tw), dtype=float)
-                for ri, entry in enumerate(ring_boxes):
-                    if entry is None:
-                        continue
-                    r_poly, r_lo, r_hi = entry
-                    if (r_hi[0] < offset[0] - pad_x or r_lo[0] > upper[0] + pad_x or
-                            r_hi[1] < offset[1] - pad_y or r_lo[1] > upper[1] + pad_y):
-                        continue
-                    tile_edge += geometry.edge_length_per_cell(
-                        r_poly - offset, tw, th, pitch[0], pitch[1], hole=(ri > 0)
-                    )
-                # Record perimeter that landed on dropped sliver cells inside this tile's owned domain.
-                own_r0, own_r1 = y0 - bottom, min(ny, y0 + block) - bottom
-                own_c0, own_c1 = x0 - left, min(nx, x0 + block) - left
-                lost = (tile_edge[own_r0:own_r1, own_c0:own_c1] > 0.0) & ~active[own_r0:own_r1, own_c0:own_c1]
-                if np.any(lost):
-                    lr, lc = np.nonzero(lost)
-                    for r_i, c_i in zip(lr, lc):
-                        lost_edges.append((
-                            (x0 + int(c_i) + 0.5) * pitch[0],
-                            (y0 + int(r_i) + 0.5) * pitch[1],
-                            float(tile_edge[own_r0 + int(r_i), own_c0 + int(c_i)]),
-                        ))
+                # rings_coverage already removes numerical roundoff. Keep every
+                # physical sliver as a finest leaf, with its own capacity and wall.
+                active = tile_cover > 0.
+                tile_edge = geometry.rings_edge_lengths(
+                    rings, tw, th, *pitch, active, origin=offset)
 
         x, y = np.meshgrid((np.arange(left, right) + .5) * pitch[0],
                            (np.arange(bottom, top) + .5) * pitch[1])
@@ -281,22 +260,6 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None, 
             idx_k = index.get(key)
             if idx_k is not None:
                 edge_arr[idx_k] = el
-        if lost_edges:
-            centers = (cells[:, :2] + cells[:, 2:3] * 0.5) * pitch
-            bnd = np.flatnonzero((cover_arr < 1.0) | (edge_arr > 0.0))
-            if bnd.size == 0:
-                bnd = np.arange(n_leaves, dtype=np.intp)
-            tree = cKDTree(centers[bnd])
-            pts = np.array([(lx, ly) for lx, ly, _ in lost_edges], dtype=float)
-            d0, _ = tree.query(pts)
-            tol = 1e-12 * max(float(pitch[0]), float(pitch[1]))
-            for (lx, ly, length), dist in zip(lost_edges, np.atleast_1d(d0)):
-                cand = tree.query_ball_point([lx, ly], r=float(dist) * (1.0 + 1e-6) + tol)
-                if cand:
-                    ids = bnd[np.asarray(cand, dtype=np.intp)]
-                    dd = np.hypot(centers[ids, 0] - lx, centers[ids, 1] - ly)
-                    best = dd <= dd.min() * (1.0 + 1e-9)
-                    edge_arr[ids[best]] += length / int(best.sum())
 
         if len(faces):
             fi, fj, f_axis = faces.T

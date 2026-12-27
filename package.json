@@ -17,6 +17,7 @@
     "check:solver-bundle": "node scripts/build-solver.mjs --check",
     "build:release": "npm run build:html && npm run build:desktop",
     "test:core": "python -B solver/verify_core.py",
+    "test:stage1": "python -B solver/verify_geometry_stage1.py",
     "test:desktop": "python -B desktop/verify_runtime.py"
   },
   "dependencies": {

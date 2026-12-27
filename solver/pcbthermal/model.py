@@ -259,12 +259,12 @@ class Board:
         """
         return self.outline is not None
 
-    def cover(self, nx, ny, dx, dy, minimum=0.01):
+    def cover(self, nx, ny, dx, dy, minimum=0.0):
         """!
         @brief Fraction of every grid cell that lies on the board.
         @details All ones for a rectangular board; otherwise the exact area of the outline/rings polygon in each cell
-                 (`geometry.rings_coverage`, no sampling except doubly-cut hole/edge cells).
-                 Cells with less than `minimum` are taken as off the board.
+                 (`geometry.rings_coverage`). Retain physical slivers, including their
+                 heat capacity, unless a caller explicitly requests a cutoff.
         @param nx Number of cells along x.
         @param ny Number of cells along y.
         @param dx Cell width in metres.
@@ -276,7 +276,7 @@ class Board:
         if not rings:
             return np.ones((ny, nx))
         c = rings_coverage(rings, nx, ny, dx, dy)
-        return np.where(c >= minimum, c, 0.0)
+        return c if minimum <= 0.0 else np.where(c >= minimum, c, 0.0)
 
     def board_area(self):
         """!
@@ -285,10 +285,10 @@ class Board:
         rings = self.rings()
         if not rings:
             return self.width * self.height
-        area = abs(polygon_area_signed(rings[0]))
-        for hole in rings[1:]:
-            area -= abs(polygon_area_signed(hole))
-        return max(0.0, float(area))
+        if len(rings) == 1:
+            return abs(polygon_area_signed(rings[0]))
+        from .geometry import board_region
+        return float(board_region(rings).area)
 
     def is_advanced(self):
         """!

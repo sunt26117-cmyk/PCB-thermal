@@ -118,8 +118,8 @@ def _mesh_rings(edge, drills, box):
                 ring = np.vstack((arc + (hole.x_end, hole.y_end), (hole.x, hole.y) - arc))
                 center = np.array([(hole.x + hole.x_end) * 0.5, (hole.y + hole.y_end) * 0.5])
             elif plated is False and hole.diameter > 0:
-                # Discretize circular NPTH mounting/tooling hole as 64-gon (area error < 0.16%, perimeter error < 0.04%)
-                angles = np.linspace(0.0, -2.0 * np.pi, 64, endpoint=False)
+                # An inscribed 128-gon differs from the analytic circle by 0.0402% in area.
+                angles = np.linspace(0.0, -2.0 * np.pi, 128, endpoint=False)
                 r = hole.diameter * 0.5
                 ring = np.column_stack((hole.x + r * np.cos(angles), hole.y + r * np.sin(angles)))
                 center = np.array([hole.x, hole.y])
