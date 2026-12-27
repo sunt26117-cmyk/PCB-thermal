@@ -1,0 +1,12 @@
+Environment {"python": "3.12.8", "architecture": "AMD64", "platform": "Windows-11-10.0.26300-SP0", "logical_cpus": 20, "physical_cpus": 20, "ram_MiB": 15732.51953125, "packages": {"numpy": "2.5.5", "scipy": "1.18.1", "shapely": "2.2.0", "psutil": "7.2.2", "pypardiso": "0.4.7", "mkl": "2025.3.1", "intel-openmp": "2025.3.3", "threadpoolctl": "3.8.0"}, "geos": "3.14.1", "backend": "Intel MKL Pardiso (多核)"}
+PardisoWrapper {"n": 1024, "mtype": 2, "solve_phase": 33, "mkl_library": "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Library\\bin\\mkl_rt.2.dll", "max_delta_K": 2.220446049250313e-16, "tolerance_K": 1e-06}
+ThreadPools {"libraries": [{"user_api": "blas", "internal_api": "openblas", "num_threads": 2, "prefix": "libscipy_openblas", "filepath": "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Lib\\site-packages\\numpy.libs\\libscipy_openblas64_-4e39871015dc1470c682dc512497ee22.dll", "version": "0.3.34.237.2", "threading_layer": "pthreads", "architecture": "Haswell"}, {"user_api": "blas", "internal_api": "openblas", "num_threads": 2, "prefix": "libscipy_openblas", "filepath": "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Lib\\site-packages\\scipy.libs\\libscipy_openblas-197ee2fc9b4d071f7e048078cac74115.dll", "version": "0.3.31.dev", "threading_layer": "pthreads", "architecture": "Haswell"}, {"user_api": "blas", "internal_api": "mkl", "num_threads": 2, "prefix": "mkl_rt", "filepath": "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Library\\bin\\mkl_rt.2.dll", "version": "2025.3-Product", "threading_layer": "intel"}, {"user_api": "openmp", "internal_api": "openmp", "num_threads": 2, "prefix": "libiomp", "filepath": "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Library\\bin\\libiomp5md.dll", "version": null}]}
+PardisoPhase {"case": "initial", "phase": 11, "seconds": 0.00042969989590346813}
+PardisoPhase {"case": "initial", "phase": 22, "seconds": 0.00019999989308416843}
+PardisoPhase {"case": "initial", "phase": 33, "seconds": 7.279985584318638e-05}
+PardisoDelta {"case": "initial", "max_delta_K": 2.220446049250313e-16, "tolerance_K": 1e-06}
+PardisoPhase {"case": "same_structure_new_values", "phase": 22, "seconds": 0.00017570005729794502}
+PardisoPhase {"case": "same_structure_new_values", "phase": 33, "seconds": 7.409998215734959e-05}
+PardisoDelta {"case": "same_structure_new_values", "max_delta_K": 2.220446049250313e-16, "tolerance_K": 1e-06}
+PardisoRelease {"phase": -1, "seconds": 7.469998672604561e-05}
+PeakMemory {"peak_RSS_MiB": 71.27734375}

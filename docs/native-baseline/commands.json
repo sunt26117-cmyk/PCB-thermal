@@ -1,0 +1,98 @@
+{
+  "recorded_at": "2026-12-27T07:10:21.602010+00:00",
+  "revision": "069113e66bfd9c3f0cf18be52468acbcaa5e06fd",
+  "archive_command": [
+    "git",
+    "archive",
+    "--format=tar",
+    "069113e66bfd9c3f0cf18be52468acbcaa5e06fd",
+    "solver",
+    "fixtures"
+  ],
+  "command": [
+    "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Scripts\\python.exe",
+    "-X",
+    "utf8",
+    "-B",
+    "scripts/native_baseline.py",
+    "--out",
+    "docs/native-baseline"
+  ],
+  "environment": {
+    "MKL_NUM_THREADS": "2",
+    "OMP_NUM_THREADS": "2",
+    "OPENBLAS_NUM_THREADS": "2",
+    "PCB_THERMAL_NATIVE_64BIT": "1",
+    "PCB_THERMAL_DISABLE_PARDISO": "0"
+  },
+  "processes": [
+    {
+      "probe": "pardiso",
+      "command": [
+        "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Scripts\\python.exe",
+        "-X",
+        "utf8",
+        "-B",
+        "-u",
+        "D:\\Codex\\PCB-Thermal\\scripts\\native_baseline.py",
+        "--source",
+        "C:\\Users\\ASUS\\AppData\\Local\\Temp\\pcb-thermal-native-baseline-whwu4uu_",
+        "--probe",
+        "pardiso"
+      ],
+      "exit_code": 0,
+      "wall_seconds": 1.0531876001041383
+    },
+    {
+      "probe": "geometry",
+      "command": [
+        "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Scripts\\python.exe",
+        "-X",
+        "utf8",
+        "-B",
+        "-u",
+        "D:\\Codex\\PCB-Thermal\\scripts\\native_baseline.py",
+        "--source",
+        "C:\\Users\\ASUS\\AppData\\Local\\Temp\\pcb-thermal-native-baseline-whwu4uu_",
+        "--probe",
+        "geometry"
+      ],
+      "exit_code": 0,
+      "wall_seconds": 1.6890330000314862
+    },
+    {
+      "probe": "quadtree",
+      "command": [
+        "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Scripts\\python.exe",
+        "-X",
+        "utf8",
+        "-B",
+        "-u",
+        "D:\\Codex\\PCB-Thermal\\scripts\\native_baseline.py",
+        "--source",
+        "C:\\Users\\ASUS\\AppData\\Local\\Temp\\pcb-thermal-native-baseline-whwu4uu_",
+        "--probe",
+        "quadtree"
+      ],
+      "exit_code": 0,
+      "wall_seconds": 1.66962659987621
+    },
+    {
+      "probe": "full_fine",
+      "command": [
+        "D:\\Codex\\PCB-Thermal\\desktop\\.venv\\Scripts\\python.exe",
+        "-X",
+        "utf8",
+        "-B",
+        "-u",
+        "D:\\Codex\\PCB-Thermal\\scripts\\native_baseline.py",
+        "--source",
+        "C:\\Users\\ASUS\\AppData\\Local\\Temp\\pcb-thermal-native-baseline-whwu4uu_",
+        "--probe",
+        "full_fine"
+      ],
+      "exit_code": 0,
+      "wall_seconds": 3.358659900026396
+    }
+  ]
+}

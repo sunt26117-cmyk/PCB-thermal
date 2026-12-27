@@ -1,0 +1,3 @@
+V15Backend {"backend": "Intel MKL Pardiso (多核)", "mode": "quadtree"}
+V15 {"mode": "quadtree", "time_s": 0.6845743001904339, "nodes": 23268, "peak_C": 27.665353039514113, "drop_mV": 14.717052153712249, "copper_W": 0.029434104306865334, "diagnostics": 0, "coverage": 0.16666666666666663, "peak_RSS_MiB": 165.5859375}
+PeakMemory {"peak_RSS_MiB": 165.5859375}

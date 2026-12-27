@@ -1,0 +1,8 @@
+ShapelyRun {"run": 0, "warmup": true, "build_ms": 0.7233000360429287, "query_ms": 2.994700102135539, "intersection_ms": 230.88079993613064, "total_ms": 234.5988000743091}
+ShapelyRun {"run": 1, "warmup": false, "build_ms": 0.7903999648988247, "query_ms": 3.2829998526722193, "intersection_ms": 232.76210017502308, "total_ms": 236.83549999259412}
+ShapelyRun {"run": 2, "warmup": false, "build_ms": 0.7489998824894428, "query_ms": 3.2027000561356544, "intersection_ms": 240.69199990481138, "total_ms": 244.64369984343648}
+ShapelyRun {"run": 3, "warmup": false, "build_ms": 0.740300165489316, "query_ms": 3.238899866119027, "intersection_ms": 229.47440017014742, "total_ms": 233.45360020175576}
+ShapelyRun {"run": 4, "warmup": false, "build_ms": 0.6452000234276056, "query_ms": 3.462499938905239, "intersection_ms": 222.21180004999042, "total_ms": 226.31950001232326}
+ShapelyRun {"run": 5, "warmup": false, "build_ms": 0.6315999198704958, "query_ms": 3.2792999409139156, "intersection_ms": 220.99850000813603, "total_ms": 224.90939986892045}
+ShapelyMedian {"seed": 692, "board_mm": [100, 100], "polygons": 4000, "cells": 2500, "shared_edges": 4900, "area_candidates": 9196, "width_candidates": 6409, "area_relative_error": 0.0, "width_sum_mm": 3809.5275505821587, "build_ms": 0.740300165489316, "query_ms": 3.2792999409139156, "intersection_ms": 229.47440017014742, "total_ms": 233.45360020175576}
+PeakMemory {"peak_RSS_MiB": 64.57421875}
