@@ -3,7 +3,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from physics_nonlinear import copper_k_at_temp
-from .interfaces import apply_cut_rays, cut_rays
+from .interfaces import apply_cut_rays, apply_exact_width, cut_rays
 
 
 class CopperLaw:
@@ -18,7 +18,10 @@ class CopperLaw:
         self.area_weights = mesh.area / mesh.area.sum()
         self.thickness = np.asarray(board.copper_thickness)
         self.resin = board.layer_laminate()[0]
-        self.rays = list(cut_rays(net.problem, mesh)) if mesh.cut_copper else []
+        cached_rays = getattr(net.links, 'cut_rays_cache', None)
+        self.rays = cached_rays if cached_rays is not None else (
+            tuple(cut_rays(net.problem, mesh)) if mesh.cut_copper else ())
+        self.exact_width = getattr(net.links, 'exact_width_faces', None) or ()
 
     def update(self, rise):
         """Return a symmetric signed Laplacian and full hanging-face conductances."""
@@ -37,6 +40,7 @@ class CopperLaw:
         foil = self.thickness[:, None] * width / (
             half*mesh.size[i]/k[:, i] + half*mesh.size[j]/k[:, j])
         apply_cut_rays(mesh, self.rays, foil, self.thickness, self.resin, copper)
+        apply_exact_width(mesh, self.exact_width, foil, None, self.thickness, self.resin, copper)
         if mesh.face_aperture is not None:
             foil = foil * mesh.face_aperture[None, :]
         h = net.hanging

@@ -1,7 +1,10 @@
 """Area projection from electrical squares and component footprints to leaves."""
 import numpy as np
 import scipy.sparse as sp
-from pcbthermal import copper
+import shapely
+from shapely import STRtree
+from shapely.ops import unary_union
+from pcbthermal import copper, geometry
 
 
 def _squares(circuit):
@@ -148,21 +151,83 @@ def _union_area(rectangles):
     return total
 
 
+def _extract_polygons(geom):
+    """Return disjoint positive-area Polygon parts from a Shapely geometry."""
+    out = []
+    if geom is None or geom.is_empty:
+        return out
+    if geom.geom_type == 'Polygon':
+        if geom.area > 0.0:
+            out.append(geom)
+    elif hasattr(geom, 'geoms'):
+        for sub in geom.geoms:
+            out.extend(_extract_polygons(sub))
+    return out
+
+
+def layer_islands(problem, mesh):
+    """Preprocess and cache per-layer disjoint copper polygons and STRtrees on mesh."""
+    key = (id(problem), len(problem.zones))
+    cache = getattr(mesh, '_island_cache', None)
+    if cache is not None and cache[0] == key:
+        return cache[1]
+    source = copper.CopperSource.of(problem)
+    skip = set(source.layers) if source is not None else set()
+    by_layer = {}
+    for z in problem.zones:
+        if z.fill and z.layer not in skip:
+            by_layer.setdefault(z.layer, []).append(shapely.Polygon(z.polygon))
+    result = {}
+    if by_layer:
+        rings = problem.board.rings()
+        domain = geometry.board_region(rings) if rings else None
+        for layer, polys in by_layer.items():
+            merged = unary_union(polys)
+            if domain is not None:
+                merged = merged.intersection(domain)
+            islands = _extract_polygons(merged)
+            if islands:
+                arr = np.asarray(islands, dtype=object)
+                if hasattr(shapely, 'prepare'):
+                    shapely.prepare(arr)
+                result[layer] = (arr, STRtree(arr))
+            else:
+                result[layer] = (np.empty(0, dtype=object), None)
+    mesh._island_cache = (key, result)
+    return result
+
+
 def copper_area(problem, mesh):
     """Integrate coverage independently of the binary conduction channels."""
-    area = mesh.copper * mesh.area
+    key = (id(problem), len(problem.zones))
+    cached = getattr(mesh, '_copper_area_cache', None)
+    if cached is not None and cached[0] == key:
+        return cached[1].copy()
+    area = (mesh.copper * mesh.area).astype(float, copy=True)
     low = mesh.origin * mesh.pitch
-    high = low + mesh.size[:, None]*mesh.pitch
-    for layer, cells in mesh.cut_copper.items():
-        boxes = [(z.polygon.min(axis=0), z.polygon.max(axis=0))
-                 for z in problem.zones if z.layer == layer and z.fill]
-        for i in cells:
-            clipped = []
-            for a, b in boxes:
-                lo, hi = np.maximum(low[i], a), np.minimum(high[i], b)
-                if np.all(hi > lo):
-                    clipped.append((*lo, *hi))
-            area[layer, i] = _union_area(clipped)
+    high = low + mesh.size[:, None] * mesh.pitch
+    islands_map = layer_islands(problem, mesh)
+    partial_board = np.flatnonzero(mesh.cover < 1.0) if mesh.cover is not None else np.empty(0, dtype=np.intp)
+    for layer, (islands_arr, tree) in islands_map.items():
+        cut = np.asarray(mesh.cut_copper.get(layer, ()), dtype=np.intp)
+        if partial_board.size and cut.size:
+            cand = np.union1d(cut, partial_board)
+        elif partial_board.size:
+            cand = partial_board
+        else:
+            cand = cut
+        if not cand.size:
+            continue
+        if tree is None or not len(islands_arr):
+            area[layer, cand] = 0.0
+            continue
+        cell_boxes = shapely.box(low[cand, 0], low[cand, 1], high[cand, 0], high[cand, 1])
+        qi, qj = tree.query(cell_boxes, predicate='intersects')
+        sums = np.zeros(len(cand), dtype=float)
+        if qi.size:
+            vals = shapely.area(shapely.intersection(cell_boxes[qi], islands_arr[qj]))
+            sums = np.bincount(qi, weights=vals, minlength=len(cand))
+        area[layer, cand] = sums
     source = copper.resolve(None, problem)
     if source is not None:
         # Each leaf reads its pixel window only. Raster row zero is the top.
@@ -193,4 +258,6 @@ def copper_area(problem, mesh):
                 dx = np.maximum(0., np.minimum(xs+p, u)-np.maximum(xs, x))
                 dy = np.maximum(0., np.minimum(ys+p, v)-np.maximum(ys, y))
                 area[layer, i] = dy @ tile @ dx / 255.
-    return area.clip(0, mesh.area)
+    clipped = area.clip(0.0, mesh.area)
+    mesh._copper_area_cache = (key, clipped)
+    return clipped.copy()
