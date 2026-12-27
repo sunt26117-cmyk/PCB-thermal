@@ -69,12 +69,30 @@ def mapping(circuit, net):
     scale = mesh.pitch * 1000
     pieces = []
     for cols, leaves, area in _overlap(mesh, low/scale, high/scale):
-        pieces.append((layer[cols]*n+leaves, cols, area))
+        if mesh.cover is not None:
+            area = area * mesh.cover[leaves]
+        keep = area > 0
+        if np.any(keep):
+            pieces.append((layer[cols[keep]]*n+leaves[keep], cols[keep], area[keep]))
     if circuit.barrels:
         index = {(int(x), int(y)): i for i, (x, y) in enumerate(mesh.origin) if mesh.size[i] == 1}
+        coarse_lookup = None
         for _, via, ids in circuit.barrels:
-            xy = np.floor([via.x, via.y]/mesh.pitch).astype(np.intp)
-            cell = index.get(tuple(np.minimum(xy, np.array(mesh.shape[::-1])-1)))
+            xy = np.minimum(np.floor([via.x, via.y]/mesh.pitch).astype(np.intp), np.array(mesh.shape[::-1])-1)
+            cell = index.get((int(xy[0]), int(xy[1])))
+            if cell is None:
+                if coarse_lookup is None:
+                    coarse_lookup = ({(int(x), int(y), int(s)): i
+                                      for i, ((x, y), s) in enumerate(zip(mesh.origin, mesh.size))},
+                                     np.unique(mesh.size))
+                tbl, sizes = coarse_lookup
+                for s in sizes:
+                    if s == 1:
+                        continue
+                    key = (int(xy[0]) // int(s) * int(s), int(xy[1]) // int(s) * int(s), int(s))
+                    cell = tbl.get(key)
+                    if cell is not None:
+                        break
             if cell is None:
                 raise ValueError('过孔中心未落入有效细网格')
             pieces.append((np.arange(len(ids))*n+cell, ids, np.ones(len(ids))))
@@ -82,8 +100,24 @@ def mapping(circuit, net):
         raise ValueError('电网络未与有效热网格相交')
     rows, cols, weights = (np.concatenate(v) for v in zip(*pieces))
     sums = np.bincount(cols, weights, minlength=circuit.size)
-    if np.any(sums <= 0):
-        raise ValueError('电单元未与有效热网格相交，请细化热网格')
+    missing = np.flatnonzero(sums <= 0)
+    if missing.size:
+        # Rare sub-1% sliver electrical square along a curved edge: snap to nearest active leaf within 1.5 finest cells.
+        foil_missing = missing[missing < circuit.foil_count]
+        if foil_missing.size != missing.size:
+            raise ValueError('电单元未与有效热网格相交，请细化热网格')
+        from scipy.spatial import cKDTree
+        centers = mesh.centers
+        tree = cKDTree(centers)
+        sq_centers = 0.5 * (low[foil_missing] + high[foil_missing]) * 1e-3
+        dist, nearest = tree.query(sq_centers)
+        max_snap = 1.5 * float(np.hypot(*mesh.pitch))
+        if np.any(dist > max_snap):
+            raise ValueError('电单元未与有效热网格相交，请细化热网格')
+        rows = np.concatenate((rows, layer[foil_missing]*n + nearest))
+        cols = np.concatenate((cols, foil_missing))
+        weights = np.concatenate((weights, np.ones(foil_missing.size)))
+        sums = np.bincount(cols, weights, minlength=circuit.size)
     matrix = sp.csr_matrix((weights/sums[cols], (rows, cols)), shape=(net.K.shape[0], circuit.size))
     if not np.allclose(matrix.sum(axis=0), 1., atol=1e-12, rtol=0):
         raise ValueError('四叉树电热投影未归一化')
@@ -96,7 +130,8 @@ def rectangle_area(mesh, x, y, w, h):
     high = low + mesh.size[:, None] * mesh.pitch
     center = np.array([x, y])*1e-3
     half = np.array([w, h])*5e-4
-    return np.maximum(0., np.minimum(high, center+half) - np.maximum(low, center-half)).prod(axis=1)
+    area = np.maximum(0., np.minimum(high, center+half) - np.maximum(low, center-half)).prod(axis=1)
+    return area if mesh.cover is None else area * mesh.cover
 
 
 def _union_area(rectangles):

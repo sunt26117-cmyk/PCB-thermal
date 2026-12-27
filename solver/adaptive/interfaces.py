@@ -221,5 +221,8 @@ def interfaces(problem, mesh, metal_area=None):
             sheet = np.vstack((sheet, np.broadcast_to(extra, (len(th), len(mesh.size)))))
             substrate = np.vstack((substrate, extra*width/(di+dj)))
             foil = np.pad(foil, ((0, len(th)), (0, 0)))
+    if mesh.face_aperture is not None:
+        foil = foil * mesh.face_aperture[None, :]
+        substrate = substrate * mesh.face_aperture[None, :]
     return Interfaces(foil, substrate, vertical, vias, slab, sheet, capacity,
                       np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh))

@@ -7,7 +7,7 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 
 from pcbthermal import copper, memory
-from pcbthermal.geometry import points_in_polygon
+from pcbthermal.geometry import points_in_rings
 
 
 def require(ok, message):
@@ -90,14 +90,16 @@ class Topology:
             foil.fill(True)
         foil[:, self.y < 0] = False
         foil[:, :, self.x > self.width] = False
-        for ring in board.mesh_rings[1:]:
+        rings = board.rings()
+        if rings:
+            rings_mm = tuple(np.asarray(ring, dtype=float) * 1000.0 for ring in rings)
             for start in range(0, self.ny, 64):
                 ys = self.y[start:start+64]
                 xx, yy = np.meshgrid(self.x, ys)
-                inside = points_in_polygon(xx.ravel(), yy.ravel(), np.asarray(ring)*1000)
-                foil[:, start:start+len(ys)] &= ~inside.reshape(xx.shape)
+                on_board = points_in_rings(xx, yy, rings_mm)
+                foil[:, start:start+len(ys)] &= on_board
         for x, y, diameter in artwork.get('non_plated', ()):
-            self.drill(foil, x, y, diameter)
+            self.drill(foil, x, y, diameter, require_hit=False)
         self.rims = []
         vias = problem.vias
         if vias:
@@ -138,11 +140,14 @@ class Topology:
     def span(axis, center, width):
         return slice(*np.searchsorted(axis, [center-width/2, center+width/2]))
 
-    def drill(self, foil, x, y, diameter):
+    def drill(self, foil, x, y, diameter, *, require_hit=True):
         sx = self.span(self.x, x, diameter+4*self.pitch)
         sy = self.span(self.y, y, diameter+4*self.pitch)
         disk = (self.x[sx][None,:]-x)**2 + (self.y[sy][:,None]-y)**2 <= (diameter/2)**2
-        require(disk.any(), '钻孔超出板框或分辨率不足')
+        if not disk.any():
+            if require_hit:
+                raise ValueError('钻孔超出板框或分辨率不足')
+            return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
         foil[:, sy, sx] &= ~disk
         iy, ix = np.nonzero(ndimage.binary_dilation(disk) & ~disk)
         return iy+sy.start, ix+sx.start

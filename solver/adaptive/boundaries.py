@@ -50,9 +50,12 @@ class Boundary:
                 ids = np.flatnonzero(area)
                 self.blocks.setdefault(owner, []).append((layer*len(area)+ids, coefficient*area[ids]))
         np.maximum(self.open, 0., out=self.open)
-        cell, normal, _ = net.links.sides.T
-        length = np.bincount(cell, net.mesh.size[cell]*net.mesh.pitch[1-normal],
-                             minlength=len(self.area))
+        if net.mesh.edge_length is not None:
+            length = net.mesh.edge_length
+        else:
+            cell, normal, _ = net.links.sides.T
+            length = np.bincount(cell, net.mesh.size[cell]*net.mesh.pitch[1-normal],
+                                 minlength=len(self.area))
         self.side = net.links.slab[:, None]*length
         self.variable = bool(self.config.get('autoNaturalConv') or (
             self.config.get('convectionInputMode') == 'conv_only' and

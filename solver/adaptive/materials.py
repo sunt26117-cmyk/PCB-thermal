@@ -37,6 +37,8 @@ class CopperLaw:
         foil = self.thickness[:, None] * width / (
             half*mesh.size[i]/k[:, i] + half*mesh.size[j]/k[:, j])
         apply_cut_rays(mesh, self.rays, foil, self.thickness, self.resin, copper)
+        if mesh.face_aperture is not None:
+            foil = foil * mesh.face_aperture[None, :]
         h = net.hanging
         hanging = links.foil[:, h] + links.substrate[:, h]
         hanging[:layers] = foil[:, h] + links.substrate[:layers, h]

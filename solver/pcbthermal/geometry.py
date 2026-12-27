@@ -138,11 +138,11 @@ def exact_coverage(poly, nx, ny, dx, dy):
     if sgn.size == 0:
         return out
     # One piece per (edge, column): the columns an edge spans, with the x range of the edge inside each one
-    c0 = np.maximum(np.floor(left / dx).astype(np.int64), 0)
-    c1 = np.minimum(np.floor(right / dx).astype(np.int64), nx - 1)
-    cnt = np.maximum(c1 - c0 + 1, 0)
-    e = np.repeat(np.arange(sgn.size), cnt)
-    col = np.repeat(c0, cnt) + (np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt))
+    c0 = np.maximum(np.floor(left / dx).astype(np.intp), 0)
+    c1 = np.minimum(np.floor(right / dx).astype(np.intp), nx - 1)
+    cnt = np.maximum(c1 - c0 + 1, 0).astype(np.intp, copy=False)
+    e = np.repeat(np.arange(sgn.size, dtype=np.intp), cnt)
+    col = np.repeat(c0, cnt) + (np.arange(int(cnt.sum()), dtype=np.intp) - np.repeat(np.cumsum(cnt) - cnt, cnt))
     xa = np.maximum(left[e], col * dx)
     xb = np.minimum(right[e], (col + 1) * dx)
     w = xb - xa
@@ -154,8 +154,8 @@ def exact_coverage(poly, nx, ny, dx, dy):
     s = sgn[e]
     lo, hi = np.minimum(ya, yb), np.maximum(ya, yb)
     # Grid lines Y_k = k dy, k = 0..ny: k <= klo lie at or below the piece, k >= khi at or above it, those between cross it
-    klo = np.floor(lo / dy).astype(np.int64)
-    khi = np.maximum(np.ceil(hi / dy).astype(np.int64), klo + 1)
+    klo = np.floor(lo / dy).astype(np.intp)
+    khi = np.maximum(np.ceil(hi / dy).astype(np.intp), klo + 1)
     phi = np.zeros((ny + 1, nx))
     # Below the piece: min(y, Y) = Y, so the sum is Y_k times the signed widths of the pieces with klo >= k (a reverse cumulative sum)
     low = np.zeros((ny + 1, nx))
@@ -171,10 +171,10 @@ def exact_coverage(poly, nx, ny, dx, dy):
     # On the lines that cross the piece: integral of y minus integral of max(y - Y, 0), the second being a trapezoid or a triangle
     k_from = np.maximum(klo + 1, 0)
     k_to = np.minimum(khi - 1, ny)
-    n = np.maximum(k_to - k_from + 1, 0)
+    n = np.maximum(k_to - k_from + 1, 0).astype(np.intp, copy=False)
     if n.sum():
-        r = np.repeat(np.arange(n.size), n)
-        k = np.repeat(k_from, n) + (np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n))
+        r = np.repeat(np.arange(n.size, dtype=np.intp), n)
+        k = np.repeat(k_from, n) + (np.arange(int(n.sum()), dtype=np.intp) - np.repeat(np.cumsum(n) - n, n))
         Y = k * dy
         pq = ya[r] - Y, yb[r] - Y
         pp, qq = np.maximum(pq[0], 0.0), np.maximum(pq[1], 0.0)
@@ -256,11 +256,11 @@ def _line_lengths(poly, n_lines, spacing, n_seg, seg, axis, shift):
     w0, w1 = (a[:, 1], b[:, 1]) if axis == 0 else (a[:, 0], b[:, 0])
     lo, hi = np.minimum(u0, u1), np.maximum(u0, u1)
     # Candidate lines of every edge with one line of slack: the exact half-open test below decides on the same position for every edge
-    j0 = np.floor((lo - shift) / spacing).astype(np.int64)
-    j1 = np.ceil((hi - shift) / spacing).astype(np.int64)
-    cnt = np.clip(j1 - j0 + 1, 0, None)
-    e = np.repeat(np.arange(len(a)), cnt)
-    j = j0[e] + (np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt))
+    j0 = np.floor((lo - shift) / spacing).astype(np.intp)
+    j1 = np.ceil((hi - shift) / spacing).astype(np.intp)
+    cnt = np.clip(j1 - j0 + 1, 0, None).astype(np.intp, copy=False)
+    e = np.repeat(np.arange(len(a), dtype=np.intp), cnt)
+    j = j0[e] + (np.arange(int(cnt.sum()), dtype=np.intp) - np.repeat(np.cumsum(cnt) - cnt, cnt))
     pos = j * spacing + shift
     keep = (j >= 1) & (j <= n_lines) & (((u0[e] <= pos) & (u1[e] > pos)) | ((u1[e] <= pos) & (u0[e] > pos)))
     e, j, pos = e[keep], j[keep], pos[keep]
@@ -427,9 +427,9 @@ def signed_distance_to_outline(poly, x, y):
     # The piece count is bounded: a long zigzag outline would otherwise need perimeter / (diag / 2000) pieces (40 million for 20 000 edges of the diagonal);
     # a coarser piece only widens the certified search (more points fall back to the exact test), it never changes the answer
     piece = max(diag / 2000.0, float(seg_len.sum()) / OUTLINE_MAX_PIECES, 1e-12)
-    parts = np.maximum(np.ceil(seg_len / piece).astype(np.int64), 1)
-    seg_of = np.repeat(np.arange(len(p)), parts)
-    k_in = np.arange(parts.sum()) - np.repeat(np.cumsum(parts) - parts, parts)
+    parts = np.maximum(np.ceil(seg_len / piece).astype(np.intp), 1)
+    seg_of = np.repeat(np.arange(len(p), dtype=np.intp), parts)
+    k_in = np.arange(int(parts.sum()), dtype=np.intp) - np.repeat(np.cumsum(parts) - parts, parts)
     pa = a[seg_of] + ab[seg_of] * (k_in / parts[seg_of])[:, None]
     pb = a[seg_of] + ab[seg_of] * ((k_in + 1) / parts[seg_of])[:, None]
     mid = 0.5 * (pa + pb)
@@ -1213,11 +1213,11 @@ def polygon_is_simple(poly):
         # Largest run of edges whose candidate pairs fit in one block (at least one edge)
         s1 = int(np.searchsorted(cum, cum[s0] + block, side="right")) - 1
         s1 = min(max(s1, s0 + 1), m)
-        c = cnt[s0:s1]
+        c = cnt[s0:s1].astype(np.intp, copy=False)
         total = int(c.sum())
         if total:
-            si = np.repeat(np.arange(s0, s1), c)
-            start = np.repeat(cum[s0:s1] - cum[s0], c)
+            si = np.repeat(np.arange(s0, s1, dtype=np.intp), c)
+            start = np.repeat((cum[s0:s1] - cum[s0]).astype(np.intp, copy=False), c)
             tj = np.arange(total) - start + si + 1               # Later sorted position of each partner
             keep = (ylo[si] <= yhi[tj]) & (ylo[tj] <= yhi[si])
             si, tj = si[keep], tj[keep]
@@ -1320,3 +1320,367 @@ def nearest_vertex(poly, point):
     d = np.hypot(p[:, 0] - point[0], p[:, 1] - point[1])
     k = int(np.argmin(d))
     return k, float(d[k])
+
+
+def points_in_rings(px, py, rings):
+    """!
+    @brief Union-safe point-in-board test for (outer, *holes) in metres.
+    @details Unlike bridged even-odd testing, overlapping or duplicate holes never flip back to solid board.
+    """
+    if not rings:
+        return np.ones(np.shape(px), dtype=bool)
+    inside = points_in_polygon(px, py, rings[0])
+    for hole in rings[1:]:
+        if not np.any(inside):
+            break
+        h = np.asarray(hole, dtype=float)
+        lo = h.min(axis=0)
+        hi = h.max(axis=0)
+        cand = inside & (px >= lo[0]) & (px <= hi[0]) & (py >= lo[1]) & (py <= hi[1])
+        if np.any(cand):
+            inside = inside.copy() if inside is not None else inside
+            inside[cand] &= ~points_in_polygon(px[cand], py[cand], h)
+    return inside
+
+
+def rings_coverage(rings, nx, ny, dx, dy, origin=(0.0, 0.0)):
+    """!
+    @brief Exact board coverage fraction in [0, 1] for (outer, *holes) on an (ny, nx) grid starting at `origin`.
+    @details Holes are evaluated on their local bounding slices and subtracted safely. Any cell simultaneously cut
+             by the outer contour and a hole (or two overlapping holes) is resolved with sub-cell union sampling.
+    """
+    if not rings:
+        return np.ones((ny, nx), dtype=float)
+    ox, oy = float(origin[0]), float(origin[1])
+    shift = np.array([ox, oy], dtype=float)
+    outer = np.asarray(rings[0], dtype=float) - shift
+    cov = exact_coverage(outer, nx, ny, dx, dy)
+    holes = [np.asarray(h, dtype=float) - shift for h in rings[1:]]
+    if not holes:
+        return cov
+    w_box, h_box = nx * dx, ny * dy
+    doubly_cut = np.zeros((ny, nx), dtype=bool)
+    hole_hit = np.zeros((ny, nx), dtype=bool)
+    for hole in holes:
+        lo = hole.min(axis=0)
+        hi = hole.max(axis=0)
+        if hi[0] <= 0.0 or lo[0] >= w_box or hi[1] <= 0.0 or lo[1] >= h_box:
+            continue
+        c0 = max(0, int(math.floor(lo[0] / dx)))
+        c1 = min(nx, int(math.ceil(hi[0] / dx)))
+        r0 = max(0, int(math.floor(lo[1] / dy)))
+        r1 = min(ny, int(math.ceil(hi[1] / dy)))
+        if c1 <= c0 or r1 <= r0:
+            continue
+        h_cov = exact_coverage(hole - np.array([c0 * dx, r0 * dy]), c1 - c0, r1 - r0, dx, dy)
+        sub = cov[r0:r1, c0:c1]
+        hit = h_cov > 0.0
+        # Flag cells cut by both outer & hole, or hit by two holes, for exact union sub-sampling.
+        doubly_cut[r0:r1, c0:c1] |= (((sub > 0.0) & (sub < 1.0) & hit) | (hole_hit[r0:r1, c0:c1] & hit))
+        hole_hit[r0:r1, c0:c1] |= hit
+        cov[r0:r1, c0:c1] = np.maximum(0.0, sub - h_cov)
+    if np.any(doubly_cut):
+        # Resolve only the few doubly-cut cells via 8x8 union sampling (zero full-board allocation).
+        n_sub = BOARD_SAMPLES
+        sub_off = (np.arange(n_sub) + 0.5) / n_sub
+        rs, cs = np.nonzero(doubly_cut)
+        sx = (cs[:, None] + sub_off[None, :]) * dx
+        sy = (rs[:, None] + sub_off[None, :]) * dy
+        gx = np.broadcast_to(sx[:, None, :], (rs.size, n_sub, n_sub))
+        gy = np.broadcast_to(sy[:, :, None], (rs.size, n_sub, n_sub))
+        shifted_rings = (outer, *holes)
+        cov[rs, cs] = points_in_rings(gx, gy, shifted_rings).mean(axis=(1, 2))
+    cov[cov < _EXACT_SNAP] = 0.0
+    cov[cov > 1.0 - _EXACT_SNAP] = 1.0
+    return cov
+
+
+def _axis_crossing_count(coord_fixed, lo_var, hi_var, poly, axis):
+    """!
+    @brief Count strict interior crossings of axis-aligned segments with closed polygon edges.
+    @param axis 0 for horizontal segments (y fixed, x in (lo, hi)); 1 for vertical segments (x fixed, y in (lo, hi)).
+    """
+    p = np.asarray(poly, dtype=float)
+    if len(p) < 3 or len(coord_fixed) == 0:
+        return np.zeros(len(coord_fixed), dtype=np.int32)
+    u = p[:, axis]
+    v = p[:, 1 - axis]
+    u1 = np.roll(u, -1)
+    v1 = np.roll(v, -1)
+    counts = np.zeros(len(coord_fixed), dtype=np.int32)
+    # Process in small chunks so memory stays tiny even on dense outlines
+    chunk = 4096
+    for s0 in range(0, len(coord_fixed), chunk):
+        s1 = min(s0 + chunk, len(coord_fixed))
+        cf = coord_fixed[s0:s1, None]
+        lo = lo_var[s0:s1, None]
+        hi = hi_var[s0:s1, None]
+        straddle = (v[None, :] > cf) != (v1[None, :] > cf)
+        if not np.any(straddle):
+            continue
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cross = u[None, :] + (cf - v[None, :]) * (u1[None, :] - u[None, :]) / (v1[None, :] - v[None, :])
+        hit = straddle & (cross > lo) & (cross < hi)
+        counts[s0:s1] = hit.sum(axis=1)
+    return counts
+
+
+def axis_segments_blocked_by_rings(coord_fixed, lo_var, hi_var, axis, rings):
+    """!
+    @brief Whether axis-aligned center-to-center segments cross an air gap (slot, hole, or concave notch).
+    @param axis 0 for horizontal segments (fixed y, x from lo_var to hi_var); 1 for vertical segments.
+    @return Boolean array of length N, True where an air void strictly separates the two endpoints.
+    """
+    n = len(coord_fixed)
+    blocked = np.zeros(n, dtype=bool)
+    if not rings or n == 0:
+        return blocked
+    if axis == 0:
+        x0, y0 = lo_var, coord_fixed
+        x1, y1 = hi_var, coord_fixed
+    else:
+        x0, y0 = coord_fixed, lo_var
+        x1, y1 = coord_fixed, hi_var
+    xm, ym = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+
+    outer = np.asarray(rings[0], dtype=float)
+    # Outer concave notch check: both endpoints inside outer, but segment exits into air and re-enters (>=2 crossings)
+    both_in_outer = points_in_polygon(x0, y0, outer) & points_in_polygon(x1, y1, outer)
+    if np.any(both_in_outer):
+        idx = np.flatnonzero(both_in_outer)
+        cnt = _axis_crossing_count(coord_fixed[idx], lo_var[idx], hi_var[idx], outer, axis)
+        blocked[idx] |= (cnt >= 2) | ~points_in_polygon(xm[idx], ym[idx], outer)
+
+    # Interior hole/slot check: segment crossing a hole (>=2 crossings) or midpoint inside a hole when neither is a sliver-inside
+    for hole in rings[1:]:
+        h = np.asarray(hole, dtype=float)
+        hlo = h.min(axis=0)
+        hhi = h.max(axis=0)
+        cand = (~blocked) & (np.maximum(x0, x1) >= hlo[0]) & (np.minimum(x0, x1) <= hhi[0]) & (np.maximum(y0, y1) >= hlo[1]) & (np.minimum(y0, y1) <= hhi[1])
+        if not np.any(cand):
+            continue
+        idx = np.flatnonzero(cand)
+        cnt = _axis_crossing_count(coord_fixed[idx], lo_var[idx], hi_var[idx], h, axis)
+        in0 = points_in_polygon(x0[idx], y0[idx], h)
+        in1 = points_in_polygon(x1[idx], y1[idx], h)
+        in_mid = points_in_polygon(xm[idx], ym[idx], h)
+        # Block if segment traverses through the hole (>=2 crossings), or both centers are outside hole with midpoint inside, or both centers are inside hole
+        blocked[idx] |= (cnt >= 2) | (in_mid & (~in0) & (~in1)) | (in0 & in1)
+    return blocked
+
+
+def rings_face_apertures(rings, nx, ny, dx, dy, cover=None, origin=(0.0, 0.0)):
+    """!
+    @brief Open fraction of every interior face for (outer, *holes), zeroing faces blocked by narrow air slots or notches.
+    """
+    if not rings:
+        return np.ones((ny, max(nx - 1, 0))), np.ones((max(ny - 1, 0), nx))
+    ox, oy = float(origin[0]), float(origin[1])
+    shift = np.array([ox, oy], dtype=float)
+    outer = np.asarray(rings[0], dtype=float) - shift
+    holes = [np.asarray(h, dtype=float) - shift for h in rings[1:]]
+    ax, ay = face_apertures(outer, nx, ny, dx, dy, cover=None)
+    w_box, h_box = nx * dx, ny * dy
+    for hole in holes:
+        lo = hole.min(axis=0)
+        hi = hole.max(axis=0)
+        if hi[0] <= 0.0 or lo[0] >= w_box or hi[1] <= 0.0 or lo[1] >= h_box:
+            continue
+        c0 = max(0, int(math.floor(lo[0] / dx)) - 1)
+        c1 = min(nx, int(math.ceil(hi[0] / dx)) + 1)
+        r0 = max(0, int(math.floor(lo[1] / dy)) - 1)
+        r1 = min(ny, int(math.ceil(hi[1] / dy)) + 1)
+        if c1 <= c0 or r1 <= r0:
+            continue
+        hx, hy = face_apertures(hole - np.array([c0 * dx, r0 * dy]), c1 - c0, r1 - r0, dx, dy, cover=None)
+        if c1 - c0 > 1:
+            ax[r0:r1, c0:c1 - 1] = np.maximum(0.0, ax[r0:r1, c0:c1 - 1] - hx)
+        if r1 - r0 > 1:
+            ay[r0:r1 - 1, c0:c1] = np.maximum(0.0, ay[r0:r1 - 1, c0:c1] - hy)
+    for a in (ax, ay):
+        a[a < _EXACT_SNAP] = 0.0
+        a[a > 1.0 - _EXACT_SNAP] = 1.0
+
+    # Block any face whose center-to-center segment crosses a sub-cell air slot, hole, or concave notch.
+    shifted_rings = (outer, *holes)
+    if cover is not None:
+        c = np.asarray(cover)
+        cand_x = (ax > 0.0) & ((c[:, :-1] < 1.0) | (c[:, 1:] < 1.0))
+        cand_y = (ay > 0.0) & ((c[:-1, :] < 1.0) | (c[1:, :] < 1.0))
+    else:
+        cand_x = ax > 0.0
+        cand_y = ay > 0.0
+    # Also include any face inside a hole bounding box even if both cells appear nearly full (e.g. razor-thin slot)
+    for hole in holes:
+        lo = hole.min(axis=0)
+        hi = hole.max(axis=0)
+        if hi[0] <= 0.0 or lo[0] >= w_box or hi[1] <= 0.0 or lo[1] >= h_box:
+            continue
+        c0 = max(0, int(math.floor(lo[0] / dx)) - 1)
+        c1 = min(nx, int(math.ceil(hi[0] / dx)) + 1)
+        r0 = max(0, int(math.floor(lo[1] / dy)) - 1)
+        r1 = min(ny, int(math.ceil(hi[1] / dy)) + 1)
+        if c1 - c0 > 1:
+            cand_x[r0:r1, c0:c1 - 1] |= ax[r0:r1, c0:c1 - 1] > 0.0
+        if r1 - r0 > 1:
+            cand_y[r0:r1 - 1, c0:c1] |= ay[r0:r1 - 1, c0:c1] > 0.0
+
+    if np.any(cand_x):
+        rr, cc = np.nonzero(cand_x)
+        blk = axis_segments_blocked_by_rings((rr + 0.5) * dy, (cc + 0.5) * dx, (cc + 1.5) * dx, 0, shifted_rings)
+        if np.any(blk):
+            ax[rr[blk], cc[blk]] = 0.0
+    if np.any(cand_y):
+        rr, cc = np.nonzero(cand_y)
+        blk = axis_segments_blocked_by_rings((cc + 0.5) * dx, (rr + 0.5) * dy, (rr + 1.5) * dy, 1, shifted_rings)
+        if np.any(blk):
+            ay[rr[blk], cc[blk]] = 0.0
+
+    if cover is not None:
+        c = np.asarray(cover)
+        # Keep exact 1.0 only where both cells are whole AND not blocked by an interior slot
+        whole_x = (c[:, :-1] >= 1.0) & (c[:, 1:] >= 1.0) & (ax > 0.0)
+        whole_y = (c[:-1, :] >= 1.0) & (c[1:, :] >= 1.0) & (ay > 0.0)
+        ax[whole_x] = 1.0
+        ay[whole_y] = 1.0
+    return ax, ay
+
+
+def rings_edge_lengths(rings, nx, ny, dx, dy, active, origin=(0.0, 0.0)):
+    """!
+    @brief Exact sidewall edge length per active cell for (outer, *holes), redistributing sliver perimeter to nearest active cell.
+    """
+    if not rings:
+        return np.zeros((ny, nx), dtype=float)
+    shift = np.array([float(origin[0]), float(origin[1])], dtype=float)
+    w_box, h_box = nx * dx, ny * dy
+    out = np.zeros((ny, nx), dtype=float)
+    for ri, ring in enumerate(rings):
+        p = np.asarray(ring, dtype=float) - shift
+        if len(p) < 3:
+            continue
+        lo, hi = p.min(axis=0), p.max(axis=0)
+        if hi[0] < -dx or lo[0] > w_box + dx or hi[1] < -dy or lo[1] > h_box + dy:
+            continue
+        out += edge_length_per_cell(p, nx, ny, dx, dy, hole=(ri > 0))
+    active = np.asarray(active, dtype=bool)
+    lost = (out > 0.0) & ~active
+    if not np.any(lost) or not np.any(active):
+        return out * active
+    far = None
+    for i, j in zip(*np.nonzero(lost)):
+        i0, j0 = max(i - 2, 0), max(j - 2, 0)
+        ci, cj = np.nonzero(active[i0:i + 3, j0:j + 3])
+        if ci.size:
+            ci, cj = ci + i0, cj + j0
+        else:
+            if far is None:
+                from scipy.spatial import cKDTree
+                ai, aj = np.nonzero(active)
+                far = (ai, aj, cKDTree(np.column_stack([aj * dx, ai * dy])))
+            ai, aj, tree = far
+            d0 = tree.query([j * dx, i * dy])[0]
+            sel = np.sort(np.asarray(
+                tree.query_ball_point([j * dx, i * dy], r=d0 * (1.0 + 1e-6) + 1e-12 * max(dx, dy)),
+                dtype=np.int64,
+            ))
+            ci, cj = ai[sel], aj[sel]
+        d = np.hypot((cj - j) * dx, (ci - i) * dy)
+        best = d <= d.min() * (1.0 + 1e-9)
+        np.add.at(out, (ci[best], cj[best]), out[i, j] / int(best.sum()))
+        out[i, j] = 0.0
+    return out * active
+
+
+def _poly_line_intervals(poly, axis, coord):
+    """Return sorted disjoint [a, b] intervals along 1-axis where line u=coord is inside poly."""
+    p = np.asarray(poly, dtype=float)
+    if len(p) < 3:
+        return []
+    u0 = p[:, axis]
+    u1 = np.roll(u0, -1)
+    keep = ((u0 <= coord) & (u1 > coord)) | ((u1 <= coord) & (u0 > coord))
+    if not np.any(keep):
+        return []
+    w0 = p[:, 1 - axis][keep]
+    w1 = np.roll(p[:, 1 - axis], -1)[keep]
+    ua, ub = u0[keep], u1[keep]
+    w = np.sort(w0 + (coord - ua) / (ub - ua) * (w1 - w0))
+    n = (len(w) // 2) * 2
+    return [(float(w[k]), float(w[k + 1])) for k in range(0, n, 2) if w[k + 1] > w[k]]
+
+
+def _subtract_intervals(base, holes):
+    """Subtract 1D intervals `holes` from sorted disjoint `base` intervals."""
+    out = list(base)
+    for ha, hb in holes:
+        if not out:
+            break
+        nxt = []
+        for a, b in out:
+            if hb <= a or ha >= b:
+                nxt.append((a, b))
+            else:
+                if ha > a:
+                    nxt.append((a, ha))
+                if hb < b:
+                    nxt.append((hb, b))
+        out = nxt
+    return out
+
+
+def segments_open_fraction(coord_normal, lo_tan, hi_tan, axis, rings, eps):
+    """!
+    @brief Exact open fraction in [0, 1] of M axis-aligned face segments against (outer, *holes).
+    @param coord_normal Normal coordinate of each face (M,) in metres.
+    @param lo_tan Start coordinate along tangent axis (M,) in metres.
+    @param hi_tan End coordinate along tangent axis (M,) in metres.
+    @param axis 0 for vertical faces (fixed x, span y); 1 for horizontal faces (fixed y, span x).
+    @param rings Sequence (outer, *holes) in metres.
+    @param eps Small normal offset for two-sided conservative face aperture.
+    """
+    m = len(coord_normal)
+    if m == 0 or not rings:
+        return np.ones(m, dtype=float)
+    outer = np.asarray(rings[0], dtype=float)
+    holes = []
+    for h in rings[1:]:
+        arr = np.asarray(h, dtype=float)
+        if len(arr) >= 3:
+            holes.append((arr, float(arr[:, axis].min()), float(arr[:, axis].max())))
+
+    def eval_line(c, lo_arr, hi_arr):
+        solid = _poly_line_intervals(outer, axis, c)
+        if not solid:
+            return np.zeros(len(lo_arr), dtype=float)
+        for h_arr, h_min, h_max in holes:
+            if h_min <= c <= h_max:
+                h_int = _poly_line_intervals(h_arr, axis, c)
+                if h_int:
+                    solid = _subtract_intervals(solid, h_int)
+                    if not solid:
+                        return np.zeros(len(lo_arr), dtype=float)
+        total = np.zeros(len(lo_arr), dtype=float)
+        for a, b in solid:
+            total += np.maximum(0.0, np.minimum(hi_arr, b) - np.maximum(lo_arr, a))
+        span = np.maximum(hi_arr - lo_arr, 1e-30)
+        return np.clip(total / span, 0.0, 1.0)
+
+    out = np.zeros(m, dtype=float)
+    # Group faces sharing the same normal grid line (rounded to 1e-12 m to avoid float noise).
+    keys = np.round(coord_normal * 1e12).astype(np.int64)
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    splits = np.flatnonzero(np.diff(sorted_keys)) + 1
+    for grp in np.split(order, splits):
+        c = float(coord_normal[grp[0]])
+        lo_g = lo_tan[grp]
+        hi_g = hi_tan[grp]
+        f_minus = eval_line(c - eps, lo_g, hi_g)
+        f_plus = eval_line(c + eps, lo_g, hi_g)
+        out[grp] = np.minimum(f_minus, f_plus)
+    out[out < _EXACT_SNAP] = 0.0
+    out[out > 1.0 - _EXACT_SNAP] = 1.0
+    return out
+
+

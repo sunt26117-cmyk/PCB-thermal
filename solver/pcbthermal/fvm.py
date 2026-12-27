@@ -32,7 +32,7 @@ from scipy.sparse import csgraph
 
 from . import copper, memory, blocks, laminate, viawell, thickness
 from .geometry import (edge_length_per_cell, cover_centroids, part_weights, edge_length_on_board, nearest_active_cell, coverage_fraction, cell_index_of_point, polygon_centroid, zone_fill,
-                       face_apertures, signed_distance_to_outline)
+                       face_apertures, rings_face_apertures, rings_edge_lengths, signed_distance_to_outline)
 from .results import SteadyResult, TransientResult
 from .numfmt import num
 
@@ -291,8 +291,7 @@ class Network:
         self.cut_links = bool(cut_cells) and self.mesh_polygon is not None
         self.mesh_edges = None
         if b.mesh_rings:
-            self.mesh_edges = sum(edge_length_per_cell(ring, nx, ny, dx, dy, hole=i > 0)
-                                  for i, ring in enumerate(b.mesh_rings)) * self.active
+            self.mesh_edges = rings_edge_lengths(b.mesh_rings, nx, ny, dx, dy, self.active)
 
         # --- Sheet conductance (W/K) and heat capacity (J/K) of every cell
         tc = t_cu[:, None, None]
@@ -355,8 +354,12 @@ class Network:
         pin_extra = self._add_ladder(b, cell) if use_rule else None      # After the edge conductance: the new nodes take their share of it from the copper nodes
         self.aperture = None
         if self.cut_links:
-            # Open fraction of every interior face (only the board edge cuts a face); a face between two whole cells is exactly 1
-            self.aperture = face_apertures(self.mesh_polygon, nx, ny, dx, dy, cover=self.cover)
+            # Open fraction of every interior face (only the board edge/holes/slots cut a face); blocks cross-slot conduction.
+            rings = b.rings()
+            if rings:
+                self.aperture = rings_face_apertures(rings, nx, ny, dx, dy, cover=self.cover)
+            else:
+                self.aperture = face_apertures(self.mesh_polygon, nx, ny, dx, dy, cover=self.cover)
         if self.cut_edge and b.h_side:
             self.g_side = self._cut_edge_film(self.g_side)
         self.g_amb = self.g_top + self.g_bottom + self.g_heatsink + self.g_side + self.g_block
@@ -623,7 +626,8 @@ class Network:
                     for layer in self.copper.layers:
                         red = np.where(self.cover > 0, np.maximum(s_pre[layer] - self.S[layer], 0.0) / self.cover, 0.0)
                         self._lateral[layer] = self.copper.lateral(layer, a_full[layer], b_bare[layer], red, self.cover, self.ny, self.nx, b.width, b.height,
-                                                                   outline=self.mesh_polygon if self.cut_links else None)
+                                                                   outline=self.mesh_polygon if self.cut_links else None,
+                                                                   rings=b.rings() if self.cut_links else ())
                 # Keep the sheet for subsequent nonlinear reassembly.
         return self._lateral
 

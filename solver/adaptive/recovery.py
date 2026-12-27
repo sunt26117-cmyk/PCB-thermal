@@ -57,6 +57,8 @@ def display_field(net, state):
         chunks = list(_overlap(mesh, low, high))
         rows, cols, area = (np.concatenate(v) for v in zip(*chunks))
         del chunks, pixels, x, y
+        if mesh.cover is not None:
+            area = area * mesh.cover[cols]
         total = np.bincount(rows, area, minlength=nx*ny)
         area /= total[rows]
         shape = (ny*nx, len(mesh.size))

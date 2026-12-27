@@ -30,7 +30,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from . import uicontext
-from .geometry import exact_coverage, face_apertures, zone_fill
+from .geometry import exact_coverage, face_apertures, rings_coverage, rings_face_apertures, zone_fill
 from .numfmt import num
 
 log = logging.getLogger(__name__)
@@ -448,7 +448,7 @@ class CopperSource:
         fine_enough = max(width / n_cols, height / n_rows) <= self.pix * (1.0 + 1e-9)
         return (sample_coverage if fine_enough else resample_coverage)(self.raster(layer), self.pix, width, height, n_rows, n_cols)
 
-    def lateral(self, layer, a_full, b_bare, reduction, cover, ny, nx, width, height, nodes=False, outline=None):
+    def lateral(self, layer, a_full, b_bare, reduction, cover, ny, nx, width, height, nodes=False, outline=None, rings=()):
         """!
         @brief The in-plane face conductances of one imported layer on the reduced sheet.
         @details The pixel sheet is b + coverage (a - b) (the program's two-phase formula per pixel), minus `reduction` (the sheet conductance per area that the laminate rule took
@@ -488,9 +488,9 @@ class CopperSource:
             s4 -= reduction.astype(np.float32)[:, None, :, None]                  # the laminate the copper node no longer carries
         np.maximum(s, 0.0, out=s)
         masked = None
-        if outline is not None and not nodes:
+        if (outline is not None or rings) and not nodes:
             try:
-                masked = self._outline_faces(s, n, outline, cover, ny, nx, dx, dy)
+                masked = self._outline_faces(s, n, outline, cover, ny, nx, dx, dy, rings=rings)
             except ValueError:
                 masked = None                                                       # too many edge crossings on the pixel grid: the cell cover below
         if masked is not None:
@@ -506,7 +506,7 @@ class CopperSource:
             gy[:, -1] *= 0.5
         return gx, gy
 
-    def _outline_faces(self, s, n, outline, cover, ny, nx, dx, dy):
+    def _outline_faces(self, s, n, outline, cover, ny, nx, dx, dy, rings=()):
         """!
         @brief The faces of an imported layer on a board with an outline: the outline at the pixel level where both cell centres are on the board, the aperture elsewhere.
         @details (1) Pixel mask: every pixel sheet times the exact share of the pixel on the board, so a face window that the outline cuts carries only the sheet that is on the
@@ -524,10 +524,14 @@ class CopperSource:
         @return Tuple (gx, gy) in W/K, shapes (ny, nx - 1) and (ny - 1, nx).
         @throws ValueError If the outline crosses too many grid lines for the exact cover.
         """
-        pixel_cover = _pixel_board_cover(outline, nx * n, ny * n, dx / n, dy / n)
+        if rings:
+            pixel_cover = _pixel_board_cover_rings(rings, nx * n, ny * n, dx / n, dy / n)
+            ax, ay = rings_face_apertures(rings, nx, ny, dx, dy, cover=cover)
+        else:
+            pixel_cover = _pixel_board_cover(outline, nx * n, ny * n, dx / n, dy / n)
+            ax, ay = face_apertures(outline, nx, ny, dx, dy, cover=cover)
         gx_u, gy_u = face_conductances(s, n, self.mapping)                          # the unmasked pixels (the sheet is physical: the cover is not applied)
         gx_m, gy_m = face_conductances(s * pixel_cover, n, self.mapping)
-        ax, ay = face_apertures(outline, nx, ny, dx, dy, cover=cover)
         gx_u *= ax * dy / dx
         gy_u *= ay * dx / dy
         gx_m *= dy / dx
@@ -537,7 +541,10 @@ class CopperSource:
         inside = pixel_cover[h::n, h::n] >= 0.5
         keep_x = inside[:, :-1] & inside[:, 1:]
         keep_y = inside[:-1, :] & inside[1:, :]
-        return np.where(keep_x, gx_m, gx_u), np.where(keep_y, gy_m, gy_u)
+        # Enforce zero conductance wherever the face aperture is zero (e.g. narrow air slot between active centers)
+        gx = np.where(ax > 0.0, np.where(keep_x, gx_m, gx_u), 0.0)
+        gy = np.where(ay > 0.0, np.where(keep_y, gy_m, gy_u), 0.0)
+        return gx, gy
 
 
 PIXEL_COVER_BAND = 1_000_000           # pixels of one band of the exact board cover on the pixel grid (the exact cover holds about 40 bytes per pixel while it runs)
@@ -565,6 +572,16 @@ def _pixel_board_cover(outline, cols, rows, px, py):
         r1 = min(rows, r0 + band)
         # (the outline shifted down so that row r0 starts at y = 0; parts of the outline outside the band are integrated as they are, column by column)
         out[r0:r1] = exact_coverage(p - np.array([0.0, r0 * py]), cols, r1 - r0, px, py)
+    return out
+
+
+def _pixel_board_cover_rings(rings, cols, rows, px, py):
+    """Banded union-safe exact pixel board cover for (outer, *holes)."""
+    out = np.empty((rows, cols), np.float32)
+    band = max(1, PIXEL_COVER_BAND // max(cols, 1))
+    for r0 in range(0, rows, band):
+        r1 = min(rows, r0 + band)
+        out[r0:r1] = rings_coverage(rings, cols, r1 - r0, px, py, origin=(0.0, r0 * py))
     return out
 
 
@@ -1115,6 +1132,55 @@ def import_copper(layers, outline=None, drills=(), pixel_mm=None, cell_mm=2.0, s
         inside = _inside_mask(outline.polygons, window, pixel_mm, rows, cols)
         if any(p.holes for p in outline.polygons):
             warnings.append("the outline has cut-outs: the copper inside them is cleared, but the plan grid still treats those cells as board")
+    cut_voids = []
+    for df in drills:
+        for h in df.holes:
+            plated = h.plated if h.plated is not None else df.plated
+            if h.is_slot and h.diameter > 0:
+                cut_voids.append(("slot", h.x - x0, h.y - y0, h.x_end - x0, h.y_end - y0, h.diameter * 0.5))
+            elif plated is False and h.diameter > 0:
+                cut_voids.append(("circle", h.x - x0, h.y - y0, h.diameter * 0.5))
+
+    def _clear_drilled_voids(cov):
+        if not cut_voids:
+            return
+        rh, rw = cov.shape
+        for item in cut_voids:
+            if item[0] == "circle":
+                _, cx, cy, rad = item
+                c0 = max(0, int(math.floor((cx - rad) / pixel_mm)))
+                c1 = min(rw, int(math.ceil((cx + rad) / pixel_mm)))
+                r0 = max(0, int(math.floor((height - (cy + rad)) / pixel_mm)))
+                r1 = min(rh, int(math.ceil((height - (cy - rad)) / pixel_mm)))
+                if c1 <= c0 or r1 <= r0:
+                    continue
+                xs = (np.arange(c0, c1) + 0.5) * pixel_mm
+                ys = height - (np.arange(r0, r1) + 0.5) * pixel_mm
+                hit = (xs[None, :] - cx) ** 2 + (ys[:, None] - cy) ** 2 <= rad * rad
+                cov[r0:r1, c0:c1][hit] = 0
+            else:
+                _, sx0, sy0, sx1, sy1, rad = item
+                lo_x, hi_x = min(sx0, sx1) - rad, max(sx0, sx1) + rad
+                lo_y, hi_y = min(sy0, sy1) - rad, max(sy0, sy1) + rad
+                c0 = max(0, int(math.floor(lo_x / pixel_mm)))
+                c1 = min(rw, int(math.ceil(hi_x / pixel_mm)))
+                r0 = max(0, int(math.floor((height - hi_y) / pixel_mm)))
+                r1 = min(rh, int(math.ceil((height - lo_y) / pixel_mm)))
+                if c1 <= c0 or r1 <= r0:
+                    continue
+                xs = (np.arange(c0, c1) + 0.5) * pixel_mm
+                ys = height - (np.arange(r0, r1) + 0.5) * pixel_mm
+                dx_s, dy_s = sx1 - sx0, sy1 - sy0
+                l2 = dx_s * dx_s + dy_s * dy_s
+                if l2 <= 1e-18:
+                    hit = (xs[None, :] - sx0) ** 2 + (ys[:, None] - sy0) ** 2 <= rad * rad
+                else:
+                    t = np.clip(((xs[None, :] - sx0) * dx_s + (ys[:, None] - sy0) * dy_s) / l2, 0.0, 1.0)
+                    px_s = sx0 + t * dx_s
+                    py_s = sy0 + t * dy_s
+                    hit = (xs[None, :] - px_s) ** 2 + (ys[:, None] - py_s) ** 2 <= rad * rad
+                cov[r0:r1, c0:c1][hit] = 0
+
     packed = []
     for lay in layers:
         msg = gerber.check_sample_spacing(lay, pixel_mm, supersample)
@@ -1123,6 +1189,7 @@ def import_copper(layers, outline=None, drills=(), pixel_mm=None, cell_mm=2.0, s
         cov = gerber.rasterize(lay, window, pixel_mm, supersample)
         if inside is not None:
             cov[~inside] = 0
+        _clear_drilled_voids(cov)
         packed.append(pack_coverage(cov))                                          # keep the text, free the array before the next layer is drawn
         del cov
     n = len(layers)

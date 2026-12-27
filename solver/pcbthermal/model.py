@@ -23,7 +23,7 @@ import numpy as np
 from . import defaults
 from .fileschema import ProjectFormatError, check_keys, check_problem_dict, guard
 from .geometry import (OUTLINE_MAX_EXTENT, OUTLINE_MAX_VERTICES, POLYGON_MAX_PAIRS, exact_coverage, coverage_fraction, discs_board_share, outline_extent,
-                       polygon_area, polygon_check_pairs, polygon_is_simple)
+                       polygon_area, polygon_area_signed, polygon_check_pairs, polygon_is_simple, rings_coverage)
 
 
 @dataclass
@@ -232,10 +232,17 @@ class Board:
     # parent in several pieces, so keep the uncut translated rings.
     mesh_rings: tuple = field(default=(), compare=False, repr=False)
 
+    def rings(self):
+        """Return tuple of (outer, *holes) in metres when non-rectangular or perforated, else ()."""
+        if self.mesh_rings:
+            return self.mesh_rings
+        if self.outline is not None:
+            return (self.outline,)
+        return ()
+
     def mesh_polygon(self):
         if not self.mesh_rings:
             return self.outline
-        from .geometry import polygon_area_signed
         outer, *holes = self.mesh_rings
         parts = [outer, outer[:1]]
         for hole in holes:
@@ -255,8 +262,8 @@ class Board:
     def cover(self, nx, ny, dx, dy, minimum=0.01):
         """!
         @brief Fraction of every grid cell that lies on the board.
-        @details All ones for a rectangular board; otherwise the exact area of the outline polygon in each cell
-                 (`geometry.exact_coverage`, no sampling; the area of the cover equals the polygon area up to the cells below `minimum`).
+        @details All ones for a rectangular board; otherwise the exact area of the outline/rings polygon in each cell
+                 (`geometry.rings_coverage`, no sampling except doubly-cut hole/edge cells).
                  Cells with less than `minimum` are taken as off the board.
         @param nx Number of cells along x.
         @param ny Number of cells along y.
@@ -265,18 +272,23 @@ class Board:
         @param minimum Smallest coverage kept.
         @return Array (ny, nx) with values in [0, 1].
         """
-        poly = self.mesh_polygon()
-        if poly is None:
+        rings = self.rings()
+        if not rings:
             return np.ones((ny, nx))
-        c = exact_coverage(poly, nx, ny, dx, dy)
+        c = rings_coverage(rings, nx, ny, dx, dy)
         return np.where(c >= minimum, c, 0.0)
 
     def board_area(self):
         """!
-        @brief Area of the board.
-        @return Area in square metres (the polygon area with an outline, width x height otherwise).
+        @brief Area of the board in square metres (subtracting internal cutouts, slots, and NPTH holes).
         """
-        return polygon_area(self.outline) if self.outline is not None else self.width * self.height
+        rings = self.rings()
+        if not rings:
+            return self.width * self.height
+        area = abs(polygon_area_signed(rings[0]))
+        for hole in rings[1:]:
+            area -= abs(polygon_area_signed(hole))
+        return max(0.0, float(area))
 
     def is_advanced(self):
         """!

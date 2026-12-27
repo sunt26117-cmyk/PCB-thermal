@@ -35,7 +35,10 @@ def _sources(problem, mesh, shape):
         for i in ids:
             a, b = low[i]
             c, d = high[i]
-            weights.append(geometry.polygon_overlap_area(poly, [(a,b), (c,b), (c,d), (a,d)]))
+            w_i = geometry.polygon_overlap_area(poly, [(a,b), (c,b), (c,d), (a,d)])
+            if mesh.cover is not None:
+                w_i *= float(mesh.cover[i])
+            weights.append(w_i)
         total = sum(weights)
         if total <= 0:
             raise ValueError('Heater outside resolved board')
@@ -49,6 +52,10 @@ def _boundary(board, mesh, links, prescribed):
     bottom = board.layers-1 if board.layers > 1 else -1
     g[bottom] += board.face_film_h(board.h_bottom, board.layers-1, mesh.copper[-1]) * mesh.area
     rhs = np.zeros_like(g)
+    if prescribed is None and mesh.edge_length is not None:
+        if board.h_side:
+            g += board.h_side * links.slab[:, None] * mesh.edge_length[None, :]
+        return g, rhs
     xy = mesh.centers
     for axis in (0, 1):
         for sign in (-1, 1):

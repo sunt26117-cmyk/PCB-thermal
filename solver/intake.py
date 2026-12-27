@@ -92,20 +92,24 @@ def archive(raw):
         notes.append(f'已识别导出软件：{gerber_profiles.profile_name(prof_choice.key)}')
     if len(outline_names) > 1:
         notes.append(f'检测到多个板框/机械层，已优先采用 {outline_names[0]}（忽略：{"、".join(outline_names[1:])}）')
+    def drill_item(n):
+        return dict(name=n, text=data[n], plated=kinds[n].plated)
     dns = [n for n, f in kinds.items() if f.kind == 'drill' and f.plated is not False]
-    drill = item(dns[0]) if dns else None
-    if len(dns) > 1:
-        drill['extra'] = [item(n) for n in dns[1:]]
-        notes.append('合并钻孔文件，按中心与孔径排重 · ' + '、'.join(dns))
     npth = [n for n, f in kinds.items() if f.kind == 'drill' and f.plated is False]
-    if npth: notes.append('非金属化孔未建模 · ' + '、'.join(npth))
+    all_drills = dns + npth
+    drill = drill_item(all_drills[0]) if all_drills else None
+    if len(all_drills) > 1:
+        drill['extra'] = [drill_item(n) for n in all_drills[1:]]
+        notes.append('合并钻孔文件，按类型、孔径与中心排重 · ' + '、'.join(all_drills))
+    if npth:
+        notes.append('已导入非金属化钻孔文件（计入安装孔/槽孔开口与侧壁） · ' + '、'.join(npth))
     if not edge: notes.append('未识别板框，先补选板框再核对坐标。')
-    if not drill: notes.append('未识别金属化钻孔。')
+    if not dns: notes.append('未识别金属化钻孔。')
     # Default non-NPTH drills to plated through-holes (PTH) so Altium/Mentor drills without explicit ;TYPE=PLATED aren't silently dropped
     has_unknown_plating = any(kinds[n].plated is None for n in dns)
-    pth = bool(drill)
-    if drill and has_unknown_plating:
-        notes.append('钻孔文件未显式标注镀层属性，已默认按金属化通孔 (PTH) 导入（已排除明确标注的 NPTH 文件）。')
+    pth = bool(dns)
+    if dns and has_unknown_plating:
+        notes.append('钻孔文件未显式标注镀层属性，已默认按金属化通孔 (PTH) 导入（已保留独立 NPTH 文件为非金属化孔）。')
     items = [item(n) for n in data if n.lower().endswith(('.csv', '.pos', '.tsv', '.txt')) and kinds[n].kind != 'drill']
     partslist=parts(items)
     silk_top = next((item(n) for n, f in kinds.items() if f.kind == 'silkscreen' and f.side == 'top'), None)
@@ -137,7 +141,7 @@ def archive(raw):
                         obj['source']='x3'
                     lbl=(c.value+' '+c.footprint).strip()
                     if lbl:obj.setdefault('label',lbl)
-    used=set(dns)|{n for n,f in cu}|{a['name'] for a in (edge,drill,silk_top,silk_bot) if a}
+    used=set(all_drills)|{n for n,f in cu}|{a['name'] for a in (edge,drill,silk_top,silk_bot) if a}
     notes.append('其余文件（不作铜层或通孔） '+'、'.join(n for n in data if n not in used))
     return dict(
         files=[item(n) for n,f in cu],
@@ -188,52 +192,144 @@ def flying(text):
             result[name]['pins'].append([pin,p['PIN_X']*unit,p['PIN_Y']*unit,p['NET_NAME']])
     return result
 
+EXACT_DEDUP_MM = 1e-4
+NEAR_DEDUP_POS_MM = 0.02
+NEAR_DEDUP_DIA_MM = 0.05
+
+
+def _slot_endpoints(h):
+    p0 = (h.x, h.y)
+    p1 = (h.x_end, h.y_end)
+    return (p0, p1) if p0 <= p1 else (p1, p0)
+
+
 def combined_drills(first, confirm, layers, notes):
     files = [first] + first.get('extra', [])
     stack = copper.copper_numbering(layers)
-    seen = {}
-    duplicates = 0
+    exact_duplicates = 0
+    near_duplicates = 0
     imported_vias = 0
-    skipped_slots = 0
-    skipped_npth = 0
-    out = []
+    imported_slots = 0
+    imported_npth = 0
+    out_files = []
+    # Spatial hash buckets keyed by (kind_tag, span_key) -> {(bx, by): [entry, ...]}
+    buckets = {}
     # Treat None as True by default so unknown-plating drills are never silently discarded
     treat_unknown_as_plated = (confirm is not False)
+
+    def _bucket_coords(x, y):
+        return (int(math.floor(x / NEAR_DEDUP_POS_MM)), int(math.floor(y / NEAR_DEDUP_POS_MM)))
+
     for f in files:
-        df = gerber.read_drill(f['text'], f.get('name', ''))
+        name = f.get('name', '')
+        text = f['text']
+        df = gerber.read_drill(text, name)
         if not copper.span_is_whole_board(df.span, stack):
-            raise ValueError('不支持盲埋孔 ' + f.get('name', ''))
-        if df.plated is None and treat_unknown_as_plated:
-            df = df._replace(plated=True)
+            raise ValueError('不支持盲埋孔 ' + name)
+        hint_plated = f.get('plated')
+        if hint_plated is None and df.plated is None and name:
+            det = gerber.detect_set([(name, text[:16000])]).get(name)
+            if det and det.kind == 'drill':
+                hint_plated = det.plated
+        if df.plated is None:
+            if hint_plated is False:
+                df = df._replace(plated=False)
+            elif hint_plated is True or treat_unknown_as_plated:
+                df = df._replace(plated=True)
+        span_key = tuple(sorted(df.span)) if df.span else (stack[0], stack[1])
+        df_idx = len(out_files)
         holes = []
+        out_files.append((df, holes))
         for h in df.holes:
-            plated = df.plated if h.plated is None else h.plated
+            # Explicit non-plated file hint overrides missing per-hole plating flag
+            plated = bool(df.plated if h.plated is None else h.plated)
+            h = h._replace(plated=plated)
+            kind_tag = ('slot_pth' if plated else 'slot_npth') if h.is_slot else ('via' if plated else 'npth')
+            bmap = buckets.setdefault((kind_tag, span_key), {})
+
             if h.is_slot:
-                skipped_slots += 1
+                p0, p1 = _slot_endpoints(h)
+                mx, my = 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])
+                bx, by = _bucket_coords(mx, my)
+                matched = None
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for entry in bmap.get((bx + dx, by + dy), ()):
+                            ep0, ep1, ed, e_df, e_hi = entry
+                            d0 = math.hypot(p0[0] - ep0[0], p0[1] - ep0[1])
+                            d1 = math.hypot(p1[0] - ep1[0], p1[1] - ep1[1])
+                            d_max = max(d0, d1)
+                            if d_max <= EXACT_DEDUP_MM:
+                                matched = ('exact', entry)
+                                break
+                            if d_max <= NEAR_DEDUP_POS_MM and abs(h.diameter - ed) <= NEAR_DEDUP_DIA_MM:
+                                matched = ('near', entry)
+                                break
+                        if matched is not None:
+                            break
+                    if matched is not None:
+                        break
+                if matched is not None:
+                    kind_m, entry = matched
+                    if h.diameter > entry[2]:
+                        entry[2] = h.diameter
+                        _, prev_holes = out_files[entry[3]]
+                        prev_holes[entry[4]] = prev_holes[entry[4]]._replace(diameter=h.diameter)
+                    if kind_m == 'exact':
+                        exact_duplicates += 1
+                    else:
+                        near_duplicates += 1
+                    continue
+                bmap.setdefault((bx, by), []).append([p0, p1, h.diameter, df_idx, len(holes)])
+                imported_slots += 1
                 holes.append(h)
                 continue
-            if not plated:
-                skipped_npth += 1
-                holes.append(h)
+
+            bx, by = _bucket_coords(h.x, h.y)
+            matched = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for entry in bmap.get((bx + dx, by + dy), ()):
+                        ex, ey, ed, e_df, e_hi = entry
+                        dist = math.hypot(h.x - ex, h.y - ey)
+                        if dist <= EXACT_DEDUP_MM:
+                            matched = ('exact', entry)
+                            break
+                        if dist <= NEAR_DEDUP_POS_MM and abs(h.diameter - ed) <= NEAR_DEDUP_DIA_MM:
+                            matched = ('near', entry)
+                            break
+                    if matched is not None:
+                        break
+                if matched is not None:
+                    break
+            if matched is not None:
+                kind_m, entry = matched
+                if h.diameter > entry[2]:
+                    entry[2] = h.diameter
+                    _, prev_holes = out_files[entry[3]]
+                    prev_holes[entry[4]] = prev_holes[entry[4]]._replace(diameter=h.diameter)
+                if kind_m == 'exact':
+                    exact_duplicates += 1
+                else:
+                    near_duplicates += 1
                 continue
-            key = round(h.x, 4), round(h.y, 4)
-            if key in seen:
-                if abs(seen[key] - h.diameter) > 0.05:
-                    # Keep the larger diameter instead of crashing on benign drill-file overlap
-                    seen[key] = max(seen[key], h.diameter)
-                duplicates += 1
-                continue
-            seen[key] = h.diameter
-            imported_vias += 1
-            holes.append(h._replace(plated=True) if h.plated is None else h)
-        out.append(df._replace(holes=holes))
+            bmap.setdefault((bx, by), []).append([h.x, h.y, h.diameter, df_idx, len(holes)])
+            if plated:
+                imported_vias += 1
+            else:
+                imported_npth += 1
+            holes.append(h)
+
+    out = [df._replace(holes=holes) for df, holes in out_files]
     parts_msg = [f'导入金属化过孔 {imported_vias} 个']
-    if duplicates:
-        parts_msg.append(f'去重 {duplicates} 个')
-    if skipped_npth:
-        parts_msg.append(f'忽略非金属化孔 {skipped_npth} 个')
-    if skipped_slots:
-        parts_msg.append(f'槽孔 {skipped_slots} 个（不作为过孔）')
+    if exact_duplicates:
+        parts_msg.append(f'精确去重 {exact_duplicates} 个')
+    if near_duplicates:
+        parts_msg.append(f'微偏移去重(≤{NEAR_DEDUP_POS_MM:g} mm) {near_duplicates} 个')
+    if imported_npth:
+        parts_msg.append(f'非金属化安装孔 {imported_npth} 个')
+    if imported_slots:
+        parts_msg.append(f'槽孔 {imported_slots} 个（计入板内开槽）')
     notes.append('钻孔统计：' + '，'.join(parts_msg) + '。')
     return out
 

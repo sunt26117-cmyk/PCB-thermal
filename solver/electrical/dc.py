@@ -142,7 +142,19 @@ class Circuit:
             i = min(ny-1, int(via.y/net.dy))
             extra.extend((layer*ny+i)*nx+j for layer in range(len(ids)))
         cells = np.concatenate((cells, np.asarray(extra, dtype=int)))
-        require(net.active.ravel()[cells % (nx*ny)].all(), '电热映射命中板框外的热单元，请细化热网格')
+        active_flat = net.active.ravel()
+        bad = np.flatnonzero(~active_flat[cells % (nx*ny)])
+        if bad.size:
+            for idx_b in bad:
+                layer_b, rem = divmod(int(cells[idx_b]), nx*ny)
+                row_b, col_b = divmod(rem, nx)
+                r0, r1 = max(0, row_b - 1), min(ny, row_b + 2)
+                c0, c1 = max(0, col_b - 1), min(nx, col_b + 2)
+                nr, nc = np.nonzero(net.active[r0:r1, c0:c1])
+                require(nr.size > 0, '电热映射命中板框外的热单元，请细化热网格')
+                nr, nc = nr + r0, nc + c0
+                best = int(np.argmin((nr - row_b)**2 + (nc - col_b)**2))
+                cells[idx_b] = (layer_b * ny + int(nr[best])) * nx + int(nc[best])
         columns = np.concatenate((self.pixel_node, np.arange(self.foil_count, self.size)))
         weights = np.concatenate((weights, np.ones(len(extra))))
         self.mapping = sp.csr_matrix((weights, (cells, columns)), shape=(net.K.shape[0], self.size))

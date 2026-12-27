@@ -76,21 +76,66 @@ def _import_artwork(files, edge, drill, pth, cell, pixel):
     return imp, drills, messages
 
 
+def _ring_contained_in_any(ring, existing_holes):
+    """Return True if all vertices (and centroid) of `ring` already lie inside one of `existing_holes`."""
+    if not existing_holes:
+        return False
+    from pcbthermal.geometry import points_in_polygon
+    pts = np.vstack((ring, ring.mean(axis=0, keepdims=True)))
+    for h in existing_holes:
+        lo = h.min(axis=0)
+        hi = h.max(axis=0)
+        if np.all((pts[:, 0] >= lo[0]) & (pts[:, 0] <= hi[0]) & (pts[:, 1] >= lo[1]) & (pts[:, 1] <= hi[1])):
+            if np.all(points_in_polygon(pts[:, 0], pts[:, 1], h)):
+                return True
+    return False
+
+
 def _mesh_rings(edge, drills, box):
-    origin = np.asarray(box[:2])
-    outer = edge.polygons[0].outer if edge else [
-        box[:2], (box[2], box[1]), box[2:], (box[0], box[3])]
-    rings = [np.asarray(outer, float)]
+    from pcbthermal.geometry import points_in_polygon, polygon_area_signed
+    origin = np.asarray(box[:2], float)
+    outer = np.asarray(edge.polygons[0].outer if edge else [
+        box[:2], (box[2], box[1]), box[2:], (box[0], box[3])], float)
+    if polygon_area_signed(outer) < 0:
+        outer = outer[::-1]
+    holes = []
     if edge:
-        rings.extend(np.asarray(h, float) for h in edge.polygons[0].holes)
+        for h in edge.polygons[0].holes:
+            hr = np.asarray(h, float)
+            if polygon_area_signed(hr) > 0:
+                hr = hr[::-1]
+            holes.append(hr)
+    box_lo, box_hi = np.asarray(box[:2], float), np.asarray(box[2:], float)
     for drill in drills:
+        df_plated = getattr(drill, 'plated', None)
         for hole in drill.holes:
-            if not hole.is_slot:
+            h_plated = getattr(hole, 'plated', None)
+            plated = df_plated if h_plated is None else h_plated
+            if hole.is_slot:
+                direction = np.arctan2(hole.y_end - hole.y, hole.x_end - hole.x)
+                angles = direction + np.linspace(-np.pi / 2, np.pi / 2, 33)
+                arc = hole.diameter / 2 * np.column_stack((np.cos(angles), np.sin(angles)))
+                ring = np.vstack((arc + (hole.x_end, hole.y_end), (hole.x, hole.y) - arc))
+                center = np.array([(hole.x + hole.x_end) * 0.5, (hole.y + hole.y_end) * 0.5])
+            elif plated is False and hole.diameter > 0:
+                # Discretize circular NPTH mounting/tooling hole as 64-gon (area error < 0.16%, perimeter error < 0.04%)
+                angles = np.linspace(0.0, -2.0 * np.pi, 64, endpoint=False)
+                r = hole.diameter * 0.5
+                ring = np.column_stack((hole.x + r * np.cos(angles), hole.y + r * np.sin(angles)))
+                center = np.array([hole.x, hole.y])
+            else:
                 continue
-            direction = np.arctan2(hole.y_end - hole.y, hole.x_end - hole.x)
-            angles = direction + np.linspace(-np.pi / 2, np.pi / 2, 33)
-            arc = hole.diameter / 2 * np.column_stack((np.cos(angles), np.sin(angles)))
-            rings.append(np.vstack((arc + (hole.x_end, hole.y_end), (hole.x, hole.y) - arc)))
+            rlo, rhi = ring.min(axis=0), ring.max(axis=0)
+            if rhi[0] < box_lo[0] or rlo[0] > box_hi[0] or rhi[1] < box_lo[1] or rlo[1] > box_hi[1]:
+                continue
+            if not np.any(points_in_polygon(np.r_[ring[:, 0], center[0]], np.r_[ring[:, 1], center[1]], outer)):
+                continue
+            if _ring_contained_in_any(ring, holes):
+                continue
+            if polygon_area_signed(ring) > 0:
+                ring = ring[::-1]
+            holes.append(ring)
+    rings = [outer, *holes]
     return tuple((ring - origin) * 0.001 for ring in rings) if len(rings) > 1 else ()
 
 
@@ -116,7 +161,7 @@ def board(d, meta=None, artwork=None):
         drill = json.dumps(d['drill'], sort_keys=True) if d.get('drill') else None
         imp, drills, warnings = _import_artwork(file_key, edge_text, drill, d.get('pth'), cell, pixel)
         notes.extend(warnings)
-        notes.extend(msg for msg in imp.warnings if 'routed slots' not in msg and 'cut-outs' not in msg)
+        notes.extend(msg for msg in imp.warnings if 'routed slots' not in msg and 'cut-outs' not in msg and 'not plated' not in msg)
         if artwork is not None:
             artwork.update(gerber_layers=layers, edge_outline=edge, board_box_mm=imp.box_mm)
             artwork['non_plated'] = [
@@ -128,7 +173,7 @@ def board(d, meta=None, artwork=None):
         p = imp.to_problem(thickness_mm=h)
         p.board.mesh_rings = _mesh_rings(edge, drills, imp.box_mm)
         if p.board.mesh_rings:
-            notes.append('已计入内轮廓及直线槽孔的开口与侧壁，槽端以折线近似，未计槽壁镀铜。')
+            notes.append('已计入内轮廓、直线槽孔及非金属化安装孔的开口与侧壁，弧端与圆孔以折线近似，未计槽壁镀铜。')
         if meta is not None:
             flashes, linked = attach_pins(candidates(layers, imp.box_mm), d.get('parts', {}), imp.box_mm, L)
             holes = {(round(v.x * 1000, 3), round(v.y * 1000, 3)) for v in p.vias}
@@ -602,11 +647,24 @@ def solve_prepared(d, context, observer=None):
         base_matrix, base_ground = K, ambient_g
         if 'thermal_factor' not in context:
             context['thermal_factor'] = FrozenFactor(net, border)
-        # Occluded surfaces and shared block nodes change the grounding paths.
-        if not np.all(ambient_g > 0):
+    # Check that every active thermal connected component has at least one dissipation anchor.
+    if not np.all(ambient_g > 0):
+        if adaptive:
             _, component = sp.csgraph.connected_components(K, directed=False)
             check(np.all(np.bincount(component, weights=ambient_g) > 0),
                   '存在没有散热路径的热网络连通分量')
+        else:
+            active_nodes = np.ones(len(C), dtype=bool)
+            if hasattr(net, 'active'):
+                act_board = np.broadcast_to(net.active[None], (net.nl, ny, nx)).ravel()
+                if net.drop is not None:
+                    act_board = act_board & ~net.drop.ravel()
+                active_nodes[:size] = act_board
+            keep = np.flatnonzero(active_nodes)
+            if keep.size:
+                _, component = sp.csgraph.connected_components(K.tocsr()[keep][:, keep], directed=False)
+                check(np.all(np.bincount(component, weights=ambient_g[keep]) > 0),
+                      '存在没有散热路径的热网络连通分量')
 
     def factor(A, bdr=border):
         if adaptive:
