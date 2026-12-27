@@ -1,10 +1,39 @@
 """Area projection from electrical squares and component footprints to leaves."""
+import hashlib
+import struct
 import numpy as np
 import scipy.sparse as sp
 import shapely
 from shapely import STRtree
 from shapely.ops import unary_union
 from pcbthermal import copper, geometry
+
+
+def problem_fingerprint(problem):
+    """Content key for geometry/copper caches (never an object id)."""
+    h = hashlib.blake2b(digest_size=16)
+    b = problem.board
+    h.update(np.asarray([b.width, b.height, b.layers, b.thickness], dtype=np.float64).tobytes())
+    for ring in b.rings():
+        arr = np.ascontiguousarray(ring, dtype=np.float64)
+        h.update(struct.pack('<Q', arr.shape[0]))
+        h.update(arr.tobytes())
+    for z in problem.zones:
+        h.update(struct.pack('<id', int(z.layer), float(z.fill)))
+        arr = np.ascontiguousarray(z.polygon, dtype=np.float64)
+        h.update(struct.pack('<Q', arr.shape[0]))
+        h.update(arr.tobytes())
+    imported = getattr(problem, 'imported', None)
+    if imported is not None:
+        h.update(struct.pack('<d', float(imported.pix_mm)))
+        h.update(str(getattr(imported, 'mapping', '')).encode())
+        for entry in getattr(imported, 'layers', ()):
+            h.update(struct.pack('<i', int(entry.get('index', -1))))
+            mask = entry.get('mask') or {}
+            h.update(str(mask.get('kind', '')).encode())
+            h.update(str(mask.get('data', '')).encode())
+            h.update(np.asarray(mask.get('shape', ()), dtype=np.int64).tobytes())
+    return h.hexdigest()
 
 
 def _squares(circuit):
@@ -167,7 +196,7 @@ def _extract_polygons(geom):
 
 def layer_islands(problem, mesh):
     """Preprocess and cache per-layer disjoint copper polygons and STRtrees on mesh."""
-    key = (id(problem), len(problem.zones))
+    key = (problem_fingerprint(problem),)
     cache = getattr(mesh, '_island_cache', None)
     if cache is not None and cache[0] == key:
         return cache[1]
@@ -199,7 +228,7 @@ def layer_islands(problem, mesh):
 
 def copper_area(problem, mesh):
     """Integrate coverage independently of the binary conduction channels."""
-    key = (id(problem), len(problem.zones))
+    key = (problem_fingerprint(problem),)
     cached = getattr(mesh, '_copper_area_cache', None)
     if cached is not None and cached[0] == key:
         return cached[1].copy()

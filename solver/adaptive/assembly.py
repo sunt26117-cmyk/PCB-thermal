@@ -48,9 +48,12 @@ def _sources(problem, mesh, shape):
 
 def _boundary(board, mesh, links, prescribed):
     g = np.zeros_like(links.sheet)
-    g[0] = board.face_film_h(board.h_top, 0, mesh.copper[0]) * mesh.area
+    fill = getattr(links, 'fill', None)
+    top_fill = fill[0] if fill is not None else mesh.copper[0]
+    g[0] = board.face_film_h(board.h_top, 0, top_fill) * mesh.area
     bottom = board.layers-1 if board.layers > 1 else -1
-    g[bottom] += board.face_film_h(board.h_bottom, board.layers-1, mesh.copper[-1]) * mesh.area
+    bottom_fill = fill[board.layers-1] if fill is not None else mesh.copper[-1]
+    g[bottom] += board.face_film_h(board.h_bottom, board.layers-1, bottom_fill) * mesh.area
     rhs = np.zeros_like(g)
     if prescribed is None and mesh.edge_length is not None:
         if board.h_side:

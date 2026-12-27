@@ -21,6 +21,7 @@
     "test:stage1": "python -B solver/verify_geometry_stage1.py",
     "test:stage2": "python -B solver/verify_geometry_stage2.py",
     "test:stage2a": "python -B solver/verify_stage2a_topology.py",
+    "test:stage2b": "python -B solver/verify_stage2b_exact.py",
     "test:stage3": "python -B solver/verify_geometry_stage3.py",
     "test:stage4": "python -B solver/verify_stage4_v25.py",
     "test:adaptive": "python -B solver/verify_adaptive.py",

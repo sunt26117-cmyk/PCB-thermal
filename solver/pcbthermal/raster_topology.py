@@ -7,6 +7,7 @@ set of unresolved pixels.  The electrical network, the adaptive thermal mesh
 and the local submodel all consume the same decisions.
 """
 from dataclasses import dataclass, field
+import hashlib
 import math
 
 import numpy as np
@@ -496,6 +497,11 @@ class RasterTopology:
         self.labels = self._labels_from_foil(self.foil)
         self.has_vector = bool(artwork.get('gerber_layers') and artwork.get('board_box_mm') is not None and
                                len(artwork.get('gerber_layers')) == board.layers)
+        signature = hashlib.blake2b(digest_size=16)
+        for arr in (self.raw, self.foil, self.blocked_x, self.blocked_y,
+                    self.unresolved_mask, self.cut_pixels):
+            signature.update(np.ascontiguousarray(arr).tobytes())
+        self.signature = signature.hexdigest()
 
     # ------------------------------------------------------------------
     # Thermal-face integration

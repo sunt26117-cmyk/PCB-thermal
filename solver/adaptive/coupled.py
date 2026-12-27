@@ -37,6 +37,23 @@ class JacobiCG:
         return x
 
 
+def raster_fine_cells(problem, cell_mm, level, max_extra_level=2, *, coarse=True):
+    """Return (adaptive base cell, full-fine reference cell) in mm.
+
+    The reference stays at the native raster pixel (or the requested fine cell
+    when that is finer).  The adaptive base may be coarser by up to the number
+    of local-dive levels, so R1-R4 can refine only the cells that need it.
+    """
+    base = max(.1, float(cell_mm) / (1 << int(level)))
+    source = copper.resolve(None, problem)
+    if source is None:
+        return base, base
+    reference = min(base, max(.1, source.pix * 1000.0))
+    extra = max(0, int(max_extra_level))
+    adaptive = min(base, max(.1, source.pix * 1000.0 * (1 << extra))) if coarse and extra > 0 else reference
+    return adaptive, reference
+
+
 class CoupledNetwork(Network):
     """Leaf DOFs remain distinct from the regular display dimensions."""
 
@@ -179,12 +196,14 @@ def prepare(problem, d, circuit, info, artwork):
     level = cfg.get('max_level', 2)
     if not isinstance(level, int) or not 0 <= level <= 8:
         raise ValueError('max_level 应为 0 到 8 的整数')
-    fine = max(.1, d['cell'] / (1 << level))
-    source = copper.resolve(None, problem)
-    if source is not None:
-        # Match the native mask pitch down to the regular solver's 0.1 mm floor.
-        fine = min(fine, max(.1, source.pix*1000))
-    meta = dict(mode='full_fine', fine_cell_mm=fine, max_level=level)
+    max_extra = int(cfg.get('max_extra_level', 2))
+    if not 0 <= max_extra <= 2:
+        raise ValueError('max_extra_level 应为 0 到 2 的整数')
+    fine, reference_fine = raster_fine_cells(
+        problem, d['cell'], level, max_extra, coarse=bool(cfg.get('coarse_raster', True))
+    )
+    meta = dict(mode='full_fine', fine_cell_mm=reference_fine,
+                base_fine_cell_mm=fine, max_level=level, max_extra_level=max_extra)
     nl = d['nonlinear']
     enclosed = (d.get('environment') or {}).get('mode', 'bare') != 'bare'
     board = problem.board
@@ -218,13 +237,14 @@ def prepare(problem, d, circuit, info, artwork):
     shared_topology = getattr(getattr(circuit, 'topology', None), 'raster_topology', None)
     mesh = build(problem, fine*(1 << level), level, cfg.get('halo', 2), seeds,
                  max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes,
-                 artwork=artwork, raster_topology=shared_topology)
+                 artwork=artwork, raster_topology=shared_topology,
+                 max_extra_level=max_extra, allow_coarse_raster=bool(copper.resolve(None, problem)))
     residual_message = residual_tier_check(mesh, getattr(circuit, 'net_tier', 'power'))
     if residual_message:
         info.setdefault('notes', []).append(residual_message)
     cells = len(mesh.size)
     n = cells * layers
-    ref_dof = exact_regular_dof(problem, fine)
+    ref_dof = exact_regular_dof(problem, reference_fine)
     ref_cells = ref_dof['active_cells']
     ref_nodes = ref_dof['active_dof']
     coverage = float(mesh.area[mesh.size < mesh.root_size].sum()/mesh.area.sum())
@@ -235,7 +255,7 @@ def prepare(problem, d, circuit, info, artwork):
                                    via_footprint_cells=via_cells) + overhead + n*per_node
     direct += 24*n*(3*enclosed + len({owner for owner, *_ in pads if owner is not None}))
     baseline = memory.estimate_bytes('fvm', ref_dof['solved_dof'], max(1, ref_cells),
-                                     factor=factor, via_footprint_cells=memory.via_cells(problem, fine))
+                                     factor=factor, via_footprint_cells=memory.via_cells(problem, reference_fine))
     baseline += overhead + ref_dof['solved_dof']*(24*len(d['sources'])+36)
     meta.update(refined_coverage=coverage, dof_ratio=ratio, candidate_nodes=n,
                 reference_nodes=ref_nodes, reference_solved_nodes=ref_dof['solved_dof'],
