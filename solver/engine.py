@@ -984,6 +984,14 @@ def solve_prepared(d, context, observer=None):
         )
         return verdict
 
+    def _guard_result_pack():
+        if not field_moments:
+            return
+        # Stacking plus the contiguous byte export is about twice the stored fields.
+        pack_bytes = 2 * sum(np.asarray(block).nbytes for block in field_moments)
+        ok_pack, _ = memory.check_desktop_budget('pre_result_pack', pack_bytes)
+        check(ok_pack, '结果打包超出桌面内存预算')
+
     if run_mode == 'steady':
         steady_fuse = bool(nl_log and is_fuse_status(nl_log.get('status')))
         steady_conv = True if not nl_log else bool(nl_log.get('converged'))
@@ -1006,6 +1014,7 @@ def solve_prepared(d, context, observer=None):
             maps=[],
         )
         if field_moments:
+            _guard_result_pack()
             stacked = np.stack(field_moments, axis=0)
             LAST_FIELD_BYTES = stacked.tobytes()
             info['fields_meta'] = dict(
@@ -1295,6 +1304,7 @@ def solve_prepared(d, context, observer=None):
         maps=[],
     )
     if field_moments:
+        _guard_result_pack()
         stacked = np.stack(field_moments, axis=0)
         LAST_FIELD_BYTES = stacked.tobytes()
         info['fields_meta'] = dict(

@@ -1476,16 +1476,24 @@ def axis_segments_blocked_by_rings(coord_fixed, lo_var, hi_var, axis, rings):
     return blocked
 
 
-def rings_face_apertures(rings, nx, ny, dx, dy, cover=None, origin=(0.0, 0.0)):
-    """!
-    @brief Open fraction of every interior face for (outer, *holes), zeroing faces blocked by narrow air slots or notches.
-    """
-    if not rings:
-        return np.ones((ny, max(nx - 1, 0))), np.ones((max(ny - 1, 0), nx))
-    ox, oy = float(origin[0]), float(origin[1])
-    shift = np.array([ox, oy], dtype=float)
-    outer = np.asarray(rings[0], dtype=float) - shift
-    holes = [np.asarray(h, dtype=float) - shift for h in rings[1:]]
+def _region_components(region):
+    """Return the canonical (outer, *holes) ring tuples of a board union."""
+    if region is None or region.is_empty:
+        return []
+    if region.geom_type == 'Polygon':
+        polys = [region]
+    else:
+        polys = [g for g in getattr(region, 'geoms', ()) if g.geom_type == 'Polygon']
+    out = []
+    for poly in polys:
+        rings = [np.asarray(poly.exterior.coords[:-1], dtype=float)]
+        rings.extend(np.asarray(r.coords[:-1], dtype=float) for r in poly.interiors)
+        out.append(tuple(rings))
+    return out
+
+
+def _component_face_apertures(outer, holes, nx, ny, dx, dy):
+    """Face apertures of one polygon component; holes are already disjoint."""
     ax, ay = face_apertures(outer, nx, ny, dx, dy, cover=None)
     w_box, h_box = nx * dx, ny * dy
     for hole in holes:
@@ -1504,12 +1512,37 @@ def rings_face_apertures(rings, nx, ny, dx, dy, cover=None, origin=(0.0, 0.0)):
             ax[r0:r1, c0:c1 - 1] = np.maximum(0.0, ax[r0:r1, c0:c1 - 1] - hx)
         if r1 - r0 > 1:
             ay[r0:r1 - 1, c0:c1] = np.maximum(0.0, ay[r0:r1 - 1, c0:c1] - hy)
+    return ax, ay
+
+
+def rings_face_apertures(rings, nx, ny, dx, dy, cover=None, origin=(0.0, 0.0)):
+    """!
+    @brief Open fraction of every interior face for (outer, *holes), zeroing faces blocked by narrow air slots or notches.
+    """
+    if not rings:
+        return np.ones((ny, max(nx - 1, 0))), np.ones((max(ny - 1, 0), nx))
+    ox, oy = float(origin[0]), float(origin[1])
+    shift = np.array([ox, oy], dtype=float)
+    shifted = tuple(np.asarray(r, dtype=float) - shift for r in rings)
+    region = board_region(shifted)
+    w_box, h_box = nx * dx, ny * dy
+    components = _region_components(region)
+    if not components:
+        return np.zeros((ny, max(nx - 1, 0))), np.zeros((max(ny - 1, 0), nx))
+    ax = np.zeros((ny, max(nx - 1, 0)))
+    ay = np.zeros((max(ny - 1, 0), nx))
+    for comp in components:
+        cax, cay = _component_face_apertures(comp[0], comp[1:], nx, ny, dx, dy)
+        ax += cax
+        ay += cay
+    ax = np.clip(ax, 0.0, 1.0)
+    ay = np.clip(ay, 0.0, 1.0)
     for a in (ax, ay):
         a[a < _EXACT_SNAP] = 0.0
         a[a > 1.0 - _EXACT_SNAP] = 1.0
 
-    # Block any face whose center-to-center segment crosses a sub-cell air slot, hole, or concave notch.
-    shifted_rings = (outer, *holes)
+    # Block any face whose center-to-center segment crosses a sub-cell air slot,
+    # hole, notch, or a void between two components of a split board.
     if cover is not None:
         c = np.asarray(cover)
         cand_x = (ax > 0.0) & ((c[:, :-1] < 1.0) | (c[:, 1:] < 1.0))
@@ -1517,31 +1550,51 @@ def rings_face_apertures(rings, nx, ny, dx, dy, cover=None, origin=(0.0, 0.0)):
     else:
         cand_x = ax > 0.0
         cand_y = ay > 0.0
-    # Also include any face inside a hole bounding box even if both cells appear nearly full (e.g. razor-thin slot)
-    for hole in holes:
-        lo = hole.min(axis=0)
-        hi = hole.max(axis=0)
-        if hi[0] <= 0.0 or lo[0] >= w_box or hi[1] <= 0.0 or lo[1] >= h_box:
-            continue
-        c0 = max(0, int(math.floor(lo[0] / dx)) - 1)
-        c1 = min(nx, int(math.ceil(hi[0] / dx)) + 1)
-        r0 = max(0, int(math.floor(lo[1] / dy)) - 1)
-        r1 = min(ny, int(math.ceil(hi[1] / dy)) + 1)
-        if c1 - c0 > 1:
-            cand_x[r0:r1, c0:c1 - 1] |= ax[r0:r1, c0:c1 - 1] > 0.0
-        if r1 - r0 > 1:
-            cand_y[r0:r1 - 1, c0:c1] |= ay[r0:r1 - 1, c0:c1] > 0.0
+    # Also include faces inside any canonical hole bounding box even if both
+    # cells look nearly full (e.g. a razor-thin slot).
+    for comp in components:
+        for hole in comp[1:]:
+            lo = hole.min(axis=0)
+            hi = hole.max(axis=0)
+            if hi[0] <= 0.0 or lo[0] >= w_box or hi[1] <= 0.0 or lo[1] >= h_box:
+                continue
+            c0 = max(0, int(math.floor(lo[0] / dx)) - 1)
+            c1 = min(nx, int(math.ceil(hi[0] / dx)) + 1)
+            r0 = max(0, int(math.floor(lo[1] / dy)) - 1)
+            r1 = min(ny, int(math.ceil(hi[1] / dy)) + 1)
+            if c1 - c0 > 1:
+                cand_x[r0:r1, c0:c1 - 1] |= ax[r0:r1, c0:c1 - 1] > 0.0
+            if r1 - r0 > 1:
+                cand_y[r0:r1 - 1, c0:c1] |= ay[r0:r1 - 1, c0:c1] > 0.0
 
     if np.any(cand_x):
         rr, cc = np.nonzero(cand_x)
-        blk = axis_segments_blocked_by_rings((rr + 0.5) * dy, (cc + 0.5) * dx, (cc + 1.5) * dx, 0, shifted_rings)
-        if np.any(blk):
-            ax[rr[blk], cc[blk]] = 0.0
+        x0 = (cc + 0.5) * dx
+        x1 = (cc + 1.5) * dx
+        y0 = (rr + 0.5) * dy
+        for comp in components:
+            blk = axis_segments_blocked_by_rings(y0, x0, x1, 0, comp)
+            if np.any(blk):
+                ax[rr[blk], cc[blk]] = 0.0
+        if len(components) > 1:
+            import shapely
+            ok = (shapely.contains_xy(region, x0, y0) & shapely.contains_xy(region, x1, y0) &
+                  shapely.contains_xy(region, 0.5 * (x0 + x1), y0))
+            ax[rr[~ok], cc[~ok]] = 0.0
     if np.any(cand_y):
         rr, cc = np.nonzero(cand_y)
-        blk = axis_segments_blocked_by_rings((cc + 0.5) * dx, (rr + 0.5) * dy, (rr + 1.5) * dy, 1, shifted_rings)
-        if np.any(blk):
-            ay[rr[blk], cc[blk]] = 0.0
+        x0 = (cc + 0.5) * dx
+        y0 = (rr + 0.5) * dy
+        y1 = (rr + 1.5) * dy
+        for comp in components:
+            blk = axis_segments_blocked_by_rings(x0, y0, y1, 1, comp)
+            if np.any(blk):
+                ay[rr[blk], cc[blk]] = 0.0
+        if len(components) > 1:
+            import shapely
+            ok = (shapely.contains_xy(region, x0, y0) & shapely.contains_xy(region, x0, y1) &
+                  shapely.contains_xy(region, x0, 0.5 * (y0 + y1)))
+            ay[rr[~ok], cc[~ok]] = 0.0
 
     if cover is not None:
         c = np.asarray(cover)
@@ -1562,14 +1615,16 @@ def rings_edge_lengths(rings, nx, ny, dx, dy, active, origin=(0.0, 0.0)):
     shift = np.array([float(origin[0]), float(origin[1])], dtype=float)
     w_box, h_box = nx * dx, ny * dy
     out = np.zeros((ny, nx), dtype=float)
-    for ri, ring in enumerate(rings):
-        p = np.asarray(ring, dtype=float) - shift
-        if len(p) < 3:
-            continue
-        lo, hi = p.min(axis=0), p.max(axis=0)
-        if hi[0] < -dx or lo[0] > w_box + dx or hi[1] < -dy or lo[1] > h_box + dy:
-            continue
-        out += edge_length_per_cell(p, nx, ny, dx, dy, hole=(ri > 0))
+    region = board_region(tuple(np.asarray(r, dtype=float) - shift for r in rings))
+    for comp in _region_components(region):
+        for ri, ring in enumerate(comp):
+            p = np.asarray(ring, dtype=float)
+            if len(p) < 3:
+                continue
+            lo, hi = p.min(axis=0), p.max(axis=0)
+            if hi[0] < -dx or lo[0] > w_box + dx or hi[1] < -dy or lo[1] > h_box + dy:
+                continue
+            out += edge_length_per_cell(p, nx, ny, dx, dy, hole=(ri > 0))
     active = np.asarray(active, dtype=bool)
     lost = (out > 0.0) & ~active
     if not np.any(lost) or not np.any(active):
@@ -1689,5 +1744,4 @@ def segments_open_fraction(coord_normal, lo_tan, hi_tan, axis, rings, eps):
     out[out < _EXACT_SNAP] = 0.0
     out[out > 1.0 - _EXACT_SNAP] = 1.0
     return out
-
 

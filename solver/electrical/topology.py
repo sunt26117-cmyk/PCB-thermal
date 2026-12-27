@@ -643,7 +643,32 @@ class Topology:
         else:
             i_thresh = float(cfg.get('conflict_power_A', 0.5))
             p_thresh = float(cfg.get('conflict_power_W', 0.1))
-            src_power = sum(float(s[6]) for s in (sources or ()) if len(s) >= 7)
+            # Only heat sources that actually overlap the selected network
+            # raise it to a power task.  An unrelated 1 W MOS elsewhere on the
+            # board must not turn a weak-signal net into a power circuit.
+            src_power = 0.0
+            for row in (sources or ()):
+                if len(row) < 7:
+                    continue
+                try:
+                    layer = int(row[1]) - 1
+                    x, y, w, h = (float(row[2]), float(row[3]), float(row[4]), float(row[5]))
+                    power = float(row[6])
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= layer < self.layers) or power <= 0.0:
+                    continue
+                sx = self.span(self.x, x, w)
+                sy = self.span(self.y, y, h)
+                hit = False
+                if sx.start < sx.stop and sy.start < sy.stop:
+                    hit = bool(mask[layer, sy, sx].any())
+                else:
+                    ci = int(np.argmin(np.abs(self.x - x)))
+                    ri = int(np.argmin(np.abs(self.y - y)))
+                    hit = bool(mask[layer, ri, ci])
+                if hit:
+                    src_power += power
             if action == 'ampacity' or abs(float(current_A)) >= i_thresh or (
                     action == 'coupled' and src_power >= p_thresh):
                 tier = 'power'

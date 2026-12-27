@@ -175,10 +175,25 @@ def exact_regular_dof(problem, fine_cell_mm):
         dense_dof = nl * nx * ny
     else:
         lam = laminate.nodes(board)
-        n_blk = len(blocks.block_faces(problem))
+        block_faces = blocks.block_faces(problem)
+        n_blk = len(block_faces)
         nl = board.layers + (lam.count if lam is not None else 0) + n_blk
         dense_dof = solved_dof = nl * nx * ny
-        active_dof = (board.layers + (lam.count if lam is not None else 0) + n_blk) * active_cells
+        block_active = 0
+        if n_blk:
+            board_cover = board.cover(nx, ny, dx, dy)
+            outline = board.outline if board.has_outline() else None
+            by_face = {}
+            for sink in problem.heatsinks:
+                if not sink.is_block():
+                    continue
+                face = 0 if (sink.layer == 0 or board.layers == 1) else 1
+                if face not in by_face:
+                    by_face[face] = np.zeros(active.shape, dtype=bool)
+                by_face[face] |= (blocks.block_cover(
+                    sink.polygon, outline, nx, ny, dx, dy, board_cover=board_cover) > 0.0)
+            block_active = int(sum(np.count_nonzero(cov & active) for cov in by_face.values()))
+        active_dof = (board.layers + (lam.count if lam is not None else 0)) * active_cells + block_active
     return dict(
         active_dof=int(active_dof),
         solved_dof=int(solved_dof),
@@ -254,9 +269,12 @@ def prepare(problem, d, circuit, info, artwork):
     direct = memory.estimate_bytes('fvm', n, cells, factor=factor,
                                    via_footprint_cells=via_cells) + overhead + n*per_node
     direct += 24*n*(3*enclosed + len({owner for owner, *_ in pads if owner is not None}))
-    baseline = memory.estimate_bytes('fvm', ref_dof['solved_dof'], max(1, ref_cells),
+    # The regular Network stores dense node layers; only the unused laminate
+    # rows are dropped at factorisation time.  Budget the dense arrays that are
+    # built first, exactly as the non-adaptive engine does after Network.__init__.
+    baseline = memory.estimate_bytes('fvm', ref_dof['dense_dof'], max(1, ref_cells),
                                      factor=factor, via_footprint_cells=memory.via_cells(problem, reference_fine))
-    baseline += overhead + ref_dof['solved_dof']*(24*len(d['sources'])+36)
+    baseline += overhead + ref_dof['dense_dof']*(24*len(d['sources'])+36)
     meta.update(refined_coverage=coverage, dof_ratio=ratio, candidate_nodes=n,
                 reference_nodes=ref_nodes, reference_solved_nodes=ref_dof['solved_dof'],
                 reference_dense_nodes=ref_dof['dense_dof'],

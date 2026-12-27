@@ -28,6 +28,7 @@ class Mesh:
     root_size: int = 1
     raster_topology: object = None
     residual_multi_island: int = 0
+    omitted_faces: object = None
 
     @property
     def centers(self):
@@ -61,8 +62,54 @@ def _neighbors(leaves, root, nx=None, ny=None):
                     side *= 2
 
 
+def _ordered_face(i, j, axis, size):
+    si, sj = int(size[i]), int(size[j])
+    if si > sj:
+        return (i, j, axis)
+    if sj > si:
+        return (j, i, axis)
+    return (i, j, axis) if i < j else (j, i, axis)
+
+
+def _adjacent_faces_independent(mesh):
+    """Enumerate touching leaf pairs from their boundary intervals, not _neighbors."""
+    origin = np.asarray(mesh.origin, dtype=np.intp)
+    size = np.asarray(mesh.size, dtype=np.intp)
+    n = len(size)
+    left, right, below, above = {}, {}, {}, {}
+    for idx, (x, y, s) in enumerate(zip(origin[:, 0].tolist(), origin[:, 1].tolist(), size.tolist())):
+        right.setdefault(x + s, []).append((y, y + s, idx))
+        left.setdefault(x, []).append((y, y + s, idx))
+        above.setdefault(y + s, []).append((x, x + s, idx))
+        below.setdefault(y, []).append((x, x + s, idx))
+
+    def pairs(a_list, b_list, axis):
+        a = sorted(a_list, key=lambda row: row[0])
+        b = sorted(b_list, key=lambda row: row[0])
+        ia = ib = 0
+        while ia < len(a) and ib < len(b):
+            a0, a1, ai = a[ia]
+            b0, b1, bi = b[ib]
+            if max(a0, b0) < min(a1, b1):
+                yield _ordered_face(ai, bi, axis, size)
+            if a1 < b1:
+                ia += 1
+            elif b1 < a1:
+                ib += 1
+            else:
+                ia += 1
+                ib += 1
+
+    expected = set()
+    for x in set(left) & set(right):
+        expected.update(pairs(left[x], right[x], 0))
+    for y in set(below) & set(above):
+        expected.update(pairs(below[y], above[y], 1))
+    return expected
+
+
 def validate_mesh_topology(mesh):
-    """Verify dyadic alignment, non-overlap, 2:1 balance, and unique shared faces."""
+    """Verify dyadic alignment, non-overlap, 2:1 balance, and complete shared faces."""
     ny, nx = mesh.shape
     origin = np.asarray(mesh.origin, dtype=np.intp)
     size = np.asarray(mesh.size, dtype=np.intp)
@@ -84,16 +131,46 @@ def validate_mesh_topology(mesh):
         if key in seen_cells:
             raise ValueError(f'Duplicate leaf {key}')
         seen_cells.add(key)
+    expected = _adjacent_faces_independent(mesh)
+    for i, j, axis in expected:
+        if size[i] > 2 * size[j]:
+            raise ValueError(f'2:1 balance violation: sizes {size[i]} vs {size[j]}')
+    omitted = getattr(mesh, 'omitted_faces', None)
+    omitted_set = set()
+    if omitted is not None:
+        omitted_set = {tuple(int(v) for v in row) for row in np.asarray(omitted, dtype=np.intp).reshape(-1, 3)}
+        if not omitted_set.issubset(expected):
+            raise ValueError(f'Recorded omitted face(s) are not adjacent leaf pairs: {omitted_set - expected}')
     seen_pairs = set()
+    actual = set()
     for fi, fj, f_axis in faces.tolist():
         if fi == fj or not (0 <= fi < n and 0 <= fj < n) or f_axis not in (0, 1):
             raise ValueError('Invalid face entry')
         if size[fi] < size[fj] or size[fi] > 2 * size[fj]:
             raise ValueError(f'2:1 balance violation: sizes {size[fi]} vs {size[fj]}')
-        pair = (fi, fj) if fi < fj else (fj, fi)
-        if pair in seen_pairs:
-            raise ValueError(f'Duplicate face between leaves {pair}')
-        seen_pairs.add(pair)
+        ordered = _ordered_face(fi, fj, f_axis, size)
+        if ordered != (fi, fj, f_axis):
+            raise ValueError(f'Face orientation must put the coarser (or lower-index equal) leaf first: {(fi, fj, f_axis)}')
+        if ordered in seen_pairs:
+            raise ValueError(f'Duplicate face between leaves {(fi, fj)}')
+        seen_pairs.add(ordered)
+        actual.add(ordered)
+    if mesh.face_aperture is not None:
+        if len(mesh.face_aperture) != len(faces):
+            raise ValueError('face_aperture length does not match faces')
+        if np.any(~np.isfinite(mesh.face_aperture)) or np.any(mesh.face_aperture < 0.0) or np.any(mesh.face_aperture > 1.0 + 1e-12):
+            raise ValueError('Invalid face aperture')
+    if omitted is not None:
+        if actual & omitted_set:
+            raise ValueError('A face is both present and recorded as omitted')
+        required = expected - omitted_set
+        if actual != required:
+            raise ValueError(f'Face completeness mismatch: missing={required - actual}, extra={actual - required}')
+    elif mesh.face_aperture is None:
+        if actual != expected:
+            raise ValueError(f'Face completeness mismatch: missing={expected - actual}, extra={actual - expected}')
+    elif not actual.issubset(expected):
+        raise ValueError(f'Unexpected face(s): {actual - expected}')
     # Verify non-overlap via ancestor lookup.
     for x, y, s in seen_cells:
         parent = s * 2
@@ -716,7 +793,9 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
     cover_arr = None
     edge_arr = None
     face_aperture = None
+    omitted_faces = None
     if rings:
+        omitted_faces = np.empty((0, 3), dtype=np.intp)
         index = {cell: i for i, cell in enumerate(leaves)}
         cover_arr = np.ones(n_leaves, dtype=float)
         edge_arr = np.zeros(n_leaves, dtype=float)
@@ -732,6 +811,9 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
         if len(faces):
             fi, fj, f_axis = faces.T
             ap = np.ones(len(faces), dtype=float)
+            region = geometry.board_region(rings)
+            components = geometry._region_components(region)
+            region_multi = region if len(components) > 1 else None
             cand = (cover_arr[fi] < 1.0) | (cover_arr[fj] < 1.0) | (edge_arr[fi] > 0.0) | (edge_arr[fj] > 0.0)
             # Check any face whose center-to-center segment box touches ANY ring edge
             # (catches concave outer notches as well as razor-thin interior slots/holes).
@@ -756,19 +838,41 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                     coord_norm = np.maximum(cells[si, axis], cells[sj, axis]) * pitch[axis]
                     lo_t = cells[sj, tangent] * pitch[tangent]
                     hi_t = (cells[sj, tangent] + cells[sj, 2]) * pitch[tangent]
-                    frac = geometry.segments_open_fraction(coord_norm, lo_t, hi_t, axis, rings, eps=1e-9 * pitch[axis])
+                    frac = np.zeros(len(sel), dtype=float)
+                    for comp in components:
+                        frac += geometry.segments_open_fraction(
+                            coord_norm, lo_t, hi_t, axis, comp, eps=1e-9 * pitch[axis])
                     lo_v = np.minimum(centers[si, axis], centers[sj, axis])
                     hi_v = np.maximum(centers[si, axis], centers[sj, axis])
-                    blocked_count = np.zeros(len(sel), dtype=np.int32)
+                    blocked_samples = []
                     for off in (0.125, 0.375, 0.625, 0.875):
                         c_ray = lo_t + off * (hi_t - lo_t)
-                        blocked_count += geometry.axis_segments_blocked_by_rings(c_ray, lo_v, hi_v, axis, rings)
-                    open_rays = (4 - blocked_count) * 0.25
+                        blocked = np.zeros(len(sel), dtype=bool)
+                        for comp in components:
+                            blocked |= geometry.axis_segments_blocked_by_rings(
+                                c_ray, lo_v, hi_v, axis, comp)
+                        if region_multi is not None:
+                            if axis == 0:
+                                x_a, y_a, x_b, y_b = lo_v, c_ray, hi_v, c_ray
+                            else:
+                                x_a, y_a, x_b, y_b = c_ray, lo_v, c_ray, hi_v
+                            # A cut leaf can have its centre in air while part of the
+                            # cell still lies on the board; it must stay connected to
+                            # the board side.  Only a ray whose two centres are both
+                            # solid but whose midpoint is in a gap crosses components.
+                            inside_a = shapely.contains_xy(region_multi, x_a, y_a)
+                            inside_b = shapely.contains_xy(region_multi, x_b, y_b)
+                            inside_mid = shapely.contains_xy(
+                                region_multi, 0.5 * (x_a + x_b), 0.5 * (y_a + y_b))
+                            blocked |= inside_a & inside_b & ~inside_mid
+                        blocked_samples.append(blocked)
+                    open_rays = np.mean([~blocked for blocked in blocked_samples], axis=0)
                     frac = np.minimum(frac, open_rays)
                     frac[frac < 1e-12] = 0.0
                     ap[sel] = frac
 
             keep = ap > 0.0
+            omitted_faces = faces[~keep].copy()
             faces = faces[keep]
             face_aperture = ap[keep]
         else:
@@ -777,7 +881,8 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
     return Mesh((ny, nx), pitch, cells[:, :2], cells[:, 2],
                 np.stack(list(leaves.values()), axis=1), faces, cut_copper,
                 cover=cover_arr, edge_length=edge_arr, face_aperture=face_aperture,
-                extra_level=extra_level, base_size=sub, root_size=root)
+                extra_level=extra_level, base_size=sub, root_size=root,
+                omitted_faces=omitted_faces)
 
 
 def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,

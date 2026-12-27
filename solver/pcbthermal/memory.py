@@ -95,6 +95,33 @@ CONTINUOUS = {
     "fem": (FEM_K1, 1.0, 0.0, FEM_SAFETY),
 }
 
+# Native 64-bit FVM uses Intel MKL Pardiso above 15 000 unknowns or when a
+# symbolic factor is reused.  Its fill is materially smaller and grows less
+# steeply than the SuperLU law above.  The coefficients below were fitted on
+# fresh-process peak working sets of the real four-layer BLDC fixture (all
+# laminate gaps and 307 vias present), excluding the base and the separately
+# counted copper-import arrays:
+#   active unknowns 17 227 / 65 601 / 245 235; the dense layered arrays the
+#   engine budgets are 17 500 / 70 000 / 280 000 unknowns, and the measured
+#   peak_wset 170.6 / 283.9 / 805.7 MiB.  The fresh-process FVM-only recheck
+#   (verify_memory_pardiso.py) measures 155.7 / 242.1 / 724.8 MiB.
+# The growth at 70 k and 280 k gives k1 ~= 613 bytes, p ~= 1.374 at the
+# existing a = 0.79; the 1.15 safety factor brings the dense split estimate
+# to 298 / 898 MiB (including base and copper) without retaining the old
+# SuperLU overestimate of >1.3 GiB at the large point.  The browser SuperLU
+# path keeps the original law.
+FVM_PARDISO = (613.0, 1.374, 0.79, 1.15)
+
+
+def _fvm_law(unknowns: float):
+    """Select the calibrated FVM law for the direct backend actually in use."""
+    if unknowns < 15000.0:
+        return CONTINUOUS["fvm"]
+    module = sys.modules.get(f"{__package__}.fvm")
+    if module is None or not getattr(module, "USE_PARDISO", False):
+        return CONTINUOUS["fvm"]
+    return FVM_PARDISO
+
 # Solve time law of the classes of README 5.4 (model -> list of (largest t, seconds at N_REF, exponent q)); the last row has no upper edge. Times of the
 # measuring machine shared with other work, so lower bounds for a loaded one; only the "slow" mark uses them.
 TIME_LAWS = {
@@ -384,8 +411,13 @@ def peak_rss_bytes() -> Optional[float]:
 
             counters = _ProcessMemoryCounters()
             counters.cb = ctypes.sizeof(counters)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            get_current = ctypes.windll.kernel32.GetCurrentProcess
+            get_current.restype = ctypes.c_void_p
+            handle = get_current()
+            get_info = ctypes.windll.psapi.GetProcessMemoryInfo
+            get_info.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            get_info.restype = ctypes.c_int
+            if get_info(ctypes.c_void_p(handle), ctypes.byref(counters), counters.cb):
                 return float(counters.PeakWorkingSetSize)
             return None
         except (OSError, AttributeError, ImportError):
@@ -476,8 +508,8 @@ def estimate_bytes(model: str, unknowns: float, cells: float, base: Optional[flo
         tc = nc / max(float(cells), 1.0)
         tc_eff = max(min(tc, float(cells) / tc), 1.0)
         return (baseline_bytes() if base is None else base) + k1c * tc_eff ** ac * nc * (nc / N_REF) ** (pc - 1.0) * sc * FEM_TRANSIENT_FACTOR_CG * via_gain("fem", via_footprint_cells)
-    k1, p, a, safety = CONTINUOUS[model]
     n = max(float(unknowns), 1.0)
+    k1, p, a, safety = _fvm_law(n) if model == "fvm" else CONTINUOUS[model]
     if model == "fem" and n <= FEM_DIRECT_MAX:
         # Up to the direct-solve limit the FEM factorises (SuperLU): more bytes per unknown than the conjugate gradients, and the factor is the whole growth.
         # (a time run has its own law, model "fem_time", with the direct factor up to femcore.FEM_TRANSIENT_DIRECT_MAX, which may be above this steady limit)

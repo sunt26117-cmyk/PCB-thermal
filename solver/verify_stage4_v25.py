@@ -79,6 +79,25 @@ def test_dof_ratio_and_thresholds():
     assert d_irr["solved_dof"] == int((~f_irr.drop).sum())
     assert d_irr["dense_dof"] == int(f_irr.K.shape[0])
 
+    # Metal blocks add one node layer per board face, but only the cells under
+    # a block are active; the analytical count must match FVM's capacity mask.
+    block_checks = []
+    for layers in (1, 2, 4):
+        pb = model.Problem.new(
+            20.0, 10.0, layers, h_top=12.0, h_bottom=10.0, h_side=5.0)
+        pb.add_zone(1, rect=(2.0, 2.0, 18.0, 8.0))
+        pb.add_heater(1, 1.0, rect=(8.0, 4.0, 12.0, 6.0))
+        pb.add_heatsink(
+            layer=1, h_extra=20.0, rect=(2.0, 2.0, 8.0, 8.0),
+            thickness_mm=5.0, k=204.0, name='block')
+        db = coupled.exact_regular_dof(pb, 1.0)
+        fb = fvm.Network(pb, db["nx"], db["ny"])
+        assert db["active_dof"] == int((fb.C > 0).sum()), (layers, db, int((fb.C > 0).sum()))
+        actual_solved = int(fb.K.shape[0]) if fb.drop is None else int((~fb.drop).sum())
+        assert db["solved_dof"] == actual_solved
+        assert db["dense_dof"] == int(fb.K.shape[0])
+        block_checks.append(db["active_dof"])
+
     # Verify 0.85 threshold triggers fallback on high-coverage payload.
     data_hi, _ = coupled_payload(True, layers=4)
     data_hi.update(packages={}, sources=[["Q", 1, 10, 5, 20, 10, 0.01]])
@@ -93,7 +112,8 @@ def test_dof_ratio_and_thresholds():
     r_lo = engine.run(data_lo)
     assert r_lo["electrical"]["thermal_mesh"] == "quadtree"
     assert r_lo["electrical"]["adaptive_mesh"]["dof_ratio"] < 0.70
-    report("V25_dof", rect_err=0, irregular_err=0,
+    report("V25_dof", rect_err=0, irregular_err=0, block_err=0,
+           block_active_dof=block_checks,
            hi_ratio=r_hi["electrical"]["adaptive_mesh"]["dof_ratio"],
            lo_ratio=r_lo["electrical"]["adaptive_mesh"]["dof_ratio"])
 
@@ -106,8 +126,11 @@ def test_budget_cg_fallback():
     meta_ref = r_ref["electrical"]["adaptive_mesh"]
     assert meta_ref["solver"] == "direct"
     est_dir = meta_ref["estimated_direct_bytes"]
-    # Pick a budget strictly below direct factorization estimate, above CG estimate.
-    tight_avail = max(int(est_dir * 0.90 / 0.80), int((memory.baseline_bytes() + 5e7) / 0.80))
+    # Pick a budget strictly below the direct factor estimate but above the
+    # CG estimate.  The calibrated Pardiso law makes the full-fine reference
+    # more expensive than the adaptive direct estimate, so both full-fine and
+    # direct guards may refuse while the quadtree CG path still fits.
+    tight_avail = int(est_dir * 0.95 / 0.80)
     with patch.object(memory, "available_bytes", return_value=tight_avail):
         r_cg = engine.run(data)
     meta_cg = r_cg["electrical"]["adaptive_mesh"]
@@ -160,6 +183,9 @@ def test_pardiso_reuse_threshold_and_accuracy():
     s1 = fvm.pardiso_stats()
     assert s1["symbolic_reuses"] >= s0["symbolic_reuses"] + 1
     assert s1["releases"] >= s0["releases"] + 1
+    r_before = fvm.pardiso_stats()["releases"]
+    pf2.close()
+    assert fvm.pardiso_stats()["releases"] == r_before, "close must be idempotent"
 
     # Automatic fallback to SuperLU when Pardiso raises.
     f0 = fvm.pardiso_stats()["fallbacks"]
@@ -169,9 +195,36 @@ def test_pardiso_reuse_threshold_and_accuracy():
     d_fb = float(np.max(np.abs(fb.solve(rhs) - x1_s)))
     assert d_fb <= 1e-6
     assert fvm.pardiso_stats()["fallbacks"] >= f0 + 1
+
+    # A failed same-structure refactorization must release the old factor
+    # before the SuperLU fallback builds its replacement.
+    pf_reuse = fvm.lu_factor(A1)
+    assert isinstance(pf_reuse, fvm._PardisoFactor)
+    r0 = fvm.pardiso_stats()
+    with patch.object(fvm._PardisoFactor, "refactorize",
+                      side_effect=RuntimeError("mock refactor failure")):
+        fb_reuse = fvm.lu_factor(A2, reuse=pf_reuse)
+    assert pf_reuse._closed, "failed reuse must close the old symbolic factor"
+    assert not isinstance(fb_reuse, fvm._PardisoFactor)
+    assert fvm.pardiso_stats()["releases"] >= r0["releases"] + 1
+    assert fvm.pardiso_stats()["fallbacks"] >= r0["fallbacks"] + 1
+    d_reuse_fb = float(np.max(np.abs(fb_reuse.solve(rhs) - x2_s)))
+    assert d_reuse_fb <= 1e-6, d_reuse_fb
+
+    # A rejected numerical factor (bad probe residual) is also closed before
+    # falling back, and close/release counts remain balanced.
+    r0 = fvm.pardiso_stats()
+    with patch.object(fvm._PardisoFactor, "solve",
+                      return_value=np.zeros(A1.shape[0])):
+        fb_bad = fvm.lu_factor(A1)
+    assert not isinstance(fb_bad, fvm._PardisoFactor)
+    assert fvm.pardiso_stats()["releases"] >= r0["releases"] + 1
+    assert fvm.pardiso_stats()["fallbacks"] >= r0["fallbacks"] + 1
+    d_bad_fb = float(np.max(np.abs(fb_bad.solve(rhs) - x1_s)))
+    assert d_bad_fb <= 1e-6, d_bad_fb
     report("V25_pardiso", small_superlu=True, dof=A1.shape[0],
            delta1_K=d1, delta2_K=d2, symbolic_reuses=s1["symbolic_reuses"] - s0["symbolic_reuses"],
-           fallback_ok=True)
+           fallback_ok=True, reuse_failure_release=True, rejected_factor_release=True)
 
 
 def test_threads_and_rss_leak():
@@ -181,8 +234,10 @@ def test_threads_and_rss_leak():
     timings = {}
     for t in (1, 4, 8):
         with fvm.mkl_threads(t):
+            assert fvm.current_mkl_threads() == t, (t, fvm.current_mkl_threads())
             t0 = time.perf_counter()
-            pf = fvm._PardisoFactor(A, mtype=2)
+            pf = fvm.lu_factor(A)
+            assert isinstance(pf, fvm._PardisoFactor)
             x = pf.solve(rhs)
             ms = (time.perf_counter() - t0) * 1000.0
             pf.close()
@@ -191,12 +246,13 @@ def test_threads_and_rss_leak():
         timings[str(t)] = dict(ms=round(ms, 2), max_delta_K=err)
 
     # 25 consecutive create/solve/close cycles to check phase=-1 release has no RSS leak.
-    A_leak = _spd_grid_matrix(40, 40, 6, diag_scale=0.2)  # 9,600 DOF
+    A_leak = _spd_grid_matrix(50, 50, 6, diag_scale=0.2)  # 15,000 DOF, public path
     rhs_leak = np.linspace(0.1, 1.0, A_leak.shape[0])
     rel0 = fvm.pardiso_stats()["releases"]
     rss_warm = None
     for i in range(25):
-        pf = fvm._PardisoFactor(A_leak, mtype=2)
+        pf = fvm.lu_factor(A_leak)
+        assert isinstance(pf, fvm._PardisoFactor)
         _ = pf.solve(rhs_leak)
         pf.close()
         if i == 4:
@@ -208,9 +264,12 @@ def test_threads_and_rss_leak():
     rss_delta = rss_end - rss_warm
     assert rel_delta == 25, rel_delta
     assert rss_delta < 64.0, rss_delta
+    peak_rss = memory.peak_rss_bytes()
+    current_rss = memory.process_rss_bytes()
+    assert peak_rss is not None and peak_rss >= current_rss * 0.95, (peak_rss, current_rss)
     report("V25_threads_leak", threads=timings, cycles=25, releases=rel_delta,
            rss_warm_MiB=round(rss_warm, 2), rss_end_MiB=round(rss_end, 2),
-           rss_delta_MiB=round(rss_delta, 2), peak_rss_MiB=round((memory.peak_rss_bytes() or 0) / 1024**2, 2))
+           rss_delta_MiB=round(rss_delta, 2), peak_rss_MiB=round(peak_rss / 1024**2, 2))
 
 
 if __name__ == "__main__":

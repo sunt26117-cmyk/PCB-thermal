@@ -1,6 +1,7 @@
 """Public DC, network-pick, electrothermal and ampacity entry points."""
 import numpy as np
 
+from pcbthermal import memory
 from .ampacity import search
 from .dc import Circuit
 from .events import ExceedanceTracker
@@ -160,6 +161,10 @@ def run_electrical(project, fine=False):
 
     require(len(ports) >= 2, '需要一个入口和至少一个出口')
     rated = number(cfg.get('current_A', 0), 1e-9, 1e6, '入口电流')
+    select_mask, _, _ = topo.select(ports)
+    required = int(select_mask.sum()) * 2400 + int(select_mask.size) * 24
+    ok_circuit, _ = memory.check_desktop_budget('pre_circuit', required)
+    require(ok_circuit, '电路网络组装超出桌面内存预算')
     circuit_cfg = dict(cfg, _sources=d['sources']) if d['sources'] else cfg
     circuit = Circuit(topo, circuit_cfg)
     notes.extend(circuit.topology_warnings)

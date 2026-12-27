@@ -32,6 +32,8 @@ jobs:
       - run: npm run test:stage2a
       - run: npm run test:stage2b
       - run: npm run test:stage3
+      - run: npm run test:stage3h
+      - run: npm run test:memory
       - run: npm run test:adaptive
       - run: npm run test:v15:quadtree
       - run: npm run test:v15:full_fine
@@ -73,6 +75,8 @@ jobs:
       - run: npm run test:stage2a
       - run: npm run test:stage2b
       - run: npm run test:stage3
+      - run: npm run test:stage3h
+      - run: npm run test:memory
       - run: npm run test:adaptive
       - run: npm run test:v15:quadtree
       - run: npm run test:v15:full_fine

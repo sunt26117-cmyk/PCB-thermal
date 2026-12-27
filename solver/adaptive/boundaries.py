@@ -204,28 +204,29 @@ class FrozenFactor:
                     previous = norm
                     solution += self.factor.solve(residual)
             self.retries += 1
-        # Guard 4: check memory before caching/replacing a nonlinear/transient direct factor.
+        # Guard 4: check memory before reusing OR replacing a direct factor.
         prev = self.factor
-        can_reuse = (not self.border and isinstance(prev, fvm._PardisoFactor)
-                     and prev.same_structure(matrix))
-        if can_reuse:
-            self.factor = fvm.lu_factor(matrix, reuse=prev)
-            self.reference = signature.copy()
-            self.count += 1
-            return self.factor.solve(rhs)
-        self.close()
         n_est = matrix.shape[0]
         nl_est = max(1, int(getattr(self.net, 'nl', 1)))
         est = memory.estimate_bytes('fvm', n_est, max(1, n_est // nl_est))
         ok_cache, _ = memory.check_desktop_budget('factor_cache', est)
+        can_reuse = (not self.border and isinstance(prev, fvm._PardisoFactor)
+                     and prev.same_structure(matrix))
         if not ok_cache:
             from .coupled import JacobiCG
+            self.close()
             self.budget_fallback = 'cg'
             solver = JacobiCG(matrix)
             solution = solver.solve(rhs, initial)
             self.cg_iterations += solver.iterations
             self.cg_residual = max(self.cg_residual, solver.residual)
             return solution
+        if can_reuse:
+            self.factor = fvm.lu_factor(matrix, reuse=prev)
+            self.reference = signature.copy()
+            self.count += 1
+            return self.factor.solve(rhs)
+        self.close()
         self.factor = Bordered(matrix, self.border) if self.border else self.net.factor(matrix)
         self.reference = signature.copy()
         self.count += 1

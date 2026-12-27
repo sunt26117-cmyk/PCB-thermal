@@ -23,6 +23,8 @@
     "test:stage2a": "python -B solver/verify_stage2a_topology.py",
     "test:stage2b": "python -B solver/verify_stage2b_exact.py",
     "test:stage3": "python -B solver/verify_geometry_stage3.py",
+    "test:stage3h": "python -B solver/verify_stage3_hardening.py",
+    "test:memory": "python -B -X utf8 solver/verify_memory_pardiso.py",
     "test:stage4": "python -B solver/verify_stage4_v25.py",
     "test:adaptive": "python -B solver/verify_adaptive.py",
     "test:v15:quadtree": "python -B solver/verify_adaptive.py quadtree",
