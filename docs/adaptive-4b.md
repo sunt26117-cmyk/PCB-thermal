@@ -145,6 +145,6 @@ V19 的 0.1 mm 缝隙专项对照了两段不同热导率的铜与树脂串联�
 
 ## 4d-0 真实 Gerber 夹具
 
-本地运行 `python3 -B solver/verify_gerber.py --pitch 0.1 主板.zip 对照板.zip`。使用现有 ZIP 识别、钻孔合并、板框解析和四邻域电气拓扑，逐板输出 JSON。foil_islands 为钻孔后、跨层合并前各层的铜岛数。npth_excluded 表示原始独立非镀孔文件中未进入模型的圆孔与槽孔数。默认铜厚 35 µm、板厚 1.6 mm，仅供几何检查。脚本不推断功耗或电端口，不随求解器打包。私有制造数据及清单保存在仓库外。
+本地运行 `python3 -B solver/verify_gerber.py --pitch 0.1 fixtures/gerber/Gerber_无刷驱动_2026-12-25.zip`。使用现有 ZIP 识别、钻孔合并、板框解析和四邻域电气拓扑，逐板输出 JSON。foil_islands 为钻孔后、跨层合并前各层的铜岛数。npth_excluded 表示原始独立非镀孔文件中未进入模型的圆孔与槽孔数。默认铜厚 35 µm、板厚 1.6 mm，仅供几何检查。脚本不推断功耗或电端口，不随求解器打包。回归脚本可追加对照板 ZIP，检查清单输出至标准输出。
 
 公开对照采用 [VESC BLDC 4 的制造文件](https://raw.githubusercontent.com/vedderb/bldc-hardware/f1c65014d0caab5d99d888fc3025377861ac6ae2/design/Gerber/Gerber.zip)，SHA-256 为 `6ae0784abe847d1326e33fb2f8816c68a1f819ed9fbfbb215a23eb5a58df542b`。四层，外接框 38.5 × 65 mm，凹形板框面积 2343.5 mm²，217 个金属化孔。当前独立 NPTH 文件中两个圆孔未进入热模型。此板覆盖外框缺口，仍需补充内部槽孔验证。导入检查不代表已经校准回退阈值。
