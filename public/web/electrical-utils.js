@@ -7,6 +7,10 @@ export function createDefaultElectrical() {
     action: 'coupled', // 'pick' | 'dc' | 'coupled' | 'ampacity'
     current_A: 20,
     temperature_C: 25,
+    thermal_mode: 'board',
+    transient_backend: 'auto',
+    fine_cell_mm: 0.5,
+    region_mm: null,
     adaptive_mesh: { enabled: false },
     pixel_mm: 0.1,
     cell_mm: 0.2,
@@ -42,7 +46,9 @@ function optionalFinite(v) {
 
 export function normalizeElectrical(raw) {
   const base = createDefaultElectrical();
-  if (!raw || typeof raw !== 'object') return base;
+  if (!raw || typeof raw !== 'object') return { ...base, thermal_mode: 'legacy' };
+  const mode = raw.thermal_mode ?? 'legacy';
+  if (!['legacy', 'board', 'smart', 'region', 'full_fine'].includes(mode)) throw Error('未知电热网格模式');
   const action = ['pick', 'dc', 'coupled', 'ampacity'].includes(raw.action) ? raw.action : base.action;
   const returnMode = raw.return_mode === 'split' ? 'split' : 'shared';
   const eventMode = ['fast', 'engineering', 'high', 'off'].includes(raw.event_mode)
@@ -99,6 +105,10 @@ export function normalizeElectrical(raw) {
 
   return {
     enabled: Boolean(raw.enabled),
+    thermal_mode: mode,
+    transient_backend: ['cpu', 'auto', 'gpu'].includes(raw.transient_backend) ? raw.transient_backend : 'cpu',
+    fine_cell_mm: raw.fine_cell_mm ?? 0.5,
+    region_mm: Array.isArray(raw.region_mm) && raw.region_mm.length === 4 ? [...raw.region_mm] : null,
     adaptive_mesh: {
       enabled: Boolean(raw.adaptive_mesh?.enabled),
       max_level: Math.max(0, Math.min(8, Math.round(finiteOr(raw.adaptive_mesh?.max_level, 2)))),
@@ -138,6 +148,10 @@ export function serializeElectricalConfig(raw) {
   const norm = normalizeElectrical(raw);
   return {
     enabled: norm.enabled,
+    thermal_mode: norm.thermal_mode,
+    transient_backend: norm.transient_backend,
+    fine_cell_mm: norm.fine_cell_mm,
+    region_mm: norm.region_mm,
     adaptive_mesh: { ...norm.adaptive_mesh },
     action: norm.action,
     current_A: norm.current_A,
@@ -285,7 +299,24 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
     ports: solverPorts,
   };
 
-  if (el.adaptive_mesh.enabled && ['coupled', 'ampacity'].includes(action)) out.adaptive_mesh = el.adaptive_mesh;
+  if (['coupled', 'ampacity'].includes(action)) {
+    out.transient_backend = el.transient_backend;
+    const mode = el.thermal_mode;
+    if (mode !== 'legacy') out.thermal_mode = mode;
+    if (mode === 'smart' || mode === 'region' || (mode === 'legacy' && el.adaptive_mesh.enabled)) {
+      out.adaptive_mesh = { ...el.adaptive_mesh, enabled: true };
+    }
+    if (mode === 'full_fine') {
+      if (!Number.isFinite(el.fine_cell_mm) || el.fine_cell_mm < 0.1 || el.fine_cell_mm > 10) throw Error('整板精算步长须为 0.1–10 mm');
+      out.fine_cell_mm = el.fine_cell_mm;
+    }
+    if (mode === 'region') {
+      const [x, y, w, h] = el.region_mm || [];
+      if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0 || x < w / 2 || y < h / 2 ||
+          x + w / 2 > project.w || y + h / 2 > project.h) throw Error('请输入板内加密矩形的中心坐标和正宽高（mm）');
+      out.region_mm = el.region_mm;
+    }
+  }
   if (action === 'dc') {
     out.temperature_C = Number(el.temperature_C ?? project.ambient ?? 25);
   }

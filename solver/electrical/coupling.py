@@ -1,4 +1,6 @@
 """Public DC, network-pick, electrothermal and ampacity entry points."""
+from time import perf_counter
+
 import numpy as np
 
 from pcbthermal import memory
@@ -36,11 +38,18 @@ class JouleLoad:
         self.powered_time = None
         self.last_drop = 0.
         self.power_history = []
+        self.load_seconds = 0.
+        self.load_calls = 0
+        self.probe_calls = 0
+        self.transient_start = None
         self.record = self.cfg.get('record_history', True) and data.get('fields') is not False
 
     def __call__(self, theta, scale):
         current = self.current * float(scale)
+        start = perf_counter()
         q, watts = self.circuit.load(current, theta, self.ambient)
+        self.load_seconds += perf_counter() - start
+        self.load_calls += 1
         if current:
             voltage = self.circuit._last_voltage[self.circuit.terminals]
             self.last_drop = float(np.max(abs(voltage[0]-voltage[1:]))*current*1000)
@@ -50,6 +59,7 @@ class JouleLoad:
         return q, watts
 
     def attach_tracker(self, aux_map):
+        self.transient_start = perf_counter()
         cfg = self.cfg if self.event_refine else dict(self.cfg, event_locator='off')
         self.tracker = ExceedanceTracker(self, aux_map, config=cfg)
         return self.tracker.on_accept
@@ -132,17 +142,33 @@ class JouleLoad:
 
 def run_electrical(project, fine=False):
     import engine
+    start = perf_counter()
     cfg = dict(project['electrical'])
     action = cfg.get('action', 'coupled')
     require(action in ('pick', 'dc', 'coupled', 'ampacity'), '未知电气任务')
+    require(cfg.get('transient_backend', 'cpu') in ('auto', 'cpu', 'gpu'), '未知瞬态求解后端')
     ports = cfg.get('ports') or []
     require(1 <= len(ports) <= 64, '请选择电端口')
     d = dict(project, electrical=cfg, sources=project.get('sources') or [],
              probes=project.get('probes') or [], focus=0)
     require(not (d.get('files') and (cfg.get('rects') or cfg.get('via_arrays'))),
             '手动画铜与阵列仅适用于无 Gerber 模式')
+    # Missing mode preserves the historical /run vs /submodel distinction.
+    mode = cfg.get('thermal_mode', 'legacy') if action in ('coupled', 'ampacity') else 'legacy'
+    require(mode in ('legacy', 'board', 'smart', 'region', 'full_fine'), '未知电热网格模式')
+    requested = dict(cfg.get('adaptive_mesh', d.get('adaptive_mesh')) or {})
+    requested.pop('region_mm', None)
+    if mode != 'legacy':
+        fine = mode == 'full_fine'
+        requested['enabled'] = mode in ('smart', 'region')
+        if mode == 'region':
+            requested['region_mm'] = cfg.get('region_mm')
+            require(isinstance(requested['region_mm'], (list, tuple)) and len(requested['region_mm']) == 4,
+                    '请指定电热加密矩形的中心 X、Y 和宽、高')
+        d['adaptive_mesh'] = requested
     if fine:
-        fine_cell = number((d.get('submodel') or {}).get('fine_cell_mm', .5), .1, 10, '细热网格')
+        value = cfg.get('fine_cell_mm', .5) if mode == 'full_fine' else (d.get('submodel') or {}).get('fine_cell_mm', .5)
+        fine_cell = number(value, .1, 10, '细热网格')
         d['cell'] = min(float(d['cell']), fine_cell)
     cfg['pixel_mm'] = number(cfg.get('pixel_mm', min(.05, d['cell']/10)), .005, .2, '铜图像素')
     if d.get('files'):
@@ -150,6 +176,7 @@ def run_electrical(project, fine=False):
     artwork = {}
     problem, notes = engine.board(d, artwork=artwork)
     topo = Topology(problem, artwork, cfg)
+    topology_done = perf_counter()
     if action == 'pick':
         mask, contacts, selected = topo.select(ports, point=True)
         _, _, pick_warnings = topo.check_net_conflicts(mask, contacts, cfg, action='pick')
@@ -167,6 +194,7 @@ def run_electrical(project, fine=False):
     require(ok_circuit, '电路网络组装超出桌面内存预算')
     circuit_cfg = dict(cfg, _sources=d['sources']) if d['sources'] else cfg
     circuit = Circuit(topo, circuit_cfg)
+    circuit_done = perf_counter()
     notes.extend(circuit.topology_warnings)
     maps = bool(cfg.get('maps', True)) and d.get('fields') is not False
     if action == 'dc':
@@ -180,7 +208,6 @@ def run_electrical(project, fine=False):
         d['nonlinear'] = {k: v for k, v in (d.get('nonlinear') or {}).items()
                           if k in ('tLimitC', 'runawayTempC', 'tolT', 'tolP', 'maxIter', 'relax')}
     d['nonlinear'] = dict(d['nonlinear'], enabled=True)
-    requested = cfg.get('adaptive_mesh', d.get('adaptive_mesh')) or {}
     adaptive = requested.get('enabled') and not fine
     if adaptive:
         d['adaptive_mesh'] = requested
@@ -192,6 +219,16 @@ def run_electrical(project, fine=False):
     mesh_mode = meta['mode'] if meta else ('full_fine' if fine else 'board')
     spacing = meta['fine_cell_mm'] if meta else d['cell']
     circuit.map_to_heat(ctx['net'])
+    prepared = perf_counter()
+    trials = []
+
+    def diagnostics():
+        return dict(total_s=perf_counter()-start, board_topology_s=topology_done-start,
+                    circuit_s=circuit_done-topology_done, thermal_setup_s=prepared-circuit_done,
+                    trial_count=len(trials), trials=trials, requested_cell_mm=project['cell'],
+                    requested_mode=mode, thermal_mesh=mesh_mode, thermal_cell_mm=spacing,
+                    thermal_nodes=int(ctx['net'].C.size))
+
     if fine:
         ctx['notes'].append('电热耦合使用整板细网格，保留完整电流路径和窗口外铜耗。')
 
@@ -200,12 +237,31 @@ def run_electrical(project, fine=False):
         load = JouleLoad(circuit, ctx, data, current, event_refine=report)
         ctx['joule'] = load
         engine.LAST_FIELD_BYTES = None
+        trial = dict(current_A=float(current), report=report)
+        trials.append(trial)
+        solve_start = perf_counter()
         try:
             result = engine.solve_prepared(data, ctx)
         except ValueError as exc:
             if report or not any(word in str(exc) for word in ('熔断', '未收敛')):
                 raise
             return dict(resolved=False, exceeded=None, status=str(exc))
+        finally:
+            # Load time is included in solve_s, including any event probes.
+            end = perf_counter()
+            trial.update(solve_s=end-solve_start, load_s=load.load_seconds,
+                         load_calls=load.load_calls, event_probes=load.probe_calls)
+            if load.transient_start is not None:
+                trial.update(pre_transient_s=load.transient_start-solve_start,
+                             transient_and_pack_s=end-load.transient_start)
+        log = result['nonlinear_log']
+        transient = log.get('transient') or {}
+        if 'acceleration' in transient:
+            trial['acceleration'] = transient['acceleration']
+        trial.update(steady_iterations=log.get('iterations'), accepted_steps=transient.get('steps', 0),
+                     transient_iterations=transient.get('iterations', 0),
+                     matrix_builds=transient.get('matrix_builds', 0),
+                     matrix_reuses=transient.get('matrix_reuses', 0))
         summary = load.summary(result)
         if not report:
             return summary
@@ -217,7 +273,10 @@ def run_electrical(project, fine=False):
             limit_C=load.limit,
             sources=d.get('sources') or [],
         )
+        report_start = perf_counter()
         electrical = circuit.report(current, temperatures, maps, thermal_ctx=thermal_ctx)
+        trial['report_s'] = perf_counter()-report_start
+        electrical['performance'] = diagnostics()
         electrical.update(summary, sample_s=load.powered_time, history=load.power_history,
                           thermal_mesh=mesh_mode, thermal_cell_mm=spacing)
         if meta:
@@ -236,7 +295,8 @@ def run_electrical(project, fine=False):
 
     if action == 'ampacity':
         bounds = search(evaluate, cfg.get('search') or {}, rated)
-        result = dict(ampacity=bounds, thermal_cell_mm=spacing)
+        result = dict(ampacity=bounds, thermal_cell_mm=spacing, thermal_mesh=mesh_mode,
+                      performance=diagnostics())
         if meta:
             result.update(thermal_mesh=mesh_mode, adaptive_mesh=meta)
         return dict(electrical=result, notes=ctx['notes'])

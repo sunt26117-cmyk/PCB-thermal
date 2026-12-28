@@ -364,6 +364,7 @@ async function apiJson(path, payload) {
 }
 
 function buildSolverPayload(overrides = {}) {
+  const explicitMesh = Boolean(overrides.electrical?.thermal_mode);
   const p = store.state.project;
   // Convert Cauer package array (legacy 2-stage or 1-6 stage { name, stages }) -> { [name]: [[R1, C1], ...] }
   const pkgDict = buildCauerSolverDict(p.sources, p.packages);
@@ -432,7 +433,7 @@ function buildSolverPayload(overrides = {}) {
     periodic: p.periodic,
     nonlinear: p.nonlinear,
     submodel: {
-      enabled: Boolean(p.submodel?.enabled),
+      enabled: !explicitMesh && Boolean(p.submodel?.enabled),
       window_strategy: ['adaptive', 'fixed', 'full_board'].includes(p.submodel?.window_strategy)
         ? p.submodel.window_strategy
         : (p.submodel?.adaptive ? 'adaptive' : 'fixed'),
@@ -452,7 +453,7 @@ function buildSolverPayload(overrides = {}) {
             p.snapshot?.auto !== false
               ? recommendSnapshotStep(computeProjectTotalDuration(p)).stepSec
               : Math.max(1e-4, Number(p.snapshot?.stepSec || recommendSnapshotStep(computeProjectTotalDuration(p)).stepSec)),
-          snapshotMaxFrames: p.submodel?.enabled ? 60 : 120,
+          snapshotMaxFrames: !explicitMesh && p.submodel?.enabled ? 60 : 120,
         }
       : {}),
     ...overrides,
@@ -799,7 +800,7 @@ async function runSimulation() {
     updatePickCurveButtons();
     await waitForEngineReady();
     // Enforce strict physics rule: nonlinear / multistage / periodic / submodel / electrical must use simultaneous 'load' mode
-    const useSubmodel = Boolean(p.submodel?.enabled);
+    const useSubmodel = Boolean(p.submodel?.enabled) && !elPayload?.thermal_mode;
     if (
       (p.nonlinear.enabled ||
         p.runMode === 'multistage' ||
@@ -1082,10 +1083,13 @@ function syncSnapshotControls() {
   }
   if ($('selSnapUnit')) $('selSnapUnit').value = unit;
 
-  const nx = Math.max(2, Math.round((p.w || 100) / Math.max(0.1, p.cell || 1.5)));
-  const ny = Math.max(2, Math.round((p.h || 72) / Math.max(0.1, p.cell || 1.5)));
+  const meshMode = p.electrical?.enabled ? p.electrical.thermal_mode ?? 'legacy' : 'legacy';
+  let cell = p.cell || 1.5;
+  if (meshMode === 'full_fine') cell = Math.min(cell, p.electrical.fine_cell_mm || 0.5);
+  const nx = Math.max(2, Math.round((p.w || 100) / Math.max(0.1, cell)));
+  const ny = Math.max(2, Math.round((p.h || 72) / Math.max(0.1, cell)));
   const cases = p.mode === 'unit' ? Math.max(1, (p.sources || []).length) : 1;
-  const maxFrames = p.submodel?.enabled ? 60 : 120;
+  const maxFrames = meshMode === 'legacy' && p.submodel?.enabled ? 60 : 120;
   const est = estimateSnapshotFrames(totalDur, stepSec, {
     layers: p.layers || 4,
     nx,
@@ -1280,6 +1284,9 @@ function syncFormFromState() {
   syncElectricalForm();
 }
 
+const meshLabels = { board: '快速整板', smart: '智能加密', region: '智能＋矩形', full_fine: '整板精算', legacy: '旧工程' };
+const regionInputs = ['elRegionX', 'elRegionY', 'elRegionW', 'elRegionH'];
+
 function syncElectricalForm() {
   const p = store.state.project;
   const el = ensureElectrical();
@@ -1298,6 +1305,27 @@ function syncElectricalForm() {
   $('inElSearchTol').value = el.search?.tolerance_A ?? 0.2;
   $('inElSearchTrials').value = el.search?.max_trials ?? 16;
   $('inElAdaptive').checked = Boolean(el.adaptive_mesh?.enabled);
+  const mode = el.thermal_mode ?? 'legacy';
+  $('elThermalMode').value = mode;
+  $('elTransientBackend').value = el.transient_backend ?? 'cpu';
+  $('legacyAdaptive').style.display = mode === 'legacy' ? '' : 'none';
+  $('elFinePanel').style.display = mode === 'full_fine' ? 'flex' : 'none';
+  $('elFineMm').value = el.fine_cell_mm ?? 0.5;
+  $('elRegionPanel').style.display = mode === 'region' ? 'grid' : 'none';
+  regionInputs.forEach((id, i) => { $(id).value = el.region_mm?.[i] ?? ''; });
+  const ignoreSub = el.enabled && mode !== 'legacy';
+  $('chkSubmodel').disabled = ignoreSub;
+  $('submodelFields').style.display = !ignoreSub && p.submodel?.enabled ? 'flex' : 'none';
+  $('elSubNotice').hidden = !el.enabled;
+  $('elSubNotice').textContent = ignoreSub ? '此窗口仅用于纯热分析。电热网格请在电热面板选择。' :
+    '旧工程：勾选后电热耦合改为整板细算，窗口外扩无效，载流按钮不跟随。';
+  $('elMeshHint').textContent = {
+    legacy: '兼容旧工程：子模型开启时电热耦合整板细算，载流反推仍按原整板或自适应设置。选择新模式后两者统一。',
+    board: '按整板网格步长计算，不使用纯热子模型。',
+    full_fine: '整板取全局步长与精算步长中较小值，内存需求较高。',
+    smart: '按铜损热点、过孔和几何特征自动加密。加密密集时可能回退整板细算。',
+    region: '左下角为原点。矩形内增加基础级加密，区外仍自动细化，不裁剪电网。密集时可能回退整板细算。',
+  }[mode];
   $('inElPixelMm').value = el.pixel_mm ?? 0.1;
   $('inElCellMm').value = el.cell_mm ?? 0.2;
   $('inElRho').value = Number(((el.rho_ohm_m ?? 1.724e-8) * 1e9).toFixed(3));
@@ -2455,9 +2483,10 @@ function renderKpiStrip() {
   const fineCellTxt = sub && Number.isFinite(Number(sub.mesh?.dx_f_mm))
     ? `${Number(sub.mesh.dx_f_mm).toFixed(2)}mm`
     : '';
-  const meshTag = sub ? `细 ${fineCellTxt}` : '粗网格';
+  const electricMesh = res.data.electrical?.thermal_mesh;
+  const meshTag = electricMesh === 'quadtree' ? '四叉树' : electricMesh ? `整板 ${res.data.electrical.thermal_cell_mm}mm` : sub ? `细 ${fineCellTxt}` : '粗网格';
 
-  $('kpiMaxBoard').textContent = `${bAll.maxC.toFixed(1)} °C (${sub ? '含细' : '粗'})`;
+  $('kpiMaxBoard').textContent = `${bAll.maxC.toFixed(1)} °C (${electricMesh ? meshTag : sub ? '含细' : '粗'})`;
   $('kpiMaxTj').textContent = momentTjC !== null ? `${momentTjC.toFixed(1)} °C` : '无结温结论';
   $('kpiTotalP').textContent = `${sum.totalP.toFixed(2)} W`;
   $('kpiMargin').textContent = verdict.marginK != null
@@ -2898,9 +2927,19 @@ function renderElectricalResults() {
     .slice()
     .sort((a, b) => Number(b.peak_A || 0) - Number(a.peak_A || 0));
   const peakVia = sortedVias[0] || el.via_top10?.[0] || null;
+  const passes = (el.performance?.trials || []).map((trial) => trial.acceleration).filter(Boolean);
+  const gpuCalls = passes.reduce((n, a) => n + a.gpu_calls, 0);
+  const cpuCalls = passes.reduce((n, a) => n + a.cpu_calls, 0);
+  const used = gpuCalls ? (cpuCalls ? 'GPU + CPU' : 'GPU · cuDSS') : 'CPU';
+  const fallback = passes.map((a) => a.fallback || a.probe_fallback).find(Boolean);
+  const reasons = { adaptive_or_variable_matrix: '四叉树或动态热矩阵', native_windows_x64_required: '仅支持 Windows 原生 64 位',
+    disabled_by_environment: '已禁用 GPU', bordered_matrix: '带边界扩展矩阵', outside_validated_size_range: '矩阵规模不适用',
+    'VRAM budget': '探测显存预算不足', 'NoRoom: insufficient VRAM headroom': '显存预算不足',
+    'RuntimeError: cuDSS runtime not installed': '未安装 cuDSS 运行库' };
 
   const cards = [
     { label: '分析模式', val: actionLabels[rt.action] || rt.action || '电热' },
+    passes.length ? { label: '瞬态热求解 · 实际后端', val: `${used}${fallback ? `（${reasons[fallback] || fallback}）` : ''}` } : null,
     inCurrentA != null ? { label: '注入总电流', val: `${inCurrentA.toFixed(2)} A` } : null,
     el.copper_W != null ? { label: '铜皮+过孔总损耗', val: `${Number(el.copper_W).toFixed(3)} W` } : null,
     el.effective_mOhm != null ? { label: '等效回路电阻 R_eq', val: `${Number(el.effective_mOhm).toFixed(3)} mΩ` } : null,
@@ -2912,12 +2951,12 @@ function renderElectricalResults() {
           val: `${Number(peakVia.peak_A ?? 0).toFixed(2)} A${peakVia.peak_A_mm2 != null ? ` · ${Number(peakVia.peak_A_mm2).toFixed(1)} A/mm²` : ''}`,
         }
       : null,
-    el.adaptive_mesh
+    el.thermal_mesh
       ? {
-          label: '热网格',
+          label: `热网格 · ${meshLabels[el.performance?.requested_mode] || '实际'}`,
           val: el.thermal_mesh === 'quadtree'
-            ? `四叉树 · 自由度约为细网格的 ${(100 * el.adaptive_mesh.dof_ratio).toFixed(1)}%`
-            : el.adaptive_mesh.reason === 'dense_refinement' ? '整板细网格（加密密集）' : '整板细网格（热边界模型）',
+            ? `四叉树 · 参考 ${el.thermal_cell_mm} mm · 自由度 ${(100 * el.adaptive_mesh.dof_ratio).toFixed(1)}%`
+            : `整板 ${el.thermal_cell_mm} mm${el.adaptive_mesh?.reason === 'dense_refinement' ? '（密集加密回退）' : ''}`,
         }
       : null,
     el.peak_C != null
@@ -4550,6 +4589,29 @@ function bindEvents() {
     bindNum('inElSearchMax', (v) => (ensureElectrical().search.max_A = Math.max(0.1, v)));
     bindNum('inElSearchTol', (v) => (ensureElectrical().search.tolerance_A = Math.max(0.001, v)));
     bindNum('inElSearchTrials', (v) => (ensureElectrical().search.max_trials = Math.max(3, Math.min(64, Math.round(v)))));
+    $('elTransientBackend').onchange = () => {
+      ensureElectrical().transient_backend = $('elTransientBackend').value;
+      store.markProjectDirty();
+    };
+    $('elThermalMode').onchange = () => {
+      const el = ensureElectrical();
+      el.thermal_mode = $('elThermalMode').value;
+      if (el.thermal_mode === 'region' && !el.region_mm) {
+        const { w, h } = store.state.project;
+        el.region_mm = [w / 2, h / 2, Math.min(10, w), Math.min(10, h)];
+      }
+      store.markProjectDirty();
+      syncFormFromState();
+    };
+    $('elFineMm').onchange = () => {
+      ensureElectrical().fine_cell_mm = Number($('elFineMm').value);
+      store.markProjectDirty();
+      syncFormFromState();
+    };
+    for (const id of regionInputs) $(id).onchange = () => {
+      ensureElectrical().region_mm = regionInputs.map((key) => $(key).value === '' ? null : Number($(key).value));
+      store.markProjectDirty();
+    };
     $('inElAdaptive').onchange = (event) => {
       const el = ensureElectrical();
       el.adaptive_mesh = { ...el.adaptive_mesh, enabled: event.target.checked };
@@ -4825,6 +4887,7 @@ function bindEvents() {
     if (store.state.busy) return;
     $('verifyHost').textContent = '';
     if (!result.data || result.stale) return showToast('请先按当前参数完成主仿真');
+    if (result.data.electrical) return showToast('自动复核仅适用于纯热分析。请保持端口和电流不变，调整电热网格或时间步后重新仿真。');
     const mesh = kind === 'mesh';
     const title = mesh ? '网格复核' : '时间步复核';
     setBusy(true, title + '…');

@@ -1,0 +1,6 @@
+# Optional NVIDIA cuDSS backend. Install into a trusted build-only directory:
+#   python -m pip install --only-binary=:all: --no-deps --target <prefix> -r requirements-gpu.txt
+# Then set PCB_THERMAL_CUDA_ROOT=<prefix> and PCB_THERMAL_BUNDLE_CUDSS=1 when building.
+nvidia-cudss-cu12==0.7.1.6
+nvidia-cuda-runtime-cu12==12.9.79
+nvidia-cublas-cu12==12.9.1.4

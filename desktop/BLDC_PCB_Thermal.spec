@@ -53,6 +53,7 @@ hiddenimports = [
 from importlib.metadata import distribution
 
 hiddenimports.append("pypardiso")
+hiddenimports.extend(["electrical.transient_backend", "electrical.cudss_backend"])
 binaries = []
 for package in ("pyamg", "pypardiso", "mkl", "onemkl-license", "intel-openmp", "tbb", "tcmlib", "intel-cmplr-lib-ur", "umf"):
     for entry in distribution(package).files or ():
@@ -62,6 +63,36 @@ for package in ("pyamg", "pypardiso", "mkl", "onemkl-license", "intel-openmp", "
             datas.append((str(entry.locate().resolve()), "licenses/" + package))
 if not any(Path(path).name.lower().startswith("mkl_rt") for path, _ in binaries):
     raise RuntimeError("Intel MKL runtime missing from build environment")
+
+# Optional NVIDIA cuDSS runtime. Default CPU builds stay unchanged; enable with
+# PCB_THERMAL_BUNDLE_CUDSS=1 and PCB_THERMAL_CUDA_ROOT pointing to a trusted
+# pip --target directory (e.g. the pinned requirements-gpu.txt installs).
+if os.environ.get("PCB_THERMAL_BUNDLE_CUDSS") == "1":
+    cuda_value = os.environ.get("PCB_THERMAL_CUDA_ROOT")
+    if not cuda_value or not Path(cuda_value).is_absolute():
+        raise RuntimeError("PCB_THERMAL_CUDA_ROOT must be an absolute trusted directory")
+    cuda_root = Path(cuda_value).resolve()
+    gpu_libs = {
+        "nvidia/cuda_runtime/bin/cudart64_12.dll": "nvidia/cuda_runtime/bin",
+        "nvidia/cublas/bin/cublasLt64_12.dll": "nvidia/cublas/bin",
+        "nvidia/cublas/bin/cublas64_12.dll": "nvidia/cublas/bin",
+        "nvidia/cu12/bin/cudss64_0.dll": "nvidia/cu12/bin",
+        "nvidia/cu12/bin/cudss_mtlayer_vcomp140.dll": "nvidia/cu12/bin",
+    }
+    for relative, destination in gpu_libs.items():
+        source = cuda_root / relative
+        if not source.is_file():
+            raise RuntimeError("cuDSS runtime file missing: " + str(relative))
+        binaries.append((str(source), destination))
+    # Keep package notices alongside the bundled runtime; confirm NVIDIA
+    # redistribution terms separately before distributing this build.
+    for info in cuda_root.glob("nvidia_*.dist-info"):
+        package_license = "licenses/" + info.name
+        for item in info.glob("METADATA"):
+            datas.append((str(item), package_license))
+        for item in info.glob("licenses/*"):
+            if item.is_file():
+                datas.append((str(item), package_license))
 
 a = Analysis(
     [str(LAUNCHER / "app_desktop.py")],

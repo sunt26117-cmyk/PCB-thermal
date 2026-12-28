@@ -252,11 +252,23 @@ class PicardStepper:
                                  or (self.cfg.get('copperK') or {}).get('enabled')
                                  or (self.cfg.get('radiation') or {}).get('enabled'))
         self.system = None
+        # Only the RHS changes with Joule heating on a fixed regular network.
+        # Adaptive boundary.system may change K even when fixed_matrix is true.
+        self._cache_stage = joule is not None and self.fixed_matrix and not hasattr(net, 'mesh')
+        self._probe_slot = None
+        self._probing = False
+        self._accelerator = None
+        if joule is not None:
+            from electrical.transient_backend import TransientBackend
+            self._accelerator = TransientBackend(data, self._cache_stage and interior is None)
+        self._stage = None
         self.factor = None
         self.factor_scale = None
         self.log = dict(steps=0, iterations=0, max_iterations=0, subdivisions=0,
                         factorizations=0, factor_retries=0, peak_C=self.ambient, peak_time_s=0.0,
                         max_dT_K=0., max_dP_pct=0., max_residual_W=0., max_balance_W=0.)
+        if self._accelerator is not None:
+            self.log['acceleration'] = self._accelerator.stats
 
     def __enter__(self):
         return self
@@ -267,9 +279,13 @@ class PicardStepper:
 
     def close(self):
         """Release cached sparse LU factor and assembled system matrices."""
+        if self._accelerator is not None:
+            self._accelerator.close()
+        self._drop_probe()
         self.factor = None
         self.factor_scale = None
         self.system = None
+        self._stage = None
 
     def _assemble(self, state, scale, forced):
         temp = state + self.ambient
@@ -311,7 +327,38 @@ class PicardStepper:
             power = np.append(power, watts)
         return K, C, rhs, ground, border, power, cross, hanging, signature
 
+    def _drop_probe(self):
+        if self._probe_slot is not None:
+            fvm._close_factor(self._probe_slot[2])
+            self._probe_slot = None
+
     def _solve(self, matrix, rhs, border, factor_scale, signature, initial):
+        accel = self._accelerator
+        if accel is not None:
+            solution = accel.try_gpu(matrix, rhs, border, self._probing)
+            if solution is not None:
+                return solution
+        if not self._probing or not self._cache_stage or border or self.interior is not None:
+            if not self._probing and self.factor_scale != factor_scale:
+                self._drop_probe()
+            return self._cpu_solve(matrix, rhs, border, factor_scale, signature, initial)
+
+        # Borrow only the separate probe factor; the main factor is held by
+        # probe_step's finally block. A failed solve never publishes a factor.
+        if self.factor is None and self._probe_slot is not None:
+            if (self._probe_slot[0] == factor_scale and self._probe_slot[1].shape == matrix.shape
+                    and (self._probe_slot[1] != matrix).nnz == 0):
+                self.factor, self.factor_scale = self._probe_slot[2], factor_scale
+                self._probe_slot = None
+                accel.stats['cpu_probe_hits'] += 1
+            else:
+                self._drop_probe()
+        before = self.log['factorizations']
+        solution = self._cpu_solve(matrix, rhs, border, factor_scale, signature, initial)
+        accel.stats['cpu_probe_factors'] += self.log['factorizations'] - before
+        return solution
+
+    def _cpu_solve(self, matrix, rhs, border, factor_scale, signature, initial):
         if hasattr(self.net, 'mesh'):
             from adaptive.boundaries import FrozenFactor
             if self.factor is None or self.factor_scale != factor_scale:
@@ -350,14 +397,18 @@ class PicardStepper:
         return self._step(before, start, dt, scale, boundary_at, forced, 0, 0.5)
 
     def probe_step(self, before, start, dt, scale, weight=0.5, boundary_at=None, forced=None):
-        """Read-only trial advance for local rollback without mutating logs, factor cache, or Joule history."""
+        """Trial advance with independent factors; restore main log, factor and load state."""
         if dt <= 0.0:
             return before.copy()
+        if hasattr(self.joule, 'probe_calls'):
+            self.joule.probe_calls += 1
         saved_log = self.log
         saved_on_accept = self.on_accept
         saved_factor = self.factor
         saved_factor_scale = self.factor_scale
         saved_system = self.system
+        saved_stage = self._stage
+        saved_probing = self._probing
         saved_j_power = getattr(self.joule, 'last_power', None) if self.joule is not None else None
         saved_j_drop = getattr(self.joule, 'last_drop', None) if self.joule is not None else None
         try:
@@ -365,15 +416,30 @@ class PicardStepper:
                             factorizations=0, factor_retries=0, peak_C=self.ambient, peak_time_s=0.0,
                             max_dT_K=0., max_dP_pct=0., max_residual_W=0., max_balance_W=0.)
             self.on_accept = None
+            self._probing = True
+            self._stage = None
             self.factor = None
             self.factor_scale = None
             trial, _, _ = self._step(before, start, dt, scale, boundary_at, forced, 0, weight)
+            if (self._cache_stage and self.interior is None and self._stage is not None
+                    and self.factor is not None and not self.system[4] and self.factor_scale == self._stage[0]
+                    and self._accelerator.can_keep_probe(self._stage[1])):
+                self._drop_probe()
+                self._probe_slot = self.factor_scale, self._stage[1], self.factor
             return trial
         finally:
+            # A failed probe must not leak a borrowed/new Pardiso factor. A
+            # successful probe either owns _probe_slot or is intentionally
+            # dropped when the memory budget is too tight.
+            if self.factor is not None and self.factor is not saved_factor:
+                if self._probe_slot is None or self._probe_slot[2] is not self.factor:
+                    fvm._close_factor(self.factor)
+            self._probing = saved_probing
             self.log = saved_log
             self.on_accept = saved_on_accept
             self.factor = saved_factor
             self.factor_scale = saved_factor_scale
+            self._stage = saved_stage
             if not self.fixed_matrix:
                 self.system = saved_system
             if self.joule is not None:
@@ -403,9 +469,18 @@ class PicardStepper:
             rhs = source - K @ before[idx]
             if cross is not None:
                 rhs -= cross @ film_state[self.boundary]
-            matrix = (sp.diags(C / dt) + weight * K).tocsc()
+            key = (dt, weight)
+            if self._stage is not None and self._stage[0] == key:
+                matrix = self._stage[1]
+                self.log['matrix_reuses'] = self.log.get('matrix_reuses', 0) + 1
+            else:
+                self._stage = None
+                matrix = (sp.diags(C / dt) + weight * K).tocsc()
+                if self._cache_stage:
+                    self._stage = key, matrix
+                self.log['matrix_builds'] = self.log.get('matrix_builds', 0) + 1
             initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None
-            increment = self._solve(matrix, rhs, border, (dt, weight), signature, initial)
+            increment = self._solve(matrix, rhs, border, key, signature, initial)
             candidate = before[idx] + increment
             peak = float(candidate.max()) + self.ambient
             status = thermal_status(peak, cfg)

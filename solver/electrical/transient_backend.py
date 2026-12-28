@@ -1,0 +1,85 @@
+"""Per-pass backend policy. CPU remains authoritative on any rejected GPU solve."""
+import os
+import sys
+from time import perf_counter
+
+import numpy as np
+from pcbthermal import memory
+
+
+def _session(stats):
+    from .cudss_backend import Session
+    return Session(stats)
+
+
+class TransientBackend:
+    def __init__(self, data, eligible):
+        requested = (data.get('electrical') or {}).get('transient_backend', 'cpu')
+        self.stats = dict(requested=requested, actual='cpu', gpu_calls=0, cpu_calls=0,
+                          cpu_probe_hits=0, cpu_probe_factors=0, gpu_seconds=0.,
+                          main=dict(factors=0, reuse=0, max_l1_W=0.),
+                          probe=dict(factors=0, reuse=0, max_l1_W=0.))
+        self.session = None
+        self.enabled = requested in ('auto', 'gpu')
+        if self.enabled:
+            if not eligible:
+                self.disable('adaptive_or_variable_matrix')
+            elif sys.platform != 'win32' or np.dtype(np.intp).itemsize != 8 or os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1':
+                self.disable('native_windows_x64_required')
+            elif os.getenv('PCB_THERMAL_DISABLE_GPU') == '1':
+                self.disable('disabled_by_environment')
+
+    def can_keep_probe(self, matrix):
+        if sys.platform == 'emscripten' or os.getenv('PCB_THERMAL_DISABLE_PROBE_CACHE') == '1':
+            return False
+        # At this point both factors already exist. Require capacity for another
+        # regular solve before retaining the probe across accepted steps.
+        n = matrix.shape[0]
+        required = memory.estimate_bytes('fvm', n, n, base=0.) + matrix.nnz*24
+        if not memory.check_desktop_budget('probe_cache', required)[0]:
+            self.stats['probe_cache_limited'] = True
+            return False
+        return True
+
+    def close(self):
+        session, self.session = self.session, None
+        if session is not None:
+            try:
+                session.close()
+            except Exception as exc:
+                self.stats['cleanup_error'] = str(exc)[:160]
+
+    def disable(self, reason):
+        self.enabled = False
+        self.stats['fallback'] = reason
+        self.close()
+
+    def try_gpu(self, matrix, rhs, border, probe):
+        s = self.stats
+        if self.enabled and border:
+            self.disable('bordered_matrix')
+        if self.enabled and not (100000 <= matrix.shape[0] <= 500000 and matrix.nnz <= 6000000):
+            self.disable('outside_validated_size_range')
+        if self.enabled:
+            start = perf_counter()
+            try:
+                if self.session is None:
+                    if not memory.check_desktop_budget('gpu_host_buffers', 256*2**20 + matrix.nnz*96)[0]:
+                        raise MemoryError('GPU host buffer budget')
+                    self.session = _session(s)
+                factors = s['probe' if probe else 'main']['factors']
+                result = self.session.solve(matrix, rhs, probe)
+                if result is not None:
+                    s['gpu_calls'] += 1
+                    s['actual'] = 'mixed' if s['cpu_calls'] else 'gpu'
+                    if probe and s['probe']['factors'] == factors:
+                        s['gpu_probe_reuses'] = s.get('gpu_probe_reuses', 0) + 1
+                    return result
+            except Exception as exc:
+                self.disable(f'{type(exc).__name__}: {exc}'[:200])
+            finally:
+                s['gpu_seconds'] += perf_counter() - start
+        s['cpu_calls'] += 1
+        if s['gpu_calls']:
+            s['actual'] = 'mixed'
+        return None

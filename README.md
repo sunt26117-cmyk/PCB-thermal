@@ -13,6 +13,8 @@ PCB 瞬态和稳态热分析工作台。支持 Gerber 与 Excellon 导入、热�
 
 Windows EXE 支持离线求解。若电脑没有可用的 WebView2，可加 `--browser` 使用系统浏览器打开本机界面。运行器仅监听 `127.0.0.1`。示例文件为 [BLDC.zip](public/sample/BLDC.zip)。
 
+电热脉冲默认可用 CPU 越限探测缓存；可选 NVIDIA cuDSS GPU 后端和 GPU 版 EXE 构建步骤见 [electrothermal-acceleration.md](docs/electrothermal-acceleration.md)。默认 CPU 构建不包含体积较大的 NVIDIA 运行时。
+
 ## Gerber 和结果
 
 - 导入检查列出铜层文件、板框、钻孔识别和预览提示。MOS 和分流电阻分类基于位号与标签，建立热源前需核对器件位置及实际功耗。

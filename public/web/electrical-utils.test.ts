@@ -13,6 +13,34 @@ import {
 import { createDefaultProject, migrateProjectV061 } from './physics-utils.js';
 import { StateStore } from './state.js';
 
+test('electrical mesh policy survives project round trips and matches both solve actions', () => {
+  const store = new StateStore();
+  const p = store.state.project;
+  assert.equal(p.electrical.thermal_mode, 'board');
+  assert.equal(p.electrical.transient_backend, 'auto');
+  assert.equal(normalizeElectrical({ enabled: true }).transient_backend, 'cpu');
+  p.electrical.transient_backend = 'gpu';
+  p.electrical.ports = [5, 25].map((x, i) => ({ name: `P${i}`, role: i ? 'out' : 'in',
+    layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 }));
+  for (const mode of ['board', 'smart', 'region', 'full_fine', 'legacy']) {
+    Object.assign(p.electrical, { thermal_mode: mode, region_mm: [10, 8, 4, 3], fine_cell_mm: 0.625 });
+    const project = migrateProjectV061(JSON.parse(store.serializeProject()));
+    assert.equal(project.electrical.thermal_mode, mode);
+    for (const action of ['ampacity', 'coupled']) {
+      const payload = buildElectricalPayload(project, action);
+      assert.equal(payload.transient_backend, 'gpu');
+      assert.equal(payload.thermal_mode, mode === 'legacy' ? undefined : mode);
+      assert.equal(Boolean(payload.adaptive_mesh?.enabled), ['region', 'smart'].includes(mode));
+      assert.deepEqual(payload.region_mm, mode === 'region' ? [10, 8, 4, 3] : undefined);
+      assert.equal(payload.fine_cell_mm, mode === 'full_fine' ? 0.625 : undefined);
+    }
+  }
+  assert.equal(normalizeElectrical({ adaptive_mesh: { enabled: true } }).thermal_mode, 'legacy');
+  Object.assign(p.electrical, { thermal_mode: 'region', region_mm: [0, 0, 5, 5] });
+  assert.throws(() => buildElectricalPayload(p, 'coupled'), /矩形/);
+  assert.equal(buildElectricalPayload(p, 'dc').thermal_mode, undefined);
+});
+
 test('legacy project migration defaults electrical.enabled to false and preserves config cleanly', () => {
   const legacy = { version: '0.6.1', w: 80, h: 60, layers: 4, sources: [] };
   const migrated = migrateProjectV061(legacy);

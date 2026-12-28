@@ -247,6 +247,23 @@ def prepare(problem, d, circuit, info, artwork):
     pads = list(contacts(d, board))
     boxes = [(np.array([x-w/2, y-h/2])*1e-3, np.array([x+w/2, y+h/2])*1e-3)
              for _, _, x, y, w, h, _ in pads]
+    if 'region_mm' in cfg:
+        import shapely
+        region = cfg['region_mm']
+        if level < 1 or not isinstance(region, (list, tuple)) or len(region) != 4 or not all(
+                type(v) in (int, float) and np.isfinite(v) for v in region):
+            raise ValueError('电热加密矩形需要有效的中心、宽高和至少一级加密')
+        x, y, w, h = region
+        lo = np.array([x-w/2, y-h/2])*1e-3
+        hi = np.array([x+w/2, y+h/2])*1e-3
+        if w <= 0 or h <= 0 or np.any(lo < 0) or np.any(hi > [board.width+1e-12, board.height+1e-12]):
+            raise ValueError('电热加密矩形宽高须为正且不能超出板面范围')
+        rings = board.rings()
+        if rings and geometry.board_region(rings).intersection(shapely.box(*lo, *hi)).area <= 0:
+            raise ValueError('电热加密矩形未覆盖有效板材')
+        # Mesh seeds only. Never add the user's selection to boundary contacts.
+        boxes.append((lo, hi))
+        meta['region_mm'] = list(region)
     seeds = _hotspots(circuit, board.ambient, fine)
     meta.update(hotspot_seeds=len(seeds), refine_radius_mm=radius)
     shared_topology = getattr(getattr(circuit, 'topology', None), 'raster_topology', None)
