@@ -1,0 +1,7 @@
+/amgcl/
+/*.dll
+/*.exp
+/*.lib
+/*.obj
+/*.pdb
+/*.tmp

@@ -480,10 +480,18 @@ class CopperSource:
             h = n // 2
             cov = np.pad(cov, ((h, h), (h, h)), mode="symmetric")                  # mirror at the board edge: half control volumes
         s = cov
-        s *= np.float32(a_full - b_bare)
-        s += np.float32(b_bare)
         rows, cols = reduction.shape
         s4 = s.reshape(rows, n, cols, n)
+        contrast = np.asarray(a_full - b_bare, dtype=np.float32)
+        if contrast.ndim:
+            # Cell-local k(T) applies to each covered pixel before the
+            # centre-to-centre resistance reduction, not after it.
+            if contrast.shape != (rows, cols):
+                raise ValueError('局部铜导热系数尺寸与热网格不一致')
+            s4 *= contrast[:, None, :, None]
+        else:
+            s *= contrast
+        s += np.float32(b_bare)
         if self.reduce_sheet:
             s4 -= reduction.astype(np.float32)[:, None, :, None]                  # the laminate the copper node no longer carries
         np.maximum(s, 0.0, out=s)

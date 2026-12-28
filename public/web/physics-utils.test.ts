@@ -30,6 +30,7 @@ import {
   formatPeakMemory,
   CAUER_PRESETS,
   createCauerPackage,
+  BUK7Q6R0_CAUER,
   normalizeCauerPackage,
   getPackageName,
   buildCauerSolverDict,
@@ -564,6 +565,38 @@ test('buildSourceAuditRows and formatPeakMemory handle available and missing sol
   assert.ok(wasmMem.osLabel.includes('WASM'));
   assert.ok(wasmMem.pythonLabel.includes('19.25 MB'));
   assert.equal(wasmMem.scope, 'wasm_python_tracemalloc');
+});
+
+test('BUK7Q6R0-40H fits Fig. 5 single shot at fixed mounting base and Table 6 max', () => {
+  const rc = BUK7Q6R0_CAUER;
+  const n = rc.length;
+  assert.ok(rc.every(([r,c]) => r>0 && c>0));
+  const summary = summarizeCauerStages(rc);
+  assert.ok(Math.abs(summary.totalR - 2.3) < 1e-10);
+  assert.ok(summary.totalC < 0.02);
+  // Independent backward-Euler transient with a 1 W input. Each row is
+  // C/dt + the conductance to the next node and the previous one (if any).
+  const T = Array(n).fill(0);
+  let t = 0;
+  const anchors = [0.00337093,0.02577804,0.16387022,0.79615939,1.84289238,2.28296894,2.2948273];
+  for (const [i,z] of anchors.entries()) {
+    const end = 10**(i-6);
+    const dt = (end-t)/2000;
+    const upper = Array(n).fill(0);
+    for (let step=0; step<2000; step++) {
+      for (let j=0; j<n; j++) {
+        const left = j ? 1/rc[j-1][0] : 0;
+        const right = 1/rc[j][0];
+        const mass = rc[j][1]/dt;
+        const diag = mass + right + left*(1-(j ? upper[j-1] : 0));
+        T[j] = (mass*T[j] + (j ? left*T[j-1] : 1))/diag;
+        upper[j] = right/diag;
+      }
+      for (let j=n-2; j>=0; j--) T[j] += upper[j]*T[j+1];
+    }
+    assert.ok(Math.abs(T[0]/z-1) < 0.01, `Zth at ${end}s = ${T[0]}`);
+    t = end;
+  }
 });
 
 test('Cauer 4-stage / 6-stage presets, legacy 2-stage migration, and solver dict serialization work seamlessly', () => {

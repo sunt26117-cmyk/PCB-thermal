@@ -38,7 +38,7 @@ def extend(net, d, Q, info):
     C = list(net.C.ravel())
     env = d.get('environment') or {}
     mode = env.get('mode', 'bare')
-    if mode not in ('bare', 'metal', 'plastic'):
+    if mode not in ('bare', 'metal', 'plastic', 'ecu'):
         raise ValueError('散热场景无效')
     rows = []
     cols = []
@@ -80,7 +80,29 @@ def extend(net, d, Q, info):
         for idx in np.flatnonzero(Q[:, j]):
             link(prev, idx, conductance * Q[idx, j])
     if models:
-        info['notes'].append('已接 Cauer 的端口从结点注热，末级电阻按面积并联至焊盘。请确认热模型终点及焊料热阻。')
+        info['notes'].append('Cauer 热源从结点注热，末级热导按接触权重并联至焊盘。请确认热模型终点及焊料热阻。')
+
+    branches = d.get('packagePaths', {})
+    if branches:
+        # Shared junction is the sole source. Each independent passive path
+        # terminates on its own PCB footprint; do not rectify negative flux.
+        net.path_terminals = {}
+        for name, package in branches.items():
+            junction = node(package['junction_J_K'], 'Tj_' + name)
+            injections.append((names.index(name), junction))
+            terminals = net.path_terminals[name] = {}
+            for label, path in package['paths'].items():
+                prev = junction
+                for r, c in path.get('stages', []):
+                    child = node(c)
+                    link(prev, child, 1. / r)
+                    prev = child
+                r = path['r_K_W']
+                indices, weights = net.path_contacts[name][label]
+                for idx, weight in zip(indices, weights):
+                    link(prev, int(idx), float(weight) / r)
+                terminals[label] = (prev, r)
+        info['notes'].append('多热路封装共用结点，支路按温差双向传热。正热流流入 PCB，负值为回灌。')
 
     border = 0
     ground = net.g_amb.ravel().copy()
@@ -90,6 +112,9 @@ def extend(net, d, Q, info):
     dyn_blocks = [(i, blk) for i, blk in enumerate(d.get('heatsinkBlocks', []))
                   if blk.get('dynamic') and blk.get('pads')]
     block_nodes = []
+    dynamic = {}
+    if not hasattr(net, 'mesh'):
+        net.block_contacts = []
     b = net.problem.board
     if dyn_blocks and not hasattr(net, 'mesh'):
         cell_area = net.cover * (net.dx * net.dy)
@@ -99,6 +124,9 @@ def extend(net, d, Q, info):
         cp = positive(blk.get('cp', 900.0), '散热块比热')
         bnode = node(mass_kg * cp, 'HS_' + bname)
         block_nodes.append((bnode, blk))
+        if mode == 'ecu':
+            dynamic[owner] = (bnode, blk)
+            continue
         border += 1
         if hasattr(net, 'mesh'):
             for ids, conductance in net.boundary.blocks[owner]:
@@ -125,7 +153,9 @@ def extend(net, d, Q, info):
                 cov = coverage_fraction(poly, net.nx, net.ny, net.dx, net.dy, samples=4) * net.active
                 g_pad = h_tim * cell_area * cov
                 offset = (l - 1) * net.ny * net.nx
-                for cell_idx in np.flatnonzero(g_pad.ravel()):
+                hit = np.flatnonzero(g_pad.ravel())
+                net.block_contacts.append((bnode,offset+hit,g_pad.ravel()[hit]))
+                for cell_idx in hit:
                     link(offset + int(cell_idx), bnode, float(g_pad.ravel()[cell_idx]))
         if mode == 'bare':
             r_sink = positive(blk.get('r_sink_K_W', 5.0), '散热块到环境热阻')
@@ -134,6 +164,31 @@ def extend(net, d, Q, info):
             cols.append(bnode)
             data.append(g_sink)
             block_ground[bnode] = g_sink
+
+    if mode == 'ecu':
+        from ecu_thermal import Network
+        if not hasattr(net, 'ecu'):
+            net.ecu = Network(net, d, len(C), dynamic)
+        plan = net.ecu
+        extra = len(C)-n
+        if extra:
+            K = sp.block_diag((K, sp.csc_matrix((extra, extra))), format='csc') + sp.csc_matrix(
+                (data, (rows, cols)), shape=(len(C), len(C)))
+        K = plan.assemble(net, K)
+        ground = np.zeros(K.shape[0])
+        if not hasattr(net, 'mesh'):
+            ground[:n] = net.g_pin.ravel()
+        ground[len(C):] = plan.ground
+        Q = np.pad(Q, ((0, K.shape[0]-n), (0, 0)))
+        for j, k in injections:
+            Q[:, j] = 0
+            Q[k, j] = 1
+        outputs['Air'] = plan.air
+        info['aux_names'] = list(outputs)
+        note = 'ECU 分区等效壳体，实际体积计热容，顶底面按等效矩形壁厚扩散，散热接触由用户指定。'
+        if note not in info['notes']:
+            info['notes'].append(note)
+        return K, np.r_[C, plan.cap], Q, ground, list(outputs.values()), 1
 
     if mode != 'bare':
         def get(k):

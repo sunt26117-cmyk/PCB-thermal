@@ -40,6 +40,9 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
     for p in sorted(desktop_dir.iterdir()):
         if p.is_file():
             zf.write(p, prefix + p.name)
+    zf.write(root / 'scripts' / 'package-windows.py', prefix + 'scripts/package-windows.py')
+    for notice in ('LICENSE.md', 'NOTICES.txt'):
+        zf.write(desktop_dir / 'amgcl' / notice, prefix + 'amgcl/' + notice)
 
     zf.write(root / 'LICENSE', prefix + 'LICENSE')
     zf.write(root / 'node_modules/three/LICENSE', prefix + 'vendor/three/LICENSE')

@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for BLDC_PCB_Thermal_v1.0.exe (Native 64-bit Offline Windows Build)."""
 
+import filecmp
 import os
 from pathlib import Path
 
@@ -16,6 +17,19 @@ datas = [
     (str(ROOT / "public" / "sample"), "public/sample"),
     (str(ROOT / "LICENSE"), "licenses"),
 ]
+
+# Optional CAD runtime. Preserve the wheel's hashed DLLs and sibling layout
+# without making the thermal solver import or link OCCT at startup.
+cad_value = os.environ.get('PCB_THERMAL_CAD_ROOT')
+if cad_value:
+    cad = Path(cad_value).resolve(strict=True)
+    if not (cad / 'OCP' / '__init__.py').is_file() or not list((cad / 'OCP').glob('OCP.*.pyd')):
+        raise ValueError('Expected the pinned Windows cadquery-ocp-novtk wheel')
+    for sub in ('OCP', 'cadquery_ocp_novtk.libs'):
+        datas.append((str(cad / sub), 'cad/' + sub))
+    for info in cad.glob('cadquery_ocp*.dist-info'):
+        datas.append((str(info), 'cad/' + info.name))
+    datas.append((str(LAUNCHER / 'CAD-NOTICES.md'), 'licenses'))
 
 three_build = ROOT / "vendor" / "three" / "build"
 three_addons = ROOT / "vendor" / "three" / "addons"
@@ -72,7 +86,8 @@ if not any(Path(path).name.lower().startswith("mkl_rt") for path, _ in binaries)
 # Optional NVIDIA cuDSS runtime. Default CPU builds stay unchanged; enable with
 # PCB_THERMAL_BUNDLE_CUDSS=1 and PCB_THERMAL_CUDA_ROOT pointing to a trusted
 # pip --target directory (e.g. the pinned requirements-gpu.txt installs).
-if os.environ.get("PCB_THERMAL_BUNDLE_CUDSS") == "1":
+bundle_cudss = os.environ.get("PCB_THERMAL_BUNDLE_CUDSS") == "1"
+if bundle_cudss:
     cuda_value = os.environ.get("PCB_THERMAL_CUDA_ROOT")
     if not cuda_value or not Path(cuda_value).is_absolute():
         raise RuntimeError("PCB_THERMAL_CUDA_ROOT must be an absolute trusted directory")
@@ -99,6 +114,22 @@ if os.environ.get("PCB_THERMAL_BUNDLE_CUDSS") == "1":
             if item.is_file():
                 datas.append((str(item), package_license))
 
+bundle_amgcl = os.environ.get("PCB_THERMAL_BUNDLE_AMGCL") == "1"
+if bundle_amgcl:
+    amg_root = Path(os.environ.get("PCB_THERMAL_AMGCL_ROOT", ""))
+    if not amg_root.is_absolute():
+        raise RuntimeError("PCB_THERMAL_AMGCL_ROOT must be an absolute trusted directory")
+    amg_root = amg_root.resolve()
+    amg_dll = (amg_root / "amg_cpu.dll").resolve()
+    if amg_dll.parent != amg_root or not amg_dll.is_file():
+        raise RuntimeError("Expected amg_cpu.dll inside " + str(amg_root))
+    binaries.append((str(amg_dll), "amgcl"))
+    raster_dll = (amg_root / "raster_cpu.dll").resolve()
+    if raster_dll.is_file() and raster_dll.parent == amg_root:
+        binaries.append((str(raster_dll), "amgcl"))
+    for notice in ("LICENSE.md", "NOTICES.txt"):
+        datas.append((str(LAUNCHER / "amgcl" / notice), "licenses/amgcl"))
+
 a = Analysis(
     [str(LAUNCHER / "app_desktop.py")],
     pathex=[str(LAUNCHER), str(ROOT / "solver")],
@@ -111,6 +142,24 @@ a = Analysis(
     excludes=["tkinter", "matplotlib", "PIL", "pytest", "IPython"],
     noarchive=False,
 )
+
+if bundle_cudss:
+    # Analysis also collects cuBLASLt as a dependency of cuBLAS. The backend
+    # loads the explicit NVIDIA path before loading cuBLAS itself.
+    cublaslt_name = "cublaslt64_12.dll"
+    cublaslt_path = "nvidia/cublas/bin/" + cublaslt_name
+    by_destination = {Path(dest).as_posix().lower(): (src, kind) for dest, src, kind in a.binaries}
+    if cublaslt_name in by_destination:
+        duplicate, duplicate_kind = by_destination[cublaslt_name]
+        retained, retained_kind = by_destination[cublaslt_path]
+        if (duplicate_kind != "BINARY" or retained_kind != "BINARY"
+                or not (Path(duplicate).samefile(retained) or filecmp.cmp(duplicate, retained, shallow=False))):
+            raise RuntimeError("Conflicting root and NVIDIA copies of " + cublaslt_name)
+        a.binaries = [item for item in a.binaries if Path(item[0]).as_posix().lower() != cublaslt_name]
+
+if bundle_amgcl:
+    # Require the system-installed Microsoft OpenMP runtime on target PCs.
+    a.binaries = [item for item in a.binaries if Path(item[0]).name.lower() != "vcomp140.dll"]
 
 pyz = PYZ(a.pure, a.zipped_data)
 

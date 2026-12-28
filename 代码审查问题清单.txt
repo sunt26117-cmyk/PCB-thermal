@@ -1,0 +1,270 @@
+PCB Thermal 代码审查问题清单
+审查日期：2026-12-26
+审查目录：D:\Codex\PCB-Thermal
+审查方式：只读静态审查；未运行完整 verify_submodel 回归。
+
+总体判断
+----------------------------------------------------------------------
+这个工程不是拼凑的 demo。核心 FVM 使用的是成熟的上游内核，整板求解、
+Focus 降阶、Adaptive Submodeling 三条路线清晰；submodel 已经补上了
+coarse-face 对齐、B 条带、CN 初始条件、共享节点去重、Q_cut 铜/介质
+分项和 0A/0B 解析测试等关键点。主干方向是靠谱的，不建议推倒重来。
+
+但现在还不能把现有结果直接当作“验收依据”：主要是验收链路没有闭合、
+可信度报告存在失真、非线性瞬态实现与宣称不一致、几何/过孔和内存保护
+仍有缺口。以下按影响排序。
+
+一、目录和核心算法
+----------------------------------------------------------------------
+1. solver/pcbthermal/
+   上游 FVM 内核：fvm.py 组装 K/C 并求解；gerber/ 解析 RS-274X 和
+   Excellon，raster.py 栅格化；copper.py 处理铜覆盖率与面导热；viawell.py
+   处理过孔；laminate.py 处理介质内部节点；memory.py 做内存估算。
+
+2. solver/engine.py
+   整板求解入口：导入 Gerber、建立 FVM、加 Cauer 封装/外壳/散热块、
+   稳态与瞬态、非线性 Picard、边界热流审计。
+
+3. solver/focus.py
+   Focus/Galerkin 降阶，engine 在 focus 参数非零时使用。
+
+4. solver/submodel.py
+   Adaptive Thermal Submodeling：全局粗算、边界历史记录、原始 Gerber
+   局部重栅格、I/B 精确块消元、共享节点处理、P(T) 外层反馈、Q_cut 诊断。
+
+5. solver/verify_submodel.py
+   1D 解析测试（0A/0B）+ 5 个数值回归 case。
+
+6. public/ 与 desktop/
+   public 是浏览器 Pyodide/WASM 前端；desktop/app_desktop.py 是原生 64 位
+   本地求解服务；public/BLDC_PCB_Thermal_v1.0.html 是打包产物。
+
+核心算法：稳态 Kθ=Q；瞬态带 Rannacher 启动的 Crank-Nicolson；
+非线性更新 k_Cu(T)、自然对流、辐射、P(T)；子模型把全局粗场作为
+Dirichlet 边界历史，在局部细网格上只对内部未知量 I 做块消元。
+没有看到量纲、矩阵符号或 Cauer/共享节点连接上的明显硬错误。
+
+二、主要问题（按优先级）
+----------------------------------------------------------------------
+[高] P0-1 回归脚本目前不可直接执行
+文件：solver/verify_submodel.py 第 964-987 行
+现象：
+  - 只有 run_all()，没有 if __name__ == "__main__"。
+  - 没有 print/JSON 输出，也没有失败退出码。
+  - 直接执行 python verify_submodel.py 不会跑任何 case。
+  - 仓库内没有任何脚本或 CI 调用 run_all()。
+  - package.json 的 test 只跑 server.test.ts。
+影响：
+  “每次改求解器自动跑回归”目前不成立，回归不是自动化验收链路。
+修复：
+  加 CLI 入口，输出 JSON/文本报告；全通过返回 0，失败返回非 0；
+  接入 CI 或 package 脚本。
+
+[高] P0-2 可信度报告把线性残差当成能量守恒，非线性收敛状态也不真实
+文件：solver/submodel.py 第 2227-2238、1656-1658、1766-1773 行；
+      public/web/app.js 第 2420-2457、1317 行
+现象：
+  - run_submodel_ui 中 nl_log.max_dT_K 固定为 0.0，status 只看外层
+    功耗反馈是否收敛；局部/全局 Picard 是否达到容差没有记录。
+    P(T) 未开启时也可能显示“已收敛”。
+  - steady_energy_balance_W = sum(K_II θ_I + K_IB θ_B - Q_I)。
+    I 区方程本来就是按这个解的，因此它必然接近 0。
+  - max_transient_balance_W 只是 max|A_II θ - rhs| 的线性残差。
+    两者都没有包含边界热流、储热和 Q_cut，不是物理能量守恒。
+  - 前端在 notes 为空时显示“能量守恒正常”。
+  - 前端“网格复核/步长复核”按钮始终调用 /run 整板 FVM；开启
+    submodel 时用它们核子模型是错位的。
+影响：
+  报告可能把“线性方程解干净了”说成“能量守恒正常”，把 outer
+  功耗反馈收敛说成“非线性收敛”。这会误导设计判断。
+修复：
+  单独记录 local/global Picard 的迭代数、末轮 ΔT/ΔP 和收敛标志；
+  能量守恒用包含 Q_cut、表面散热和储热的完整离散能量平衡；
+  P(T) 未启用时不要把 outer=one_way 写成非线性收敛；
+  UI 在 submodel 模式下禁用或改写全板 FVM 的复核按钮。
+
+[高] P0-3 非线性瞬态是 stage 滞后，不是每步 Picard
+文件：solver/engine.py 第 614-626 行；
+      solver/submodel.py 第 1715-1736 行
+现象：
+  - k_Cu、自然对流、辐射只在每个时间 stage 开始时更新；stage 内 K/C
+    不变，只有 P(T) 每步更新。
+  - 局部自然对流/辐射在开启时直接取全局 stage 的 h，没有用局部温度
+    重新计算。
+  - 全板细网格“真值”也用同一 stage 近似。
+影响：
+  快速瞬态下 k_Cu/h/辐射会滞后；回归用同样的近似当真值，无法暴露
+  非线性瞬态自身的误差。与方案中“子域内部 Picard 更新 k_Cu、局部
+  对流/辐射”的表述不一致。
+修复：
+  要么每步/内迭代更新 K/C，要么在文档和报告中明确这是 stage-lagged
+  近似；若保留近似，应增加足够小的 stage 敏感性测试。
+
+[高] P0-4 窗口、过孔、非矩形边界的几何处理仍有缺口
+文件：solver/submodel.py 第 82-93、508-522、556-599 行；
+      solver/verify_submodel.py 第 854-961 行
+现象：
+  1) 窗口只按热源 bbox + margin 生成，不保证包含测点、过孔群、局部 TIM。
+     测点可能被排除，截断面可能切过过孔/导热垫。
+  2) 过孔按中心 ± (r+guard) 纳入后，又把窗口外过孔中心 clamp 到窗口内；
+     可能把外部过孔搬进 B 条带。add_via 只传直径，丢失 filled/fill_k。
+  3) 非矩形 outline 只用 master 采样重算 cover 和 g_side；局部 Problem
+     没有 outline，上游 FVM 的 cut-cell/aperture 横向面导没有重建。
+  4) Q_cut 只按横向 gx/gy 通量算，via 的 mean-potential 耦合或 extra_links
+     若跨过截断面不会被计入。
+影响：
+  过孔附近、截断边、斜边/缺口/孔边的局部温度与 Q_cut 可能出现未验证
+  偏差；Case 5 的 3.5% 验收线不能证明严格 cut-cell。
+修复：
+  窗口 envelope 至少包含目标源 + 必须纳入的测点/过孔/TIM，否则给出
+  明确 warning；过孔要么完整纳入、要么排除，不要平移；保留 filled/
+  fill_k；非矩形边界接回上游 cut-cell 面导或明确标注近似；Q_cut 要
+  考虑跨截面的全部耦合项。
+
+[高] P0-5 内存/像素保护按错指标，Pyodide 32 位有 OOM 风险
+文件：solver/submodel.py 第 51-55、232-246、389-410 行
+现象：
+  - 子模型用 layers*nx_f*ny_f 限 12 万/40 万，layers 只是铜层数；
+    真实未知数还要加 laminate ladder 节点，最坏可到约 2.5 倍。
+  - 建完 net_f 后没有用 net_f.nl*ny*nx 再检查，也没有调用
+    memory.estimate_bytes 或 available_bytes。
+  - MAX_SUBMODEL_RASTER_PIXELS 是每层像素，未乘层数。
+  - peak_python_mb 来自 tracemalloc，只统计 Python 分配，不包含 NumPy
+    大数组，不能当作实际峰值内存。
+影响：
+  浏览器 WASM 是 32 位，较大窗口/多过孔场景可能直接 OOM；报告中的
+  “峰值内存”偏低。
+修复：
+  建完局部 Network 后按真实节点数重算并拦截；调用 memory.estimate_bytes；
+  栅格上限乘层数；内存报告使用进程 RSS 或内存模块的估算值，并限制
+  传给前端的数据量。
+
+[高] P0-6 回归覆盖和强度低于方案；外层反馈首轮容易误判收敛
+文件：solver/verify_submodel.py 第 349-459、753-848、964-987 行；
+      solver/submodel.py 第 1936-1947 行
+现象：
+  - 只比较 steady/末刻测点，没有用 z(t) 全时间曲线/峰值。
+    Case 4 只比稳态和 2s 末功耗，没有单向 vs 双向反馈对比。
+  - Q_cut 只比稳态/末刻，没有 δQ_cut(t)；能量守恒没有真正断言。
+  - 尺寸降档：100×80 mm、真值 0.67~0.83 mm、窄铜颈 1.2~1.4 mm；
+    原方案目标是 60×45/70×50 mm、真值 0.25~0.4 mm、0.5 mm 窄铜颈。
+    阈值也放宽到 2.5%~4%，不是 1%/0.02K。
+  - 外层反馈第一轮：forced_seg_wf 为 None 时，rel_dp_trans 直接取
+    rel_dp_steady；若稳态差已小于 0.25%，可能尚未比较瞬态波形就 break。
+影响：
+  可能“回归全过”，但瞬态曲线、功耗波形和 Q_cut(t) 并未真正验证。
+修复：
+  回归比较完整时间曲线和峰值；增加单向/双向对照；加入 Q_cut(t) 和
+  真实能量平衡断言；外层反馈首轮也要和全局输入波形比较，或强制至少
+  两轮；把脚本接入 CI。
+
+[中] P1-7 全局粗算流程是 engine 的复制版，容易漂移
+文件：solver/submodel.py 第 1368-1556 行；solver/engine.py 第 222-741 行
+现象：
+  submodel 复制了整板稳态/瞬态、非线性、时间分段调度、源/测点权重逻辑，
+  但没有继承 full engine 的 tLimit 热失控判断、完整 nonlinear_log、focus
+  等功能。Gerber 在 _prepare_global_network 和 build_global_board 里还会
+  各解析一次。
+影响：
+  后续修 full engine 时需要同步两份逻辑；submodel 的“全局粗算”可能和
+  整板 solver 输出不一致，回归也会掩盖这种漂移。
+修复：
+  抽一个共享 full solve，再让 submodel 通过 recorder/forced power 复用，
+  不要在 submodel 里维护第二套完整求解流程。
+
+三、工程层面
+----------------------------------------------------------------------
+1. README 仍是旧结构说明
+   README.md 第 11-21 行还在写 Thermal/、app.py、verify.py、build.py，
+   与现在的 solver/、public/、desktop/ 目录对不上；Windows 便携版实际
+   是 run_native.bat，不是 start.bat。新用户按 README 跑不起来。
+
+2. 版本号不统一
+   package.json 是 0.6.1，server.ts 的 /health 和 UI/EXE 是 1.0.0，
+   README 又写 0.6.1。
+
+3. 构建链路有隐患
+   - scripts/build-standalone.mjs 直接读取现有 public/thermal.zip，不会
+     从 solver/ 重新打包；只改 Python 后跑 build:html 会生成旧求解器 HTML。
+   - build-desktop-kit.mjs 调用 python3，Windows 上可能只有 python。
+   - 单文件构建依赖没有在 package.json 声明的 bun。
+   - 单文件 HTML 仍从 CDN 加载 Pyodide，不是真正离线；真正离线的是 EXE。
+
+4. 没有 CI，也没有 Python 求解器测试入口
+   npm test 只覆盖 Express 静态服务和路由；verify_submodel 没有接入。
+
+5. 原生桌面版“取消”只是 abort 浏览器请求
+   desktop/app_desktop.py 的求解线程仍会继续算，并占着 runtime lock；
+   下一次请求会排队。体验上像“取消失败”。
+
+四、可以删掉/精简的内容评估
+----------------------------------------------------------------------
+以下为审查结论；2026-12-26 已按用户确认删除低风险项和根目录重复构建产物。
+未删除任何 public 下的正式下载副本、运行时依赖或源码。
+
+A. 低风险、已删除
+   1) public/assets/aistudio/
+      三个 PNG（image_17147158.png、image_1e93cdaf.png、image_32c52e2e.png），
+      合计约 296 KB。全仓库没有找到对 assets/aistudio 或这三个文件名的
+      引用；单文件构建也只内联 index、web、thermal.zip 和 sample，不会
+      用到它们。属于 AI Studio 模板遗留资源。
+      处理结果：已删除整个 public/assets/aistudio/ 目录；不影响
+      index.html、app.js、server.ts 和打包脚本。
+
+B. 条件性清理，已删除根目录重复项
+   2) 根目录 BLDC_PCB_Thermal_v1.0.html
+      它与 public/BLDC_PCB_Thermal_v1.0.html 内容相同；server.ts 下载接口
+      只使用 public 下的副本。根目录副本是 build-standalone.mjs 额外写出的
+      发布产物，源码运行时并不需要。
+      处理结果：已删除根目录副本；public 下正式下载副本保留。
+      注意：再次运行 build-standalone.mjs 会重新生成根目录副本。
+   3) 根目录 BLDC_PCB_Thermal_Windows_EXE_Kit.zip
+      与 public 下的副本由 build-desktop-kit.mjs 复制生成；server.ts 下载
+      接口只使用 public 下的副本。根目录副本可删，但 build 会重新生成。
+      处理结果：已删除根目录副本；public 下正式下载副本保留。
+      注意：再次运行 build-desktop-kit.mjs 会重新生成根目录副本。
+   4) 生成物整体
+      public/BLDC_PCB_Thermal_v1.0.html、两个 EXE Kit ZIP、public/thermal.zip
+      都是可重建产物。若发布由 Release/CI 管理，可以移出 git；注意：
+      - public/thermal.zip 是浏览器运行时实际要 fetch 的，不能只删不补；
+      - public/BLDC...html 和 EXE Kit 被 server.ts 下载接口和
+        server.test.ts 断言依赖，删除需要同步改服务端和测试。
+
+C. 需谨慎评估，不建议直接删
+   5) solver/pcbthermal/gerber/parts.py
+      当前 app 没有 import 它；gerber/__init__.py 文档里提到它是上游
+      可选模块（paste openings/placement/part matching）。如果确认不需要
+      上游的 Gerber 元件/钢网自动识别功能，可从 vendored 包里移除；否则
+      保留，避免破坏上游完整性和后续升级。
+   6) solver/pcbthermal/femcore.py、thickness.py、uicontext.py、defaults.py 等
+      不是死代码：它们通过 memory.py、fvm.py、model.py、copper.py 间接
+      被引用，不能按“没在主流程直接 import”删除。
+   7) solver/verify_submodel.py
+      目前没有入口，但它是回归主体，不是无用代码；应补入口而不是删除。
+   8) public/web/physics-utils.test.ts
+      没有被当前 npm test 调度，但它是前端数值工具测试，建议接入测试而
+      不是删除。
+
+D. 不建议删
+   - public/thermal.zip：浏览器 Pyodide 运行时实际加载。
+   - public/sample/BLDC.zip：示例导入功能使用。
+   - public/index.html、public/web/*.js：前端入口和模块，均有引用。
+   - solver/pcbthermal/LICENSE、根 LICENSE：上游/项目许可，保留。
+   - desktop/ 下的 spec/requirements/bat：EXE 套件构建与运行所需。
+
+五、建议处理顺序
+----------------------------------------------------------------------
+1. 先修 P0-1、P0-2、P0-6：让回归真正能跑、报告不再误导、覆盖完整曲线
+   与单向/双向对照。
+2. 再修 P0-3（非线性 stage 滞后）和 P0-5（真实未知数内存保护）。
+3. 然后处理 P0-4 的窗口/过孔/非矩形边界；这需要补测试再改，不能只改
+   代码不验证。
+4. 最后整理 P1-7、README、版本号、构建流水线和 CI。
+5. 清理结果：已删除 public/assets/aistudio 和根目录两个重复构建产物；
+   public 下正式副本保留。gerber/parts.py 等条件性项仍在，待确认后处理。
+
+六、一句话结论
+----------------------------------------------------------------------
+主干可保留并继续迭代，但“回归可执行、报告可信、非线性口径一致、
+真实内存保护”这四件事没解决之前，不要把当前结果直接当作设计验收
+结论。优先补测试和报告，再谈算法精修和目录清理。

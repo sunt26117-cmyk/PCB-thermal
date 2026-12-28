@@ -448,6 +448,16 @@ def well_conductance(s_sheet, r_eff, r_t, c=0.0):
     return math.inf if den <= 1e-9 else 2.0 * math.pi * s_sheet / max(den, WELL_LOG_FLOOR)
 
 
+def finite_wells(g_gap, g_well):
+    """Use the same ideal-contact approximation in passive and loaded elimination."""
+    wells = np.asarray(g_well, dtype=float)
+    if not np.isinf(wells).any():
+        return wells
+    finite = wells[np.isfinite(wells)]
+    ref = max(float(finite.max()) if finite.size else 0., float(np.max(g_gap)) if len(g_gap) else 1.)
+    return np.where(np.isinf(wells), 1e12 * ref, wells)
+
+
 def kron_barrel(g_gap, g_well):
     """!
     @brief Conductances between the layer means joined by a barrel with wells (the barrel nodes eliminated).
@@ -462,11 +472,7 @@ def kron_barrel(g_gap, g_well):
         # A barrel joined to fewer than two layers carries no heat between them; with no well at all (a via whose rim touches no copper on any layer, rim rule of
         # 2.6.0) the barrel nodes float and the elimination below would be singular, so the via couples nothing
         return np.zeros((n, n))
-    if np.isinf(g_well).any():
-        # An infinite well: replace it by a conductance far above every other one in the star (the Schur complement then ties the mean to the barrel)
-        finite = g_well[np.isfinite(g_well)]
-        ref = max(float(finite.max()) if finite.size else 0.0, float(g_gap.max()) if g_gap.size else 1.0)
-        g_well = np.where(np.isinf(g_well), 1e12 * ref, g_well)
+    g_well = finite_wells(g_gap, g_well)
     # Nodal matrix of the star: [layer means 0..n-1, barrel nodes n..2n-1]; the means are kept
     Y = np.zeros((2 * n, 2 * n))
 
@@ -601,7 +607,9 @@ def _zone_index(problem, n_layers, masks=None):
     @return list per layer of (polygons, boxes): the polygon arrays in m and an array (n, 4) of their xmin, xmax, ymin, ymax; zones with no copper (fill 0) are left out.
     """
     polys = [[] for _ in range(n_layers)]
-    shapes = [(z.layer, z.polygon) for z in problem.zones if z.fill > 0.0 and not (masks is not None and z.layer in masks.rasters)] + [(h.layer, h.polygon) for h in problem.heaters]
+    envelopes = getattr(problem, 'pad_envelopes', ())
+    shapes = [(z.layer, z.polygon) for z in problem.zones if z.fill > 0.0 and not (masks is not None and z.layer in masks.rasters)]
+    shapes += [(h.layer, h.polygon) for h in problem.heaters if not envelopes or h.name not in envelopes]
     for layer, poly in shapes:
         if 0 <= layer < n_layers:
             polys[layer].append(np.asarray(poly, dtype=float))
@@ -609,7 +617,7 @@ def _zone_index(problem, n_layers, masks=None):
     return list(zip(polys, boxes))
 
 
-def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None, *, point_map=True):
+def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None, *, point_map=True, records=None):
     """!
     @brief Couplings of every via of a problem on a grid.
     @param problem The Problem.
@@ -625,6 +633,7 @@ def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None, *, point_ma
            is skipped now instead of being moved to the nearest active cell, so nothing reads it. The FVM and FDM no longer pass it; the keyword stays
            only so that research code that calls build() with it keeps working.
     @param point_map Set False to omit the dense legacy point map and return None for gz_via.
+    @param records Optional dictionary by original via index for electrothermal back-substitution.
     @return Tuple (blocks, gz_via): blocks is a list of (rows, cols, w, G) with the cell indices (integer arrays), the weights (sum 1) and the
             layer-to-layer conductances G (L, L) in W/K; gz_via is the array (L-1, ny, nx) with the barrel conductance in the cell of the via centre
             (the point treatment of the earlier versions, kept for the Lumped model, which reads rings of cells). A via whose drill disc has no board
@@ -640,7 +649,7 @@ def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None, *, point_ma
     d_barrel = barrel_length(b, d)             # the barrel is longer than the gap by half the copper thickness (BARREL_COPPER_FRACTION)
     masks = rim_masks(problem) if problem.vias else None                   # imported copper: the rim test reads the masks (once per build)
     zone_index = _zone_index(problem, L, masks) if problem.vias else None
-    for v, share in zip(problem.vias, problem.via_board_shares()):
+    for via_index, (v, share) in enumerate(zip(problem.vias, problem.via_board_shares())):
         if share <= 0.0:
             # The drill disc is off the board (the geometric test of checks.check_problem and of the Lumped and Analytic runs): the via conducts nothing,
             # also when it falls in a cut cell whose board part does not reach it (a cover test alone kept it there, 0.15 to 0.22 K on a small T)
@@ -688,6 +697,8 @@ def build(problem, d, S, cover, dx, dy, nx, ny, origin, active=None, *, point_ma
                 g_well[l] = 0.0 if f <= 0.0 else g_well[l] * f
         keys = list(w)
         blocks.append((np.array([k[0] for k in keys]), np.array([k[1] for k in keys]), np.array([w[k] for k in keys]), kron_barrel(gv, g_well)))
+        if records is not None:
+            records[via_index] = (blocks[-1][:3], gv, g_well, shares)
     return blocks, gz_via
 
 

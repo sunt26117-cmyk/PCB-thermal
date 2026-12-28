@@ -1,9 +1,12 @@
 """Thermal mesh selection and adapters for the shared electrothermal engine."""
+from time import perf_counter
 import numpy as np
+import progress
 import scipy.sparse as sp
 from scipy.sparse.linalg import cg
 from pcbthermal import blocks, fvm, geometry, memory, laminate, copper
 from .assembly import Network
+from source_pads import apply_pads, path_nodes
 from .boundaries import Boundary, contacts
 from .projection import copper_area, rectangle_area, _squares
 from .quadtree import build, residual_tier_check
@@ -80,6 +83,31 @@ class CoupledNetwork(Network):
         if not np.all(np.isfinite(self.C) & (self.C > 0)):
             raise ValueError('四叉树热容无效')
         self.display = None
+        self._fixed_faces = None
+
+    def finalize_fixed_pulse(self):
+        """Retain just the hanging-face data for a single, already mapped pulse.
+
+        Called after board assembly, port mapping and barrel projection.
+        This private net is never remapped or used for a k(T) update.
+        K and the correction operator are identical for native and CPU fallback.
+        """
+        if self._fixed_faces is not None or self.boundary.law is not None or self.boundary.variable:
+            return
+        try:
+            edges = self.hanging + np.arange(self.nl)[:, None]*self.links.foil.shape[1]
+            self._fixed_faces = (self.start[edges].ravel(), self.end[edges].ravel(), self.G[edges])
+        except MemoryError:
+            return  # The original tables are still usable.
+        # CoupledNetwork uses unit columns from _ports and the independent
+        # barrel projection. The assembly tables are no longer needed.
+        self.start = self.end = self.G = None
+        self.metal_area = self.Q = self.fixed = self.rhs = None
+        self.links = None
+        # Private, already mapped mesh. Never clear shared raster topology.
+        for key in ('_copper_area_cache', '_copper_width_cache', '_island_cache'):
+            if getattr(self.mesh, key, None) is not None:
+                setattr(self.mesh, key, None)
 
     def correction_rhs(self, state, hanging=None):
         if self.correction is None:
@@ -87,6 +115,11 @@ class CoupledNetwork(Network):
         # Touch hanging faces only, without a full horizontal and vertical flux buffer.
         t = state[:self.C.size].reshape(self.C.shape)
         jump = (self.correction @ t.T).T
+        if self._fixed_faces is not None:
+            source, target, conductance = self._fixed_faces
+            flux = (jump*conductance).ravel()
+            return (np.bincount(target, flux, minlength=self.C.size)
+                    - np.bincount(source, flux, minlength=self.C.size))
         edges = self.hanging + np.arange(self.nl)[:, None]*self.links.foil.shape[1]
         flux = (jump*(self.G[edges] if hanging is None else hanging)).ravel()
         return (np.bincount(self.end[edges].ravel(), flux, minlength=self.C.size)
@@ -111,6 +144,7 @@ class CoupledNetwork(Network):
 
 def _ports(net, d, info):
     mesh = net.mesh
+    imported = copper.resolve(None, net.problem) if d.get('copperOnly') and d['sources'] else None
     info['ports'] = []
     unit = np.zeros((net.C.size, len(d['sources'])))
     probes = sp.lil_matrix((len(d['probes']), net.C.size))
@@ -123,7 +157,9 @@ def _ports(net, d, info):
             weighted = area * net.metal_area[k]/mesh.area
             fill = float(weighted.sum()/area.sum())
             copper_only = bool(d.get('copperOnly') and role == 'source' and fill > .01)
-            if copper_only:
+            # Imported rectangular copper contacts are integrated in apply_pads.
+            # Leave the footprint as the fallback if the actual contact is empty.
+            if copper_only and not (imported is not None and k in imported.layers):
                 area = weighted
             idx = np.flatnonzero(area)
             ids = k*len(mesh.size)+idx
@@ -135,13 +171,20 @@ def _ports(net, d, info):
                 power_W=power[0] if power else None, cells=int(idx.size), fill=fill, raw=fill,
                 copperOnly=copper_only, warnings=[], via_count=sum(
                     abs(v.x*1000-x) <= w/2 and abs(v.y*1000-y) <= h/2 for v in net.problem.vias)))
+    apply_pads(net, d['sources'], d, unit, info)
     return unit, probes.tocsr()
 
 
-def _hotspots(circuit, ambient, fine):
+def _hotspots(circuit, ambient, fine, power=None):
     """Unit current preserves relative Joule density across the entire network."""
+    if hasattr(circuit, 'members'):
+        groups = [_hotspots(c, ambient, fine, power) for c in circuit.members]
+        active = [g for g in groups if len(g)]
+        return np.unique(np.vstack(active), axis=0) if active else ()
     heat = circuit.solve(1., ambient)['heat'][:circuit.foil_count]
     density = heat / circuit.side**2
+    if power is not None:
+        power.append((circuit, density))
     # Ignore uniform tracks. Combine coincident seeds from different layers.
     threshold = max(4*heat.sum()/np.sum(circuit.side**2), .5*density.max())
     hot = density >= threshold
@@ -213,6 +256,24 @@ def exact_regular_dof(problem, fine_cell_mm):
     )
 
 
+def _via_targets(cfg, vias, max_extra, meta):
+    ids = cfg.get('via_refine_indices', [])
+    if (not isinstance(ids, list) or len(ids) > 4
+            or any(type(i) is not int or not 0 <= i < len(vias) for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError('过孔局部加密需指定最多 4 个不重复的有效过孔编号（从 0 开始）')
+    if not ids:
+        return ()
+    if not max_extra:
+        raise ValueError('过孔局部加密需要至少一级额外加密')
+    radius = cfg.get('via_refine_radius_mm', 1.)
+    if type(radius) not in (int, float) or not 0 < radius <= 5:
+        raise ValueError('过孔局部加密半径须大于 0 且不超过 5 mm')
+    meta.update(via_refine_indices=list(ids), via_refine_radius_mm=radius,
+                via_refine_level=None, via_refine_pitch_mm=None)
+    return tuple((vias[i].x, vias[i].y, radius * 1e-3) for i in ids)
+
+
 def prepare(problem, d, circuit, info, artwork):
     """Return an engine context or a reason for a budget-checked fine solve."""
     cfg = d['adaptive_mesh']
@@ -227,12 +288,19 @@ def prepare(problem, d, circuit, info, artwork):
     )
     meta = dict(mode='full_fine', fine_cell_mm=reference_fine,
                 base_fine_cell_mm=fine, max_level=level, max_extra_level=max_extra)
+    via_targets = _via_targets(cfg, problem.vias, max_extra, meta)
     nl = d['nonlinear']
     enclosed = (d.get('environment') or {}).get('mode', 'bare') != 'bare'
     board = problem.board
     budget_checks = []
     limit = memory.desktop_budget_bytes(safety=0.80)
-    overhead = memory.copper_run_bytes(problem) + circuit.size*2400 + circuit.mask.size*24
+    overhead = memory.copper_run_bytes(problem) + circuit.budget_bytes
+    path_count = path_nodes(d)
+    if d.get('ecu'):
+        from ecu_mesh import layout, estimated_nodes
+        count = estimated_nodes(layout(d, board))
+        path_count += count
+        overhead += count*1536
     if d.get('fields') is not False and not d.get('checkOnly'):
         overhead += info['nx']*info['ny']*board.layers*48
     per_node = 1152 + 24*len(d['sources'])
@@ -272,32 +340,73 @@ def prepare(problem, d, circuit, info, artwork):
         # Mesh seeds only. Never add the user's selection to boundary contacts.
         boxes.append((lo, hi))
         meta['region_mm'] = list(region)
-    seeds = _hotspots(circuit, board.ambient, fine)
+    phases = meta['prepare_seconds'] = {}
+    tick = perf_counter()
+    def stage(name, message):
+        nonlocal tick
+        now = perf_counter()
+        if name:
+            phases[name] = now - tick
+        tick = now
+        if message and progress.is_active():
+            progress.emit_now(message=message)
+
+    stage(None, '定位电流热点')
+    power = [] if cfg.get('load_focus') is True else None
+    seeds = (_hotspots(circuit, board.ambient, fine, power) if power is not None
+             else _hotspots(circuit, board.ambient, fine))
     meta.update(hotspot_seeds=len(seeds), refine_radius_mm=radius)
+    if (d.get('electrical') or {}).get('save_stage_data') is True:
+        from stage_archive import current as active_archive
+        archive = active_archive()
+        if archive is not None:
+            archive.electrical(circuit, board.ambient, float(d['electrical']['current_A']))
     shared_topology = getattr(getattr(circuit, 'topology', None), 'raster_topology', None)
+    focus = None
+    if cfg.get('load_focus') is True:
+        status = meta['load_focus'] = dict(active=False)
+        electrical = d.get('electrical') or {}
+        if (d['runMode'] == 'pulse' and electrical.get('action','coupled') == 'coupled'
+                and electrical.get('thermal_mode') == 'smart' and electrical.get('transient_backend') != 'gpu'
+                and level >= 1 and not via_targets and radius <= 4*fine):
+            focus = (circuit, status, power, d)
+        else:
+            status['reason'] = '请使用 CPU 智能电热脉冲，指定加密区域、手动孔细化及超大半径沿用原网格'
+    stage('hotspots', '构建四叉树、平衡网格并检查铜岛')
+    el = d.get('electrical') or {}
+    kernels = None
+    if (el.get('transient_backend') == 'cpu' and el.get('fast_pulse_cpu') is True
+            and el.get('thermal_mode') == 'smart' and d.get('runMode') == 'pulse'
+            and el.get('action', 'coupled') == 'coupled' and shared_topology is not None):
+        from pcbthermal.native_raster import desktop_kernels
+        kernels = desktop_kernels()
+        meta['raster_cpu'] = kernels.log if kernels is not None else {'fallback': 'not_available'}
     mesh = build(problem, fine*(1 << level), level, cfg.get('halo', 2), seeds,
                  max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes,
-                 artwork=artwork, raster_topology=shared_topology,
-                 max_extra_level=max_extra, allow_coarse_raster=bool(copper.resolve(None, problem)))
+                 artwork=artwork, raster_topology=shared_topology, via_targets=via_targets,
+                 max_extra_level=max_extra, allow_coarse_raster=bool(copper.resolve(None, problem)),
+                 load_focus=focus, raster_kernels=kernels)
+    stage('tree', '统计整板参考自由度')
     residual_message = residual_tier_check(mesh, getattr(circuit, 'net_tier', 'power'))
     if residual_message:
         info.setdefault('notes', []).append(residual_message)
     cells = len(mesh.size)
     n = cells * layers
     ref_dof = exact_regular_dof(problem, reference_fine)
+    stage('reference_dof', '核对网格规模和内存预算')
     ref_cells = ref_dof['active_cells']
     ref_nodes = ref_dof['active_dof']
     coverage = float(mesh.area[mesh.size < mesh.root_size].sum()/mesh.area.sum())
     ratio = n / ref_nodes if ref_nodes > 0 else 1.0
     factor = 1.3 if d['runMode'] == 'pulse' else 1.
     via_cells = memory.via_cells(problem, float(mesh.pitch.min()*1000))
-    direct = memory.estimate_bytes('fvm', n, cells, factor=factor,
+    direct = memory.estimate_bytes('fvm', n+path_count, cells, factor=factor,
                                    via_footprint_cells=via_cells) + overhead + n*per_node
     direct += 24*n*(3*enclosed + len({owner for owner, *_ in pads if owner is not None}))
     # The regular Network stores dense node layers; only the unused laminate
     # rows are dropped at factorisation time.  Budget the dense arrays that are
     # built first, exactly as the non-adaptive engine does after Network.__init__.
-    baseline = memory.estimate_bytes('fvm', ref_dof['dense_dof'], max(1, ref_cells),
+    baseline = memory.estimate_bytes('fvm', ref_dof['dense_dof']+path_count, max(1, ref_cells),
                                      factor=factor, via_footprint_cells=memory.via_cells(problem, reference_fine))
     baseline += overhead + ref_dof['dense_dof']*(24*len(d['sources'])+36)
     meta.update(refined_coverage=coverage, dof_ratio=ratio, candidate_nodes=n,
@@ -318,18 +427,27 @@ def prepare(problem, d, circuit, info, artwork):
     # Guard 3: pre-direct-factorization memory check; auto-fallback to CG on pressure.
     ok_dir, info_dir = memory.check_desktop_budget('pre_direct_factor', direct)
     budget_checks.append(info_dir)
-    cg_est = memory.baseline_bytes()+overhead+n*per_node+1024*cells
+    cg_est = memory.baseline_bytes()+overhead+(n+path_count)*per_node+1024*cells
     iterative = solver == 'cg' or not ok_dir
     budget_fallback = 'cg' if (not ok_dir and solver != 'cg' and cg_est < limit) else None
     estimate = cg_est if iterative else direct
     if estimate >= limit:
         raise ValueError('四叉树矩阵超出内存预算')
     meta.update(mode='quadtree', solver='cg' if iterative else 'direct',
+                estimated_cg_bytes=int(cg_est),
                 minimum_pitch_mm=(mesh.pitch*1000).tolist(), reason=None,
                 budget_fallback=budget_fallback, budget_checks=budget_checks)
+    if via_targets:
+        meta.update(via_refine_level=mesh.extra_level,
+                    via_refine_pitch_mm=meta['minimum_pitch_mm'])
+        if mesh.extra_level < max_extra:
+            info.setdefault('notes', []).append(f'内存预算限制，过孔局部加密实际额外等级为 {mesh.extra_level}')
+    stage('budget', '计算共享边铜宽并装配热矩阵')
     net = CoupledNetwork(problem, mesh, iterative, (info['ny'], info['nx']))
+    stage('assembly', '映射边界与器件热源')
     net.attach_boundary(d, pads)
     unit, probes = _ports(net, d, info)
+    stage('ports', '映射电网络功耗')
     meta.update(candidate_nodes=net.C.size, dof_ratio=net.C.size/meta["reference_nodes"])
     info.update(nodes=net.C.size, estimated_bytes=int(estimate), adaptive_mesh=meta)
     return dict(prob=problem, net=net, info=info, notes=info['notes'], w=info['w'], h=info['h'],

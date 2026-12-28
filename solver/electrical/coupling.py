@@ -3,11 +3,11 @@ from time import perf_counter
 
 import numpy as np
 
-from pcbthermal import memory
 import progress
 from .ampacity import search
-from .dc import Circuit
+from .multinet import build_circuit
 from .events import ExceedanceTracker
+from .via_history import Recorder, requested_indices
 from .topology import Topology, number, require
 
 
@@ -28,7 +28,8 @@ class JouleLoad:
         self.drop_limit = number(self.cfg.get('drop_limit_mV', 1e12), 0, 1e12, '压降上限')
         self.tj_limits = {str(k): number(v, -100, 2000, '结温上限')
                           for k, v in self.cfg.get('tj_limits_C', {}).items()}
-        require(not (self.tj_limits.keys() - data.get('packages', {}).keys()), '结温限值需要对应的 Cauer 封装')
+        require(not (self.tj_limits.keys() - data.get('packages', {}).keys()
+                     - data.get('packagePaths', {}).keys()), '结温限值需要对应的 Cauer 或多热路封装')
         self.peak = -np.inf
         self.board_peak = -np.inf
         self.drop = 0.
@@ -44,6 +45,8 @@ class JouleLoad:
         self.probe_calls = 0
         self.transient_start = None
         self.record = self.cfg.get('record_history', True) and data.get('fields') is not False
+        self.via_recorder = (Recorder(circuit,self.cfg['via_history_indices'])
+                             if self.cfg.get('via_history_indices') else None)
 
     def __call__(self, theta, scale):
         current = self.current * float(scale)
@@ -51,18 +54,16 @@ class JouleLoad:
         q, watts = self.circuit.load(current, theta, self.ambient)
         self.load_seconds += perf_counter() - start
         self.load_calls += 1
-        if current:
-            voltage = self.circuit._last_voltage[self.circuit.terminals]
-            self.last_drop = float(np.max(abs(voltage[0]-voltage[1:]))*current*1000)
-        else:
-            self.last_drop = 0.
+        self.last_drop = self.circuit.drop_mv(current)
         self.last_power = watts
         return q, watts
 
     def attach_tracker(self, aux_map):
         self.transient_start = perf_counter()
-        cfg = self.cfg if self.event_refine else dict(self.cfg, event_locator='off')
-        self.tracker = ExceedanceTracker(self, aux_map, config=cfg)
+        self.tracker = ExceedanceTracker(self, aux_map, config=self.cfg)
+        if not self.event_refine:
+            # Search can skip root polishing, never the midpoint safety check.
+            self.tracker.cfg['max_evals'] = 0
         return self.tracker.on_accept
 
     def _record_substep_thermal(self, state, time, margin, info):
@@ -128,17 +129,74 @@ class JouleLoad:
         elif self.first is None and powered and self.last_drop > self.drop_limit:
             self.first = dict(time_s=time, drop_mV=self.last_drop, drop_limit_mV=self.drop_limit,
                               constraint='drop', method='steady' if time is None else 'substep_sample')
+        if self.via_recorder is not None:
+            self.via_recorder.sample(state,time,self.ambient,self.current,powered)
         if self.record:
-            self.power_history.append([time, self.last_power, self.last_drop])
+            self.power_history.append([time, self.last_power if powered else 0., self.last_drop if powered else 0.])
 
     def summary(self, result):
         log = result['nonlinear_log']
         resolved = bool(log['converged'] and log['status'] in ('converged', 'limit_exceeded'))
-        return dict(resolved=resolved, exceeded=(self.margin < 0 or self.drop > self.drop_limit)
+        return dict(resolved=resolved, exceeded=(self.first is not None or self.margin < 0 or self.drop > self.drop_limit)
                     if resolved else None, peak_C=self.peak, limit_C=self.limit, board_peak_C=self.board_peak,
                     margin_K=self.margin, max_drop_mV=self.drop, thermal_hotspot=self.hotspot,
                     first_exceeded=self.first, status=log['status'],
                     substeps_accepted=self.tracker.substeps_accepted if self.tracker is not None else 0)
+
+
+def _mesh_overlay(net):
+    """Exact XY leaf origins in finest grid units. Never rasterize for display."""
+    mesh = getattr(net, 'mesh', None)
+    if mesh is None or not 0 < len(mesh.size) <= 350000 or max(mesh.shape) > 65535:
+        return {}
+    from pcbthermal import memory
+    import base64
+    if not memory.check_desktop_budget('mesh_overlay', memory.process_rss_bytes()+len(mesh.size)*40)[0]:
+        return {}
+    try:
+        raw = np.empty((len(mesh.size), 3), dtype='<u2')
+        raw[:, :2] = mesh.origin
+        raw[:, 2] = mesh.size
+        return dict(overlay=dict(encoding='u16le_xy_size', count=len(raw),
+                    pitch_mm=(mesh.pitch*1000.).tolist(), data=base64.b64encode(raw).decode('ascii')))
+    except MemoryError:
+        return {}
+
+
+def _publish_prepared_mesh(ctx, mode, spacing, pause):
+    """Hand off the live XY mesh after Joule mapping, before any thermal step."""
+    net = ctx['net']
+    meta = ctx['info'].get('adaptive_mesh') or {}
+    count = int(net.C.size)
+    payload = dict(mesh=mode, board_nodes=count, nodes=count, fine_cell_mm=float(spacing),
+                   prepare_seconds=meta.get('prepare_seconds', {}),
+                   raster_cpu=meta.get('raster_cpu', {}), load_focus=meta.get('load_focus'))
+    if hasattr(net, 'mesh'):
+        payload.update(_mesh_overlay(net))
+        if 'overlay' not in payload:
+            payload['reason'] = '受网格规模或内存预算限制，无法显示网格线'
+    else:
+        payload['grid_shape'] = [int(net.nx), int(net.ny)]
+        if meta.get('reason'):
+            payload['reason'] = '网格守卫已选用整板细网格'
+    start = perf_counter()
+    if progress.is_active():
+        progress.emit_now(message='网格已生成，等待继续热仿真' if pause else '网格已生成，正在准备热求解')
+    progress.publish_mesh(payload, pause)
+    if pause and progress.is_active():
+        progress.emit_now(message='已继续，正在准备热求解')
+    return perf_counter() - start if pause else 0.
+
+
+def _recheck_limits(e, cfg, ambient):
+    """Avoid making a marginal design decision on the experimental mesh."""
+    if not (e.get('adaptive_mesh') or {}).get('load_focus', {}).get('active'):
+        return False
+    margin = e.get('margin_K')
+    drop = float(cfg.get('drop_limit_mV', 1.e12))
+    return (not e['resolved'] or e['exceeded'] or margin is None
+            or margin <= max(.25, .01*abs(e['peak_C']-float(ambient)))
+            or e['max_drop_mV'] >= .99*drop)
 
 
 def run_electrical(project, fine=False):
@@ -154,10 +212,44 @@ def run_electrical(project, fine=False):
     else:
         task_type = 'et_steady' if run_mode == 'steady' else 'et_transient'
     with progress.task_scope(task_type):
-        return _run_electrical_impl(project, fine=fine)
+        result = _run_electrical_impl(project, fine=fine)
+        if action == 'coupled' and _recheck_limits(result['electrical'], cfg, project.get('ambient', 25.)):
+            elapsed = result['electrical']['performance']['total_s']
+            prior_wait = result['electrical']['performance'].get('mesh_wait_s', 0.)
+            del result
+            request = dict(cfg.get('adaptive_mesh', project.get('adaptive_mesh')) or {})
+            cfg['adaptive_mesh'] = dict(request, load_focus=False)
+            reason = '工况网格接近或超过限值，或未收敛，已按原网格重新计算'
+            if progress.is_active():
+                progress.emit_now(message=reason)
+            retry = dict(project, electrical=cfg)
+            if cfg.get('save_stage_data') is True:
+                from stage_archive import current as active_archive
+                archive = active_archive()
+                if archive is not None:
+                    archive.recheck(retry)
+            result = _run_electrical_impl(retry, fine=fine)
+            final = result['electrical']
+            final['performance']['total_s'] += elapsed
+            final['performance']['mesh_wait_s'] += prior_wait
+            final.setdefault('adaptive_mesh', {})['load_focus'] = dict(active=False, reason=reason,
+                                                                        review_s=elapsed)
+            result.setdefault('notes', []).append(reason)
+        return result
 
 
-def _run_electrical_impl(project, fine=False):
+def probe_solver(project):
+    """Use the production circuit and mesh, without running a thermal time step."""
+    require(isinstance(project, dict) and isinstance(project.get('electrical'), dict),
+            '请先配置电热工况')
+    cfg = project['electrical']
+    require(cfg.get('action', 'coupled') in ('coupled', 'ampacity'), '初算仅用于电热耦合或载流反推')
+    fine = (cfg.get('action', 'coupled') == 'coupled' and cfg.get('thermal_mode', 'legacy') == 'legacy'
+            and bool((project.get('submodel') or {}).get('enabled')))
+    return _run_electrical_impl(project, fine=fine, probe=True)
+
+
+def _run_electrical_impl(project, fine=False, probe=False):
     import engine
     start = perf_counter()
     cfg = dict(project['electrical'])
@@ -165,6 +257,7 @@ def _run_electrical_impl(project, fine=False):
     if progress.is_active() and action in ('coupled', 'ampacity'):
         progress.emit_now(requested_backend=cfg.get('transient_backend', 'cpu'))
     require(action in ('pick', 'dc', 'coupled', 'ampacity'), '未知电气任务')
+    requested_indices(cfg, project.get('runMode','pulse'), action)
     require(cfg.get('transient_backend', 'cpu') in ('auto', 'cpu', 'gpu'), '未知瞬态求解后端')
     ports = cfg.get('ports') or []
     require(1 <= len(ports) <= 64, '请选择电端口')
@@ -176,6 +269,10 @@ def _run_electrical_impl(project, fine=False):
     mode = cfg.get('thermal_mode', 'legacy') if action in ('coupled', 'ampacity') else 'legacy'
     require(mode in ('legacy', 'board', 'smart', 'region', 'full_fine'), '未知电热网格模式')
     requested = dict(cfg.get('adaptive_mesh', d.get('adaptive_mesh')) or {})
+    if probe:
+        # Probe the guarded default, independent of a saved solver override.
+        # Spacing, refinement regions, port definitions and time settings stay intact.
+        requested['solver'] = 'auto'
     requested.pop('region_mm', None)
     if mode != 'legacy':
         fine = mode == 'full_fine'
@@ -207,13 +304,11 @@ def _run_electrical_impl(project, fine=False):
 
     require(len(ports) >= 2, '需要一个入口和至少一个出口')
     rated = number(cfg.get('current_A', 0), 1e-9, 1e6, '入口电流')
-    select_mask, _, _ = topo.select(ports)
-    required = int(select_mask.sum()) * 2400 + int(select_mask.size) * 24
-    ok_circuit, _ = memory.check_desktop_budget('pre_circuit', required)
-    require(ok_circuit, '电路网络组装超出桌面内存预算')
     progress.enter_phase('circuit')
     circuit_cfg = dict(cfg, _sources=d['sources']) if d['sources'] else cfg
-    circuit = Circuit(topo, circuit_cfg)
+    circuit = build_circuit(topo, circuit_cfg)
+    if hasattr(circuit, 'configure_pulse'):
+        circuit.configure_pulse(d)
     circuit_done = perf_counter()
     notes.extend(circuit.topology_warnings)
     maps = bool(cfg.get('maps', True)) and d.get('fields') is not False
@@ -227,7 +322,7 @@ def _run_electrical_impl(project, fine=False):
     # Disable inactive thermal options even when the project keeps their saved values.
     if not (d.get('nonlinear') or {}).get('enabled'):
         d['nonlinear'] = {k: v for k, v in (d.get('nonlinear') or {}).items()
-                          if k in ('tLimitC', 'runawayTempC', 'tolT', 'tolP', 'maxIter', 'relax')}
+                          if k in ('tLimitC', 'runawayTempC', 'tolT', 'tolP', 'maxIter', 'relax', 'deductTimOcclusion')}
     d['nonlinear'] = dict(d['nonlinear'], enabled=True)
     adaptive = requested.get('enabled') and not fine
     if adaptive:
@@ -237,21 +332,76 @@ def _run_electrical_impl(project, fine=False):
     meta = ctx['info'].get('adaptive_mesh')
     if not hasattr(ctx['net'], 'mesh'):
         engine.check_budget(ctx['prob'], d, ctx['net'].nl, ctx['nx'], ctx['ny'],
-                            extra=circuit.size*2400 + circuit.mask.size*24)
+                            extra=circuit.budget_bytes)
     mesh_mode = meta['mode'] if meta else ('full_fine' if fine else 'board')
     spacing = meta['fine_cell_mm'] if meta else d['cell']
+    mapping_start = perf_counter()
     circuit.map_to_heat(ctx['net'])
+    if meta and 'prepare_seconds' in meta:
+        meta['prepare_seconds']['joule_mapping'] = perf_counter() - mapping_start
     if progress.is_active():
         progress.emit_now(
             thermal_mesh=mesh_mode,
             requested_backend=cfg.get('transient_backend', 'cpu'),
         )
     prepared = perf_counter()
+    if probe:
+        from pcbthermal import memory
+        from thermal_ports import extend
+        from physics_nonlinear import apply_nonlinear_state
+        net = ctx['net']
+        if not hasattr(net, 'mesh'):
+            t0 = np.full((net.problem.board.layers, net.ny, net.nx), float(d['ambient']))
+            apply_nonlinear_state(net, ctx['base_state'], t0, d)
+        matrix, cap, _, _, _, border = extend(net, d, ctx['Q_unit_board'].copy(), ctx['info'])
+        if hasattr(circuit, 'set_profile_time'):
+            circuit.set_profile_time(0.)
+        cold, watts = circuit.load(rated, np.zeros(len(cap)), float(d['ambient']))
+        require(np.isfinite(watts) and np.isclose(cold.sum(), watts, rtol=1.e-8, atol=1.e-10),
+                '初算电热投影未通过守恒检查')
+        nl = d['nonlinear']
+        variable = bool(nl.get('autoNaturalConv') or
+                        ((not hasattr(net, 'mesh') or nl.get('convectionInputMode') == 'conv_only')
+                         and (nl.get('radiation') or {}).get('enabled')))
+        # Same admission estimate as FixedAMG. This is a snapshot, so the
+        # actual solver must still recheck it before creating a hierarchy.
+        amg_bytes = int(memory.process_rss_bytes() + 200*matrix.nnz + 256*len(cap))
+        schur_border = schur_bytes = 0
+        if (mode == 'smart' and getattr(net, 'iterative', False) and border
+                and d.get('runMode') == 'pulse' and action == 'coupled'
+                and hasattr(net, 'mesh') and not net.boundary.variable and net.boundary.law is None):
+            from adaptive.bordered_amg import enclosure_border, required_bytes, supported_size
+            if border == enclosure_border(d) and supported_size(matrix, border):
+                schur_border = int(border)
+                schur_bytes = required_bytes(matrix, border)
+        budget = int(memory.desktop_budget_bytes())
+        return dict(nodes=int(len(cap)), board_nodes=int(net.C.size), mesh=mesh_mode,
+                    solver='cg' if getattr(net, 'iterative', False) else 'direct',
+                    estimated_bytes=int(ctx['estimate'] + (0 if hasattr(net, 'mesh') else circuit.budget_bytes)),
+                    free_bytes=memory.desktop_available_bytes(), budget_bytes=budget,
+                    amgcl_required_bytes=amg_bytes, amgcl_budget_ok=amg_bytes <= budget,
+                    schur_border=schur_border, schur_required_bytes=schur_bytes,
+                    schur_budget_ok=bool(schur_border and schur_bytes <= budget),
+                    estimated_cg_bytes=(meta or {}).get('estimated_cg_bytes'),
+                    fixed_boundary=not variable, bordered=bool(border), nnz=int(matrix.nnz),
+                    copper_variable=bool((nl.get('copperK') or {}).get('enabled')),
+                    cold_loss_W=float(watts), current_A=float(rated), reason=(meta or {}).get('reason') or '',
+                    budget_fallback=(meta or {}).get('budget_fallback'),
+                    load_focus=(meta or {}).get('load_focus'), **_mesh_overlay(net),
+                    probe_s=perf_counter()-start)
+    mesh_wait_s = 0.
+    if action == 'coupled' and mode in ('smart', 'region'):
+        pause = cfg.get('pause_after_mesh') is True
+        if pause or progress.mesh_active():
+            mesh_wait_s = _publish_prepared_mesh(ctx, mesh_mode, spacing, pause)
     trials = []
 
     def diagnostics():
-        return dict(total_s=perf_counter()-start, board_topology_s=topology_done-start,
+        return dict(total_s=perf_counter()-start-mesh_wait_s, mesh_wait_s=mesh_wait_s,
+                    board_topology_s=topology_done-start,
                     circuit_s=circuit_done-topology_done, thermal_setup_s=prepared-circuit_done,
+                    prepare_seconds=(meta or {}).get('prepare_seconds', {}),
+                    raster_cpu=(meta or {}).get('raster_cpu', {}),
                     trial_count=len(trials), trials=trials, requested_cell_mm=project['cell'],
                     requested_mode=mode, thermal_mesh=mesh_mode, thermal_cell_mm=spacing,
                     thermal_nodes=int(ctx['net'].C.size))
@@ -260,8 +410,19 @@ def _run_electrical_impl(project, fine=False):
         ctx['notes'].append('电热耦合使用整板细网格，保留完整电流路径和窗口外铜耗。')
 
     def evaluate(current, report=False):
+        if getattr(circuit, 'profile_times', ()):
+            circuit.set_profile_time(0.)
         data = d if report else dict(d, fields=False)
         load = JouleLoad(circuit, ctx, data, current, event_refine=report)
+        # Only the standalone pulse owns this one-use network. Keep all
+        # assembly data on reusable ampacity/search contexts and probes.
+        if (report and action == 'coupled' and mode == 'smart' and d['runMode'] == 'pulse'
+                and cfg.get('bordered_amg_cpu') is True and cfg.get('fast_pulse_cpu') is True
+                and cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu')
+                and getattr(ctx['net'], 'iterative', False) and hasattr(ctx['net'], 'mesh')):
+            from adaptive.bordered_amg import enclosure_border
+            if enclosure_border(d):
+                ctx['net'].finalize_fixed_pulse()
         ctx['joule'] = load
         engine.LAST_FIELD_BYTES = None
         trial = dict(current_A=float(current), report=report)
@@ -285,6 +446,8 @@ def _run_electrical_impl(project, fine=False):
         transient = log.get('transient') or {}
         if 'acceleration' in transient:
             trial['acceleration'] = transient['acceleration']
+        if 'native_amg' in transient:
+            trial['native_amg'] = transient['native_amg']
         trial.update(steady_iterations=log.get('iterations'), accepted_steps=transient.get('steps', 0),
                      transient_iterations=transient.get('iterations', 0),
                      matrix_builds=transient.get('matrix_builds', 0),
@@ -292,23 +455,25 @@ def _run_electrical_impl(project, fine=False):
         summary = load.summary(result)
         if not report:
             return summary
-        temperatures = circuit.mapping.T @ load.powered_state[:circuit.mapping.shape[0]] + load.ambient
         thermal_ctx = dict(
             net=ctx['net'],
             state=load.powered_state,
+            sample_s=load.powered_time,
             ambient=load.ambient,
             limit_C=load.limit,
             sources=d.get('sources') or [],
         )
         progress.enter_phase('report')
         report_start = perf_counter()
-        electrical = circuit.report(current, temperatures, maps, thermal_ctx=thermal_ctx)
+        electrical = circuit.report(current, None, maps, thermal_ctx=thermal_ctx)
         trial['report_s'] = perf_counter()-report_start
         electrical['performance'] = diagnostics()
+        if load.via_recorder is not None:
+            electrical['via_history'] = load.via_recorder.data
         electrical.update(summary, sample_s=load.powered_time, history=load.power_history,
                           thermal_mesh=mesh_mode, thermal_cell_mm=spacing)
         if meta:
-            electrical['adaptive_mesh'] = meta
+            electrical['adaptive_mesh'] = dict(meta, **_mesh_overlay(ctx['net']))
             for key in ('cg_preconditioner', 'cg_iterations', 'cg_max_residual_W',
                         'boundary_factorizations', 'boundary_refactors'):
                 if key in result:
@@ -326,7 +491,12 @@ def _run_electrical_impl(project, fine=False):
         return result
 
     if action == 'ampacity':
-        bounds = search(evaluate, cfg.get('search') or {}, rated)
+        # A single board limit is well-defined without junction limits or
+        # background device power. All proposed endpoints are solved in full.
+        allow_response = not (d.get('sources') or d.get('packages') or
+                              d.get('packagePaths') or cfg.get('tj_limits_C'))
+        bounds = search(evaluate, cfg.get('search') or {}, rated, circuit=circuit,
+                        allow_response=allow_response)
         result = dict(ampacity=bounds, thermal_cell_mm=spacing, thermal_mesh=mesh_mode,
                       performance=diagnostics())
         if meta:

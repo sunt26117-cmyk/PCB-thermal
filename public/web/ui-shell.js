@@ -1,6 +1,8 @@
 // Workstation UI Shell: theme switch, 5-step left rail, popovers, unified solve mode,
 // resizable results dock, contextual 2D micro-editor, Gerber 3-step guide, and shortcuts.
 
+import { pruneOrphanedSourceBindings } from './physics-utils.js';
+
 const THEME_KEY = 'pcb_thermal_theme';
 const STAGE_BG_KEY = 'pcb_thermal_stage_bg';
 const SOUND_KEY = 'pcb_thermal_sound';
@@ -345,7 +347,7 @@ export function initUiShell(ctx) {
 
   const updateRunButtonLabel = () => {
     const elCfg = store.state.project?.electrical;
-    if (elCfg?.enabled && ['coupled', 'ampacity'].includes(elCfg.action)) {
+    if (elCfg?.enabled && ['dc', 'coupled', 'ampacity'].includes(elCfg.action)) {
       solveMode = elCfg.action;
     } else if (!elCfg?.enabled && solveMode !== 'thermal') {
       solveMode = 'thermal';
@@ -353,6 +355,7 @@ export function initUiShell(ctx) {
     if (!runBtn) return;
     const labels = {
       thermal: '开始热仿真',
+      dc: '运行冷态直流',
       coupled: '运行电热耦合',
       ampacity: '反推最大载流',
     };
@@ -405,13 +408,22 @@ export function initUiShell(ctx) {
     const elCfg = ensureElectrical();
     elCfg.enabled = true;
     elCfg.action = solveMode;
-    const ports = Array.isArray(elCfg.ports) ? elCfg.ports : [];
-    const hasIn = ports.some((pt) => pt.role === 'in');
-    const hasOut = ports.some((pt) => pt.role !== 'in');
-    if (ports.length < 2 || !hasIn || !hasOut) {
+    const networks = [elCfg, ...(elCfg.additional_networks || [])];
+    if (networks.length > 1 && solveMode === 'ampacity' && !elCfg.search?.fixed_ratio) {
+      syncFormFromState();
+      setActiveRail('electrical');
+      flashTarget(el('elFixedRatioBox'));
+      showToast('多网络反推请先勾选固定比例联合反推', 4200);
+      return;
+    }
+    const invalid = networks.findIndex(n => n.ports.filter(p => p.role === 'in').length !== 1 ||
+      !n.ports.some(p => p.role === 'out'));
+    if (invalid !== -1) {
+      el('elNetwork').value = String(invalid);
+      el('elNetwork').dispatchEvent(new Event('change'));
       setActiveRail('electrical');
       flashTarget(el('tbodyElPorts')?.closest('.sub-box') || el('tbodyElPorts'));
-      showToast('请先配置至少 1 个入口 (IN) 与 1 个出口 (OUT) 物理接触端口', 4200);
+      showToast(`${networks[invalid].name || '主网络'} 需要 1 个入口 (IN) 与至少 1 个出口 (OUT)`, 4200);
       return;
     }
     syncFormFromState();
@@ -572,6 +584,7 @@ export function initUiShell(ctx) {
       const curL = hit.kind === 'pad' ? Number(row[0]) : Number(row[1]);
       ctxLayer.innerHTML = uniqueChoices.map((l) => `<option value="${l}">L${l}</option>`).join('');
       ctxLayer.value = String(curL);
+      ctxLayer.disabled = hit.kind === 'source' && Object.hasOwn(p.sourcePads || {}, row[0]);
     }
 
     if (ctxName) {
@@ -602,9 +615,15 @@ export function initUiShell(ctx) {
       const list = activeCtxHit.kind === 'source' ? store.state.project.sources : store.state.project.probes;
       const row = list?.[activeCtxHit.index];
       const next = ctxName.value.trim();
-      if (!row || !next) return;
+      if (!row || !next || list.some(r=>r !== row && r[0] === next)) {
+        ctxName.value = row?.[0] || '';
+        showToast('请使用唯一的名称');
+        return;
+      }
+      const old = row[0];
       store.pushUndo();
       row[0] = next;
+      if (activeCtxHit.kind === 'source') pruneOrphanedSourceBindings(store.state.project, { [old]: next });
       store.markProjectDirty();
       syncFormFromState();
       renderAllViews();
@@ -629,7 +648,7 @@ export function initUiShell(ctx) {
   }
   if (ctxLayer) {
     ctxLayer.onchange = () => {
-      if (!activeCtxHit) return;
+      if (!activeCtxHit || ctxLayer.disabled) return;
       const l = Number(ctxLayer.value);
       if (!Number.isFinite(l)) return;
       const p = store.state.project;
@@ -651,7 +670,10 @@ export function initUiShell(ctx) {
       if (!activeCtxHit) return;
       const p = store.state.project;
       store.pushUndo();
-      if (activeCtxHit.kind === 'source') p.sources.splice(activeCtxHit.index, 1);
+      if (activeCtxHit.kind === 'source') {
+        p.sources.splice(activeCtxHit.index, 1);
+        pruneOrphanedSourceBindings(p);
+      }
       else if (activeCtxHit.kind === 'probe') p.probes.splice(activeCtxHit.index, 1);
       else if (activeCtxHit.kind === 'pad') p.pads.splice(activeCtxHit.index, 1);
       store.updateView({ selectedItem: null });
@@ -685,10 +707,10 @@ export function initUiShell(ctx) {
 
     if (bBoard) bBoard.textContent = `${p.layers}L`;
     if (bDev) bDev.textContent = String((p.sources || []).length);
-    if (bBnd) bBnd.textContent = p.environment?.mode && p.environment.mode !== 'bare' ? '壳' : '裸';
+    if (bBnd) bBnd.textContent = p.ecu?.enabled ? '壳' : p.environment?.mode && p.environment.mode !== 'bare' ? '壳' : '裸';
     if (bEl) {
       const enabled = Boolean(p.electrical?.enabled);
-      const nPorts = (p.electrical?.ports || []).length;
+      const nPorts = [p.electrical, ...(p.electrical?.additional_networks || [])].reduce((n, net) => n + (net?.ports?.length || 0), 0);
       bEl.textContent = enabled ? (nPorts ? `${nPorts}` : 'ON') : '关';
       bEl.classList.toggle('is-on', enabled);
     }
@@ -709,11 +731,12 @@ export function initUiShell(ctx) {
     source: '框选热源中 · 拖拽绘制（Shift 连续绘制 · Esc 退出）',
     probe: '框选测点中 · 拖拽绘制（Shift 连续绘制 · Esc 退出）',
     pad: '框选导热垫中 · 拖拽绘制（Esc 退出）',
-    inspect: '点选测温中 · 点击热图读取温度（Esc 退出）',
+    inspect: '测温 · 吸附结果过孔，Shift 点击普通点，Esc 退出',
     el_pick: '选网预览中 · 点击铜皮或过孔高亮网络（Esc 退出）',
     el_in: '框选入口 IN 接触区（或点选过孔 · Esc 退出）',
     el_out: '框选出口 OUT 接触区（或点选过孔 · Esc 退出）',
     el_rect: '绘制手动铜皮条 · 拖拽矩形（Esc 退出）',
+    el_region: '拖动框选加密区 · 松开应用，Esc 取消',
   };
 
   const syncToolModePill = () => {

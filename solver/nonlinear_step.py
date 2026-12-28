@@ -166,6 +166,9 @@ def solve_steady_picard(initial_theta, base_power, nl_cfg, amb, step_fn, check_c
 
             relax = guard.relax
             theta = relax * theta_new + (1.0 - relax) * theta
+            # The fuse protects against the raw candidate. All normal reports
+            # and limit decisions must describe the returned, relaxed state.
+            max_T_C = float(np.max(theta) + amb)
 
             tol_ok = dT <= tol_T and dP <= tol_P
             extra_ok = True if check_conv_fn is None else bool(check_conv_fn(theta, powers, dT, dP, step_info))
@@ -237,7 +240,7 @@ class PicardStepper:
     """One instance per transient pass. Internal retries preserve requested output times."""
 
     def __init__(self, net, base, data, unit, aux, interior=None, boundary=None, master=None, joule=None,
-                 on_accept=None, tree_backend=None):
+                 on_accept=None, tree_backend=None, allow_warm_start=False):
         self.joule = joule
         self.on_accept = on_accept
         self.net = net
@@ -262,8 +265,17 @@ class PicardStepper:
         self._cache_adaptive_matrix = (
             joule is not None and hasattr(net, 'mesh') and net.iterative
             and interior is None and not net.boundary.variable and net.boundary.law is None)
+        el = data.get('electrical') or {}
+        self._warm_enabled = (
+            allow_warm_start and self._cache_adaptive_matrix and tree_backend is None
+            and data.get('runMode') == 'pulse' and el.get('action', 'coupled') == 'coupled'
+            and el.get('thermal_mode') == 'smart' and el.get('fast_pulse_cpu') is True
+            and el.get('transient_backend', 'cpu') == 'cpu' and not el.get('quadtree_gpu'))
+        self._warm = None
         self._probe_slot = None
+        self._history_step = None
         self._probing = False
+        self._pending_accept = None
         self._accelerator = None
         self._owns_accelerator = tree_backend is None
         self._last_backend_sig = None
@@ -278,6 +290,8 @@ class PicardStepper:
         self.log = dict(steps=0, iterations=0, max_iterations=0, subdivisions=0,
                         factorizations=0, factor_retries=0, peak_C=self.ambient, peak_time_s=0.0,
                         max_dT_K=0., max_dP_pct=0., max_residual_W=0., max_balance_W=0.)
+        if self._warm_enabled:
+            self.log.update(warm_starts=0, warm_retries=0, cpu_linear_s=0., amg_setup_s=0., amg_setups=0)
         if self._accelerator is not None:
             self.log['acceleration'] = self._accelerator.stats
 
@@ -293,6 +307,9 @@ class PicardStepper:
         if self._accelerator is not None and self._owns_accelerator:
             self._accelerator.close()
         self._drop_probe()
+        self._warm = None
+        if getattr(self.factor, 'native', None) is not None:
+            self.factor.close()
         self.factor = None
         self.factor_scale = None
         self.system = None
@@ -306,7 +323,8 @@ class PicardStepper:
                 layers = temp[:self.unit.shape[0]].reshape(net.nl, net.ny, net.nx)[:net.problem.board.layers]
                 apply_nonlinear_state(
                     net, self.base, layers, self.data, master_board=self.master,
-                    shell_in_C=temp[self.aux['Shell_in']] if 'Shell_in' in self.aux else None,
+                    shell_in_C=(net.ecu.mean_inside(temp) if hasattr(net, 'ecu') else
+                                temp[self.aux['Shell_in']] if 'Shell_in' in self.aux else None),
                     air_C=temp[self.aux['Air']] if 'Air' in self.aux else None)
             info = dict(w=net.problem.board.width * 1000, h=net.problem.board.height * 1000, notes=[])
             K, C, Q, ground, _, border = extend(net, self.data, self.unit.copy(), info)
@@ -319,9 +337,13 @@ class PicardStepper:
                 Q = Q[self.interior]
                 border = 0
             self.system = K, C, Q, ground, border, cross
+        # Multistage tables specify absolute W. Pulse and PWM scale the full model.
+        absolute = self.data.get('runMode') == 'multistage'
         power, _, _ = eval_component_powers(self.data['sources'], self.cfg.get('powerModels'),
-                                            temp, self.unit, self.aux, self.ambient)
-        power *= scale
+                                            temp, self.unit, self.aux, self.ambient,
+                                            scheduled_W=scale if absolute else None)
+        if not absolute:
+            power *= scale
         if forced is not None:
             indices, values = forced
             power[indices] = values
@@ -397,6 +419,8 @@ class PicardStepper:
         if hasattr(self.net, 'mesh'):
             from adaptive.boundaries import FrozenFactor
             if self.factor is None or self.factor_scale != factor_scale:
+                if getattr(self.factor, 'native', None) is not None:
+                    self.factor.close()
                 self.factor = FrozenFactor(self.net, border)
                 # C/dt + weight*K is often mass dominated at short time steps.
                 # Try cheaper diagonal CG only on a fixed main-step operator.
@@ -405,11 +429,35 @@ class PicardStepper:
                     self._cache_adaptive_matrix and not self._probing and not border
                     and matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
                     and 0 < dt * weight <= 5e-4)
+                stats = self.log.get('native_amg')
+                if (not self._probing and not self.factor.short_step and
+                        (not border or (stats and stats.get('schur_border') == border))):
+                    self.factor.native_stats = stats
+                    self.factor.transient_copper = bool(stats and stats.get('variable_copper') and not border)
                 self.factor_scale = factor_scale
             iterations = self.factor.cg_iterations
             count, retries = self.factor.count, self.factor.retries
-            solution = self.factor.solve(matrix, rhs[:, None], signature, None if initial is None else initial[:, None])
-            self.log['cg_iterations'] = self.log.get('cg_iterations', 0) + self.factor.cg_iterations-iterations
+            measure = 'cpu_linear_s' in self.log and not self._probing
+            if measure:
+                from time import perf_counter
+                had_setup = 'setup_s' in self.factor.cg_info
+                t0 = perf_counter()
+            try:
+                if (self.log.get('native_amg') or {}).get('krylov_history'):
+                    self.factor.history_step = self._history_step
+                solution = self.factor.solve(matrix, rhs[:, None], signature, None if initial is None else initial[:, None])
+                if not self._probing and getattr(self.net, '_stage_capture', False):
+                    from stage_archive import current
+                    archive = current()
+                    if archive is not None:
+                        archive.linear('transient', matrix, rhs, initial, solution, border, factor_scale)
+            finally:
+                self.log['cg_iterations'] = self.log.get('cg_iterations', 0) + self.factor.cg_iterations-iterations
+                if measure:
+                    self.log['cpu_linear_s'] += perf_counter() - t0
+                    if not had_setup and 'setup_s' in self.factor.cg_info:
+                        self.log['amg_setup_s'] += self.factor.cg_info['setup_s']
+                        self.log['amg_setups'] += 1
             self.log['cg_max_residual_W'] = max(self.log.get('cg_max_residual_W', 0.), self.factor.cg_residual)
             self.log['factorizations'] += self.factor.count-count
             self.log['factor_retries'] += self.factor.retries-retries
@@ -514,8 +562,21 @@ class PicardStepper:
         end, p2, second = self._step(mid, start + dt/2, dt/2, scale, boundary_at, forced, depth, weight)
         return end, (p1 + p2) / 2, {k: (first[k] + second[k]) / 2 for k in first}
 
+    def _take_seed(self, start, dt, scale, weight, eligible):
+        saved, self._warm = self._warm, None
+        if eligible and saved is not None:
+            end, last_scale, stage, increment = saved
+            if stage is self._stage and stage[0] == (dt, weight) and end == start and last_scale == scale:
+                return increment
+        return None
+
     def _step(self, before, start, dt, scale, boundary_at, forced, depth, weight):
         cfg = self.cfg
+        # Only the Krylov initial vector changes. Never predict the Picard state
+        # or let an event probe consume the accepted main-step increment.
+        main = self._warm_enabled and not self._probing
+        eligible = main and depth == 0 and weight == .5 and forced is None and boundary_at is None
+        seed = self._take_seed(start, dt, scale, weight, eligible) if main else None
         idx = slice(None) if self.interior is None else self.interior
         guess = before.copy()
         if boundary_at is not None:
@@ -537,13 +598,44 @@ class PicardStepper:
             else:
                 self._stage = None
                 adaptive_cache = self._cache_adaptive_matrix and not self._probing
+                if (adaptive_cache and border and self.factor_scale != key
+                        and (self.log.get('native_amg') or {}).get('schur_border') == border
+                        and getattr(self.factor, 'native', None) is not None):
+                    # The old hierarchy, two snapshots and Schur columns are
+                    # invalid for the new step. Release before allocating it.
+                    old, self.factor, self.factor_scale = self.factor, None, None
+                    old.close()
+                    del old
                 matrix = sp.diags(C / dt) + weight * K
-                matrix = matrix.tocsr() if adaptive_cache else matrix.tocsc()
+                # The variable copper path still rebuilds every step. Retain CSR
+                # for current-operator PCG and its SciPy fallback, never cache K(T).
+                current_csr = (self.log.get('native_amg') or {}).get('variable_copper')
+                matrix = matrix.tocsr() if adaptive_cache or current_csr else matrix.tocsc()
                 if self._cache_stage or adaptive_cache:
                     self._stage = key, matrix
                 self.log['matrix_builds'] = self.log.get('matrix_builds', 0) + 1
-            initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None
-            increment = self._solve(matrix, rhs, border, key, signature, initial)
+            if (self.log.get('native_amg') or {}).get('krylov_history'):
+                # A missing warm seed invalidates the previous accepted-step
+                # history (e.g. rollback). Never share it with an event probe.
+                self._history_step = (dict(stage='transient', iteration=iteration, start=start,
+                                           dt=dt, weight=weight, scale=scale,
+                                           reset=iteration == 1 and seed is None)
+                                      if eligible and iteration <= 2 else None)
+            if iteration == 1 and seed is not None and (not border or getattr(self.factor, 'native', None) is not None):
+                from adaptive.coupled import CGNotConverged
+                self.log['warm_starts'] = self.log.get('warm_starts', 0) + 1
+                try:
+                    increment = self._solve(matrix, rhs, border, key, signature, seed)
+                except CGNotConverged:
+                    self.log['warm_retries'] = self.log.get('warm_retries', 0) + 1
+                    increment = None
+                # Drop the seed and any failed CG traceback before the retry.
+                seed = None
+                if increment is None:
+                    increment = self._solve(matrix, rhs, border, key, signature, None)
+            else:
+                initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None
+                increment = self._solve(matrix, rhs, border, key, signature, initial)
             candidate = before[idx] + increment
             peak = float(candidate.max()) + self.ambient
             status = thermal_status(peak, cfg)
@@ -584,18 +676,30 @@ class PicardStepper:
                     log['worst_step'] = dict(t_s=start + dt, **budget)
                 if peak > log['peak_C']:
                     log.update(peak_C=peak, peak_time_s=start + dt)
-                if not self._probing and progress.is_active():
+                if self._pending_accept is None and not self._probing and progress.is_active():
                     progress.update(
                         sim_time_s=float(start + dt),
                         accepted_steps=int(log['steps']),
                         picard_iteration=int(iteration),
                     )
-                if self.on_accept is not None:
+                if self._pending_accept is not None:
+                    self._pending_accept.append((before, guess, start, dt, scale, weight, boundary_at, forced))
+                elif self.on_accept is not None:
                     self.on_accept(self, before, guess, start, dt, scale, weight, boundary_at, forced)
+                if (eligible and self._stage is not None and self.factor is not None
+                        and (not border or self.factor.native is not None)
+                        and not self.factor.short_step and (self.factor.preconditioner is not None
+                                                           or self.factor.native is not None)):
+                    self._warm = (start + dt, scale, self._stage, increment)
                 return guess, power, budget
             relax = float(cfg.get('relax', 0.5)) if delta > previous_delta else 1.
             guess[idx] += relax * (candidate - guess[idx])
             previous_delta, previous_power = delta, power
+        if self._pending_accept is not None and int(cfg.get('maxIter', 50)) >= 2:
+            # Retry the entire outer interval. Never queue a recursive tree of
+            # tentative states or publish half of a failed startup interval.
+            from adaptive_time import RetryStep
+            raise RetryStep('极端高温熔断' if is_fuse_status(status) else '瞬态 Picard 未收敛')
         if depth >= 3 or int(cfg.get('maxIter', 50)) < 2:
             if status == 'extreme_temp_fuse':
                 reason = f'极端高温熔断（>{fuse_temp_limit(cfg):.0f} °C）'

@@ -1,0 +1,23 @@
+#pragma once
+#ifdef AMG_CPU_BUILD
+#define AMG_API __declspec(dllexport)
+#else
+#define AMG_API __declspec(dllimport)
+#endif
+#ifdef __cplusplus
+extern "C" {
+#define AMG_THROW noexcept
+#else
+#define AMG_THROW
+#endif
+AMG_API void* create(int n, const int *ptr, const int *col, const double *val, int threads) AMG_THROW;
+AMG_API void* create_chebyshev(int n, const int *ptr, const int *col, const double *val, int threads) AMG_THROW;
+AMG_API int solve(void *handle, const double *rhs, double *x) AMG_THROW;
+AMG_API int solve_current(void *handle, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
+AMG_API int solve_diagonal(int threads, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
+AMG_API void destroy(void *handle) AMG_THROW;
+#ifdef __cplusplus
+}
+#endif
+#undef AMG_THROW
+#undef AMG_API

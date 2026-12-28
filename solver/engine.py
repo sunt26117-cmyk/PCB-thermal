@@ -6,6 +6,7 @@ import numpy as np
 import scipy.sparse as sp
 from intake import candidates, attach_pins, combined_drills, extract_silkscreen, build_components
 from port_area import contact
+from source_pads import apply_pads, mark_envelopes, path_nodes, PathFlows
 from nonlinear_step import (
     PicardStepper,
     solve_steady_picard,
@@ -233,19 +234,44 @@ def board(d, meta=None, artwork=None):
     return p, notes
 
 
-def _compute_boundary_flux(net, theta_board, b, amb):
-    """Compute physical boundary heat flows Q = g * theta (W) and mean face temperatures."""
+def _compute_boundary_flux(net, state, b, amb, aux=None):
+    """Board-side fluxes. Inside a case the air and wall are dynamic nodes."""
     L = b.layers
     ny, nx = net.ny, net.nx
-    T3 = theta_board.reshape(net.nl, ny, nx)
-    g_rad = getattr(net, 'g_rad_shell', np.zeros_like(net.g_top))
-    q_top = float(((net.g_top + g_rad)[0] * T3[0]).sum())
+    T3 = state[:net.nl*ny*nx].reshape(net.nl, ny, nx)
+    aux = aux or {}
+    air = state[aux['Air']] if 'Air' in aux else 0.
+    wall = state[aux['Shell_in']] if 'Shell_in' in aux else 0.
+    ecu = getattr(net, 'ecu', None)
+    if ecu is not None:
+        wall = ecu.mean_inside(state)
     bottom = net.laminate_layers[-1] if L == 1 and net.laminate_layers else L-1
-    q_bot = float(((net.g_bottom + g_rad)[bottom] * T3[bottom]).sum())
-    q_side = float((net.g_side * T3).sum())
-    q_hs = float((net.g_heatsink * T3).sum())
     t_top_mean = float(T3[0][net.active].mean() + amb) if net.active.any() else amb
     t_bot_mean = float(T3[bottom][net.active].mean() + amb) if net.active.any() else amb
+    geometry = getattr(net,'flux_geometry',None)
+    if geometry is None:
+        q_top = float((net.g_top[0]*(T3[0]-air)).sum())
+        q_bot = float((net.g_bottom[bottom]*(T3[bottom]-air)).sum())
+        q_side = float((net.g_side*(T3-air)).sum())
+    else:
+        from physics_nonlinear import film_coefficients
+        cfg, master, top_area, bot_area, side_area = geometry
+        t_film_bottom = t_bot_mean if bottom==L-1 else float(T3[L-1][net.active].mean()+amb)
+        ht,hb,hs,rt,rb,rs = film_coefficients(
+            b,cfg,t_top_mean,t_film_bottom,amb+air,amb+wall,master)
+        q_top = float((top_area*(ht*(T3[0]-air)+rt*(T3[0]-wall))).sum())
+        q_bot = float((bot_area*(hb*(T3[bottom]-air)+rb*(T3[bottom]-wall))).sum())
+        q_side = float((side_area*(hs*(T3-air)+rs*(T3-wall))).sum())
+    q_hs = float((net.g_heatsink*(T3-wall)).sum())
+    for block, ids, g in getattr(net,'block_contacts',()):
+        q_hs += float(g @ (state[ids]-state[block]))
+    if ecu is not None:
+        q_hs = ecu.sink(state)
+        if geometry is not None:
+            rtile = T3 if ecu.radiation is None else state[ecu.radiation].reshape(T3.shape)
+            q_top = float((top_area*(ht*(T3[0]-air)+rt*(T3[0]-rtile[0]))).sum())
+            q_bot = float((bot_area*(hb*(T3[bottom]-air)+rb*(T3[bottom]-rtile[bottom]))).sum())
+            q_side = float((side_area*(hs*(T3-air)+rs*(T3-rtile))).sum())
     return dict(
         top_W=round(q_top, 4),
         bottom_W=round(q_bot, 4),
@@ -286,8 +312,7 @@ def _build_base_state(net, d):
         tc=tc,
         diel_t=diel_t[:, None, None],
         k_lam=k_lam,
-        g_side_base=net.g_side.copy(),
-        h_side_base=float(b.h_side),
+        side_area=net.g_side / b.h_side if b.h_side else net.side_area,
         top_occ=top_occ,
         bot_occ=bot_occ,
     )
@@ -314,7 +339,7 @@ def _parse_multistage_events(d):
 
 
 def _build_periodic_schedule(d, notes):
-    """Build piecewise power schedule for periodic pulse mode."""
+    """Return (time, linear watts, nonlinear multiplier) events and PWM flag."""
     per = d.get('periodic') or {}
     period = float(vals([per.get('period_s', 2.0)], 1e-6, 1e5)[0])
     duty = float(vals([per.get('duty_pct', 50.0)], 0.1, 99.9)[0]) / 100.0
@@ -330,26 +355,38 @@ def _build_periodic_schedule(d, notes):
             f'周期 {period * 1e6:.1f} µs 属高频 PWM，板级热分析自动采用周期平均等效功耗（倍率 {avg_scale:.3f}）推进 {total_t:g} s；'
             '短时结温纹波需依赖经验证的器件封装瞬态热模型。'
         )
-        return [(0.0, base_p * avg_scale), (total_t, np.zeros_like(base_p))], True
+        return [(0.0, base_p * avg_scale, avg_scale), (total_t, np.zeros_like(base_p), 0.)], True
 
     sched = []
     t = 0.0
     on_t = period * duty
     for _ in range(cycles):
-        sched.append((t, base_p * peak_scale))
-        sched.append((t + on_t, base_p * valley_scale))
+        sched.append((t, base_p * peak_scale, peak_scale))
+        sched.append((t + on_t, base_p * valley_scale, valley_scale))
         t += period
-    sched.append((t, np.zeros_like(base_p)))
+    sched.append((t, np.zeros_like(base_p), 0.))
     notes.append(f'周期脉冲工况：{cycles} 个周期，单周期 {period:g} s，占空比 {duty * 100:.1f}%，平均倍率 {avg_scale:.3f}。')
     return sched, False
+
+
+def _scheduled_loads(d, notes):
+    """Share linear watts and nonlinear drive between global and local grids."""
+    if d['runMode'] == 'multistage':
+        return [(t, watts, watts) for t, watts in _parse_multistage_events(d)]
+    return _build_periodic_schedule(d, notes)[0]
 
 
 def check_budget(problem, d, layers, nx, ny, extra=0):
     cells = nx * ny
     ports = len(d.get('sources', []))
     auxiliary = sum(len(branch) for branch in (d.get('packages') or {}).values())
+    auxiliary += path_nodes(d)
     auxiliary += sum(bool(block.get('dynamic')) for block in d.get('heatsinkBlocks', []))
-    if (d.get('environment') or {}).get('mode', 'bare') != 'bare':
+    if (d.get('environment') or {}).get('mode') == 'ecu':
+        from ecu_mesh import estimated_nodes, layout
+        auxiliary += estimated_nodes(layout(d, problem.board))
+        extra += 48*cells*layers
+    elif (d.get('environment') or {}).get('mode', 'bare') != 'bare':
         auxiliary += 3
     nodes = cells * layers + auxiliary
     spacing = 1000 * min(problem.board.width / nx, problem.board.height / ny)
@@ -369,6 +406,10 @@ def check_budget(problem, d, layers, nx, ny, extra=0):
 
 
 def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0):
+    if not preview and (d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu'):
+        check((d.get('environment') or {}).get('mode') == 'ecu' and
+              isinstance(d.get('ecu'), dict) and d['ecu'].get('enabled') is True,
+              'ECU 装配必须匹配独立外壳边界')
     if not preview and progress.is_active():
         progress.enter_phase('mesh', 'thermal_mesh')
     artwork = dict(gerber_layers=None, edge_outline=None, board_box_mm=None)
@@ -460,6 +501,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
                     notes.append(name + ' 热源不足 3 格宽，建议细化网格比较')
                 p.add_heater(int(layer), 1, rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2), name=name)
 
+    mark_envelopes(p, d)
     seenpads = []
     static_pads = list(d.get('pads', []))
     for blk in d.get('heatsinkBlocks', []):
@@ -486,7 +528,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
         fine = dict(d, cell=meta['fine_cell_mm'])
         if fine.get('files'):
             fine['rasterMM'] = min(fine['rasterMM'], fine['cell']/10)
-        ctx = prepare(fine, distributed=True, extra_bytes=circuit.size*2400 + circuit.mask.size*24)
+        ctx = prepare(fine, distributed=True, extra_bytes=circuit.budget_bytes)
         ctx['info']['adaptive_mesh'] = meta
         ctx['notes'].append('自适应热网格回退至整板细网格：' + meta['reason'])
         return ctx
@@ -578,6 +620,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
         W_board[i, j : j + nx * ny] = vec
     W_board = W_board.tocsr()
     masks.clear()
+    apply_pads(net, d['sources'], d, Q_unit_board, info)
 
     check(np.isfinite(net.C).all() and (net.C >= 0).all(), '热容无效')
     check(d['mode'] in ('load', 'unit'), '未知激励模式')
@@ -602,8 +645,22 @@ def run(d, preview=False):
     if preview:
         with progress.task_scope('preview', '预览板框与铜层'):
             return prepare(d, preview)
+    if 'signal_integrity' in d:
+        if not isinstance(d['signal_integrity'], dict):
+            raise ValueError('信号耦合请求格式无效')
+        if (d.get('electrical') or {}).get('enabled'):
+            raise ValueError('信号耦合与电热计算请分别运行')
+        # Separate response namespace. No thermal assembly, field buffer or Joule load.
+        from signal_integrity import run as run_signal
+        with progress.task_scope('signal_integrity', '信号耦合分析'):
+            return {'signal_integrity': run_signal(d)}
     if (d.get('electrical') or {}).get('enabled'):
         from electrical.coupling import run_electrical
+        el = d['electrical']
+        if (el.get('save_stage_data') is True and el.get('action') == 'coupled'
+                and el.get('thermal_mode') in ('smart', 'region')):
+            from stage_archive import record
+            return record(d, lambda: run_electrical(d), lambda: LAST_FIELD_BYTES)
         return run_electrical(d)
     task_type = 'thermal_steady' if d.get('runMode', 'pulse') == 'steady' else 'thermal_transient'
     with progress.task_scope(task_type):
@@ -618,19 +675,98 @@ def solve_prepared(d, context, observer=None):
     eligible = (observer is None and context.get('joule') is not None
                 and d.get('runMode') == 'pulse' and cfg.get('action', 'coupled') == 'coupled'
                 and hasattr(net, 'mesh') and not net.boundary.variable and net.boundary.law is None)
+    if context.get('joule') is not None and cfg.get('reject_over_target') is True:
+        check(eligible and cfg.get('auto_time_step') is True
+              and cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu'),
+              '曲率超标拒步需开启自动时间步，仅支持固定热边界及热导率的 CPU 四叉树单脉冲电热耦合')
     backend = None
+    native_stats = None
+    # Optional CPU fallback for oversized GPU requests. The GPU backend still
+    # owns its admission checks and reports the actual reason for declining.
+    cpu_only = cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu')
+    # C is [layer, leaf] on a quadtree. Use the assembled thermal row count,
+    # as the GPU size check does, not the number of layers.
+    large_gpu = (eligible and cfg.get('quadtree_gpu') is True
+                 and cfg.get('transient_backend') == 'gpu' and net.K.shape[0] > 500000)
+    variable_copper = (cfg.get('variable_copper_amg') is True and cpu_only
+                       and observer is None and context.get('joule') is not None
+                       and d.get('runMode') == 'pulse' and cfg.get('action') == 'coupled'
+                       and hasattr(net, 'mesh') and not net.boundary.variable
+                       and net.boundary.law is not None and not net.boundary.law.local
+                       and (d.get('environment') or {}).get('mode', 'bare') == 'bare'
+                       and not d.get('ecu') and not d.get('heatsinkBlocks') and not d.get('sources')
+                       and not cfg.get('additional_networks') and not cfg.get('auto_time_step'))
+    if ((eligible or variable_copper) and net.iterative and cfg.get('thermal_mode') == 'smart'
+            and cfg.get('fast_pulse_cpu') is True and (cpu_only or large_gpu)):
+        native_stats = dict(threads=8, calls=0, setups=0)
+        if variable_copper:
+            native_stats['variable_copper'] = True
+        if cfg.get('cpu_chebyshev') is True:
+            native_stats['chebyshev'] = True
+        if cpu_only and not variable_copper and cfg.get('bordered_amg_cpu') is True:
+            from adaptive.bordered_amg import enclosure_border
+            expected = enclosure_border(d)
+            if expected:
+                native_stats['schur_border'] = expected
+                if (expected == 3 and cfg.get('cpu_chebyshev') is True
+                        and cfg.get('krylov_history') is True):
+                    native_stats['krylov_history'] = True
+        if large_gpu:
+            native_stats['gpu_size_fallback'] = True
     if (eligible and net.iterative and cfg.get('quadtree_gpu') is True
             and cfg.get('transient_backend') == 'gpu'):
         from electrical.transient_backend import TransientBackend
         backend = TransientBackend(d, True, quadtree=True)
     try:
-        return _solve_prepared(d, context, observer, backend, eligible and cfg.get('auto_time_step') is True)
+        return _solve_prepared(d, context, observer, backend, eligible and cfg.get('auto_time_step') is True,
+                               native_stats)
     finally:
+        if native_stats is not None:
+            factor = context.get('thermal_factor')
+            if factor is not None and factor.native_stats is native_stats:
+                context.pop('thermal_factor').close()
         if backend is not None:
             backend.close()
 
 
-def _solve_prepared(d, context, observer, tree_backend, auto_time):
+def _amgcl_reason(d, net, joule, observer, stats, border):
+    """Explain the route already selected for a quadtree pulse, without changing it."""
+    cfg = d.get('electrical') or {}
+    if (joule is None or observer is not None or not net.iterative
+            or d.get('runMode') != 'pulse' or cfg.get('action', 'coupled') != 'coupled'):
+        return None
+    if stats is None:
+        # A GPU request has its own admission and fallback messages.
+        backend = cfg.get('transient_backend', 'cpu')
+        if backend == 'gpu':
+            return None
+        if net.boundary.variable and net.boundary.law is not None:
+            return 'AMGCL 未启用，热边界和铜热导率随温度变化'
+        if net.boundary.variable:
+            return 'AMGCL 未启用，热边界随温度变化'
+        if net.boundary.law is not None:
+            return 'AMGCL 未启用，铜热导率随温度变化'
+        if cfg.get('thermal_mode') != 'smart':
+            return 'AMGCL 未启用，需要智能电热模式'
+        if backend == 'auto':
+            return 'AMGCL 未启用，自动后端未选择「仅 CPU」'
+        if backend != 'cpu' or cfg.get('quadtree_gpu'):
+            return 'AMGCL 未启用，需要「仅 CPU」且关闭四叉树 GPU'
+        if cfg.get('fast_pulse_cpu') is not True:
+            return 'AMGCL 未启用，未勾选「CPU 多核与初值复用」'
+        return None
+    if (border or 0) != stats.get('schur_border', 0):
+        if stats.get('gpu_size_fallback'):
+            return 'AMGCL 未启用，GPU 超规模转 CPU 不支持附加边界节点'
+        if cfg.get('bordered_amg_cpu') is not True:
+            return 'AMGCL 未启用，有附加边界节点且未勾选「外壳多核加速」'
+        return 'AMGCL 未启用，外壳或动态散热块配置不支持 Schur 补'
+    if stats.get('schur_border') and 'fallback' in stats:
+        return 'AMGCL 未启用，外壳矩阵规模超出 Schur 补范围'
+    return None
+
+
+def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=None):
     global LAST_FIELD_BYTES
     p = context['prob']
     net = context['net']
@@ -650,7 +786,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
 
     adaptive = hasattr(net, 'mesh')
     board_size = getattr(net, 'board_size', b.layers * nx * ny)
-    if not adaptive and (nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion')):
+    if not adaptive and (nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion') or d.get('ecu')):
         T0_layers = np.full((b.layers, ny, nx), float(d['ambient']), dtype=float)
         apply_nonlinear_state(net, base_state, T0_layers, d)
 
@@ -666,12 +802,21 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         return K_sys, C_sys, Q_col, amb_g, aux_idx, bdr, W_sys, Q_sys
 
     K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board)
+    if native_stats and native_stats.get('schur_border'):
+        from adaptive.bordered_amg import supported_size
+        if native_stats['schur_border'] != border or not supported_size(K, border):
+            native_stats['fallback'] = 'enclosure border or operator size unsupported'
+        elif getattr(net, '_fixed_faces', None) is not None:
+            # This one-use pulse has completed board-to-shell assembly. The
+            # extended K now owns all coefficients for both CPU paths and probes.
+            net.K = None
     aux_map = {name: idx for name, idx in zip(info['aux_names'], aux)}
     if adaptive:
         from adaptive.boundaries import FrozenFactor
         base_matrix, base_ground = K, ambient_g
         if 'thermal_factor' not in context:
             context['thermal_factor'] = FrozenFactor(net, border)
+            context['thermal_factor'].native_stats = native_stats
     # Check that every active thermal connected component has at least one dissipation anchor.
     if not np.all(ambient_g > 0):
         if adaptive:
@@ -747,6 +892,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             fields = dict(
                 adaptive_solver='gpu' if tree_backend is not None and tree_backend.enabled else ('cg' if iterative else 'direct'),
                 adaptive_fallback=(getattr(factor_obj, 'cg_info', {}) or {}).get('fallback'),
+                amgcl_reason=_amgcl_reason(d, net, joule, observer, native_stats, border),
             )
             if am.get('estimated_direct_bytes') is not None:
                 fields['direct_est_mb'] = round(float(am['estimated_direct_bytes']) / 1048576, 2)
@@ -772,6 +918,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             else:
                 T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
                 shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
+                if hasattr(net, 'ecu'):
+                    shell_in_C = net.ecu.mean_inside(T_vec_C)
                 eff_h_step = apply_nonlinear_state(
                     net, base_state, T_layers_C, d, shell_in_C=shell_in_C,
                     air_C=T_vec_C[aux_map['Air']] if 'Air' in aux_map else None,
@@ -799,7 +947,16 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
                 if gpu is not None:
                     theta_new = gpu[:, None]
                 else:
-                    theta_new = context['thermal_factor'].solve(K, Q, signature, cur_theta)
+                    adaptive_factor = context['thermal_factor']
+                    if native_stats and native_stats.get('krylov_history'):
+                        adaptive_factor.history_step = dict(stage='steady', iteration=_it, start=None,
+                                                            dt=None, weight=None, scale=None)
+                    theta_new = adaptive_factor.solve(K, Q, signature, cur_theta)
+                    if (d.get('electrical') or {}).get('save_stage_data') is True:
+                        from stage_archive import current
+                        archive = current()
+                        if archive is not None:
+                            archive.linear('steady', K, Q, cur_theta, theta_new, border)
             elif joule is not None and run_mode == 'steady' and not border:
                 # Reuse only identical thermal operators within this electrical search.
                 cached = context.get('thermal_lu')
@@ -830,7 +987,20 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
                 return np.max(abs(change)) <= max(1e-12, 1e-5 * step_info['q_sum'])
             return True
 
-        pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv)
+        pic_res = None
+        if native_stats is not None:
+            import pulse_reference
+            if pulse_reference.eligible(d, net, joule, native_stats):
+                pic_res = pulse_reference.try_reference(
+                    theta0, init_p, nl_cfg, amb, _global_picard_step,
+                    _global_picard_conv, joule, native_stats)
+                if pic_res is None:
+                    context.pop('thermal_factor').close()
+                    context['thermal_factor'] = FrozenFactor(net, border)
+                    context['thermal_factor'].native_stats = native_stats
+                    notes.append('前置稳态加速不适用，已从环境温度按原松弛策略重算。')
+        if pic_res is None:
+            pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv)
         steady = pic_res['theta']
         if adaptive:
             info['cg_iterations'] = context['thermal_factor'].cg_iterations
@@ -839,7 +1009,11 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             info['boundary_factorizations'] = context['thermal_factor'].count
             info['boundary_refactors'] = context['thermal_factor'].retries
             if run_mode != 'steady':
-                context.pop('thermal_factor', None)
+                released = context.pop('thermal_factor')
+                if native_stats is not None:
+                    released.close()
+                    native_stats['steady_calls'] = native_stats['calls']
+                del released
             # Report the flux at the accepted state, including tangential correction.
             change = net.correction_rhs(steady, pic_res['info']['hanging']) - pic_res['info']['deferred']
             Q[:size, 0] += change
@@ -889,6 +1063,13 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         steady = factor(K, border).solve(Q)
 
     check(np.isfinite(steady).all(), '稳态求解失败，存在非有限温度')
+    flows = None
+    if d.get('packagePaths') and d['mode'] == 'load':
+        # Each trial owns its results, including ampacity searches.
+        info['ports'] = [dict(port) for port in info['ports']]
+        flows = PathFlows(net, amb, info['ports'], P)
+        if run_mode == 'steady':
+            flows.sample(steady[:, 0])
     if observer is not None:
         observer.steady(steady[:, 0], aux_map, np.asarray(final_powers), nl_log)
     info['nonlinear_log'] = nl_log
@@ -902,6 +1083,10 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         nonlinearMode=is_nl,
     )
 
+    if hasattr(net, 'ecu'):
+        info['ecu'] = net.ecu.report(steady[:, 0], amb, info['balance'])
+        info['nodes'] = len(C)
+
     def extract_all_layers(state):
         if d.get('checkOnly') or d.get('fields') is False:
             return None, None
@@ -912,7 +1097,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             return arr, [net.boundary.flux(column)
                          for column in full.T]
         arr = full[:size].reshape(net.nl, ny, nx, -1)[:b.layers].transpose(3, 0, 1, 2).astype(np.float32)
-        fluxes = [_compute_boundary_flux(net, full[:size, j], b, amb) for j in range(full.shape[1])]
+        fluxes = [_compute_boundary_flux(net, full[:, j], b, amb, aux_map) for j in range(full.shape[1])]
         return arr, fluxes
 
     def _fmt_moment_time(sec):
@@ -941,55 +1126,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         mem_cap = max(4, int(max_bytes // max(1, bytes_per_frame)) - 1)
         cap = max(4, min(max_frames, mem_cap))
 
-        tol = max(1e-6, min(1e-4 * req_step, 1e-4 * total_dur))
-        n_full = int(np.floor(total_dur / req_step + 1e-6))
-        raw_times = [min(total_dur, i * req_step) for i in range(n_full + 1)]
-        if total_dur - raw_times[-1] > tol:
-            raw_times.append(float(total_dur))
-        for km_t in key_marks.keys():
-            if 0.0 <= km_t <= total_dur:
-                raw_times.append(float(km_t))
-        raw_times.sort()
-        dedup = []
-        for tv in raw_times:
-            if not dedup or abs(tv - dedup[-1]) > tol:
-                dedup.append(tv)
-            else:
-                # Prefer exact key mark timestamp when colliding within tol
-                for km_t in key_marks.keys():
-                    if abs(tv - km_t) <= tol:
-                        dedup[-1] = float(km_t)
-                        break
-
-        truncated = False
-        eff_step = req_step
-        if len(dedup) > cap:
-            truncated = True
-            eff_step = total_dur / max(1, cap - 1)
-            # Evenly sample cap points while preserving endpoints & key marks
-            chosen = {0, len(dedup) - 1}
-            for km_t in key_marks.keys():
-                best_i = min(range(len(dedup)), key=lambda idx: abs(dedup[idx] - km_t))
-                chosen.add(best_i)
-            for k in range(cap):
-                idx = int(round(k * (len(dedup) - 1) / max(1, cap - 1)))
-                chosen.add(idx)
-            # Trim back to cap if extra key marks pushed slightly over
-            sorted_idx = sorted(chosen)
-            if len(sorted_idx) > cap:
-                # Keep endpoints & key marks first
-                must = {0, len(dedup) - 1}
-                for km_t in key_marks.keys():
-                    must.add(min(range(len(dedup)), key=lambda idx: abs(dedup[idx] - km_t)))
-                rest = [i for i in sorted_idx if i not in must]
-                keep_rest = max(0, cap - len(must))
-                if keep_rest > 0 and rest:
-                    step_r = len(rest) / keep_rest
-                    picked_rest = {rest[min(len(rest) - 1, int(k * step_r))] for k in range(keep_rest)}
-                else:
-                    picked_rest = set()
-                sorted_idx = sorted(must | picked_rest)
-            dedup = [dedup[i] for i in sorted_idx]
+        from snapshot_times import bounded_times
+        dedup, truncated = bounded_times(total_dur, req_step, key_marks, cap)
+        eff_step = total_dur/(cap-1) if truncated else req_step
 
         est_mb = round(((1 + len(dedup)) * bytes_per_frame) / (1024.0 * 1024.0), 2)
         meta = dict(
@@ -1013,7 +1152,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         moment_labels.append('持续发热稳态')
         moment_times_s.append(None)
 
-    def _build_verdict_meta(peak_rise_board, aux_matrix=None, converged_flag=True, stop_reason_val='completed', fuse_flag=False):
+    def _build_verdict_meta(peak_rise_board, aux_matrix=None, converged_flag=True, stop_reason_val='completed', fuse_flag=False, accepted_tj=None):
         t_lim = float(nl_cfg.get('tLimitC', 175.0))
         has_tj = any(nm.startswith('Tj_') for nm in info.get('aux_names', []))
         peak_ref = amb + float(peak_rise_board)
@@ -1023,6 +1162,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             if arr_aux.size and tj_ids:
                 peak_tj = amb + float(np.max(arr_aux[..., tj_ids]))
                 peak_ref = max(peak_ref, peak_tj)
+        if accepted_tj is not None:
+            peak_ref = max(peak_ref, amb + accepted_tj)
         verdict = evaluate_verdict(
             peak_ref, t_lim, converged=converged_flag, stop_reason=stop_reason_val,
             has_cauer_tj=has_tj, fuse=fuse_flag
@@ -1082,6 +1223,10 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             )
         return info
 
+    if native_stats and native_stats.get('schur_border') and getattr(net, '_fixed_faces', None) is not None:
+        # Steady diagnostics and the first output frame have consumed these
+        # vectors. Keep the assembled system, Q and the independent unit loads.
+        theta0 = change = pic_res = steady = component = None
     steps = int(vals([d['steps']], 4, 60)[0])
     check(steps == d['steps'], '时间步数必须为整数')
     x = np.zeros_like(Q)
@@ -1090,6 +1235,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         count = min(initial.size, len(x))
         x[:count, 0] = initial[:count]
     time = [0.0]
+    if flows is not None:
+        flows.sample(x[:, 0], 0.)
     extra = [x[aux].T.tolist()]
     z = [(W @ x).T.tolist()]
     loss = ambient_g @ x
@@ -1111,10 +1258,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         if float(d['cool']) > 0:
             key_marks[total_dur_s] = '冷却结束'
     else:
-        if run_mode == 'multistage':
-            sched_pre = _parse_multistage_events(d)
-        else:
-            sched_pre, _ = _build_periodic_schedule(d, notes)
+        sched_pre = _scheduled_loads(d, notes)
         total_dur_s = float(sched_pre[-1][0]) if sched_pre else 0.0
         if total_dur_s > 0:
             key_marks[total_dur_s] = '工况结束'
@@ -1168,10 +1312,37 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             actual_backend='cpu',
             fallback_reason=None,
         )
+    accepted_hook = getattr(observer, 'accepted', None)
+    tj_rows = [idx for label,idx in zip(info['aux_names'],aux) if label.startswith('Tj_')]
+    accepted_tj = None
+
+    def observe_state(t, state):
+        nonlocal peak_tr_rise, peak_time, peak_state, accepted_tj
+        peak = board_peak(state)
+        if peak > peak_tr_rise:
+            peak_tr_rise, peak_time = peak, t
+            if run_mode != 'pulse' and d.get('fields') is not False:
+                peak_state = state.copy()
+        if tj_rows:
+            tj = float(np.max(state[tj_rows]))
+            accepted_tj = tj if accepted_tj is None else max(accepted_tj,tj)
+        if accepted_hook is not None:
+            accepted_hook(t,state[:,0])
+
+    def thermal_accepted(_stepper, _before, after, start, dt, *_):
+        observe_state(start+dt, after[:,None])
+
     if is_nl:
-        on_accept = joule.attach_tracker(aux_map) if joule is not None else None
+        on_accept = joule.attach_tracker(aux_map) if joule is not None else thermal_accepted
         stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept,
-                                tree_backend=tree_backend)
+                                tree_backend=tree_backend, allow_warm_start=observer is None)
+        if native_stats is not None:
+            stepper.log['native_amg'] = native_stats
+            if (border and native_stats.get('schur_border') == border
+                    and stepper.fixed_matrix and stepper._cache_adaptive_matrix):
+                # Same fixed extend() as the reference solve. Q itself includes
+                # the last Picard load; only the unit columns may be reused.
+                stepper.system = base_matrix, C, Q_ext_unit, base_ground, border, None
         nl_log['transient'] = stepper.log
         nl_log['steady_reference'] = dict(status=nl_log['status'], converged=nl_log['converged'],
                                           peak_C=nl_log['peak_C'])
@@ -1184,6 +1355,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
     peak_tr_rise = board_peak(x)
     peak_time = 0.
     peak_state = None
+    observe_state(0., x)
+    if joule is not None and joule.via_recorder is not None:
+        joule.via_recorder.sample(x[:,0],0.,amb,joule.current,True,initial=True)
 
     def audit(before, after, out, src_col, dt_val):
         sink = ambient_g @ after
@@ -1206,7 +1380,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
         clock = None
         if auto_time:
             from adaptive_time import ThermalClock
-            clock = ThermalClock(stepper.log)
+            clock = ThermalClock(stepper.log, reject=(d.get('electrical') or {}).get('reject_over_target') is True)
         for stage in range(count):
             stage_dur = duration * (2 ** stage) / ((2 ** count) - 1)
             stage_steps = n_steps
@@ -1231,10 +1405,13 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
                     startup = stage == 0 and i == 0
                     if is_nl:
                         forced = observer.forced(t_prev + 0.5 * dt) if observer is not None else None
-                        subdivisions = stepper.log['subdivisions']
-                        state, applied, _ = stepper.advance(x[:, 0], t_prev, dt, seg_power_scale, startup, forced=forced)
-                        if clock is not None:
-                            clock.accepted(x[:, 0], state, dt, stepper.log['subdivisions'] != subdivisions)
+                        if clock is not None and clock.reject:
+                            state, applied, dt = clock.advance(stepper, x[:, 0], t_prev, dt, seg_power_scale, startup)
+                        else:
+                            subdivisions = stepper.log['subdivisions']
+                            state, applied, _ = stepper.advance(x[:, 0], t_prev, dt, seg_power_scale, startup, forced=forced)
+                            if clock is not None:
+                                clock.accepted(x[:, 0], state, dt, stepper.log['subdivisions'] != subdivisions)
                         x = state[:, None]
                         err = stepper.log['max_balance_W']
                         nl_log['transient_end_powers_W'] = applied.tolist()
@@ -1245,18 +1422,21 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
                             lu, C, before, Q_seg, dt, startup=startup, B_mat=B
                         )
                         out_loss = ambient_g @ audit_state if startup else loss
+                        if startup:
+                            observe_state(t_prev + .5 * dt, audit_state)
                         loss, err = audit(before, x, out_loss, Q_seg, dt)
                         lin_steps += 1
                     energy_error = max(energy_error, err)
                     t_curr = t_prev + dt
+                    if abs(t_curr - (start+duration)) <= 1.e-12 * duration:
+                        t_curr = start+duration
+                    if flows is not None:
+                        flows.sample(x[:, 0], t_curr)
                     extra.append(x[aux].T.tolist())
                     time.append(t_curr)
                     z.append((W @ x).T.tolist())
-                    peak = board_peak(x)
-                    if peak > peak_tr_rise:
-                        peak_tr_rise, peak_time = peak, time[-1]
-                        if run_mode != 'pulse' and d.get('fields') is not False:
-                            peak_state = x.copy()
+                    if not is_nl or joule is not None:
+                        observe_state(t_curr,x)
                     if joule is not None:
                         joule.capture(x[:, 0], time[-1], aux_map, powered=bool(seg_power_scale))
                     if observer is not None:
@@ -1295,7 +1475,18 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
     try:
         if run_mode == 'pulse':
             if d['heat'] > 0:
-                advance_segment(float(d['heat']), Q, steps, is_first_seg=True, seg_power_scale=1.0)
+                switches = getattr(joule.circuit,'profile_times',()) if joule is not None else ()
+                heat = float(d['heat'])
+                if switches:
+                    for left, right in zip([0., *switches], [*switches, heat]):
+                        joule.circuit.set_profile_time(left)
+                        # Re-start the integration at the exact switch. The
+                        # previous segment already checked its left limit.
+                        joule(x[:,0],1.)
+                        joule.drop = max(joule.drop, joule.last_drop)
+                        advance_segment(right-left,Q,steps,is_first_seg=True,seg_power_scale=1.)
+                else:
+                    advance_segment(heat, Q, steps, is_first_seg=True, seg_power_scale=1.0)
                 if not snap_targets:
                     arr_h, flux_h = extract_all_layers(x)
                     if arr_h is not None:
@@ -1314,17 +1505,16 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
                         moment_times_s.append(float(d['heat']) + float(d['cool']))
         else:
             sched = sched_pre
-            base_p = np.array([max(float(s[6]), 1e-9) for s in d['sources']], dtype=float)
 
             for seg_i in range(len(sched) - 1):
-                t0, pvec = sched[seg_i]
-                t1, _ = sched[seg_i + 1]
+                t0, pvec, drive = sched[seg_i]
+                t1 = sched[seg_i + 1][0]
                 dur = t1 - t0
                 Q_seg = Q_ext_unit @ pvec.reshape(-1, 1)
                 if P is not None:
                     Q_seg = P.T @ Q_seg
                 seg_steps = max(4, min(steps, 12))
-                advance_segment(dur, Q_seg, seg_steps, is_first_seg=(seg_i == 0), seg_power_scale=(pvec / base_p))
+                advance_segment(dur, Q_seg, seg_steps, is_first_seg=(seg_i == 0), seg_power_scale=drive)
             if peak_state is None:
                 peak_state = x
             if not snap_targets:
@@ -1366,10 +1556,13 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time):
             f"云图帧数按内存上限自动稀疏至 {snap_meta['count']} 帧（等效步进 {_fmt_moment_time(snap_meta['effective_step_s'])}，约 {snap_meta['est_mb']} MB）。"
         )
     info.update(transient_board_peak_C=amb+peak_tr_rise, transient_board_peak_s=peak_time)
+    if hasattr(net, 'ecu'):
+        info['ecu']['end'] = net.ecu.report(x[:, 0], amb)
+        info['ecu']['end_time_s'] = float(time[-1])
     tr_fuse = bool(nl_log and is_fuse_status(nl_log.get('status')))
     tr_conv = True if not nl_log else bool(nl_log.get('converged'))
     tr_reason = (nl_log['status'] if tr_fuse else ('completed' if tr_conv else 'not_converged')) if nl_log else 'completed'
-    info.update(_build_verdict_meta(peak_tr_rise, extra, tr_conv, tr_reason, tr_fuse))
+    info.update(_build_verdict_meta(peak_tr_rise, extra, tr_conv, tr_reason, tr_fuse, accepted_tj))
 
     default_moment_idx = 0
     if len(field_moments) > 1:

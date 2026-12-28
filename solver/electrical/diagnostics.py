@@ -214,6 +214,16 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
     via_diameters_mm = [float(topo.problem.vias[int(v['via_index'])].diameter) * 1000.0 for v in via_rows]
 
     findings = []
+    counts_by_cat = dict.fromkeys(CATEGORY_LABELS, 0)
+    sev_counts = {'critical': 0, 'warning': 0, 'info': 0}
+
+    def record(item):
+        counts_by_cat[item['category']] += 1
+        sev_counts[item['severity']] += 1
+        findings.append(item)
+        findings.sort(key=lambda f: (-float(f['score']), f['category']))
+        del findings[12:]
+
     port_dilated = np.zeros_like(port_grid)
     for k in range(layers):
         if np.any(port_grid[k]):
@@ -248,22 +258,21 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
         merged = ndimage.binary_dilation(hot_mask, iterations=1) & mask[k]
         labeled, n_comp = ndimage.label(merged, structure=struct8)
 
-        # Rank clusters by local Joule loss and peak J, keep top 6 candidates per layer
-        comp_stats = []
-        for cid in range(1, n_comp + 1):
-            cmask = (labeled == cid) & hot_mask
-            if not np.any(cmask):
+        # Count every eligible connected component. Limit the scan to its
+        # bounding box so we never retain one full board mask per component.
+        for cid, region in enumerate(ndimage.find_objects(labeled, n_comp), 1):
+            if region is None:
                 continue
-            local_W = float(np.sum(loss_grid[k][cmask]))
-            c_peak_J = float(np.max(layer_j[cmask]))
-            comp_stats.append((local_W, c_peak_J, cid, cmask))
-        comp_stats.sort(key=lambda item: -(item[0] * 100.0 + item[1]))
-
-        for local_W, c_peak_J, cid, cmask in comp_stats[:6]:
-            # Locate peak pixel inside cluster
-            masked_j = np.where(cmask, layer_j, -1.0)
-            flat_idx = int(np.argmax(masked_j))
-            r0, c0 = divmod(flat_idx, nx)
+            c_rows, c_cols = np.nonzero((labeled[region] == cid) & hot_mask[region])
+            if not len(c_rows):
+                continue
+            c_rows += region[0].start
+            c_cols += region[1].start
+            local_W = float(np.sum(loss_grid[k, c_rows, c_cols]))
+            cluster_j = layer_j[c_rows, c_cols]
+            p = int(np.argmax(cluster_j))
+            c_peak_J = float(cluster_j[p])
+            r0, c0 = int(c_rows[p]), int(c_cols[p])
             x0 = float(topo.x[c0])
             y0 = float(topo.y[r0])
 
@@ -275,7 +284,6 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                 continue
 
             # Evaluate normal section at cluster centroid AND at the core pixel with highest J inside the narrowest section
-            c_rows, c_cols = np.nonzero(cmask)
             rc, cc = int(round(float(np.mean(c_rows)))), int(round(float(np.mean(c_cols))))
             eff_w = sec['width_mm']
             crowding_ratio = sec['crowding_ratio']
@@ -290,7 +298,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                     crowding_ratio = max(crowding_ratio, sec_c['crowding_ratio'])
 
             # Inscribed width via SciPy EDT inside cluster (median-90 avoids single-pixel corner bias)
-            edt_cluster = edt_layers[k][cmask]
+            edt_cluster = edt_layers[k][c_rows, c_cols]
             inscribed_w = float(2.0 * np.percentile(edt_cluster, 85)) if edt_cluster.size else 0.0
             # Sample normal width along up to 3 evenly spaced pixels in cluster to catch true bridge throat
             if c_rows.size >= 4:
@@ -329,7 +337,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                 cy_m = 0.5 * (y_min + y_max)
                 y_min, y_max = cy_m - 0.6, cy_m + 0.6
 
-            cluster_T = float(np.nanmax(temp_grid[k][cmask])) if np.any(np.isfinite(temp_grid[k][cmask])) else None
+            cluster_T = float(np.nanmax(temp_grid[k][c_rows, c_cols])) if np.any(np.isfinite(temp_grid[k][c_rows, c_cols])) else None
             eff_area_mm2 = eff_w * cu_th_mm
 
             # --- Decision A: Copper Necking (co-existence with corner crowding allowed!) ---
@@ -342,7 +350,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                 est_dR = (est_dP / (current ** 2) * 1000.0) if current else 0.0
                 est_dV = est_dR * current
                 score = min(100.0, 22.0 + 28.0 * max(0.0, 1.0 - width_ratio) + 0.55 * min(c_peak_J, 120.0) + 0.8 * min(loss_share, 40.0))
-                findings.append(dict(
+                record(dict(
                     category='copper_necking',
                     category_label=CATEGORY_LABELS['copper_necking'],
                     severity=_severity_from_score(score),
@@ -405,7 +413,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                 target_J = sec_mean_J * 1.15
                 j_drop_pct = max(0.0, (1.0 - target_J / max(c_peak_J, 1e-6)) * 100.0)
                 score = min(100.0, 20.0 + 20.0 * min(crowding_ratio - 1.0, 2.5) + 0.45 * min(c_peak_J, 120.0) + (8.0 if turn_deg >= 30.0 else 0.0))
-                findings.append(dict(
+                record(dict(
                     category='current_crowding',
                     category_label=CATEGORY_LABELS['current_crowding'],
                     severity=_severity_from_score(score),
@@ -446,9 +454,12 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
     for grp in _cluster_vias(via_rows, cluster_radius_mm=4.5):
         grp_sorted = sorted(grp, key=lambda r: -float(r['peak_A']))
         v_count = len(grp_sorted)
-        peak_v = grp_sorted[0]
-        peak_A = float(peak_v['peak_A'])
-        peak_J_v = float(peak_v['peak_A_mm2'])
+        peak_current_via = grp_sorted[0]
+        peak_density_via = max(grp_sorted, key=lambda r: float(r['peak_A_mm2']))
+        peak_current_id = int(peak_current_via['via_index'])
+        peak_density_id = int(peak_density_via['via_index'])
+        peak_A = float(peak_current_via['peak_A'])
+        peak_J_v = float(peak_density_via['peak_A_mm2'])
         total_A = sum(float(r['peak_A']) for r in grp_sorted)
         mean_A = total_A / max(1, v_count)
         imbalance = peak_A / max(mean_A, 1e-9)
@@ -461,8 +472,9 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
         pad = 1.2
         bbox = [min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad]
         v_ids = [int(r['via_index']) for r in grp_sorted]
-        drill_mm = float(topo.problem.vias[int(peak_v['via_index'])].diameter) * 1000.0
-        peak_v_C = max(float(t) for r in grp_sorted for t in (r.get('layer_C') or [0.0])) if grp_sorted[0].get('layer_C') else None
+        drill_mm = float(topo.problem.vias[peak_density_id].diameter) * 1000.0
+        peak_v_C = max((float(t) for r in grp_sorted
+                        for t in (r.get('barrel_peak_C') or r.get('layer_C') or [])), default=None)
 
         grp_info = dict(
             via_indices=v_ids,
@@ -470,6 +482,8 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
             x_mm=round(cx, 2),
             y_mm=round(cy, 2),
             total_A=round(total_A, 3),
+            peak_via_current_index=peak_current_id,
+            peak_via_density_index=peak_density_id,
             peak_via_A=round(peak_A, 3),
             mean_via_A=round(mean_A, 3),
             sharing_imbalance=round(imbalance, 3),
@@ -488,11 +502,11 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
         if high_j or high_i or imbalanced or high_loss:
             reasons = []
             if high_j:
-                reasons.append(f'最大单孔孔壁电流密度达 {peak_J_v:.1f} A/mm²（钻孔 {drill_mm:.2f} mm / 镀铜 {plating_um:.0f} µm）')
+                reasons.append(f'过孔 #{peak_density_id} 孔壁电流密度达 {peak_J_v:.1f} A/mm²（钻孔 {drill_mm:.2f} mm / 镀铜 {plating_um:.0f} µm）')
             if high_i:
-                reasons.append(f'单孔峰值电流达 {peak_A:.2f} A（组内共 {v_count} 孔，总计 {total_A:.2f} A）')
+                reasons.append(f'过孔 #{peak_current_id} 峰值电流达 {peak_A:.2f} A（组内共 {v_count} 孔，总计 {total_A:.2f} A）')
             if imbalanced:
-                reasons.append(f'并联分流不均，最重载过孔 #{peak_v["via_index"]} 电流为均值的 {imbalance:.2f} 倍')
+                reasons.append(f'并联分流不均，过孔 #{peak_current_id} 电流为均值的 {imbalance:.2f} 倍')
             if high_loss:
                 reasons.append(f'该过孔组消耗 {grp_W:.3f} W（占全网铜损 {grp_share_pct:.1f}%）')
 
@@ -516,7 +530,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
             sug_parts = [f'建议在 ({cx:.1f}, {cy:.1f}) mm 换层区并联增打 +{add_vias} 个同规格过孔（共 {new_n} 孔）或加大钻孔/镀铜厚度']
             if imbalanced:
                 sug_parts.append('并将过孔沿电流前缘对齐均匀排布以改善分流')
-            findings.append(dict(
+            record(dict(
                 category='via_bottleneck',
                 category_label=CATEGORY_LABELS['via_bottleneck'],
                 severity=_severity_from_score(score),
@@ -526,7 +540,8 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                 y_mm=round(cy, 2),
                 bbox_mm=[round(b, 2) for b in bbox],
                 via_indices=v_ids,
-                title=f'过孔组瓶颈（{v_count} 孔，最大 #{peak_v["via_index"]}={peak_A:.2f} A / {peak_J_v:.0f} A/mm²）',
+                title=(f'过孔组瓶颈（{v_count} 孔，最大电流 #{peak_current_id}={peak_A:.2f} A，'
+                       f'最大 J #{peak_density_id}={peak_J_v:.0f} A/mm²）'),
                 reason='；'.join(reasons) + '。',
                 suggestion='，'.join(sug_parts) + '。',
                 estimated_gain=(
@@ -535,7 +550,9 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                 ),
                 metrics=dict(
                     via_count=v_count,
-                    peak_via_index=int(peak_v['via_index']),
+                    peak_via_index=peak_current_id,
+                    peak_via_current_index=peak_current_id,
+                    peak_via_density_index=peak_density_id,
                     total_A=round(total_A, 3),
                     peak_via_A=round(peak_A, 3),
                     mean_via_A=round(mean_A, 3),
@@ -630,7 +647,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                     + (18.0 if cu_fill_pct < 30.0 else 8.0 if cu_fill_pct < 45.0 else 0.0)
                     + (12.0 if nearby_sources else 0.0),
                 )
-                findings.append(dict(
+                record(dict(
                     category='thermal_bottleneck',
                     category_label=CATEGORY_LABELS['thermal_bottleneck'],
                     severity=_severity_from_score(score),
@@ -662,9 +679,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                     ),
                 ))
 
-    # Sort all findings by engineering risk score descending, cap to top 12
-    findings.sort(key=lambda item: (-float(item['score']), item['category']))
-    findings = findings[:12]
+    total = sum(sev_counts.values())
 
     # Assign stable IDs & cross-link co-existing causes within 4.5 mm
     for idx, f in enumerate(findings):
@@ -678,15 +693,10 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
                 if b['category_label'] not in a['co_causes']:
                     a['co_causes'].append(b['category_label'])
 
-    counts_by_cat = {cat: 0 for cat in CATEGORY_LABELS}
-    sev_counts = {'critical': 0, 'warning': 0, 'info': 0}
-    for f in findings:
-        counts_by_cat[f['category']] = counts_by_cat.get(f['category'], 0) + 1
-        sev_counts[f['severity']] = sev_counts.get(f['severity'], 0) + 1
-
     return dict(
         summary=dict(
-            total=len(findings),
+            total=total,
+            displayed=len(findings),
             critical=sev_counts['critical'],
             warning=sev_counts['warning'],
             info=sev_counts['info'],

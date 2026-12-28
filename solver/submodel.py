@@ -24,8 +24,9 @@ import tracemalloc
 import numpy as np
 import scipy.sparse as sp
 
-from engine import check_budget, prepare, solve_prepared, _build_base_state, _parse_multistage_events, _build_periodic_schedule
+from engine import check_budget, prepare, solve_prepared, _build_base_state, _scheduled_loads
 from port_area import contact
+from source_pads import apply_pads, mark_envelopes, PathFlows
 from thermal_ports import extend
 from pcbthermal import fvm, gerber, copper, memory
 from pcbthermal.geometry import part_weights
@@ -66,7 +67,7 @@ def _copy_board_physics(src_board, dst_board):
     dst_board.materials.k_fr4_through = float(src_board.materials.k_fr4_through)
     dst_board.materials.rho_fr4 = float(src_board.materials.rho_fr4)
     dst_board.materials.cp_fr4 = float(src_board.materials.cp_fr4)
-    dst_board.dielectrics = [
+    dst_board.dielectrics = None if src_board.dielectrics is None else [
         Dielectric(dl.thickness, dl.name, dl.k_through, dl.k_inplane, dl.rho, dl.cp)
         for dl in src_board.dielectrics
     ]
@@ -391,7 +392,9 @@ def _build_submodel_gerber_copper(gerber_layers, edge_outline, board_box_mm, win
         if inside is not None:
             cov[~inside] = 0
         if main_topology is not None:
-            inherited_cut_mask(main_topology, cov, win_info['sub_x0'], win_info['sub_y0'], pix_mm, k)
+            # Gerber fixes the upper edge and rounds the number of rows up.
+            bottom_mm = win_info['sub_y1'] - cov.shape[0] * pix_mm
+            inherited_cut_mask(main_topology, cov, win_info['sub_x0'], bottom_mm, pix_mm, k)
         packed.append(copper.pack_coverage(cov))
         del cov
 
@@ -539,6 +542,7 @@ def _build_submodel_network(
                 for seg in _build_segment_schedule(d, []))
     strip = 2 * (nx_f + ny_f) * dense_layers
     estimate = check_budget(sub_p, d, dense_layers, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
+    mark_envelopes(sub_p, d, local=True)
     net_f = fvm.Network(sub_p, nx_f, ny_f)
     if net_f.nl > dense_layers:
         estimate = check_budget(sub_p, d, net_f.nl, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
@@ -569,6 +573,7 @@ def _build_submodel_network(
                     j0 = key * nx_f * ny_f
                     Q_unit_sub[j0 : j0 + nx_f * ny_f, i] = ov.ravel() / ov.sum()
 
+    apply_pads(net_f, sub_sources, d, Q_unit_sub)
     W_sub_board = sp.lil_matrix((len(sub_probes), net_f.K.shape[0]))
     for i, row in enumerate(sub_probes):
         _, l, lx, ly, a, c = row
@@ -619,10 +624,14 @@ def _build_submodel_network(
     sub_d['width'] = sub_w
     sub_d['height'] = sub_h
     sub_d['sources'] = sub_sources
+    if d.get('sourcePads'):
+        sub_d['sourcePads'] = {k:v for k,v in d['sourcePads'].items() if k in sub_src_names}
     sub_d['probes'] = sub_probes
     sub_d['pads'] = sub_static_pads
     sub_d['heatsinkBlocks'] = sub_dyn_blocks
     sub_d['packages'] = sub_packages
+    if d.get('packagePaths'):
+        sub_d['packagePaths'] = {k:v for k,v in d['packagePaths'].items() if k in sub_src_names}
     sub_d['files'] = []  # Already built on net_f
 
     return dict(
@@ -950,42 +959,48 @@ def _build_bilinear_stencil(xs_mm, ys_mm, dx_g, dy_g, nx_g, ny_g, active_g):
 def _eval_bilinear_on_3d(field_g_3d, stencil, layer_map_info):
     """Evaluate bilinear stencil across layers (handling extra laminate layers cleanly)."""
     r0, c0, r1, c1, w00, w10, w01, w11 = stencil
-    # field_g_3d has shape (nl_g, ny_g, nx_g)
-    val_g = (
-        field_g_3d[:, r0, c0] * w00[None, :]
-        + field_g_3d[:, r0, c1] * w10[None, :]
-        + field_g_3d[:, r1, c0] * w01[None, :]
-        + field_g_3d[:, r1, c1] * w11[None, :]
-    )
-    # Map global layers -> local layers (copper 1:1; laminate layers interpolated between bracketing copper layers)
-    nl_f = layer_map_info['nl_f']
     L = layer_map_info['L']
-    out = np.zeros((nl_f, len(r0)), dtype=float)
-    out[:L] = val_g[:L]
-    for l_idx in range(L, nl_f):
-        g_top, g_bot, frac = layer_map_info['lam_interp'][l_idx]
-        out[l_idx] = (1.0 - frac) * val_g[g_top] + frac * val_g[g_bot]
+    out = np.zeros((layer_map_info['nl_f'], len(r0)), dtype=float)
+    drop = layer_map_info['drop']
+    for r, c, w in ((r0, c0, w00), (r0, c1, w10), (r1, c0, w01), (r1, c1, w11)):
+        corner = field_g_3d[:, r, c]
+        out[:L] += w * corner[:L]
+        for layer, (a, b, t, top, bottom, frac) in layer_map_info['lam_interp'].items():
+            val = (1 - t) * corner[a] + t * corner[b]
+            # A global gap may be refined at only some stencil corners.
+            if drop is not None and (a >= L or b >= L):
+                missing = drop[a, r, c] | drop[b, r, c]
+                val = np.where(missing, (1 - frac) * corner[top] + frac * corner[bottom], val)
+            out[layer] += w * val
     return out
 
 
-def _build_layer_map_info(net_f):
-    """Build vertical interpolation weights for any local interior laminate layers."""
+def _gap_chains(net):
+    """Follow the layer allocation order in pcbthermal.laminate."""
+    L = net.problem.board.layers
+    nxt = L
+    for plan in getattr(net.ladder, 'plans', ()):
+        end = net.ladder.bottom_layer if L == 1 else plan.gap + 1
+        yield plan.gap, [plan.gap, *range(nxt, nxt + plan.n - 1), end]
+        nxt += plan.n - 1
+
+
+def _build_layer_map_info(net_f, net_g=None):
+    """Interpolate vertically within each gap, including a single-sided board's back face."""
     L = net_f.problem.board.layers
-    nl_f = net_f.nl
+    coarse = dict(_gap_chains(net_g)) if net_g is not None else {}
     lam_interp = {}
-    if nl_f > L and net_f.ladder is not None:
-        # Map each laminate layer index to its bracketing copper layers (g, g+1) and vertical fraction
-        gap_layers = {}
-        for g_idx, layer_list in enumerate(getattr(net_f.ladder, 'gap_layers', []) or []):
-            m = len(layer_list)
-            for k, l_idx in enumerate(layer_list):
-                gap_layers[l_idx] = (g_idx, min(g_idx + 1, L - 1), float(k + 1) / float(m + 1))
-        for l_idx in range(L, nl_f):
-            lam_interp[l_idx] = gap_layers.get(l_idx, (0, L - 1, 0.5))
-    else:
-        for l_idx in range(L, nl_f):
-            lam_interp[l_idx] = (0, L - 1, 0.5)
-    return dict(L=L, nl_f=nl_f, lam_interp=lam_interp)
+    for gap, fine in _gap_chains(net_f):
+        chain = coarse.get(gap, [gap, min(gap + 1, L - 1)])
+        n = len(fine) - 1
+        for j, layer in enumerate(fine[1:], 1):
+            if layer < L:
+                continue
+            k, rem = divmod(j * (len(chain) - 1), n)
+            lam_interp[layer] = (chain[k], chain[k + bool(rem)], rem / n, chain[0], chain[-1], j / n)
+    if len(lam_interp) != net_f.nl - L:
+        raise ValueError('Inconsistent laminate layer count in local window')
+    return dict(L=L, nl_f=net_f.nl, lam_interp=lam_interp, drop=getattr(net_g, 'drop', None))
 
 
 class SlimBoundaryStripRecorder:
@@ -1000,7 +1015,7 @@ class SlimBoundaryStripRecorder:
         self.win_info = win_info
         self.aux_map_g = aux_map_g
         self.shared_names = list(shared_names)
-        self.layer_map = _build_layer_map_info(net_f)
+        self.layer_map = _build_layer_map_info(net_f, net_g)
 
         # Coordinates of every B_cut node in global mm
         n_cell_f = self.ny_f * self.nx_f
@@ -1112,7 +1127,7 @@ def _prepare_global_network(d):
 
 
 def _build_segment_schedule(d, notes):
-    """Return list of (duration_s, power_scale_vec_or_pvec, is_pulse_cool) for the active runMode."""
+    """Return linear watts and nonlinear drive for each local time segment."""
     run_mode = d.get('runMode', 'pulse')
     base_p = np.array([float(s[6]) for s in d['sources']], dtype=float)
     if run_mode == 'steady':
@@ -1122,20 +1137,16 @@ def _build_segment_schedule(d, notes):
         heat = float(d.get('heat', 2.0))
         cool = float(d.get('cool', 0.0))
         if heat > 0:
-            segs.append(dict(duration=heat, pvec=base_p.copy(), scale=np.ones_like(base_p), is_first=True, label='heat'))
+            segs.append(dict(duration=heat, pvec=base_p.copy(), scale=1.0, is_first=True, label='heat'))
         if cool > 0:
-            segs.append(dict(duration=cool, pvec=np.zeros_like(base_p), scale=np.zeros_like(base_p), is_first=True, label='cool'))
+            segs.append(dict(duration=cool, pvec=np.zeros_like(base_p), scale=0.0, is_first=True, label='cool'))
         return segs
-    if run_mode == 'multistage':
-        sched = _parse_multistage_events(d)
-    else:
-        sched, _ = _build_periodic_schedule(d, notes)
-    safe_base = np.maximum(base_p, 1e-9)
+    sched = _scheduled_loads(d, notes)
     segs = []
     for i in range(len(sched) - 1):
-        t0, pvec = sched[i]
-        t1, _ = sched[i + 1]
-        segs.append(dict(duration=float(t1 - t0), pvec=pvec.copy(), scale=pvec / safe_base, is_first=(i == 0), label=f'seg{i}'))
+        t0, pvec, drive = sched[i]
+        t1 = sched[i + 1][0]
+        segs.append(dict(duration=float(t1 - t0), pvec=pvec.copy(), scale=drive, is_first=(i == 0), label=f'seg{i}'))
     return segs
 
 
@@ -1213,37 +1224,9 @@ def _build_submodel_snap_targets(d, g_ctx, windows):
     mem_cap = max(4, int(max_bytes // max(1, bytes_per_frame)) - 1)
     cap = max(4, min(max_frames, mem_cap))
 
-    tol = max(1e-6, min(1e-4 * req_step, 1e-4 * total_dur))
-    n_full = int(np.floor(total_dur / req_step + 1e-6))
-    raw_times = [min(total_dur, i * req_step) for i in range(n_full + 1)]
-    if total_dur - raw_times[-1] > tol:
-        raw_times.append(float(total_dur))
-    for km_t in key_marks.keys():
-        if 0.0 <= km_t <= total_dur:
-            raw_times.append(float(km_t))
-    raw_times.sort()
-    dedup = []
-    for tv in raw_times:
-        if not dedup or abs(tv - dedup[-1]) > tol:
-            dedup.append(tv)
-        else:
-            for km_t in key_marks.keys():
-                if abs(tv - km_t) <= tol:
-                    dedup[-1] = float(km_t)
-                    break
-
-    truncated = False
-    eff_step = req_step
-    if len(dedup) > cap:
-        truncated = True
-        eff_step = total_dur / max(1, cap - 1)
-        must = {0, len(dedup) - 1}
-        for km_t in key_marks.keys():
-            must.add(min(range(len(dedup)), key=lambda idx: abs(dedup[idx] - km_t)))
-        rest = [i for i in range(len(dedup)) if i not in must]
-        keep_rest = max(0, cap - len(must))
-        picked_rest = {rest[min(len(rest) - 1, int(k * len(rest) / keep_rest))] for k in range(keep_rest)} if keep_rest > 0 and rest else set()
-        dedup = [dedup[i] for i in sorted(must | picked_rest)]
+    from snapshot_times import bounded_times
+    dedup, truncated = bounded_times(total_dur, req_step, key_marks, cap)
+    eff_step = total_dur / max(1, cap - 1) if truncated else req_step
 
     est_mb = round(((1 + len(dedup)) * bytes_per_frame) / (1024.0 * 1024.0), 2)
     meta = dict(
@@ -1340,15 +1323,49 @@ class CoarseObserver:
             self.prev_state = state.copy()
 
 
+class _DomainPeak:
+    """Reduce accepted states without retaining fields or rounding before the limit check."""
+
+    def __init__(self, net, active, ambient, aux, replaced=()):
+        self.active = active
+        self.ambient = float(ambient)
+        self.layers = net.problem.board.layers
+        self.tj = [i for name, i in aux.items() if name.startswith('Tj_') and name not in replaced]
+        self.board = self.peak = -np.inf
+        self.time = 0.
+
+    def record(self, time, state):
+        field = state[:self.layers * self.active.size].reshape(self.layers, *self.active.shape)
+        board = self.ambient + float(np.max(field, where=self.active, initial=-np.inf))
+        if board > self.board:
+            self.board, self.time = board, float(time)
+        self.peak = max(self.peak, board)
+        if self.tj:
+            self.peak = max(self.peak, self.ambient + float(np.max(state[self.tj])))
+
+
 class _JointObserver(CoarseObserver):
-    def __init__(self, children, *args):
+    def __init__(self, children, d, *args):
         self.children = children
         indices = [i for child in children for i in child.indices]
         super().__init__(children[0].net, dict(in_source_indices=indices), None, *args)
+        self.outside = self.net.active.copy()
+        for child in children:
+            w = child.window
+            self.outside[w['r_bot']:w['r_top'], w['c_left']:w['c_right']] = False
+        self.replaced = {'Tj_' + d['sources'][i][0] for i in indices}
+        self.ambient = d['ambient']
 
-    def steady(self, *args):
+    def steady(self, state, aux_map, powers, log):
+        peak = _DomainPeak(self.net, self.outside, self.ambient, aux_map, self.replaced)
+        peak.record(0., state)
+        self.steady_peak = peak.peak
+        self.transient_peak = _DomainPeak(self.net, self.outside, self.ambient, aux_map, self.replaced)
         for child in self.children:
-            child.steady(*args)
+            child.steady(state, aux_map, powers, log)
+
+    def accepted(self, time, state):
+        self.transient_peak.record(time, state)
 
     def start(self, *args):
         self.segment += 1
@@ -1378,14 +1395,16 @@ def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
     for w in windows:
         w.recorder = SlimBoundaryStripRecorder(net, w.info, w.cut, w.sub['net'], w.aux, w.shared)
         children.append(CoarseObserver(net, w.info, w.recorder, None, None, theta_init_global, snap_targets))
-    observer = _JointObserver(children, forced_steady_powers, forced_seg_waveforms, theta_init_global)
+    observer = _JointObserver(children, d, forced_steady_powers, forced_seg_waveforms, theta_init_global)
     solved = solve_prepared(dict(d, focus=0, checkOnly=True, auditOnly=False), g_ctx, observer)
     out = {}
-    out.update(steady_probes=solved['steady'][0], t=[], probes_t=[], aux_t=[])
+    out.update(steady_peak=observer.steady_peak, steady_probes=solved['steady'][0], t=[], probes_t=[], aux_t=[],
+               solved_ports=solved['ports'])
     if mode != 'steady':
         out.update(t=solved['t'], probes_t=[row[0] for row in solved['z']],
-                   transient_board_peak_C=solved['transient_board_peak_C'],
-                   transient_board_peak_s=solved['transient_board_peak_s'],
+                   transient_board_peak_C=observer.transient_peak.board,
+                   transient_peak=observer.transient_peak.peak,
+                   transient_board_peak_s=observer.transient_peak.time,
                    aux_t=[dict(zip(solved['aux_names'], row[0])) for row in solved['aux']],
                    transient=(solved['nonlinear_log'] or {}).get('transient'))
     for w, child in zip(windows, children):
@@ -1477,7 +1496,6 @@ def _run_local_submodel_pass(
             meter = _energy_meter(amb_g, idx_I, idx_B, K_IB, size_f)
             budget = meter(step_info['Q_I'], relaxed_theta_I, theta_B_steady)
             picard = _picard_log(pic_it_ref[0], dT, dP, tol_T, tol_P, budget['error_W'], budget['input_W'])
-            picard['peak_C'] = float(np.max(step_info['theta_new']) + amb)
             return picard['converged']
 
         pic_it_ref = [0]
@@ -1502,7 +1520,7 @@ def _run_local_submodel_pass(
                 pic_res['iterations'], pic_res['max_dT_K'], pic_res['rel_dP'],
                 tol_T, tol_P, budget['error_W'], budget['input_W'],
             )
-            picard['peak_C'] = pic_res['peak_C']
+        picard['peak_C'] = pic_res['peak_C']
         picard['thermal_status'] = pic_res['status']
         if is_fuse_status(pic_res['status']) or pic_res['status'] == 'non_finite':
             picard['converged'] = False
@@ -1549,6 +1567,21 @@ def _run_local_submodel_pass(
         max_transient_balance_W=0.0,
     )
 
+    active = np.zeros_like(net_f.active)
+    interior = np.s_[win_info['pad_b']:net_f.ny-win_info['pad_t'],
+                     win_info['pad_l']:net_f.nx-win_info['pad_r']]
+    active[interior] = net_f.active[interior]
+    steady_peak = _DomainPeak(net_f, active, amb, aux_map)
+    steady_peak.record(0., steady_full)
+    out['steady_peak'] = steady_peak.peak
+
+    flows = None
+    if sub_d.get('packagePaths'):
+        out['path_ports'] = [dict(name=name,role='source') for name in sub_d['packagePaths']]
+        flows = PathFlows(net_f, amb, out['path_ports'])
+        if run_mode == 'steady':
+            flows.sample(steady_full)
+
     if run_mode == 'steady':
         return out
 
@@ -1568,16 +1601,18 @@ def _run_local_submodel_pass(
                 x_full[lidx] = float(g_aux0[nm])
     x_full[idx_B] = recorder.sample_theta_B(0, 0.0)
 
-    def interior_peak():
-        board = x_full[:b_f.layers * net_f.ny * net_f.nx].reshape(b_f.layers, net_f.ny, net_f.nx)
-        return amb + float(board[:, win_info['pad_b']:net_f.ny-win_info['pad_t'],
-                                 win_info['pad_l']:net_f.nx-win_info['pad_r']].max())
+    transient_peak = _DomainPeak(net_f, active, amb, aux_map)
+    transient_peak.record(0., x_full)
 
-    out.update(transient_board_peak_C=interior_peak(), transient_board_peak_s=0.)
+    def accepted(_stepper, _before, state, start, dt, *_):
+        transient_peak.record(start + dt, state)
+
     t_now = 0.0
     t_hist = [0.0]
     p_hist = [(W_sys @ x_full).tolist()]
     a_hist = [{nm: float(x_full[idx]) for nm, idx in aux_map.items()}]
+    if flows is not None:
+        flows.sample(x_full, 0.)
     seg_waveforms = {}
     snap_frames = []
     snap_cursor = 0
@@ -1589,7 +1624,8 @@ def _run_local_submodel_pass(
     worst_error = -1.0
     stepper = None
     if is_nl:
-        stepper = PicardStepper(net_f, base_state_f, sub_d, Q_unit_f, aux_map, idx_I, idx_B, master_board)
+        stepper = PicardStepper(net_f, base_state_f, sub_d, Q_unit_f, aux_map, idx_I, idx_B, master_board,
+                                on_accept=accepted)
         out['transient'] = stepper.log
 
     try:
@@ -1645,17 +1681,17 @@ def _run_local_submodel_pass(
                             budget = measure(Q_I_step, 0.5 * (audit_I + theta_I_next),
                                              0.5 * (audit_B + theta_B_next),
                                              C_I @ (theta_I_next - theta_I_prev) / dt)
+                            if startup:
+                                x_full[idx_I] = audit_I
+                                transient_peak.record(t_prev + 0.5 * dt, x_full)
                             x_full[idx_I] = theta_I_next
                             x_full[idx_B] = theta_B_next
+                            transient_peak.record(t_next, x_full)
                         if abs(budget['error_W']) > worst_error:
                             worst_error = abs(budget['error_W'])
                             out['energy']['worst_step'] = dict(t_s=t_next, **budget)
                         max_cn_bal_W = max(max_cn_bal_W, bal_err)
                         t_now = t_next
-                        peak = interior_peak()
-                        if peak > out['transient_board_peak_C']:
-                            out.update(transient_board_peak_C=peak, transient_board_peak_s=t_now)
-
                         if snap_targets:
                             while snap_cursor < len(snap_targets) and snap_targets[snap_cursor] <= t_next + 1e-9:
                                 t_cap = float(snap_targets[snap_cursor])
@@ -1677,6 +1713,8 @@ def _run_local_submodel_pass(
                         wf_t.append(t_now)
                         wf_P.append(powers_sub.copy())
                         t_hist.append(t_now)
+                        if flows is not None:
+                            flows.sample(x_full, t_now)
                         p_hist.append((W_sys @ x_full).tolist())
                         a_hist.append({nm: float(x_full[idx]) for nm, idx in aux_map.items()})
                 finally:
@@ -1704,6 +1742,9 @@ def _run_local_submodel_pass(
             stepper.close()
     q_cut_end_local = compute_q_cut_local(net_f, x_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
     out.update(
+        transient_peak=transient_peak.peak,
+        transient_board_peak_C=transient_peak.board,
+        transient_board_peak_s=transient_peak.time,
         t=t_hist,
         probes_t=p_hist,
         aux_t=a_hist,
@@ -1845,6 +1886,8 @@ def _window_bounds_signature(infos):
 def run_submodel(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirectional_power=True,
                  outer_max_iter=6, outer_relax=.6, outer_tol_pct=.25, theta_init_global=None):
     import progress
+    if d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu':
+        raise ValueError('ECU 外壳需使用整板求解或智能四叉树，不能截断外壳热路')
     with progress.task_scope('submodel', '局部子模型 · 求解中'):
         return _run_submodel_impl(
             d, margin_mm=margin_mm, fine_cell_mm=fine_cell_mm, target_names=target_names,
@@ -2047,7 +2090,7 @@ def _solve_windows(
 
         if is_nl:
             fuse_hit = next(
-                (r['picard']['thermal_status'] for r in (global_res, local_res)
+                (r['picard']['thermal_status'] for r in [global_res, *(w.local for w in windows)]
                  if is_fuse_status(r['picard']['thermal_status'])),
                 None,
             )
@@ -2138,6 +2181,21 @@ def _solve_windows(
     rss_final = memory.peak_rss_bytes()
     if rss_final is not None:
         peak_os_bytes = max(peak_os_bytes or 0.0, rss_final)
+
+    # The global domain already excludes the union of ALL fine interiors.
+    domains = [windows[0].coarse, *(w.local for w in windows)]
+    steady = d.get('runMode', 'pulse') == 'steady'
+    peak = max(row['steady_peak' if steady else 'transient_peak'] for row in domains)
+    if is_fuse_status(outer_status) and (steady or do_outer):
+        peak = max(peak, max(row['picard']['peak_C'] for row in domains
+                             if is_fuse_status(row['picard']['thermal_status'])))
+    if not steady:
+        hottest = max(domains, key=lambda row: (row['transient_board_peak_C'], -row['transient_board_peak_s']))
+    for w in windows:
+        w.coarse['combined_peak'] = peak
+        if not steady:
+            w.coarse['combined_board_peak'] = hottest['transient_board_peak_C']
+            w.coarse['combined_board_time'] = hottest['transient_board_peak_s']
 
     return [_describe_window(d, g_ctx, w, notes.copy(), elapsed_ms, peak_local_bytes, peak_os_bytes, do_outer,
                              outer_status, outer_log) for w in windows]
@@ -2244,8 +2302,8 @@ def _describe_window(d, g_ctx, w, notes, elapsed_ms, peak_local_bytes, peak_os_b
                 issues.append(key)
             elif is_fuse_status(st_val):
                 issues.append(st_val)
-            elif st_val == 'limit_exceeded':
-                issues.append('limit_exceeded')
+    if has_nonlinear(d) and thermal_status(global_res['combined_peak'], d['nonlinear']) == 'limit_exceeded':
+        issues.append('limit_exceeded')
     if max(abs(local_res['steady_energy_balance_W']), abs(local_res['max_transient_balance_W'] or 0)) > max(1e-7, abs(p_in_sub)*.001):
         issues.append('energy')
     return dict(
@@ -2331,6 +2389,8 @@ def run_submodel_ui(d):
     engine.LAST_FIELD_BYTES as float32 and returns JSON fully compatible with the
     existing 2D/3D/Charts/KPI/Export workbench plus full Phase 2A engineering diagnostics.
     """
+    if d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu':
+        raise ValueError('ECU 外壳需使用整板求解或智能四叉树，不能截断外壳热路')
     import engine as _eng
     import progress
 
@@ -2379,6 +2439,8 @@ def _run_submodel_ui_pure(d, sub_cfg):
             metas.append(meta)
         for i in other['window']['in_source_indices']:
             main['power_W'][i] = part['power_W'][i]
+            if 'pad_paths' in part['ports'][i]:
+                main['ports'][i] = part['ports'][i]
         for key, series, names, selected in (
                 ('steady', 'z', [p[0] for p in d['probes']], other['probes']),
                 ('aux_steady', 'aux', main['aux_names'], other['aux_steady_rise_K'])):
@@ -2402,11 +2464,6 @@ def _run_submodel_ui_pure(d, sub_cfg):
             if extra['status'] != 'converged' and not is_fuse_status(log['status']):
                 log['status'] = extra['status']
             log['final_powers_W'] = main['power_W']
-        if extra_verdict_peak := part.get('peak_ref_C'):
-            if main.get('peak_ref_C') is None or extra_verdict_peak > main['peak_ref_C']:
-                main['peak_ref_C'] = extra_verdict_peak
-                if main.get('t_limit_C') is not None:
-                    main['design_margin_K'] = round(float(main['t_limit_C']) - float(extra_verdict_peak), 3)
         if part.get('verdict') == 'undetermined' or (part.get('verdict') == 'exceeded' and main.get('verdict') == 'pass'):
             main['verdict'] = part['verdict']
             main['verdict_label'] = part['verdict_label']
@@ -2454,7 +2511,7 @@ def _pack_window(d, raw, include_global=True):
     if send_fields:
         g_moments = [_g_field(global_res['steady_full'])]
         f_moments = [_f_field(local_res['steady_full'])]
-        flux_moments = [[_eng._compute_boundary_flux(net_g, global_res['steady_full'][:size_g], b_g, amb)]]
+        flux_moments = [[_eng._compute_boundary_flux(net_g, global_res['steady_full'], b_g, amb, global_res['aux_map'])]]
         moment_labels = ['持续发热稳态']
         moment_times_s = [None]
 
@@ -2473,7 +2530,7 @@ def _pack_window(d, raw, include_global=True):
                 f_arr = _f_field(fv)
                 g_moments.append(g_arr)
                 f_moments.append(f_arr)
-                flux_moments.append([_eng._compute_boundary_flux(net_g, gv[:size_g], b_g, amb)])
+                flux_moments.append([_eng._compute_boundary_flux(net_g, gv, b_g, amb, global_res['aux_map'])])
                 lbl = _fmt_sub_time(tg)
                 for km_t, km_name in key_marks.items():
                     if abs(tg - km_t) <= max(1e-6, 1e-4 * max(1.0, total_s)):
@@ -2492,12 +2549,12 @@ def _pack_window(d, raw, include_global=True):
             if run_mode == 'pulse' and float(d.get('cool', 0.0)) > 0.0 and 'heat_end_full' in global_res and 'heat_end_full' in local_res:
                 g_moments.append(_g_field(global_res['heat_end_full']))
                 f_moments.append(_f_field(local_res['heat_end_full']))
-                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['heat_end_full'][:size_g], b_g, amb)])
+                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['heat_end_full'], b_g, amb, global_res['aux_map'])])
                 moment_labels.append('加热结束')
                 moment_times_s.append(float(d.get('heat', 0.0)))
                 g_moments.append(_g_field(global_res['end_full']))
                 f_moments.append(_f_field(local_res['end_full']))
-                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
+                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'], b_g, amb, global_res['aux_map'])])
                 moment_labels.append('冷却结束')
                 moment_times_s.append(float(d.get('heat', 0.0)) + float(d.get('cool', 0.0)))
                 default_moment_idx = 1
@@ -2505,7 +2562,7 @@ def _pack_window(d, raw, include_global=True):
                 lbl = '加热结束' if run_mode == 'pulse' else '工况结束'
                 g_moments.append(_g_field(global_res['end_full']))
                 f_moments.append(_f_field(local_res['end_full']))
-                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'][:size_g], b_g, amb)])
+                flux_moments.append([_eng._compute_boundary_flux(net_g, global_res['end_full'], b_g, amb, global_res['aux_map'])])
                 moment_labels.append(lbl)
                 moment_times_s.append(float(local_res['t'][-1]) if local_res.get('t') else float(d.get('heat', 0.0)))
                 default_moment_idx = 1
@@ -2573,12 +2630,9 @@ def _pack_window(d, raw, include_global=True):
         )
         if not converged:
             raw['notes'].append('稳态 Picard 或外层功耗反馈未达容差，请检查分项日志。')
-        peak = max(log['peak_C'] for log in logs) if run_mode == 'steady' else amb
+        peak = global_res['combined_peak']
         if run_mode != 'steady' and not outer['enabled']:
             converged = True  # Uncoupled transient steps check convergence separately.
-        for key in ('global_transient', 'local_transient'):
-            if raw[key]:
-                peak = max(peak, raw[key]['peak_C'])
         status = thermal_status(peak, d['nonlinear'])
         if is_fuse_status(outer['status']) and (run_mode == 'steady' or outer['enabled']):
             status = outer['status']
@@ -2603,18 +2657,10 @@ def _pack_window(d, raw, include_global=True):
 
     t_lim = float((d.get('nonlinear') or {}).get('tLimitC', 175.0))
     has_tj = any(nm.startswith('Tj_') for nm in aux_names)
-    peak_ref = float(raw.get('max_steady_board_C', amb))
+    peak_ref = global_res['combined_peak']
     if run_mode != 'steady':
-        hottest = max((global_res, local_res), key=lambda row: row['transient_board_peak_C'])
-        peak_ref = hottest['transient_board_peak_C']
-        raw['transient_board_peak_C'] = peak_ref
-        raw['transient_board_peak_s'] = hottest['transient_board_peak_s']
-    if has_tj:
-        tj_ids = [i for i, nm in enumerate(aux_names) if nm.startswith('Tj_')]
-        for row in ([aux_steady_merged] if run_mode == 'steady' else [r[0] for r in aux_merged]):
-            for idx in tj_ids:
-                if idx < len(row):
-                    peak_ref = max(peak_ref, amb + float(row[idx]))
+        raw['transient_board_peak_C'] = global_res['combined_board_peak']
+        raw['transient_board_peak_s'] = global_res['combined_board_time']
     if nl_log is not None and nl_log.get('peak_C') is not None:
         peak_ref = max(peak_ref, float(nl_log['peak_C']))
     verdict_conv = True if nl_log is None else bool(nl_log.get('converged'))
@@ -2628,6 +2674,11 @@ def _pack_window(d, raw, include_global=True):
         fuse=verdict_fuse,
     )
 
+    ports = [dict(port) for port in global_res['solved_ports']]
+    for local in local_res.get('path_ports', []):
+        for port in ports:
+            if port['role']=='source' and port['name']==local['name']:
+                port['pad_paths'] = local['pad_paths']
     result = dict(
         w=g_ctx['w'],
         h=g_ctx['h'],
@@ -2635,7 +2686,7 @@ def _pack_window(d, raw, include_global=True):
         ny=ny_g,
         layers=L,
         nodes=raw['mesh']['local_matrix_nodes'],
-        ports=g_ctx['info'].get('ports', []),
+        ports=ports,
         t=t_list,
         z=z_merged,
         steady=[steady_probes_merged],

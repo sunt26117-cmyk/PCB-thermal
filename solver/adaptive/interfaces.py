@@ -22,6 +22,7 @@ class Interfaces:
     cut_rays_cache: tuple = None
     exact_width_faces: tuple = None
     fill: np.ndarray = None          # copper fraction per leaf, rows bottom-up
+    via_records: dict = None
 
 
 def _exposed(mesh):
@@ -58,14 +59,18 @@ class _FootprintGrid:
         return self.sheet[key[0], cell]
 
 
-def _via_links(problem, mesh, sheet):
+def _via_links(problem, mesh, sheet, records=None):
     start, end, conductance = [], [], []
     board = problem.board
     if board.layers > 1 and problem.vias:
         grid = _FootprintGrid(mesh, sheet)
         blocks, _ = viawell.build(problem, board.gap_thicknesses(), grid, grid,
-                                  *mesh.pitch, *mesh.shape[::-1], 0., point_map=False)
+                                  *mesh.pitch, *mesh.shape[::-1], 0., point_map=False, records=records)
         n = len(mesh.size)
+        if records is not None:
+            for key, ((rows, cols, weights), gap, well, shares) in records.items():
+                leaves = np.array([grid.leaf(r, c) for r, c in zip(rows, cols)], dtype=np.intp)
+                records[key] = ((leaves, None, weights), gap, well, shares)
         for rows, cols, weights, matrix in blocks:
             # Distribute each reduced layer pair as parallel positive links.
             # This preserves the well conductance for equal footprint temperatures
@@ -314,6 +319,10 @@ def shared_copper_width(problem, mesh, raster_topology=None):
         # effective conductance is the same parallel copper/resin model used
         # for straight vector faces; slanted fine copper is refined in 2B.
         rw = raster_topology.face_crossing_widths(mesh)
+        from stage_archive import current
+        archive = current()
+        if archive is not None:
+            archive.mesh(raster_topology, mesh, rw)
         a = normal
         half = pitch[a] / 2.0
         di_all = half * mesh.size[i]
@@ -434,7 +443,8 @@ def interfaces(problem, mesh, metal_area=None):
     foil_copper[:board.layers] = np.where(cw > 0.0, foil_copper[:board.layers], 0.0)
     substrate = (k * (slab-thickness))[:, None] * width / (di+dj)
     vertical = (kz/gap)[:, None] * mesh.area
-    vias = _via_links(problem, mesh, sheet)
+    via_records = {}
+    vias = _via_links(problem, mesh, sheet, via_records)
     pairs = [(a, a+1) for a in range(len(gap))]
     if metal_area is not None and lam is not None:
         capacity[0] += ((metal_area[0]-cu[0]*mesh.area)*thickness[0]
@@ -486,4 +496,4 @@ def interfaces(problem, mesh, metal_area=None):
     return Interfaces(foil, substrate, vertical, vias, slab, sheet, capacity,
                       np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh),
                       foil_copper=foil_copper, copper_width=cw,
-                      cut_rays_cache=rays, exact_width_faces=exact_span, fill=fill)
+                      cut_rays_cache=rays, exact_width_faces=exact_span, fill=fill, via_records=via_records)

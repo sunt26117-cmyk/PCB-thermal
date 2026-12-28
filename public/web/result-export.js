@@ -56,6 +56,7 @@ export function calculationReport(snapshot) {
     power_W: data.power_W,
     nonlinear_log: data.nonlinear_log,
     boundary_flux: data.boundary_flux,
+    ecu: data.ecu,
     perf,
     marginTrials: data.submodel?.margin_trials || null,
     submodel: data.submodel || null,

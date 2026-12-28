@@ -358,6 +358,8 @@ function main() {
   const bridgeJs = buildStandaloneBridge(thermalZipB64, sampleBldcB64);
 
   let html = indexHtml;
+  // The SI dialog requires the native Windows engine. Keep offline HTML self-contained.
+  html = html.replace(/<link\s+rel="stylesheet"\s+href="\/web\/signal-integrity\.css"\s*\/?>/i, '');
 
   // Replace external stylesheet link with inline <style>
   html = html.replace(

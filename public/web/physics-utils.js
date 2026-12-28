@@ -2,6 +2,7 @@
 // Zero DOM dependencies — shared across browser UI, 3D viewer, and Node unit tests.
 
 import { createDefaultElectrical, normalizeElectrical } from './electrical-utils.js';
+import { validatePackagePaths } from './source-pads.js';
 
 export const STACKUP_TEMPLATES = {
   1: { name: '单面板 (1L)', ratios: [], labels: [] },
@@ -691,6 +692,12 @@ export function pruneOrphanedSourceBindings(project, renameMap = null) {
   if (!project) return { removedPackages: 0, removedPowerModels: 0 };
   const sources = Array.isArray(project.sources) ? project.sources : [];
   const validNames = new Set(sources.map((s) => s[0]));
+  for (const key of ['sourcePads','sourcePadRefs','packagePaths']) {
+    if (!project[key]) continue;
+    project[key] = Object.fromEntries(Object.entries(project[key])
+      .map(([name,value])=>[renameMap && Object.hasOwn(renameMap,name) ? renameMap[name] : name,value])
+      .filter(([name])=>validNames.has(name)));
+  }
 
   // Optional rename pass first so renaming a source preserves its package & P(T) model
   if (renameMap && typeof renameMap === 'object') {
@@ -1313,6 +1320,9 @@ export function createDefaultProject() {
       unit: 'ms',
     },
     timelineSyncBound: false,
+    sourcePads: {},
+    packagePaths: {},
+    sourcePadRefs: {},
     electrical: createDefaultElectrical(),
   };
 }
@@ -1347,6 +1357,11 @@ export function migrateProjectV061(raw) {
   p.vias = Array.isArray(p.vias) ? p.vias : [];
   p.silkscreen = raw.silkscreen && typeof raw.silkscreen === 'object' ? raw.silkscreen : { top: null, bottom: null };
   p.sources = Array.isArray(raw.sources) ? raw.sources : base.sources;
+  p.sourcePads = Object.fromEntries(Object.entries(raw.sourcePads || {}).filter(([key,pads]) =>
+    p.sources.some(row=>row[0]===key) && Array.isArray(pads) && pads.length));
+  p.packagePaths = validatePackagePaths({...p, packagePaths: raw.packagePaths});
+  p.sourcePadRefs = Object.fromEntries(Object.entries(raw.sourcePadRefs || {}).filter(([key,ref]) =>
+    Object.hasOwn(p.sourcePads,key) && typeof ref === 'string'));
   p.probes = Array.isArray(raw.probes) ? raw.probes : base.probes;
   const rawEnv = raw.environment || {};
   const rawMode = rawEnv.mode === 'sealed' ? 'metal' : rawEnv.mode;
@@ -1694,6 +1709,17 @@ export function formatPeakMemory(perf) {
 // ============================================================================
 
 export const CAUER_MAX_STAGES = 6;
+
+// Independent passive fit to Nexperia BUK7Q6R0-40H, 7 May 2025, Fig. 5
+// single shot at fixed Tmb (1 us to 1 s). Sum R = Table 6 maximum.
+// Each pair is [K/W, J/K] from junction to drain mounting base.
+// No separate source path, PCB or solder. These are equivalent nodes.
+export const BUK7Q6R0_CAUER = [
+  [0.041303346, 0.000284997015],
+  [0.608240458, 0.000308523354],
+  [0.781224729, 0.001234129651],
+  [0.869231467, 0.009457699554],
+];
 
 export const CAUER_PRESETS = {
   2: {

@@ -45,7 +45,7 @@ class Boundary:
             area = rectangle_area(net.mesh, x, y, w, h)
             if not np.isclose(area.sum(), w*h*1e-6, rtol=1e-8, atol=1e-18):
                 raise ValueError('导热垫超出有效板框')
-            if self.config.get('deductTimOcclusion', True):
+            if data.get('ecu') or self.config.get('deductTimOcclusion', True):
                 self.open[int(layer != 0)] -= area
             if owner is None:
                 self.sink[layer] += coefficient*area
@@ -79,6 +79,8 @@ class Boundary:
     def coefficients(self, rise):
         top, bottom = self.means(rise)
         air, wall = rise[-3:-1] if self.enclosed else (0., 0.)
+        if hasattr(self, 'ecu'):
+            air, wall = rise[-1], self.ecu.mean_inside(rise)
         ambient = self.board.ambient
         return np.asarray(film_coefficients(self.board, self.config, top, bottom,
                                             ambient+air, ambient+wall))
@@ -106,6 +108,10 @@ class Boundary:
         if self.variable:
             conv = (self.conductance(coeff[:3])-self.air).ravel()
             rad = (self.conductance(coeff[3:])-self.radiation).ravel()
+            if hasattr(self, 'ecu'):
+                from ecu_thermal import film_delta
+                matrix = matrix + film_delta(len(ground), conv, rad, self.ecu.radiation)
+                return matrix, ground, info, hanging, coeff
             diag = np.zeros_like(ground)
             diag[:self.sink.size] = conv + rad
             if self.enclosed:
@@ -125,6 +131,17 @@ class Boundary:
         fields = rise[:self.sink.size].reshape(self.sink.shape)
         top, bottom = self.means(rise)
         coeff = self.coefficients(rise)
+        if hasattr(self, 'ecu'):
+            tile = fields if self.ecu.radiation is None else rise[self.ecu.radiation].reshape(fields.shape)
+            def fluxes(delta, h):
+                return h*np.array([self.open[0] @ delta[0], self.open[1] @ delta[self.bottom],
+                                   self.side.ravel() @ delta.ravel()])
+            convection = fluxes(fields-rise[-1], coeff[:3])
+            radiation = fluxes(fields-tile, coeff[3:])
+            up, down, side = convection + radiation
+            return dict(top_W=float(up), bottom_W=float(down), side_W=float(side),
+                        convection_W=float(convection.sum()), radiation_W=float(radiation.sum()),
+                        heatsink_W=self.ecu.sink(rise), T_top_mean_C=float(top), T_bot_mean_C=float(bottom))
         air, wall = rise[-3:-1] if self.enclosed else (0., 0.)
         sink = self.sink.ravel() @ (fields.ravel()-wall)
         end = len(rise) - (3 if self.enclosed else 0)
@@ -145,6 +162,23 @@ class Boundary:
                     heatsink_W=float(sink), T_top_mean_C=float(top), T_bot_mean_C=float(bottom))
 
 
+def _amgcl_failure(exc):
+    """Keep native exceptions (including possible DLL paths) out of live status."""
+    if isinstance(exc, MemoryError):
+        if 'budget' in str(exc).lower():
+            return 'AMGCL 回退，内存预算不足'
+        return 'AMGCL 回退，内存分配失败'
+    if isinstance(exc, (OSError, ImportError, AttributeError)):
+        return 'AMGCL 回退，原生库或其依赖不可用'
+    if str(exc) == 'unsupported enclosure operator size':
+        return 'AMGCL 未启用，外壳矩阵规模超出 Schur 补范围'
+    if 'hierarchy rejected' in str(exc):
+        return 'AMGCL 回退，多重网格建层失败'
+    if 'solution rejected' in str(exc) or 'residual or balance rejected' in str(exc):
+        return 'AMGCL 回退，求解结果未通过校验'
+    return f'AMGCL 回退，运行异常（{type(exc).__name__}）'
+
+
 class FrozenFactor:
     """Use a reference direct factor for defect correction with the current operator."""
     def __init__(self, net, border):
@@ -160,8 +194,15 @@ class FrozenFactor:
         self.preconditioner = None
         self.cg_info = {}
         self._progress_signature = None
+        self.native_stats = None
+        self.transient_copper = False
+        self.history_step = None
+        self.native = None
 
     def close(self):
+        if self.native is not None:
+            self.native.close()
+            self.native = None
         self.preconditioner = None
         self.cg_info = {}
         factor = getattr(self, 'factor', None)
@@ -195,6 +236,18 @@ class FrozenFactor:
         if not ok:
             self.cg_info['fallback'] = 'budget'
             return
+        # Isolated event probes intentionally have no native statistics.
+        # The one-use net still identifies the same opt-in fixed enclosure.
+        failed_schur = ((self.native_stats or {}).get('schur_border') == self.border
+                        and 'fallback' in (self.native_stats or {}))
+        if (self.border and matrix.format in ('csr', 'csc')
+                and (failed_schur or getattr(self.net, '_fixed_faces', None) is not None)):
+            # Conservative fill risk for a global air row in PyAMG's R @ A @ P.
+            # The actual hierarchy complexity is only known after construction.
+            degree = int(np.diff(matrix.indptr[-self.border-1:]).max())
+            if 12 * degree * degree > check['budget_bytes']:
+                self.cg_info.update(fallback='high_degree_border', border_degree=degree)
+                return
         start = time.perf_counter()
         try:
             from pyamg import ruge_stuben_solver
@@ -212,8 +265,102 @@ class FrozenFactor:
         finally:
             self.cg_info.update(setup_s=time.perf_counter()-start, setup_peak_bytes=memory.peak_rss_bytes())
 
+    def _resume_after_pressure(self, matrix, bordered):
+        """Only retry memory failures, at a fresh linear solve, never mid-CG."""
+        stats = self.native_stats
+        if not stats.get('memory_paused'):
+            return
+        if bordered:
+            from .bordered_amg import required_bytes
+            required = required_bytes(matrix, self.border)
+        else:
+            from .native_amg import required_bytes
+            required = required_bytes(matrix)
+        # Include the live fallback preconditioner. Do not credit hypothetical
+        # releases, and never have two active hierarchies during reconstruction.
+        margin = max(64 << 20, int(required * .05))
+        if not memory.check_desktop_budget('amg_recovery', required + margin)[0]:
+            stats['memory_ready'] = 0
+            return
+        stats['memory_ready'] = stats.get('memory_ready', 0) + 1
+        # Two good snapshots, increasing to four/eight on recurrent pressure.
+        if stats['memory_ready'] < min(8, 2 * stats['memory_pauses']):
+            return
+        self.close()
+        self._progress_signature = None
+        stats.pop('diagonal_active', None)
+        stats.pop('fallback', None)
+        stats.pop('memory_ready', None)
+        stats.pop('memory_paused', None)
+        stats['memory_retry'] = True
+        # The appropriate native constructor repeats the full admission check.
+
     def _cg(self, matrix, rhs, initial):
         from .coupled import CGNotConverged
+        stats = self.native_stats
+        bordered = bool(self.border and stats and stats.get('schur_border') == self.border)
+        candidate = (stats is not None and not self.short_step and (bordered or not self.border)
+                     and 100000 <= matrix.shape[0] <= 700000 and 0 < matrix.nnz <= 6000000)
+        if candidate and stats.get('memory_paused'):
+            self._resume_after_pressure(matrix, bordered)
+        if candidate and 'fallback' not in stats:
+            try:
+                from .native_amg import FixedAMG
+                if self.native is not None:
+                    # The live hierarchy is already in RSS. Only reserve work
+                    # vectors for this solve, not a second copy of the setup.
+                    reuse_bytes = memory.process_rss_bytes() + 64 * matrix.shape[0]
+                    if stats.get('variable_copper'):
+                        # CSR conversion and symmetry check for the current K(T).
+                        reuse_bytes += 40*matrix.nnz + 16*matrix.shape[0]
+                    if not memory.check_desktop_budget('amg_reuse', reuse_bytes)[0]:
+                        raise MemoryError('AMGCL reuse budget')
+                with fvm.mkl_threads(1):
+                    if self.native is None:
+                        if bordered:
+                            from .bordered_amg import FixedBorderedAMG, supported_size
+                            if not supported_size(matrix, self.border):
+                                raise ValueError('unsupported enclosure operator size')
+                            self.native = FixedBorderedAMG(matrix, stats, self.border)
+                        else:
+                            self.native = FixedAMG(matrix, stats)
+                        self.cg_info.update(method='amgcl+schur' if bordered else 'amgcl',
+                                            threads=stats['threads'], setup_s=self.native.setup_s)
+                    if bordered and stats.get('krylov_history'):
+                        meta, self.history_step = self.history_step, None
+                        x, it, residual = self.native.solve(matrix, rhs, initial, history_step=meta)
+                    else:
+                        x, it, residual = self.native.solve(matrix, rhs, initial)
+            except (OSError, ImportError, AttributeError, RuntimeError, ValueError, MemoryError,
+                    np.linalg.LinAlgError, FloatingPointError) as exc:
+                # Rebuild on CPU, including the ordinary PyAMG memory check.
+                stats['fallback'] = str(exc)[:160] or type(exc).__name__
+                stats.pop('memory_retry', None)
+                if isinstance(exc, MemoryError):
+                    stats['memory_paused'] = True
+                    stats['memory_ready'] = 0
+                    stats['memory_pauses'] = stats.get('memory_pauses', 0) + 1
+                self.close()
+                self._progress_signature = None
+                self.history_step = None
+                if progress.is_active():
+                    progress.emit_now(adaptive_solver='cg', adaptive_fallback=None,
+                                      amgcl_reason=_amgcl_failure(exc))
+            else:
+                if stats.pop('memory_retry', False):
+                    stats['memory_resumes'] = stats.get('memory_resumes', 0) + 1
+                stats['calls'] += 1
+                self.cg_iterations += it
+                self.cg_residual = max(self.cg_residual, residual)
+                if progress.is_active():
+                    progress.emit_now(adaptive_solver='cg+' + self.cg_info['method'], adaptive_fallback=None,
+                                      amgcl_reason=None,
+                                      cg_iterations=self.cg_iterations, cg_residual_W=residual)
+                return x
+        elif (stats is not None and 'fallback' not in stats and not self.short_step
+              and (bordered or not self.border) and not self.cg_info and progress.is_active()):
+            # The only remaining gate above is the actual assembled matrix size.
+            progress.update(amgcl_reason=f'AMGCL 未启用，矩阵规模不适用（{matrix.shape[0]} 行，{matrix.nnz} 非零元）')
         if self.short_step:
             try:
                 return self._cg_once(matrix, rhs, initial, trial=True)
@@ -221,6 +368,37 @@ class FrozenFactor:
                 # Only retry once per (dt, weight). Leave cg_info empty so the
                 # normal AMG budget and complexity checks run on the retry.
                 self.short_step = False
+        if (candidate and self.transient_copper and not self.border
+                and stats.get('variable_copper') and stats.get('memory_paused')
+                and not stats.get('diagonal_disabled') and self.preconditioner is None):
+            # Keep the hierarchy suspended. This bounded, no-hierarchy path has
+            # a separate budget and sees only the current positive-mass CSR.
+            from .native_amg import solve_diagonal
+            if progress.is_active():
+                progress.emit_now(adaptive_solver='cg+diagonal_omp', adaptive_fallback='budget')
+            try:
+                with fvm.mkl_threads(1):
+                    x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'])
+            except (OSError, AttributeError, RuntimeError, ValueError, MemoryError,
+                    FloatingPointError) as exc:
+                if isinstance(exc, MemoryError):
+                    stats['diagonal_budget_skips'] = stats.get('diagonal_budget_skips', 0) + 1
+                else:
+                    stats['diagonal_disabled'] = type(exc).__name__
+                stats.pop('diagonal_active', None)
+                if self.cg_info.get('method') == 'diagonal_omp':
+                    self.cg_info = {}
+                self._progress_signature = None
+            else:
+                stats['diagonal_calls'] = stats.get('diagonal_calls', 0) + 1
+                stats.update(diagonal_threads=stats['threads'], diagonal_active=True)
+                self.cg_info.update(method='diagonal_omp', threads=stats['threads'], fallback='budget')
+                self.cg_iterations += it
+                self.cg_residual = max(self.cg_residual, residual)
+                if progress.is_active():
+                    progress.emit_now(adaptive_solver='cg+diagonal_omp', adaptive_fallback='budget',
+                                      cg_iterations=self.cg_iterations, cg_residual_W=residual)
+                return x
         return self._cg_once(matrix, rhs, initial, trial=False)
 
     def _cg_once(self, matrix, rhs, initial, *, trial):

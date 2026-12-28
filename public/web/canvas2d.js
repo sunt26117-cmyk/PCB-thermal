@@ -10,12 +10,14 @@ import {
   extractFieldSlice,
   sampleActiveThermalAtMM,
 } from './physics-utils.js';
-import { sampleElectricalAtMM } from './electrical-utils.js';
+import { nearbyVias } from './via-inspector.js';
+import { drawThermalMesh } from './thermal-mesh.js';
+import { activeNetwork, refinementRegion, sampleElectricalAtMM } from './electrical-utils.js';
 
 export class PCBEditor2D {
   constructor(
     canvas,
-    { onSelect, onSelectComponent, onAddRect, onMoveRect, onPickTemp, onHover, onElectricalAction }
+    { onSelect, onSelectComponent, onAddRect, onMoveRect, onPickTemp, onViaPick, onHover, onElectricalAction }
   ) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
@@ -24,6 +26,7 @@ export class PCBEditor2D {
     this.onAddRect = onAddRect;
     this.onMoveRect = onMoveRect;
     this.onPickTemp = onPickTemp;
+    this.onViaPick = onViaPick;
     this.onHover = onHover;
     this.onElectricalAction = onElectricalAction;
 
@@ -148,6 +151,7 @@ export class PCBEditor2D {
       tool === 'el_pick' ||
       tool === 'el_in' ||
       tool === 'el_out' ||
+      tool === 'el_region' ||
       tool === 'el_rect'
     ) {
       this.canvas.style.cursor = 'crosshair';
@@ -176,7 +180,7 @@ export class PCBEditor2D {
    * Smoothly center & zoom the 2D canvas onto a PCB point or component outline
    * with a brief animated highlight pulse.
    */
-  focusOnPoint(xMm, yMm, targetW = 6, targetH = 6, { animate = true, overlay = null } = {}) {
+  focusOnPoint(xMm, yMm, targetW = 6, targetH = 6, { animate = true, overlay = null, minZoom = 1 } = {}) {
     const st = this.stateRef;
     if (!st) return;
     this._cancelFocusAnim();
@@ -196,7 +200,7 @@ export class PCBEditor2D {
       targetY: yMm,
       targetW,
       targetH,
-      currentZoom: st.view.zoom2d || 1,
+      currentZoom: Math.max(minZoom, st.view.zoom2d || 1),
       maxZoom: 20.0,
     });
 
@@ -305,7 +309,7 @@ export class PCBEditor2D {
       const tool = this.stateRef.view.tool2d;
 
       // Right-click, middle-click, Alt+left, or Space+left always pans from any tool
-      if (e.button === 2 || e.button === 1 || (e.button === 0 && (e.altKey || this.spaceHeld))) {
+      if (e.button === 2 || e.button === 1 || (e.button === 0 && (e.altKey || this.spaceHeld || this.stateRef.meshInspecting))) {
         e.preventDefault();
         this.dragState = {
           type: 'pan',
@@ -320,6 +324,13 @@ export class PCBEditor2D {
       if (e.button !== 0) return;
 
       if (tool === 'inspect') {
+        if (!e.shiftKey && this.onViaPick) {
+          const hits = nearbyVias(this.stateRef.electricalRuntime, xMm, yMm, this.lastTransform.scale);
+          if (hits.length) {
+            this.onViaPick(hits);
+            return;
+          }
+        }
         this._emitPick(xMm, yMm);
         return;
       }
@@ -346,6 +357,7 @@ export class PCBEditor2D {
         tool === 'pad' ||
         tool === 'el_in' ||
         tool === 'el_out' ||
+        tool === 'el_region' ||
         tool === 'el_rect'
       ) {
         this.dragState = { type: 'draw', kind: tool, x0: xMm, y0: yMm, x1: xMm, y1: yMm };
@@ -383,6 +395,7 @@ export class PCBEditor2D {
 
     this.canvas.addEventListener('pointermove', (e) => {
       if (!this.stateRef) return;
+      if (this.stateRef.meshInspecting && this.dragState?.type !== 'pan') return;
       const [xMm, yMm] = this.screenToPCB(e.clientX, e.clientY);
 
       if (this.dragState) {
@@ -489,6 +502,12 @@ export class PCBEditor2D {
       }
     });
 
+    this.canvas.addEventListener('pointercancel', () => {
+      if (this.dragState?.kind === 'el_region') {
+        this.dragState = null;
+        this.render();
+      }
+    });
     this.canvas.addEventListener('pointerup', (e) => {
       if (!this.dragState) return;
       const ds = this.dragState;
@@ -518,7 +537,13 @@ export class PCBEditor2D {
         const y1 = Math.max(0, Math.min(h, ds.y1));
         const rw = Math.abs(x1 - x0);
         const rh = Math.abs(y1 - y0);
-        if (ds.kind === 'el_in' || ds.kind === 'el_out') {
+        if (ds.kind === 'el_region') {
+          const [endX, endY] = this.screenToPCB(e.clientX, e.clientY);
+          const region = refinementRegion(x0, y0, endX, endY, w, h);
+          if (region && this.stateRef.view.tool2d === ds.kind && Math.min(region[2], region[3]) * this.lastTransform.scale >= 3) {
+            this.onElectricalAction?.(ds.kind, { region_mm: region });
+          }
+        } else if (ds.kind === 'el_in' || ds.kind === 'el_out') {
           if (this.onElectricalAction) {
             if (rw >= 0.4 && rh >= 0.4) {
               this.onElectricalAction(ds.kind, {
@@ -655,7 +680,14 @@ export class PCBEditor2D {
 
   render(state) {
     if (state) this.stateRef = state;
-    const st = this.stateRef;
+    if (this.dragState?.kind === 'el_region' && this.stateRef?.view.tool2d !== 'el_region') this.dragState = null;
+    // A live mesh belongs to the current board. Never blend in the previous
+    // run's temperatures, current maps, diagnostics or pending edit handles.
+    const st = this.stateRef?.meshInspecting
+      ? { ...this.stateRef, result: {}, electricalRuntime: { stale: true },
+          view: { ...this.stateRef.view, tool2d: 'select', selectedItem: null, showThermalOverlay: false } }
+      : this.stateRef;
+    if (st?.meshInspecting && this.dragState?.type !== 'pan') this.dragState = null;
     if (!st) return;
 
     const parent = this.canvas.parentElement;
@@ -971,6 +1003,9 @@ export class PCBEditor2D {
       }
     }
 
+    // Above the physical fields, below all outlines, ports, probes and vias.
+    drawThermalMesh(ctx, st, this.lastTransform);
+
     // 3. Board outline / boundary border
     ctx.strokeStyle = isLightBg ? '#0284c7' : '#38bdf8';
     ctx.lineWidth = 1.6;
@@ -1136,8 +1171,20 @@ export class PCBEditor2D {
       ctx.fillStyle = isHere ? 'rgba(244, 63, 94, 0.24)' : 'rgba(244, 63, 94, 0.06)';
       ctx.strokeStyle = sel ? '#fde047' : isHere ? '#fb7185' : 'rgba(251, 113, 133, 0.42)';
       ctx.lineWidth = sel ? 2.4 : isHere ? 1.6 : 1;
-      ctx.fillRect(sx, sy, sw, sh);
-      ctx.strokeRect(sx, sy, sw, sh);
+      const pads = st.project.sourcePads?.[name];
+      if (Array.isArray(pads) && pads.length) {
+        for (const pad of pads) {
+          const [px,py] = this.pcbToScreen(x+pad.dx-pad.w/2,y+pad.dy+pad.h/2);
+          ctx.fillRect(px,py,pad.w*scale,pad.h*scale);
+          ctx.strokeRect(px,py,pad.w*scale,pad.h*scale);
+        }
+        ctx.setLineDash([3,3]);
+        ctx.strokeRect(sx,sy,sw,sh);
+        ctx.setLineDash([]);
+      } else {
+        ctx.fillRect(sx, sy, sw, sh);
+        ctx.strokeRect(sx, sy, sw, sh);
+      }
       if (sel && isHere && isPulsing) {
         const g = 3 + pulseWave * 6;
         ctx.strokeStyle = `rgba(250, 204, 21, ${(0.45 + 0.5 * pulseWave).toFixed(2)})`;
@@ -1229,7 +1276,7 @@ export class PCBEditor2D {
         });
       }
 
-      (elCfg.ports || []).forEach((port) => {
+      (activeNetwork(elCfg, st.view.networkIndex).ports || []).forEach((port) => {
         const isIn = port.role === 'in';
         const isHere = port.layer === activeL1 || port.via_index != null;
         const fillCol = isIn ? 'rgba(16, 185, 129, 0.30)' : 'rgba(56, 189, 248, 0.30)';
@@ -1281,19 +1328,10 @@ export class PCBEditor2D {
 
       // Highlighted Via from Via Top-10 click
       const hlVia = st.electricalRuntime?.highlightViaIndex;
-      if (hlVia != null) {
-        let vx = null;
-        let vy = null;
-        if (vias[hlVia]) {
-          vx = vias[hlVia][0];
-          vy = vias[hlVia][1];
-        } else {
-          const found = (st.electricalRuntime?.data?.vias || []).find((v) => v.via_index === hlVia);
-          if (found) {
-            vx = found.x_mm;
-            vy = found.y_mm;
-          }
-        }
+      if (hlVia != null && !st.electricalRuntime.stale) {
+        const found = (st.electricalRuntime.data?.vias || []).find((v) => v.via_index === hlVia);
+        const vx = found?.x_mm ?? vias[hlVia]?.[0];
+        const vy = found?.y_mm ?? vias[hlVia]?.[1];
         if (vx != null && vy != null) {
           const [sx, sy] = this.pcbToScreen(vx, vy);
           ctx.strokeStyle = '#f43f5e';
@@ -1313,7 +1351,8 @@ export class PCBEditor2D {
       }
 
       // Automatic Bottleneck Diagnostics Overlay & Active Finding Highlight (Task B)
-      const diagFindings = st.electricalRuntime?.data?.diagnostics?.findings;
+      const data = st.electricalRuntime?.stale ? null : st.electricalRuntime?.data;
+      const diagFindings = (data?.networks?.[st.view.networkIndex] ?? data)?.diagnostics?.findings;
       if (Array.isArray(diagFindings) && diagFindings.length > 0) {
         const hlDiagId = st.electricalRuntime?.highlightDiagnosticId;
         diagFindings.forEach((f) => {
@@ -1484,6 +1523,37 @@ export class PCBEditor2D {
       ctx.lineWidth = 2.8;
       ctx.strokeRect(fx - grow, fy - grow, fw * scale + grow * 2, fh * scale + grow * 2);
       ctx.restore();
+    }
+
+    const regionConfig = st.project.electrical;
+    if (regionConfig?.enabled && regionConfig.thermal_mode === 'region' && regionConfig.action !== 'dc' &&
+        this.dragState?.kind !== 'el_region') {
+      const [cx, cy, rw, rh] = regionConfig.region_mm || [];
+      if ([cx, cy, rw, rh].every(Number.isFinite) && rw > 0 && rh > 0 && cx >= rw/2 && cy >= rh/2 &&
+          cx + rw/2 <= w + 1e-9 && cy + rh/2 <= h + 1e-9) {
+        const [left, top] = this.pcbToScreen(cx - rw/2, cy + rh/2);
+        ctx.save();
+        ctx.fillStyle = 'rgba(183, 112, 255, .10)';
+        ctx.fillRect(left, top, rw * scale, rh * scale);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#281635';
+        ctx.strokeRect(left, top, rw * scale, rh * scale);
+        ctx.setLineDash([7, 3]);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#e4b4ff';
+        ctx.strokeRect(left, top, rw * scale, rh * scale);
+        const label = `加密区  ${+rw.toFixed(3)} × ${+rh.toFixed(3)} mm`;
+        ctx.font = '600 12px "Microsoft YaHei", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const tw = ctx.measureText(label).width + 12;
+        const tx = Math.min(left, cssW - tw), ty = top < 22 ? top : top - 21;
+        ctx.fillStyle = '#392452';
+        ctx.fillRect(tx, ty, tw, 21);
+        ctx.fillStyle = '#f4eaff';
+        ctx.fillText(label, tx + 6, ty + 10);
+        ctx.restore();
+      }
     }
 
     // 9. Active draw rubber-band box

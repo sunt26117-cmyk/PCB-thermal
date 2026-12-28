@@ -94,8 +94,15 @@ def eval_piecewise_kr(T_C, table):
     return 1.0
 
 
-def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_idx, ambient_C):
-    """Compute per-source power vector P(T) in W and feedback temperatures."""
+def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_idx, ambient_C, *, scheduled_W=None):
+    """Compute P(T) and feedback temperatures.
+
+    Absolute schedules replace P0 at Tref, including explicit alpha/beta P0.
+    Beta retains its W/K slope while on. MOS losses retain the conducting
+    fraction of the reference split (all conducting if no split is defined).
+    Zero scheduled watts switch every component loss off. Without a schedule
+    the model's own reference powers apply, including in pulse and PWM modes.
+    """
     n_src = len(sources)
     powers = np.zeros(n_src, dtype=float)
     fb_temps = np.zeros(n_src, dtype=float)
@@ -103,6 +110,7 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
     for j, row in enumerate(sources):
         name = row[0]
         base_p = float(row[6])
+        target = base_p if scheduled_W is None else float(scheduled_W[j])
         model = (power_models or {}).get(name)
         node_mode = (model or {}).get('tempNode', 'Junction')
         tj_key = 'Tj_' + name
@@ -112,14 +120,14 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
             w = Q_unit[:, j]
             T_fb = float(w @ T_vec_C[:len(w)])
         fb_temps[j] = T_fb
-        if not model or not model.get('enabled', True):
-            powers[j] = base_p
+        if not model or not model.get('enabled', True) or (scheduled_W is not None and target == 0):
+            powers[j] = target
             continue
         kind = model.get('kind', 'alpha')
         t_ref = float(model.get('tRef', 25.0))
         dT = T_fb - t_ref
         if kind == 'beta':
-            p0 = float(model.get('p0', base_p))
+            p0 = float(model.get('p0', base_p)) if scheduled_W is None else target
             beta = float(model.get('beta', 0.0))
             p_val = p0 + beta * dT
         elif kind == 'mos_split':
@@ -132,9 +140,14 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
             else:
                 alpha_c = float(model.get('alpha', 0.004))
                 kr = max(0.05, 1.0 + alpha_c * dT)
-            p_val = p_cond * kr + p_sw + p_other
+            if scheduled_W is None:
+                p_val = p_cond * kr + p_sw + p_other
+            else:
+                total = p_cond + p_sw + p_other
+                fraction = p_cond / total if total > 0 else 1.0
+                p_val = target * (1.0 + fraction * (kr - 1.0))
         else:  # 'alpha'
-            p0 = float(model.get('p0', base_p))
+            p0 = float(model.get('p0', base_p)) if scheduled_W is None else target
             alpha = float(model.get('alpha', 0.0))
             p_val = p0 * (1.0 + alpha * dT)
         t_min = model.get('validMinC')
@@ -147,6 +160,9 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
 
 def build_tim_occlusion_masks(net, d):
     """Return (top_mask, bottom_mask) in [0,1] representing TIM-covered fraction per cell."""
+    if d.get('ecu'):
+        from ecu_mesh import tim_masks
+        return tim_masks(net, d)
     ny, nx = net.ny, net.nx
     dx, dy = net.dx, net.dy
     L = net.problem.board.layers
@@ -207,12 +223,20 @@ def film_coefficients(b, nl_cfg, T_top_mean, T_bot_mean, air, T_rad_ref, master_
     return h_top_conv, h_bot_conv, h_side_conv, h_rad_top, h_rad_bot, h_rad_side
 
 
+def active_config(d):
+    """Keep geometric TIM occlusion independent of saved nonlinear settings."""
+    cfg = d.get('nonlinear') or {}
+    if cfg.get('enabled'):
+        return cfg
+    return {'deductTimOcclusion': bool(cfg.get('deductTimOcclusion', False))}
+
+
 def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, master_board=None, air_C=None):
     """Update net.S, net.g_top, net.g_bottom, net.g_side, net.g_amb and reassemble net.K."""
     b = net.problem.board
     L = b.layers
     ny, nx = net.ny, net.nx
-    nl_cfg = d.get('nonlinear') or {}
+    nl_cfg = active_config(d)
     amb = float(d['ambient'])
     env_mode = (d.get('environment') or {}).get('mode', 'bare')
 
@@ -238,10 +262,12 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
         change = f * (k_grid - k0) * tc * net.cover[None]
         net.S[:L] = base_state['S_base'] + change
         if base_state['face_context'] is not None:
-            ratio = np.array([float(k_grid[k][net.active].mean()) / k0 if net.active.any() else 1.0 for k in range(L)])
             original, cu_sheet_old, bare_sheet = base_state['face_context']
-            cu_only = cu_sheet_old - bare_sheet
-            net._face_context = (original + change, bare_sheet + cu_only * ratio, bare_sheet)
+            # s_full contains the dielectric left under a full copper pixel.
+            # Only the copper thickness changes conductivity. Laminate removed
+            # at earlier stages stays removed (the cell reduction is invariant).
+            full = cu_sheet_old[:,None,None] + (k_grid - k0) * tc
+            net._face_context = (original + change, full, bare_sheet)
         net._lateral = None
     else:
         net.S[:L] = base_state['S_base']
@@ -250,7 +276,7 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
             net._face_context = base_state['face_context']
             net._lateral = None
 
-    deduct_tim = bool(nl_cfg.get('deductTimOcclusion', True))
+    deduct_tim = bool(d.get('ecu') or nl_cfg.get('deductTimOcclusion', True))
     T_top_mean = float(T_layers_C[0][net.active].mean()) if net.active.any() else amb
     T_bot_mean = float(T_layers_C[L - 1][net.active].mean()) if net.active.any() else amb
     target = float(shell_in_C) if env_mode != 'bare' and shell_in_C is not None else amb
@@ -261,6 +287,12 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
     cell_area = net.cover * (net.dx * net.dy) * net.active
     top_open = (1.0 - base_state['top_occ']) if deduct_tim else np.ones((ny, nx))
     bot_open = (1.0 - base_state['bot_occ']) if deduct_tim else np.ones((ny, nx))
+    # A submodel may pack old frames after cooling has changed all films.
+    # Retain geometry only. Compute h from each reported state, not from the
+    # last Picard assembly (nor from another frame's boundary temperatures).
+    side_area = base_state['side_area']
+    net.flux_geometry = (nl_cfg, master_board, cell_area*top_open,
+                         cell_area*bot_open, side_area)
 
     bottom = net.laminate_layers[-1] if L == 1 and net.laminate_layers else L-1
     net.g_top[:] = 0.0
@@ -277,14 +309,11 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
             g_rad_shell[0] = h_rad_top * cell_area * top_open
             g_rad_shell[bottom] = h_rad_bot * cell_area * bot_open
 
-    h_side_base = float(base_state['h_side_base'])
-    if h_side_base > 1e-12:
-        side_area = base_state['g_side_base'] / h_side_base
-        net.g_side = side_area * h_side_conv
-        if env_mode == 'bare':
-            net.g_side += side_area * h_rad_side
-        else:
-            g_rad_shell += side_area * h_rad_side
+    net.g_side = side_area * h_side_conv
+    if env_mode == 'bare':
+        net.g_side += side_area * h_rad_side
+    else:
+        g_rad_shell += side_area * h_rad_side
 
     net.g_rad_shell = g_rad_shell
     net.g_amb = net.g_top + net.g_bottom + net.g_heatsink + net.g_side + net.g_block + g_rad_shell + net.g_pin

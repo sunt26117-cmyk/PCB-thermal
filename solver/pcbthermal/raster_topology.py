@@ -27,6 +27,7 @@ class RasterTopology:
     """Topology of the imported copper at its native raster."""
 
     pitch: float                      # mm, native source pixel
+    y_origin: float                   # mm, lower edge of row 0 (can be negative)
     nx: int
     ny: int
     x: np.ndarray                     # mm, bottom-up centres
@@ -286,22 +287,18 @@ class RasterTopology:
                 x0, y0, x1, y1 = band.bounds
                 c0 = max(0, int(math.floor((x0 - self.pitch) / self.pitch)))
                 c1 = min(self.nx, int(math.ceil((x1 + self.pitch) / self.pitch)))
-                r0 = max(0, int(math.floor((y0 - self.pitch) / self.pitch)))
-                r1 = min(self.ny, int(math.ceil((y1 + self.pitch) / self.pitch)))
+                r0 = max(0, int(math.floor((y0 - self.y_origin - self.pitch) / self.pitch)))
+                r1 = min(self.ny, int(math.ceil((y1 - self.y_origin + self.pitch) / self.pitch)))
                 if c1 <= c0 or r1 <= r0:
                     continue
-                cc = np.arange(c0, c1)
-                rr = np.arange(r0, r1)
-                xx = (cc + 0.5) * self.pitch
-                yy = (rr + 0.5) * self.pitch
-                gx, gy = np.meshgrid(xx, yy)
+                gx, gy = np.meshgrid(self.x[c0:c1], self.y[r0:r1])
                 inside = shapely.contains_xy(band, gx, gy)
                 if not np.any(inside):
                     # A sub-pixel band can miss all pixel centres; mark the
                     # pixel(s) nearest to its representative point.
                     px, py = band.representative_point().x, band.representative_point().y
                     ci = min(self.nx - 1, max(0, int(px / self.pitch)))
-                    ri = min(self.ny - 1, max(0, int(py / self.pitch)))
+                    ri = min(self.ny - 1, max(0, int((py - self.y_origin) / self.pitch)))
                     self.unresolved_mask[k, ri, ci] = True
                     rep = (ri, ci)
                 else:
@@ -464,6 +461,9 @@ class RasterTopology:
         self.pitch = source.pix * 1000.0
         shape = source.raster(source.layers[0]).shape
         self.ny, self.nx = int(shape[0]), int(shape[1])
+        # Source rows are anchored at the board top, including any partial
+        # last pixel. Reversing them does not align row 0 with the board base.
+        self.y_origin = self.height - self.ny * self.pitch
         self.x = (np.arange(self.nx) + 0.5) * self.pitch
         self.y = self.height - (self.ny - np.arange(self.ny) - 0.5) * self.pitch
         raw = np.zeros((board.layers, self.ny, self.nx), dtype=np.uint8)
@@ -514,6 +514,14 @@ class RasterTopology:
         Blocked and different-island raster intervals contribute exactly zero;
         the remaining intervals keep their exact overlap length.
         """
+        kernels = getattr(mesh, 'raster_kernels', None)
+        if kernels is not None:
+            try:
+                return kernels.widths(self, mesh)
+            except MemoryError as exc:
+                raise ValueError('共享边铜宽计算超出内存预算') from exc
+            except (ValueError, OSError) as exc:
+                kernels.log['widths_fallback'] = type(exc).__name__
         fi, fj, faxis = np.asarray(mesh.faces, dtype=np.intp).T
         n = len(fi)
         out = np.zeros((self.layers, n), dtype=float)
@@ -531,6 +539,10 @@ class RasterTopology:
         lo_t = origin[fj, tangential] * pitch[tangential]
         width_t = size[fj] * pitch[tangential]
         tol = 1e-7 * p
+        # Shift only the Y component before both alignment and integration.
+        y_origin_m = self.y_origin * 1e-3
+        normal_coord[a1] -= y_origin_m
+        lo_t[a0] -= y_origin_m
         units_n = normal_coord / p
         units_lo = lo_t / p
         aligned_n = np.abs(units_n - np.rint(units_n)) * p <= tol
@@ -571,7 +583,7 @@ class RasterTopology:
             for f in np.flatnonzero(~one).tolist():
                 a = int(axis[f])
                 if a == 0:
-                    u = normal_coord[f] / p
+                    u = units_n[f]
                     ci = int(round(u))
                     on_boundary = abs(u - ci) * p <= tol
                     if on_boundary:
@@ -580,7 +592,7 @@ class RasterTopology:
                     else:
                         c_left = c_right = int(math.floor(u))
                         x_block = None
-                    t0, t1 = lo_t[f] / p, (lo_t[f] + width_t[f]) / p
+                    t0, t1 = units_lo[f], (lo_t[f] + width_t[f]) / p
                     r_lo = max(0, int(math.floor(t0 + 1e-12)))
                     r_hi = min(self.ny, int(math.ceil(t1 - 1e-12)))
                     total = 0.0
@@ -599,7 +611,7 @@ class RasterTopology:
                             total += overlap
                     out[k, f] = total * p
                 else:
-                    v = normal_coord[f] / p
+                    v = units_n[f]
                     ri = int(round(v))
                     on_boundary = abs(v - ri) * p <= tol
                     if on_boundary:
@@ -608,7 +620,7 @@ class RasterTopology:
                     else:
                         r_lower = r_upper = int(math.floor(v))
                         y_block = None
-                    t0, t1 = lo_t[f] / p, (lo_t[f] + width_t[f]) / p
+                    t0, t1 = units_lo[f], (lo_t[f] + width_t[f]) / p
                     c_lo = max(0, int(math.floor(t0 + 1e-12)))
                     c_hi = min(self.nx, int(math.ceil(t1 - 1e-12)))
                     total = 0.0
@@ -640,8 +652,7 @@ class RasterTopology:
         target = np.zeros((ny_b, nx_b), dtype=np.uint8)
         if max_levels <= 0:
             return target
-        xs = (np.arange(self.nx) + 0.5) * self.pitch
-        ys = (np.arange(self.ny) + 0.5) * self.pitch
+        xs, ys = self.pixel_centres()
         bc = np.clip((xs / step_base_mm).astype(np.intp), 0, nx_b - 1)
         br = np.clip((ys / step_base_mm).astype(np.intp), 0, ny_b - 1)
         all_ids = (br[:, None] * nx_b + bc[None, :]).ravel()
@@ -698,8 +709,7 @@ class RasterTopology:
         nx_b = max(1, int(math.ceil(width_mm / step_base_mm - 1e-10)))
         ny_b = max(1, int(math.ceil(height_mm / step_base_mm - 1e-10)))
         seed = np.zeros((ny_b, nx_b), dtype=bool)
-        xs = (np.arange(self.nx) + 0.5) * self.pitch
-        ys = (np.arange(self.ny) + 0.5) * self.pitch
+        xs, ys = self.pixel_centres()
         bc = np.clip((xs / step_base_mm).astype(np.intp), 0, nx_b - 1)
         br = np.clip((ys / step_base_mm).astype(np.intp), 0, ny_b - 1)
         for k in range(self.layers):
@@ -718,16 +728,25 @@ class RasterTopology:
 
     def residual_multi_island(self, mesh):
         """Number of thermal leaves still containing >=2 positive copper labels."""
+        kernels = getattr(mesh, 'raster_kernels', None)
+        if kernels is not None:
+            try:
+                return kernels.islands(self, mesh)
+            except MemoryError as exc:
+                raise ValueError('铜岛检查可用空间不足，无法安全准备热网格') from exc
+            except (ValueError, OSError) as exc:
+                kernels.log['islands_fallback'] = type(exc).__name__
         origin = mesh.origin
         size = mesh.size
         p = self.pitch
+        y_origin_m = self.y_origin * 1e-3
         pitch = mesh.pitch
         count = 0
         for idx in range(len(size)):
             x0 = origin[idx, 0] * pitch[0] / (p * 1e-3)
             x1 = (origin[idx, 0] + size[idx]) * pitch[0] / (p * 1e-3)
-            y0 = origin[idx, 1] * pitch[1] / (p * 1e-3)
-            y1 = (origin[idx, 1] + size[idx]) * pitch[1] / (p * 1e-3)
+            y0 = (origin[idx, 1] * pitch[1] - y_origin_m) / (p * 1e-3)
+            y1 = ((origin[idx, 1] + size[idx]) * pitch[1] - y_origin_m) / (p * 1e-3)
             c0, c1 = max(0, int(math.ceil(x0 - 1e-9))), min(self.nx, int(math.floor(x1 + 1e-9)))
             r0, r1 = max(0, int(math.ceil(y0 - 1e-9))), min(self.ny, int(math.floor(y1 + 1e-9)))
             if c1 <= c0 or r1 <= r0:
@@ -756,7 +775,7 @@ def inherited_cut_mask(topology, coverage, x0_mm, y0_mm, pix_mm, layer):
     rows, cols = coverage.shape
     x = x0_mm + (np.arange(cols) + 0.5) * pix_mm
     y = y0_mm + (rows - np.arange(rows) - 0.5) * pix_mm
-    xx, yy = np.meshgrid(x, y)
+    xx, yy = np.meshgrid(x, y - topology.y_origin)
     p = topology.pitch
     half = 0.5 * p
     cut = topology.cut_pixels[layer]

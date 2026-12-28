@@ -7,6 +7,7 @@ import {
   encodeFloat32Base64,
   decodeFloat32Base64,
 } from './physics-utils.js';
+import { useEcuSettings, validateEcu } from './ecu-model.js';
 import { serializeElectricalConfig } from './electrical-utils.js';
 
 export function createInitialState() {
@@ -32,6 +33,7 @@ export function createInitialState() {
       componentSearch: '',
       zoom2d: 1,
       pan2d: [0, 0],
+      networkIndex: 0,
       resultTab: 'curves', // 'curves' | 'hotspots' | 'electrical' | 'mix' | 'log' | 'verify'
       lastPick: null,
       pickedCurves: [],
@@ -61,11 +63,14 @@ export function createInitialState() {
       snapshotSummary: null,
       previousSummary: null,
     },
+    showThermalMesh: false,
+    thermalMeshOverlay: null,
     electricalRuntime: {
       action: null, // 'pick' | 'dc' | 'coupled' | 'ampacity'
       data: null,
       decodedMaps: null, // { layers, ny, nx, mask, J_A_mm2, drop_mV, copper_W, ... }
       networkHighlight: null, // decoded mask from pick or dc/coupled
+      pickedNetworkIndex: null, // only explicit picks can survive port edits
       stale: false,
       solvedAt: null,
       highlightViaIndex: null,
@@ -115,10 +120,11 @@ export class StateStore {
   /**
    * Snapshot geometry arrays before a drag/add/delete edit for Undo/Redo.
    */
-  pushUndo() {
+  pushUndo(edit = 'geometry') {
     const p = this.state.project;
-    const snap = JSON.stringify({
-      sources: p.sources,
+    const snap = edit === 'region' ? JSON.stringify({ edit, region: p.electrical.region_mm }) : JSON.stringify({
+      edit,
+      sources: p.sources, sourcePads: p.sourcePads, sourcePadRefs: p.sourcePadRefs, packagePaths: p.packagePaths,
       probes: p.probes,
       pads: p.pads,
       heatsinkBlocks: p.heatsinkBlocks,
@@ -126,7 +132,8 @@ export class StateStore {
       multistage: p.multistage,
       powerModels: p.nonlinear?.powerModels,
       submodelTarget: p.submodel?.target_source,
-      elPorts: p.electrical?.ports,
+      elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
+      elProfile: p.electrical?.current_profile,
       elRects: p.electrical?.rects,
       elViaArrays: p.electrical?.via_arrays,
     });
@@ -135,13 +142,24 @@ export class StateStore {
     this.state.history.redo = [];
   }
 
+  _restoreRegion(parsed, reverseStack) {
+    const el = this.state.project.electrical;
+    reverseStack.push(JSON.stringify({ edit: 'region', region: el.region_mm }));
+    el.region_mm = parsed.region;
+    this.markProjectDirty('region');
+    return true;
+  }
+
   undo() {
     const prev = this.state.history.undo.pop();
     if (!prev) return false;
+    const parsed = JSON.parse(prev);
+    if (parsed.edit === 'region') return this._restoreRegion(parsed, this.state.history.redo);
     const p = this.state.project;
     this.state.history.redo.push(
       JSON.stringify({
-        sources: p.sources,
+        edit: parsed.edit,
+        sources: p.sources, sourcePads: p.sourcePads, sourcePadRefs: p.sourcePadRefs, packagePaths: p.packagePaths,
         probes: p.probes,
         pads: p.pads,
         heatsinkBlocks: p.heatsinkBlocks,
@@ -149,13 +167,16 @@ export class StateStore {
         multistage: p.multistage,
         powerModels: p.nonlinear?.powerModels,
         submodelTarget: p.submodel?.target_source,
-        elPorts: p.electrical?.ports,
+        elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
+        elProfile: p.electrical?.current_profile,
         elRects: p.electrical?.rects,
         elViaArrays: p.electrical?.via_arrays,
       })
     );
-    const parsed = JSON.parse(prev);
     p.sources = parsed.sources;
+    p.sourcePads = parsed.sourcePads || {};
+    p.packagePaths = parsed.packagePaths || {};
+    p.sourcePadRefs = parsed.sourcePadRefs || {};
     p.probes = parsed.probes;
     p.pads = parsed.pads;
     p.heatsinkBlocks = parsed.heatsinkBlocks || [];
@@ -164,22 +185,28 @@ export class StateStore {
     if (p.nonlinear && parsed.powerModels) p.nonlinear.powerModels = parsed.powerModels;
     if (p.submodel && parsed.submodelTarget != null) p.submodel.target_source = parsed.submodelTarget;
     if (p.electrical) {
+      if (Array.isArray(parsed.elNetworks)) p.electrical.additional_networks = parsed.elNetworks;
+      p.electrical.current_profile = parsed.elProfile;
+      if (p.electrical.search) delete p.electrical.search.fixed_ratio;
       if (Array.isArray(parsed.elPorts)) p.electrical.ports = parsed.elPorts;
       if (Array.isArray(parsed.elRects)) p.electrical.rects = parsed.elRects;
       if (Array.isArray(parsed.elViaArrays)) p.electrical.via_arrays = parsed.elViaArrays;
     }
     this.state.view.selectedItem = null;
-    this.markProjectDirty('geometry');
+    this.markProjectDirty(parsed.edit);
     return true;
   }
 
   redo() {
     const next = this.state.history.redo.pop();
     if (!next) return false;
+    const parsed = JSON.parse(next);
+    if (parsed.edit === 'region') return this._restoreRegion(parsed, this.state.history.undo);
     const p = this.state.project;
     this.state.history.undo.push(
       JSON.stringify({
-        sources: p.sources,
+        edit: parsed.edit,
+        sources: p.sources, sourcePads: p.sourcePads, sourcePadRefs: p.sourcePadRefs, packagePaths: p.packagePaths,
         probes: p.probes,
         pads: p.pads,
         heatsinkBlocks: p.heatsinkBlocks,
@@ -187,13 +214,16 @@ export class StateStore {
         multistage: p.multistage,
         powerModels: p.nonlinear?.powerModels,
         submodelTarget: p.submodel?.target_source,
-        elPorts: p.electrical?.ports,
+        elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
+        elProfile: p.electrical?.current_profile,
         elRects: p.electrical?.rects,
         elViaArrays: p.electrical?.via_arrays,
       })
     );
-    const parsed = JSON.parse(next);
     p.sources = parsed.sources;
+    p.sourcePads = parsed.sourcePads || {};
+    p.packagePaths = parsed.packagePaths || {};
+    p.sourcePadRefs = parsed.sourcePadRefs || {};
     p.probes = parsed.probes;
     p.pads = parsed.pads;
     p.heatsinkBlocks = parsed.heatsinkBlocks || [];
@@ -202,13 +232,22 @@ export class StateStore {
     if (p.nonlinear && parsed.powerModels) p.nonlinear.powerModels = parsed.powerModels;
     if (p.submodel && parsed.submodelTarget != null) p.submodel.target_source = parsed.submodelTarget;
     if (p.electrical) {
+      if (Array.isArray(parsed.elNetworks)) p.electrical.additional_networks = parsed.elNetworks;
+      p.electrical.current_profile = parsed.elProfile;
+      if (p.electrical.search) delete p.electrical.search.fixed_ratio;
       if (Array.isArray(parsed.elPorts)) p.electrical.ports = parsed.elPorts;
       if (Array.isArray(parsed.elRects)) p.electrical.rects = parsed.elRects;
       if (Array.isArray(parsed.elViaArrays)) p.electrical.via_arrays = parsed.elViaArrays;
     }
     this.state.view.selectedItem = null;
-    this.markProjectDirty('geometry');
+    this.markProjectDirty(parsed.edit);
     return true;
+  }
+
+  clearNetworkHighlight() {
+    const rt = this.state.electricalRuntime;
+    rt.networkHighlight = null;
+    rt.pickedNetworkIndex = null;
   }
 
   /**
@@ -217,13 +256,21 @@ export class StateStore {
    */
   markProjectDirty(reason = 'project') {
     this.state.projectRevision++;
+    const rt = this.state.electricalRuntime;
+    // Preserve only a manual guide when the edited input cannot change the copper topology.
+    const keepGuide = reason === 'ports' || reason === 'excitation' || reason === 'region';
+    if (!keepGuide || rt.pickedNetworkIndex !== this.state.view.networkIndex) {
+      this.clearNetworkHighlight();
+    }
     if (this.state.result.data) {
       this.state.result.stale = true;
     }
-    if (this.state.electricalRuntime.data) {
-      this.state.electricalRuntime.stale = true;
+    if (rt.data) {
+      rt.stale = true;
+      rt.decodedMaps = null;
+      this.state.view.fieldOverlayMode = 'temperature';
     }
-    this.emit(reason);
+    this.emit(keepGuide ? 'project' : reason);
   }
 
   /**
@@ -231,6 +278,9 @@ export class StateStore {
    * NEVER clears or marks simulation results stale.
    */
   updateView(patch) {
+    if (patch.networkIndex != null && patch.networkIndex !== this.state.view.networkIndex) {
+      this.clearNetworkHighlight();
+    }
     Object.assign(this.state.view, patch);
     this.emit('view');
   }
@@ -321,12 +371,13 @@ export class StateStore {
     const prev = this.state.electricalRuntime;
     const isPick = action === 'pick';
     this.state.electricalRuntime = {
-      action,
+      action: isPick && prev.data ? prev.action : action,
       data: isPick ? prev.data : data,
       decodedMaps: isPick ? prev.decodedMaps : decodedMaps,
-      networkHighlight: decodedMaps || prev.networkHighlight,
-      stale: false,
-      solvedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      networkHighlight: decodedMaps,
+      pickedNetworkIndex: isPick && decodedMaps ? this.state.view.networkIndex : null,
+      stale: isPick && prev.stale,
+      solvedAt: isPick && prev.data ? prev.solvedAt : new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       highlightViaIndex: null,
       highlightDiagnosticId: null,
       diagFilter: 'all',
@@ -340,6 +391,7 @@ export class StateStore {
       data: null,
       decodedMaps: null,
       networkHighlight: clearHighlight ? null : this.state.electricalRuntime.networkHighlight,
+      pickedNetworkIndex: clearHighlight ? null : this.state.electricalRuntime.pickedNetworkIndex,
       stale: false,
       solvedAt: null,
       highlightViaIndex: null,
@@ -370,11 +422,13 @@ export class StateStore {
       data: null,
       decodedMaps: null,
       networkHighlight: null,
+      pickedNetworkIndex: null,
       stale: false,
       solvedAt: null,
       highlightViaIndex: null,
     };
     this.state.view.fieldOverlayMode = 'temperature';
+    this.state.view.networkIndex = 0;
     this.state.view.activeLayer = 0;
     this.state.view.momentIdx = 0;
     this.state.view.caseIdx = 0;
@@ -395,8 +449,14 @@ export class StateStore {
   loadProject(rawObj) {
     const savedSim = rawObj && typeof rawObj === 'object' ? rawObj.savedSimulation : null;
     const migrated = migrateProjectV061(rawObj);
+    if (migrated.ecu) {
+      validateEcu(migrated.ecu);
+      useEcuSettings(migrated);
+    }
+    delete migrated.savedSimulation;
     this.state.projectRevision++;
     this.state.project = migrated;
+    this.state.history = { undo: [], redo: [] };
     this.state.board = null;
     this.state.measuredCsv = null;
     this.state.view.selectedItem = null;
@@ -436,6 +496,12 @@ export class StateStore {
       snapshotSummary: savedSim.snapshotSummary || null,
       previousSummary: null,
     };
+    if (cleanData.electrical && typeof cleanData.electrical === 'object') {
+      Object.assign(this.state.electricalRuntime, {
+        action: 'coupled', data: cleanData.electrical, stale: this.state.result.stale,
+        solvedAt: this.state.result.solvedAt,
+      });
+    }
     const nMoments = cleanData?.fields_meta?.moments || 1;
     const savedMoment = Number(savedSim.momentIdx);
     this.state.view.momentIdx =
@@ -492,6 +558,6 @@ export class StateStore {
         fieldDataB64: includeField ? encodeFloat32Base64(f32) : '',
       };
     }
-    return JSON.stringify(out, null, 2);
+    return JSON.stringify(out, null, out.ecu ? 0 : 2);
   }
 }

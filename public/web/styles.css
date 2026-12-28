@@ -1379,6 +1379,9 @@ summary:focus-visible {
 
 .comp-actions {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 55%;
   align-items: center;
   gap: 3px;
   flex-shrink: 0;
@@ -1549,6 +1552,25 @@ summary:focus-visible {
 .solve-progress-panel[hidden] {
   display: none !important;
 }
+
+/* Make room for the canvas and its zoom/mesh controls during a live review. */
+.right-stage > .solve-progress-panel {
+  position: static;
+  max-width: none;
+  margin: 0;
+  border-radius: 0;
+  flex-shrink: 0;
+  max-height: 32%;
+  overflow: auto;
+}
+.right-stage.mesh-inspection :is(#staleBanner, #gerberGuideCard, #tool2dModePill, #ctxEditBar,
+  #timelineBar, #resultsDock, #hSplitHandle, .colorbar-rail, .cad-toolbar-2d > :not(#btnZoomReset)) {
+  display: none !important;
+}
+.right-stage.mesh-inspection #canvas2d { cursor: grab !important; }
+.right-stage.mesh-inspection #canvas2d:active { cursor: grabbing !important; }
+#continueThermalSolve[hidden], #elMeshReviewPanel[hidden] { display: none !important; }
+#meshReviewInfo { line-height: 1.5; }
 
 .sp-main-row {
   display: flex;
@@ -1832,6 +1854,8 @@ summary:focus-visible {
 
 /* 2D Floating Top Display Toggle Pill */
 .canvas-top-pill {
+  max-width: calc(100% - 72px);
+  flex-wrap: wrap;
   position: absolute;
   left: 58px;
   top: 10px;
@@ -1849,6 +1873,7 @@ summary:focus-visible {
 }
 
 .canvas-top-pill .check-label {
+  white-space: nowrap;
   color: var(--hud-fg);
   font-size: 11.5px;
 }
@@ -2940,12 +2965,112 @@ dialog.cae-modal::backdrop {
 }
 
 /* Electrical & Electrothermal UI */
-.el-action-bar {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
-  margin-top: 2px;
+/* Electrical drawer: keep the current run and the tools for its mode in view. */
+#secElectrical .param-body { padding: 8px; }
+#secElectrical .check-label, #electricalFields .sub-box-title { font-size: 12px; font-weight: 600; }
+#electricalFields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
+#electricalFields .btn-xs { min-height: 25px; padding: 3px 6px; font-size: 12px; }
+#electricalFields .field select { padding-inline: 4px; }
+#electricalFields .unit { white-space: normal; }
+#electricalFields .sub-details { padding: 6px 8px; }
+#electricalFields .summary-sub { font-size: 12px; }
+#elSolverAdvanced label, #elManualGeomBox .sub-box-title { margin-block: 5px; }
+#elSolverAdvanced label { display: block; }
+#elSolverAdvanced .field { display: flex; }
+#elSolverAdvanced .note-hint { margin: 3px 0 8px; }
+#elSolverAdvanced .note-hint + div:not([hidden]) { border-top: 1px solid var(--border-subtle); }
+#electricalFields .el-via-history:has(#viaHistoryConfig[hidden]),
+#elNetRemove:disabled,
+#electricalFields:has(#elNetwork option:only-child) #elNetInfo,
+#electricalFields:has(#elThermalMode option[value="board"]:checked) #elMeshHint,
+#electricalFields:not(:has(#selElAction option[value="ampacity"]:checked)) #elFixedRatioBox,
+#electricalFields:has(#selElAction option[value="dc"]:checked) :is(.el-thermal-mesh, #elFinePanel, #elRegionPanel, #elMeshHint, #elSolverRecommendation, #elSolverAdvanced),
+.el-ports:not(:has(.el-pt-in)) #btnRunElPick,
+.el-ports:not(:has(.el-pt-in, #elPortHint:not(:empty))) #btnElClearPorts {
+  display: none !important; /* App also sets visibility inline when restoring a project. */
+}
+#electricalFields .el-ports {
+  border: 0;
+  border-bottom: 1px solid var(--border-mid);
+  border-radius: 0;
+  background: none;
+  padding: 0 0 8px;
+}
+.el-port-tools { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+#electricalFields .el-port-tools .btn { min-height: 28px; font-weight: 600; }
+.el-port-tools .btn[aria-pressed="true"], #elSolverProbe {
+  color: var(--info-text);
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+.el-ports .mini-table-wrap { max-height: 205px; }
+.el-ports :is(table, tbody) { display: block; }
+.el-ports thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#tbodyElPorts tr {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px;
+}
+#tbodyElPorts tr + tr { border-top: 1px solid var(--border-mid); }
+#tbodyElPorts td { padding: 0; border: 0; min-width: 0; }
+#tbodyElPorts td[colspan], #elManualGeomBox td[colspan] { white-space: normal; line-height: 1.45; }
+#tbodyElPorts td[colspan] { flex: 1; padding: 2px 4px !important; }
+#tbodyElPorts td:nth-child(2) { flex: 1; }
+#tbodyElPorts td:nth-child(3) { width: 53px; }
+#tbodyElPorts td:nth-child(4) { width: 46px; }
+#tbodyElPorts td:nth-child(5), #tbodyElPorts td:nth-child(6) {
+  order: 1;
+  flex: 1 0 calc(50% - 2px);
+}
+#tbodyElPorts td:has([data-field="share"]) {
+  order: 2;
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  flex: 1 0 100%;
+  gap: 5px;
+}
+#tbodyElPorts td:has([data-field="share"])::before { content: "出口份额"; color: var(--text-secondary); }
+#tbodyElPorts td:nth-child(7):has(.mono) { display: none; }
+#tbodyElPorts .el-pt-in {
+  width: 100% !important; /* Replace fixed widths from the table renderer. */
+  min-width: 0;
+  height: 24px;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-mid);
+  border-radius: 3px;
+  padding: 2px 3px;
+  font-size: 12px;
+}
+#tbodyElPorts .el-pt-in:focus { border-color: var(--accent-elec); }
+#tbodyElPorts .el-pt-in[data-field="name"] { text-align: left; }
+#tbodyElPorts .el-pt-in[data-field="share"] { width: 70px !important; }
+#tbodyElPorts input[type="number"]::-webkit-inner-spin-button { appearance: none; }
+#tbodyElPorts .region-size { align-items: center; gap: 3px; color: var(--text-secondary); font: 11px var(--font-mono); }
+#tbodyElPorts .region-size input { flex: 1; }
+#tbodyElPorts .region-size input:last-child { order: 1; }
+#tbodyElPorts td:nth-child(5) .region-size::before { content: "X"; }
+#tbodyElPorts td:nth-child(5) .region-size::after { content: "Y"; }
+#tbodyElPorts td:nth-child(6) .region-size::before { content: "W"; }
+#tbodyElPorts td:nth-child(6) .region-size::after { content: "H"; }
+#elSolverRecommendation { border-color: var(--info-border); }
+#elSolverRecommendation .note-hint { color: var(--text-secondary); }
+#elSolverRecommendation #elSolverActual { margin-top: 3px; color: var(--info-text); }
+.el-solver-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+#elSolverHeading { margin-right: auto; }
+#electricalFields .el-action-bar .btn { display: none; width: 100%; min-height: 31px; font-size: 13px; }
+#electricalFields:has(#selElAction option[value="dc"]:checked) #btnRunElDc,
+#electricalFields:has(#selElAction option[value="ampacity"]:checked) #btnRunElAmpacity,
+#electricalFields:has(#selElAction option[value="coupled"]:checked) #btnRunElCoupled { display: flex; }
 
 .el-result-host {
   display: flex;
@@ -3250,3 +3375,170 @@ kbd {
     grid-template-columns: 1fr;
   }
 }
+
+/* Electrical result snapshot and current thermal frame are separate readings. */
+#viaInspector {
+  flex: none;
+  margin-bottom: 8px;
+  padding: 6px 9px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.via-bar:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding-block: 2px;
+  color: var(--text-secondary);
+}
+.via-bar strong { color: var(--text-primary); }
+.via-bar strong.via-warning { color: var(--warn-text); }
+.via-bar .btn { font-size: 12px; padding: 3px 8px; min-height: 23px; }
+#viaSearch { width: 100px; }
+#viaList { width: 220px; }
+#viaNearby { max-height: 64px; overflow-y: auto; }
+#viaHistoryConfig[hidden] { display: none; }
+#viaInspector {
+  --via-wall-curve: #d5793b;
+  --via-board-curve: #4599dc;
+  --via-current-curve: #35a486;
+}
+.via-history-steps input { width: 6ch; margin-left: 3px; }
+.via-history-legend { font-size: 11px; }
+.via-history-legend span::before {
+  content: '';
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  margin: 0 5px 3px 0;
+  background: var(--via-curve-color);
+}
+.via-curve-wall { --via-curve-color: var(--via-wall-curve); }
+.via-curve-board { --via-curve-color: var(--via-board-curve); }
+.via-curve-current { --via-curve-color: var(--via-current-curve); }
+.via-history-chart { display: block; width: min(100%, 860px); height: auto; cursor: crosshair; }
+.via-section { overflow-x: auto; }
+.via-head, .via-layer, .via-segment {
+  display: grid;
+  width: 100%;
+  min-width: 650px;
+  grid-template-columns: 84px repeat(5, 1fr);
+  text-align: center;
+  align-items: center;
+}
+.via-head { padding: 3px 0; color: var(--text-secondary); }
+.via-layer {
+  border: 1px solid transparent;
+  background: var(--bg-card-elev);
+  color: var(--text-primary);
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.via-layer:hover, #viaInspector [aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.via-segment {
+  grid-template-columns: 84px 1.15fr 1fr 1.45fr;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.via-segment i, .via-disc::after {
+  width: 19px;
+  height: 21px;
+  border-inline: 4px solid #c48349;
+  background: var(--bg-input);
+  justify-self: center;
+}
+.via-disc { display: grid; grid-template-columns: 42px 1fr; align-items: center; }
+.via-disc::after { content: ''; box-shadow: 9px 0 0 -6px #c48349, -9px 0 0 -6px #c48349; }
+.via-disc.isolated::after { box-shadow: none; }
+.via-segment i { margin-left: 42px; }
+.via-note { margin-top: 4px; color: var(--text-secondary); font-size: 11px; }
+.el-net-controls { display: flex; gap: 4px; }
+#elNetwork { flex: 1; min-width: 0; }
+#elNetInfo { white-space: normal; line-height: 1.6; }
+#elNetName[hidden] { display: none; }
+[data-net-index][aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+
+dialog#sourcePadDialog { width: min(700px, 95vw); font-size: 12px; }
+#sourcePadDialog .mini-table-wrap { overflow: auto; max-height: 36vh; min-height: 85px; }
+#spRows input[type="number"] { width: 74px; }
+#spRows label { cursor: pointer; }
+#spRows tr:has(input:checked) { background: var(--accent-soft); }
+#spRows input[hidden] { display: none; }
+#spStatus { margin-right: auto; align-self: center; }
+#sourcePadDialog:has(#spApply:disabled) #spStatus { color: var(--warn-text); }
+
+#spPathSpec[hidden], #spPathHead[hidden], #spRows td[hidden] { display: none; }
+#spPathRows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 8px; }
+#spPathRows fieldset { min-width: 0; border: 1px solid var(--border); border-radius: 6px; }
+#spPathRows label { display: block; margin-top: 4px; }
+#spPathRows textarea { width: 100%; }
+#spRows input[type="text"] { width: 86px; }
+/* Windows STEP enclosure editor */
+#ecuDialog {
+  width: min(1060px, 95vw);
+  max-height: 92vh;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  padding: 0;
+  border-radius: 10px;
+  box-shadow: 0 20px 60px #0006;
+  font-size: 13px;
+  line-height: 1.7;
+}
+#ecuDialog[open] { display: flex; flex-direction: column; }
+#ecuDialog::backdrop { background: #080f19a8; }
+#ecuDialog [hidden] { display: none; }
+#ecuDialog header, #ecuDialog footer { background: var(--bg-card); padding: 12px 16px; }
+#ecuDialog header { border-bottom: 1px solid var(--border-mid); }
+#ecuDialog footer { border-top: 1px solid var(--border-mid); }
+#ecuDialog strong, #ecuDialog b { color: var(--text-primary); font-size: 14px; }
+#ecuDialog small { font-size: 12px; color: var(--text-muted); }
+#ecuBody { overflow: auto; padding: 14px; color: var(--text-secondary); }
+#ecuDialog .ecu-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+#ecuDialog footer .ecu-row { justify-content: flex-end; }
+#ecuFilename { flex: 1; min-width: 110px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#ecuEnableLine { margin-right: auto; }
+#ecuMessage, .ecu-warning { color: var(--warn-text, var(--accent)); overflow-wrap: anywhere; }
+#ecuMessage:not(:empty) { margin-bottom: 6px; max-height: 10vh; overflow-y: auto; }
+#ecuMain, .ecu-grid { display: grid; gap: 12px; }
+.ecu-grid { grid-template-columns: minmax(280px, 1fr) minmax(360px, 1.3fr); }
+#ecuDialog section, .ecu-results { padding: 12px; min-width: 0; border: 1px solid var(--border-mid); border-radius: 6px; background: var(--bg-card); }
+#ecuCanvas { position: relative; height: clamp(245px, 32vh, 350px); overflow: hidden; background: var(--bg-input); border-radius: 5px; margin: 7px auto; }
+#ecuPlacement .ecu-row { gap: 6px; margin-bottom: 6px; }
+#ecuPlacement .ecu-row b { margin-right: auto; }
+#ecuDialog #ecuPlacement select { width: auto; }
+#ecuPlacement .ecu-offsets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 6px 0 10px; }
+#ecuPlacement .ecu-axis { display: grid; grid-template-columns: 25px minmax(0, 1fr) 25px; align-items: center; gap: 3px; }
+#ecuPlacement .ecu-axis label { grid-column: 1 / -1; font-weight: 600; font-size: 12px; }
+#ecuDialog .ecu-axis input { min-width: 0; text-align: center; padding-inline: 2px; font-variant-numeric: tabular-nums; }
+#ecuPlacement .ecu-axis input::-webkit-inner-spin-button { appearance: none; }
+#ecuPlacement .ecu-axis button { padding: 0; height: 30px; font-size: 15px; }
+#ecuClearance { margin-top: 6px; font-variant-numeric: tabular-nums; }
+#ecuPlacementChanged { color: var(--warn-text); }
+@media (min-width: 801px) and (max-width: 975px) {
+  #ecuPlacement .ecu-axis { grid-template-columns: repeat(2, 1fr); }
+  #ecuPlacement .ecu-axis input { grid-column: 1 / -1; grid-row: 2; }
+}
+#ecuDialog .ecu-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(102px, 1fr)); gap: 8px; align-items: end; margin: 10px 0; }
+#ecuDialog .ecu-fields label { display: grid; gap: 4px; font-size: 12px; }
+#ecuDialog input[type=number], #ecuDialog select { width: 100%; min-width: 72px; height: 30px; padding: 3px 6px; color: var(--text-primary); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 4px; }
+#ecuParts, #ecuContacts { overflow: auto; max-height: 285px; margin: 8px 0; }
+#ecuParts table, .ecu-results table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; min-width: 620px; }
+#ecuParts table { min-width: 790px; }
+#ecuParts :is(th,td), .ecu-results :is(th,td) { padding: 5px 7px; text-align: right; border-bottom: 1px solid var(--border-mid); white-space: nowrap; }
+#ecuParts :is(th,td):first-child, .ecu-results :is(th,td):first-child { text-align: left; white-space: normal; min-width: 125px; max-width: 230px; overflow-wrap: anywhere; }
+#ecuParts th { position: sticky; top: 0; background: var(--bg-card-elev); }
+#ecuParts select { min-width: 94px; }
+.ecu-results { overflow: auto; margin-bottom: 12px; }
+@media (max-width: 800px) { .ecu-grid { grid-template-columns: 1fr; } }
+@media (max-width: 1240px) { #btnEcu, #btnSignalIntegrity { padding-inline: 5px; } }

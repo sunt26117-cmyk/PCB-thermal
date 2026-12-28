@@ -446,13 +446,15 @@ class Network:
         # --- Vertical conductance between layer l and l+1 (W/K)
         self.gz = np.zeros((max(L - 1, 0), ny, nx))
         self.via_blocks, self.gz_via = [], np.zeros_like(self.gz)
+        self.via_records = {}
         if L > 1:
             d = b.gap_thicknesses()                    # One value per gap (equal in the simple stack-up)
             k_gap = b.gap_properties()[0]
             self.gz[:] = k_gap[:, None, None] * cell[None] / d[:, None, None]    # Dielectric alone
             # The barrel is not added to gz: every via is a mean-potential coupling of a footprint of cells (viawell.py), appended to the matrix in
             # _assemble. gz_via keeps the point conductance in the cell of the via centre, which the Lumped model reads ring by ring (gz + gz_via)
-            self.via_blocks, self.gz_via = viawell.build(problem, d, self.S, self.cover, dx, dy, nx, ny, 0.0)
+            self.via_blocks, self.gz_via = viawell.build(problem, d, self.S, self.cover, dx, dy, nx, ny, 0.0,
+                                                        records=self.via_records)
 
         # --- Conductance to ambient (W/K): top, bottom, heatsinks and edges are kept separate
         self.g_top = np.zeros((L, ny, nx))
@@ -470,32 +472,44 @@ class Network:
             cov = coverage_fraction(s.polygon, nx, ny, dx, dy, samples=4)
             self.g_heatsink[s.layer] += s.h_extra * cell * cov
         self.g_block = np.zeros((L, ny, nx))
+        # The laminate ladder also partitions the exposed edge. At zero
+        # prescribed convection, use a unit film to get its area in m², then
+        # remove that film before assembly. Radiation can still use this area.
+        edge_board = b
+        if not b.h_side:
+            from copy import copy
+            edge_board = copy(b)
+            edge_board.h_side = 1.
+        edge_h = edge_board.h_side
         if self.laminate is not None:
-            self._add_laminate(b, cell)
+            self._add_laminate(edge_board, cell)
         if with_blocks:
             area = cell.copy()
             # The block is cut at the board outline: a cell off the board carries no block (it would be pinned to the ambient and drain the block)
             layers = blocks.extra_layers(problem, lambda poly, n: blocks.block_cover(poly, b.outline if b.has_outline() else None, nx, ny, dx, dy, self.cover), area, f, dx, dy,
                                          board_cover=self.cover)
             self._add_blocks(layers)
-        if b.h_side and self.mesh_polygon is not None:
+        if self.mesh_polygon is not None:
             # Edge of a non-rectangular board: the length of the outline inside every cell times the slab thickness
             edge = self._edge_lengths()
-            self.g_side[:L] += b.h_side * slab[:, None, None] * edge[None]
-        elif b.h_side:
+            self.g_side[:L] += edge_h * slab[:, None, None] * edge[None]
+        else:
             # Each edge cell exposes a face of (cell edge length) x (slab thickness)
             sl = slab[:, None]
-            self.g_side[:L, :, 0] += b.h_side * dy * sl
-            self.g_side[:L, :, -1] += b.h_side * dy * sl
-            self.g_side[:L, 0, :] += b.h_side * dx * sl
-            self.g_side[:L, -1, :] += b.h_side * dx * sl
+            self.g_side[:L, :, 0] += edge_h * dy * sl
+            self.g_side[:L, :, -1] += edge_h * dy * sl
+            self.g_side[:L, 0, :] += edge_h * dx * sl
+            self.g_side[:L, -1, :] += edge_h * dx * sl
         # The faces of the imported layers are built on the sheet the copper node keeps after the rule: keep the sheet before it and the two-phase values of a pixel
         self._lateral = None
         self._face_context = None
         if self.copper is not None and self.copper.mapping != "fill" and assemble:
             # (sheet of the copper nodes before the rule, sheet of a pixel with copper, sheet of a bare pixel), the last two per layer in W/K
             self._face_context = (self.S[:L].copy(), m.k_copper * t_cu + k_lam * (slab - t_cu), k_lam * slab)
-        pin_extra = self._add_ladder(b, cell) if use_rule else None      # After the edge conductance: the new nodes take their share of it from the copper nodes
+        pin_extra = self._add_ladder(edge_board, cell) if use_rule else None
+        if not b.h_side:
+            self.side_area = self.g_side
+            self.g_side = np.zeros_like(self.side_area)
         self.aperture = None
         if self.cut_links:
             # Open fraction of every interior face (only the board edge/holes/slots cut a face); blocks cross-slot conduction.
@@ -593,7 +607,8 @@ class Network:
         @return Boolean array (new layers, ny, nx) of the new nodes that are pinned (unused or off the board), or None when no layer was added.
         """
         edge = self._edge_lengths() if b.h_side else np.zeros((self.ny, self.nx))
-        plans = laminate.plan_gaps(b, self.fill, self.dx, self.active, edge=edge)
+        # Do not change the laminate DOF policy when measuring edge area.
+        plans = laminate.plan_gaps(self.problem.board, self.fill, self.dx, self.active, edge=edge)
         res = laminate.build(b, self.fill, cell, self.cover, self.active, edge, self.S, self.C, self.gz, self.g_bottom, self.g_side, plans)
         self.S, self.C, self.gz, self.g_bottom, self.g_side = res.S, res.C, res.gz, res.g_bottom, res.g_side
         self.ladder, self.drop = res.ladder, res.ladder.drop

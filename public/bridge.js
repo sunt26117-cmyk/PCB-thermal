@@ -85,6 +85,7 @@ async function detectNativeBackend() {
     nativeToken = String(info.token);
     nativeBackend = String(info.backend || 'SciPy 64-bit');
     window.__NATIVE_DESKTOP__ = true;
+    window.__SOLVER_CAPS__ = info.capabilities || { cpus: info.cpus };
     setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
     hideServerOnlyElements();
     return true;
@@ -95,7 +96,7 @@ async function detectNativeBackend() {
 
 async function nativeRequest(path, o) {
   const endpoint = '/api/solve' + path;
-  const isBinary = path === '/archive';
+  const isBinary = path === '/archive' || path === '/ecu-step';
   const body = isBinary
     ? o.body instanceof Uint8Array
       ? o.body
@@ -109,7 +110,7 @@ async function nativeRequest(path, o) {
       : crypto.randomUUID();
   ctrl.job = jobId;
   activeAbort = ctrl;
-  const isSolveAction = path === '/run' || path === '/submodel';
+  const isSolveAction = ['/run', '/submodel', '/ecu-step', '/recommend'].includes(path);
   if (isSolveAction) activeSolveJobId = jobId;
   try {
     const res = await fetch(endpoint, {
@@ -238,6 +239,36 @@ window.readDesktopStatus = async (signal, jobId = '') => {
   if (!response.ok) throw Error('无法读取原生进程状态');
   return response.json();
 };
+
+// Mesh requests must leave the original solve and its cancel handle intact.
+async function desktopMeshRequest(jobId, meshId, signal, resume) {
+  if (!nativeMode || !jobId || !meshId || (activeSolveJobId && activeSolveJobId !== jobId)) {
+    throw Object.assign(Error('网格作业已过期'), { status: 409 });
+  }
+  const headers = { 'X-Desktop-Token': nativeToken };
+  let path;
+  if (resume) {
+    path = '/api/solve/resume';
+    headers['X-Requested-With'] = 'BLDC-Thermal-Desktop';
+    headers['X-Solver-Job'] = jobId;
+    headers['X-Mesh-Id'] = meshId;
+  } else {
+    path = '/api/mesh-preview?' + new URLSearchParams({ job: jobId, mesh: meshId });
+  }
+  const response = await fetch(path, { method: resume ? 'POST' : 'GET', headers, signal, cache: 'no-store' });
+  if (!response.ok) {
+    const message = response.status === 409 ? '网格已过期或已处理' : (resume ? '继续热仿真失败' : '读取热网格失败');
+    throw Object.assign(Error(message), { status: response.status });
+  }
+  const result = await response.json();
+  if (resume ? result.resumed !== true : result.job_id !== jobId || result.mesh_id !== meshId) {
+    throw Object.assign(Error('网格响应与当前作业不匹配'), { status: 409 });
+  }
+  return result;
+}
+
+window.readDesktopMesh = (jobId, meshId, signal) => desktopMeshRequest(jobId, meshId, signal, false);
+window.resumeDesktopMesh = (jobId, meshId, signal) => desktopMeshRequest(jobId, meshId, signal, true);
 
 window.localRequest = localRequest;
 window.restartThermalEngine = restartEngine;

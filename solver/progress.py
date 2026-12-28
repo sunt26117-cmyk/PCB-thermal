@@ -99,6 +99,7 @@ _ALLOWED_FIELDS = frozenset({
     'message',
     'adaptive_solver',
     'adaptive_fallback',
+    'amgcl_reason',
     'cg_iterations',
     'cg_residual_W',
     'direct_est_mb',
@@ -112,6 +113,32 @@ _FLOAT_FIELDS = frozenset({'sim_time_s', 'sim_time_total_s', 'cg_residual_W',
 _MAX_STR_LEN = 180
 
 _TLS = threading.local()
+
+
+@contextmanager
+def mesh_scope(callback):
+    """Optional desktop rendezvous, kept separate from throttled progress."""
+    previous = getattr(_TLS, 'mesh_callback', None)
+    _TLS.mesh_callback = callback
+    try:
+        yield
+    finally:
+        _TLS.mesh_callback = previous
+
+
+def mesh_active():
+    return getattr(_TLS, 'mesh_callback', None) is not None
+
+
+def publish_mesh(payload, pause=False):
+    # Unlike ordinary progress, a failed rendezvous must never silently
+    # continue a solve that the user explicitly asked to pause.
+    callback = getattr(_TLS, 'mesh_callback', None)
+    if callback is None:
+        if pause:
+            raise ValueError('当前运行方式无法在网格生成后暂停，请使用桌面端')
+        return
+    callback(payload, pause)
 
 
 def _scopes():
@@ -200,6 +227,10 @@ class _Scope:
 
     def build_payload(self):
         st = self.state
+        # The desktop caches the plan at task entry. Avoid repeating it in
+        # detailed events so a translated diagnostic fits the 1 KiB envelope.
+        send_plan = self.phase_idx <= 1 or not (
+            st.get('adaptive_solver') or st.get('message') or self.sub_state_stack)
         return {
             'job_id': self.job_id,
             'seq': self.seq,
@@ -209,7 +240,8 @@ class _Scope:
             'phase_total': len(self.phases) if self.phases else None,
             'phase_id': self.phase_id or None,
             'phase_label': self.phase_label or None,
-            'phases': [{'id': pid, 'label': plabel} for pid, plabel in self.phases] if self.phases else None,
+            'phases': ([{'id': pid, 'label': plabel} for pid, plabel in self.phases]
+                       if self.phases and send_plan else None),
             'sub_state': self.sub_state_stack[-1] if self.sub_state_stack else None,
             'sim_time_s': st.get('sim_time_s'),
             'sim_time_total_s': st.get('sim_time_total_s'),
@@ -225,6 +257,10 @@ class _Scope:
             'message': st.get('message'),
             'adaptive_solver': st.get('adaptive_solver'),
             'adaptive_fallback': st.get('adaptive_fallback'),
+            # A CPU probe may use a different factor from the main pulse.
+            'amgcl_reason': (st.get('amgcl_reason') if not self.sub_state_stack
+                             and st.get('actual_backend') != 'gpu'
+                             and st.get('adaptive_solver') in ('cg', 'cg+amg', 'cg+jacobi') else None),
             'cg_iterations': st.get('cg_iterations'),
             'cg_residual_W': st.get('cg_residual_W'),
             'direct_est_mb': st.get('direct_est_mb'),

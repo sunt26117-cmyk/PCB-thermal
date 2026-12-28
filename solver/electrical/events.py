@@ -124,16 +124,7 @@ class ExceedanceTracker:
         current = self.load.current * float(scale)
         if not current:
             return math.inf, 0.0
-        circuit = self.load.circuit
-        saved_v = circuit._last_voltage
-        saved_r = circuit._last_resistance
-        try:
-            circuit.load(current, state, self.load.ambient)
-            voltage = circuit._last_voltage[circuit.terminals]
-            drop = float(np.max(np.abs(voltage[0] - voltage[1:])) * current * 1000.0)
-        finally:
-            circuit._last_voltage = saved_v
-            circuit._last_resistance = saved_r
+        drop = self.load.circuit.probe_drop(current, state, self.load.ambient)
         return self.load.drop_limit - drop, drop
 
     def _finalize_record(self, info, time_s, bracket_s, linear_s, method, evals):
@@ -332,14 +323,20 @@ class ExceedanceTracker:
         m1_t, info1_t = self.evaluate_thermal(after)
         self.load._record_substep_thermal(after, t0 + dt, m1_t, info1_t)
 
+        m1_v, drop1 = self.evaluate_drop(after, scale)
+        self.load.drop = max(self.load.drop, drop1)
         if self.first is not None:
             return
 
         m0_t, info0_t = self.evaluate_thermal(before)
+        self.load._record_substep_thermal(before, t0, m0_t, info0_t)
         m0_v, drop0 = self.evaluate_drop(before, scale)
-        m1_v, drop1 = self.evaluate_drop(after, scale)
+        self.load.drop = max(self.load.drop, drop0)
 
         candidates = []
+        midpoint = None
+        check_mid = self.cfg['enabled'] and self.cfg['midpoint_check'] and dt > 2.*self.cfg['time_tol_s']
+        mid_dt = .5 * dt
 
         # Case 1: Already exceeded at start of substep (e.g. step-change voltage drop or hot IC).
         if m0_t < 0.0:
@@ -351,16 +348,17 @@ class ExceedanceTracker:
                 'temperature', m0_t, m1_t, info1_t, linear_t,
             )
             candidates.append((rec_t['time_s'], rec_t))
-        elif self.cfg['enabled'] and self.cfg['midpoint_check'] and dt > 2.0 * self.cfg['time_tol_s']:
+        elif check_mid:
             # Level-3 non-monotonic guard: check midpoint when near the limit or cooling back down.
             near_band = max(10.0, 0.25 * max(1.0, self.load.limit - self.load.ambient))
-            if min(m0_t, m1_t) <= near_band or m1_t > m0_t:
-                mid_dt = 0.5 * dt
-                mid_state = stepper.probe_step(before, t0, mid_dt, scale, weight,
+            if (min(m0_t, m1_t) <= near_band or m1_t > m0_t or
+                    (powered and self.load.drop_limit < 1e11 and min(m0_v, m1_v) >= 0.)):
+                midpoint = stepper.probe_step(before, t0, mid_dt, scale, weight,
                                                boundary_at=boundary_at, forced=forced)
-                mm_t, infom_t = self.evaluate_thermal(mid_state)
+                mm_t, infom_t = self.evaluate_thermal(midpoint)
+                self.load._record_substep_thermal(midpoint, t0 + mid_dt, mm_t, infom_t)
                 if mm_t < 0.0:
-                    linear_t, _ = self._predict_earliest_thermal_crossing(before, mid_state, t0, mid_dt)
+                    linear_t, _ = self._predict_earliest_thermal_crossing(before, midpoint, t0, mid_dt)
                     rec_t = self._refine_interval(
                         stepper, before, t0, mid_dt, scale, weight, boundary_at, forced,
                         'temperature', m0_t, mm_t, infom_t, linear_t,
@@ -368,15 +366,24 @@ class ExceedanceTracker:
                     candidates.append((rec_t['time_s'], rec_t))
 
         if powered and self.load.drop_limit < 1e11:
+            drop_dt = dt
+            if check_mid and min(m0_v, m1_v) >= 0.:
+                if midpoint is None:
+                    midpoint = stepper.probe_step(before, t0, mid_dt, scale, weight,
+                                                  boundary_at=boundary_at, forced=forced)
+                mm_v, drop_mid = self.evaluate_drop(midpoint, scale)
+                self.load.drop = max(self.load.drop, drop_mid)
+                if mm_v < 0.:
+                    m1_v, drop1, drop_dt = mm_v, drop_mid, mid_dt
             if m0_v < 0.0:
                 info0_v = dict(constraint='drop', drop_mV=drop0)
                 candidates.append((t0, self._finalize_record(info0_v, t0, (t0, t0), t0, 'step_start', 0)))
             elif m1_v < 0.0:
                 info1_v = dict(constraint='drop', drop_mV=drop1)
                 denom = m0_v - m1_v
-                linear_v = t0 + (m0_v / denom if denom > 0.0 else 0.5) * dt
+                linear_v = t0 + (m0_v / denom if denom > 0.0 else 0.5) * drop_dt
                 rec_v = self._refine_interval(
-                    stepper, before, t0, dt, scale, weight, boundary_at, forced,
+                    stepper, before, t0, drop_dt, scale, weight, boundary_at, forced,
                     'drop', m0_v, m1_v, info1_v, linear_v,
                 )
                 candidates.append((rec_v['time_s'], rec_v))

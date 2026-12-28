@@ -470,8 +470,9 @@ def build_components(parts_dict, flashes, box, n_layers):
             poly_local = [[round(to_local(pt[0], pt[1])[0], 3), round(to_local(pt[0], pt[1])[1], 3)] for pt in obj['poly']]
 
         # Match copper pads: first by explicit ref attribute, else by proximity on same layer
-        matched = list(by_ref.get(ref, []))
-        if not matched:
+        matched = [f for f in by_ref.get(ref, []) if f[0] == layer]
+        has_tag = bool(matched)
+        if not matched and ref not in by_ref:
             near = []
             for f in by_layer.get(layer, []):
                 dist = math.hypot(f[1] - lx, f[2] - ly)
@@ -479,8 +480,8 @@ def build_components(parts_dict, flashes, box, n_layers):
                 if dist <= max(2.6, pad_rad + 1.0):
                     near.append((dist, f))
             near.sort(key=lambda t: t[0])
-            matched = [f for _, f in near[:32]]
-        else:
+            matched = [f for _, f in near[:32] if not f[5]]
+        elif matched:
             # Also catch unattached exposed thermal pads (e.g. QFN center EP) inside component pad bbox
             min_x = min(f[1] - f[3] / 2.0 for f in matched)
             max_x = max(f[1] + f[3] / 2.0 for f in matched)
@@ -524,7 +525,9 @@ def build_components(parts_dict, flashes, box, n_layers):
             h=round(ch, 3),
             poly=poly_local,
             pad_count=len(matched),
-            pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in matched[:24]],
+            pads=[[round(float(v), 6) for v in f[1:5]] for f in matched[:256]],
+            pad_labels=[str(f[6] or '') if f[5] else '位置候选' for f in matched[:256]],
+            pad_match='ref' if has_tag else 'proximity',
             source=obj.get('source', 'pos'),
         ))
         seen_refs.add(ref)
@@ -535,6 +538,7 @@ def build_components(parts_dict, flashes, box, n_layers):
             continue
         grp_sorted = sorted(grp, key=lambda f: f[3] * f[4], reverse=True)
         layer = grp_sorted[0][0]
+        grp_sorted = [f for f in grp_sorted if f[0] == layer]
         min_x = min(f[1] - f[3] / 2.0 for f in grp_sorted)
         max_x = max(f[1] + f[3] / 2.0 for f in grp_sorted)
         min_y = min(f[2] - f[4] / 2.0 for f in grp_sorted)
@@ -549,7 +553,8 @@ def build_components(parts_dict, flashes, box, n_layers):
             h=round(max(0.8, max_y - min_y), 3),
             poly=None,
             pad_count=len(grp_sorted),
-            pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in grp_sorted[:24]],
+            pads=[[round(float(v), 6) for v in f[1:5]] for f in grp_sorted[:256]],
+            pad_labels=[str(f[6] or '') for f in grp_sorted[:256]],
             source='x2',
         ))
         seen_refs.add(ref)
@@ -592,7 +597,7 @@ def build_components(parts_dict, flashes, box, n_layers):
                     h=round(max(1.0, max_y - min_y), 3),
                     poly=None,
                     pad_count=len(cluster),
-                    pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in cluster[:24]],
+                    pads=[[round(float(v), 6) for v in f[1:5]] for f in cluster[:256]],
                     source='ic_cluster',
                 ))
 

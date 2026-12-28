@@ -48,7 +48,7 @@ if sys.platform == "win32" and os.environ.get("PCB_THERMAL_DISABLE_PARDISO") != 
         os.environ["PYPARDISO_MKL_RT"] = str(_runtime)
 
 MAX_BODY_BYTES = 128 * 1024 * 1024  # 128 MB cap for large Gerber ZIP uploads
-ALLOWED_SOLVE_PATHS = frozenset({"archive", "parts", "preview", "run", "submodel"})
+ALLOWED_SOLVE_PATHS = frozenset({"archive", "parts", "preview", "run", "submodel", "ecu-step", "recommend"})
 
 
 def resolve_app_paths() -> dict[str, Path]:
@@ -153,6 +153,10 @@ def _new_active_progress(job_id: str, action: str, cpu_backend_label: str) -> di
         message=None,
         adaptive_solver=None,
         adaptive_fallback=None,
+        amgcl_reason=None,
+        mesh_id=None,
+        mesh_paused=False,
+        _mesh_payload=None,
         cg_iterations=None,
         cg_residual_W=None,
         direct_est_mb=None,
@@ -221,7 +225,7 @@ def _apply_progress_payload(active: dict, payload: dict, now: float) -> None:
         'sub_state', 'sim_time_s', 'sim_time_total_s', 'accepted_steps', 'planned_steps',
         'picard_iteration', 'requested_backend', 'actual_backend', 'fallback_reason',
         'thermal_mesh', 'frames_done', 'frames_total', 'message',
-        'adaptive_solver', 'adaptive_fallback', 'cg_iterations', 'cg_residual_W',
+        'adaptive_solver', 'adaptive_fallback', 'amgcl_reason', 'cg_iterations', 'cg_residual_W',
         'direct_est_mb', 'direct_budget_mb',
     ):
         if key in payload:
@@ -251,6 +255,9 @@ def _serialize_active_progress(active: dict | None, now: float) -> dict | None:
         seq=active['seq'],
         elapsed_s=round(max(0.0, now - active['started_mono']), 2),
         stale_s=round(max(0.0, now - active['last_event_mono']), 2),
+        mesh_id=active['mesh_id'],
+        mesh_ready=active['_mesh_payload'] is not None,
+        mesh_paused=active['mesh_paused'],
         timing_note='approximate_parent_receipt',
         task_type=active['task_type'],
         task_label=active['task_label'],
@@ -275,6 +282,7 @@ def _serialize_active_progress(active: dict | None, now: float) -> dict | None:
         message=active['message'],
         adaptive_solver=active['adaptive_solver'],
         adaptive_fallback=active['adaptive_fallback'],
+        amgcl_reason=active['amgcl_reason'],
         cg_iterations=active['cg_iterations'],
         cg_residual_W=active['cg_residual_W'],
         direct_est_mb=active['direct_est_mb'],
@@ -328,6 +336,7 @@ def _finalize_progress(active: dict | None, status: str, error: str | None, peak
         thermal_mesh=active['thermal_mesh'],
         adaptive_solver=active['adaptive_solver'],
         adaptive_fallback=active['adaptive_fallback'],
+        amgcl_reason=active['amgcl_reason'],
         cg_iterations=active['cg_iterations'],
         cg_residual_W=active['cg_residual_W'],
         direct_est_mb=active['direct_est_mb'],
@@ -336,6 +345,31 @@ def _finalize_progress(active: dict | None, status: str, error: str | None, peak
         peak_solver_bytes=peak_bytes,
         finished_at=time.time(),
     )
+
+
+def _amgcl_available():
+    if not getattr(sys, 'frozen', False):
+        return False
+    # A bundled DLL can still have an unavailable OpenMP or VC runtime.
+    try:
+        from adaptive.native_amg import _load_library
+        return _load_library() is not None
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+def solver_capabilities():
+    from importlib.util import find_spec
+    from electrical.cudss_backend import LIBS
+    frozen = bool(getattr(sys, 'frozen', False))
+    base = PATHS['base']
+    root = Path(os.environ.get('PCB_THERMAL_CUDA_ROOT') or
+                (base if frozen else Path(sys.prefix) / 'Lib' / 'site-packages'))
+    return dict(cpus=os.cpu_count() or 1,
+                amgcl=_amgcl_available(),
+                cad=(base/'cad'/'OCP'/'__init__.py').is_file() if frozen else find_spec('OCP') is not None,
+                cudss=(os.environ.get('PCB_THERMAL_DISABLE_GPU') != '1' and root.is_absolute()
+                       and all((root/name).is_file() for name in LIBS)))
 
 
 class _SolverRuntime:
@@ -379,13 +413,24 @@ class _SolverRuntime:
         except Exception as exc:
             return f"加载异常: {exc}"
 
-    def dispatch(self, action: str, raw_body: bytes, progress_emit=None, job_id: str = "") -> tuple[bytes, bytes | None]:
+    def dispatch(self, action: str, raw_body: bytes, progress_emit=None, job_id: str = "",
+                 mesh_emit=None) -> tuple[bytes, bytes | None]:
         """Run a solver action and return (json_utf8_bytes, optional_float32_bytes)."""
         self.ensure_loaded()
         with self._lock:
             self._engine.LAST_FIELD_BYTES = None
             with self._progress.progress_scope(progress_emit, job_id=job_id):
-                if action == "archive":
+                if action == "ecu-step":
+                    # The parent retires this worker after importing, including
+                    # on cancellation. Never accept a library path from the UI.
+                    if getattr(sys, 'frozen', False):
+                        cad = PATHS['base'] / 'cad'
+                        if cad.is_dir():
+                            sys.path.insert(0, str(cad))
+                    from ecu_step import read_step
+                    with self._progress.task_scope("ecu-step", "读取 STEP 装配和实体"):
+                        value = read_step(raw_body)
+                elif action == "archive":
                     with self._progress.task_scope("archive", "解析 Gerber 压缩包"):
                         value = self._archive(raw_body)
                 else:
@@ -393,12 +438,17 @@ class _SolverRuntime:
                     if action == "parts":
                         with self._progress.task_scope("parts", "解析元件与焊盘"):
                             value = self._parts(payload)
+                    elif action == "recommend":
+                        from electrical.coupling import probe_solver
+                        with self._progress.task_scope("recommend", "初算电流与热网格"):
+                            value = probe_solver(payload)
                     elif action == "submodel":
                         value = self._submodel.run_submodel_ui(payload)
                     elif action == "preview":
                         value = self._engine.run(payload, True)
                     elif action == "run":
-                        value = self._engine.run(payload, False)
+                        with self._progress.mesh_scope(mesh_emit):
+                            value = self._engine.run(payload, False)
                     else:
                         raise ValueError(f"Unsupported solver action: {action}")
 
@@ -408,7 +458,7 @@ class _SolverRuntime:
             return json_bytes, field_bytes
 
 
-def _solver_child(pipe):
+def _solver_child(pipe, resume_reader):
     runtime = _SolverRuntime()
     try:
         while True:
@@ -427,11 +477,19 @@ def _solver_child(pipe):
                 except Exception:
                     pass
 
+            def _mesh(payload, pause=False):
+                # One nonce per publication, including a second mesh for a
+                # limit recheck. Keep the same stack, matrix and worker alive.
+                mesh_id = secrets.token_hex(16)
+                pipe.send(('mesh', job_id, (mesh_id, bool(pause), payload)))
+                if pause and resume_reader.recv() != (job_id, mesh_id):
+                    raise ValueError('网格继续请求与当前作业不匹配')
+
             try:
                 value = (
                     runtime.backend_name
                     if action == '_backend'
-                    else runtime.dispatch(action, raw, progress_emit=_emit, job_id=job_id)
+                    else runtime.dispatch(action, raw, progress_emit=_emit, job_id=job_id, mesh_emit=_mesh)
                 )
                 pipe.send(('result', job_id, value))
                 del value
@@ -444,6 +502,7 @@ def _solver_child(pipe):
     except (EOFError, OSError):
         pass
     finally:
+        resume_reader.close()
         pipe.close()
 
 
@@ -453,7 +512,7 @@ class _ProcessRuntime:
     def __init__(self):
         self.serial = threading.Lock()
         self.state = threading.Lock()
-        self.worker = self.pipe = self.active = None
+        self.worker = self.pipe = self._resume_writer = self.active = None
         self.closed = False
         self.jobs = {}
         self.early_cancels = {}
@@ -482,23 +541,57 @@ class _ProcessRuntime:
             self.worker.join()
             self.worker.close()
             self.pipe.close()
-            self.worker = self.pipe = None
+            self._resume_writer.close()
+            self.worker = self.pipe = self._resume_writer = None
 
     def _start(self):
         if self.worker is None or not self.worker.is_alive():
             self._discard()
             ctx = multiprocessing.get_context('spawn')
             parent, child = ctx.Pipe()
-            worker = ctx.Process(target=_solver_child, args=(child,), daemon=True)
+            # Resume never enters the task pipe, even if the HTTP request
+            # races cancellation, worker replacement or a queued solve.
+            reader, writer = ctx.Pipe(duplex=False)
+            worker = ctx.Process(target=_solver_child, args=(child, reader), daemon=True)
             try:
                 worker.start()
             except BaseException:
                 parent.close()
+                writer.close()
                 raise
             finally:
                 child.close()
-            self.worker, self.pipe = worker, parent
+                reader.close()
+            self.worker, self.pipe, self._resume_writer = worker, parent, writer
             self._active_progress = None
+
+    def _mesh_locked(self, job, mesh_id):
+        active = self._active_progress
+        if (not job or not mesh_id or self.closed or self.active != job or self.jobs.get(job) is not False
+                or active is None or active['job_id'] != job or active['mesh_id'] != mesh_id
+                or self.worker is None or not self.worker.is_alive()):
+            return None
+        return active
+
+    def take_mesh(self, job, mesh_id):
+        with self.state:
+            active = self._mesh_locked(job, mesh_id)
+            if active is None or active['_mesh_payload'] is None:
+                return None
+            payload, active['_mesh_payload'] = active['_mesh_payload'], None
+            return dict(job_id=job, mesh_id=mesh_id, paused=active['mesh_paused'], payload=payload)
+
+    def resume_mesh(self, job, mesh_id):
+        with self.state:
+            active = self._mesh_locked(job, mesh_id)
+            if active is None or not active['mesh_paused']:
+                return False
+            try:
+                self._resume_writer.send((job, mesh_id))
+            except (EOFError, OSError):
+                return False
+            active.update(mesh_paused=False, last_event_mono=time.monotonic())
+            return True
 
     def cancel(self, job):
         with self.state:
@@ -512,6 +605,8 @@ class _ProcessRuntime:
                 return False
             self.jobs[job] = True
             if job == self.active and self.worker and self.worker.is_alive():
+                if self._active_progress is not None:
+                    self._active_progress.update(mesh_id=None, mesh_paused=False, _mesh_payload=None)
                 mem = working_set_bytes(self.worker.pid)
                 if self._active_progress is not None and mem:
                     self._active_progress['peak_solver_bytes'] = mem.get('peak')
@@ -599,6 +694,17 @@ class _ProcessRuntime:
                             if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                                 print(f"[progress] ignored stale worker message for {msg_job}: {kind}", file=sys.stderr)
                             continue
+                        if kind == 'mesh' and action == 'run':
+                            with self.state:
+                                active = self._active_progress
+                                if (active is not None and active['job_id'] == job
+                                        and not self.closed and not self.jobs[job]):
+                                    active.update(mesh_id=payload[0], mesh_paused=payload[1],
+                                                  _mesh_payload=payload[2], last_event_mono=time.monotonic())
+                            # Do not retain the large IPC tuple while blocked
+                            # in recv after the browser has taken the mesh.
+                            del msg, payload, active
+                            continue
                         if kind == 'progress':
                             try:
                                 if not track_progress:
@@ -630,7 +736,9 @@ class _ProcessRuntime:
                     with self.state:
                         cancelled = self.jobs[job] or self.closed
                         outcome = 'cancelled' if cancelled else 'error'
-                        outcome_err = 'Solve cancelled' if cancelled else 'Solver process exited. Retry with a coarser mesh.'
+                        outcome_err = ('Solve cancelled' if cancelled else
+                                       'STEP 解析进程意外退出，请检查文件或导出简化装配后重试。' if action == 'ecu-step' else
+                                       'Solver process exited. Retry with a coarser mesh.')
                         self._discard(
                             final_status=outcome if track_progress else None,
                             final_error=outcome_err if track_progress else None,
@@ -665,7 +773,7 @@ class _ProcessRuntime:
                     self.active = None
                     if track_progress:
                         self._sampler.set_busy(False, None)
-                    if self.jobs.pop(job, False):
+                    if self.jobs.pop(job, False) or action == 'ecu-step':
                         self._discard()
 
 
@@ -741,7 +849,7 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 )
                 return
 
-            if route == "/api/runtime-status":
+            if route in ("/api/runtime-status", "/api/mesh-preview"):
                 valid = self._is_allowed_loopback_request() and secrets.compare_digest(
                     self.headers.get("X-Desktop-Token", ""), session_token)
                 if not valid:
@@ -749,6 +857,15 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                     return
                 query = urllib.parse.parse_qs(parsed.query)
                 req_job = (query.get("job") or [""])[0]
+                if route == "/api/mesh-preview":
+                    preview = None
+                    if len(query.get("job", ())) == len(query.get("mesh", ())) == 1:
+                        preview = runtime.take_mesh(req_job, query["mesh"][0])
+                    if preview is None:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": "网格尚未生成、已读取或已过期"})
+                    else:
+                        self._send_json(HTTPStatus.OK, preview)
+                    return
                 self._send_json(HTTPStatus.OK, runtime.status_snapshot(req_job))
                 return
 
@@ -763,6 +880,7 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                         "version": "1.0.0",
                         "backend": runtime.backend_name,
                         "cpus": os.cpu_count() or 1,
+                        "capabilities": solver_capabilities(),
                         "python": sys.version.split()[0],
                         "token": session_token,
                     },
@@ -816,6 +934,14 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
 
             action = parsed.path[len("/api/solve/"):].strip("/")
             job = self.headers.get("X-Solver-Job", "")
+            if action == "resume":
+                mesh_id = self.headers.get("X-Mesh-Id", "")
+                if (len(self.headers.get_all("X-Solver-Job", [])) == len(self.headers.get_all("X-Mesh-Id", [])) == 1
+                        and runtime.resume_mesh(job, mesh_id)):
+                    self._send_json(HTTPStatus.OK, {"resumed": True})
+                else:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "网格已过期或当前未暂停"})
+                return
             if action == "cancel":
                 self._send_json(HTTPStatus.OK, {"cancelled": runtime.cancel(job)})
                 return
@@ -829,7 +955,8 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
                 return
 
-            if length < 0 or length > MAX_BODY_BYTES:
+            limit = 64 * 1024**2 if action == 'ecu-step' else MAX_BODY_BYTES
+            if length < 0 or length > limit:
                 self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Payload too large"})
                 return
 

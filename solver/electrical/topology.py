@@ -100,10 +100,15 @@ class Topology:
         self._conflict_mask = None
         rings = board.rings()
         rings_mm = tuple(np.asarray(ring, dtype=float) * 1000.0 for ring in rings) if rings else ()
+        def guard_mask(ny, nx):
+            pixels = int(self.layers)*int(ny)*int(nx)
+            require(0 < pixels <= 50000000 and pixels * 18 < memory.limit_bytes(),
+                    '电气掩膜超出预算，请增大 pixel_mm 或减小模型')
         if source is not None:
             # One shared truth for the electrical network, the adaptive
             # thermal mesh and the local submodel.
             from pcbthermal.raster_topology import RasterTopology
+            guard_mask(*source.raster(source.layers[0]).shape)
             rt = RasterTopology(problem, artwork)
             self.raster_topology = rt
             self.pitch = rt.pitch
@@ -119,6 +124,7 @@ class Topology:
             self.pitch = cfg['pixel_mm']
             self.nx = math.ceil(self.width/self.pitch - 1e-8)
             self.ny = math.ceil(self.height/self.pitch - 1e-8)
+            guard_mask(self.ny,self.nx)
             self.x = (np.arange(self.nx) + .5) * self.pitch
             self.y = self.height - (self.ny - np.arange(self.ny) - .5) * self.pitch
             foil = np.zeros((self.layers, self.ny, self.nx), bool)
@@ -149,9 +155,6 @@ class Topology:
             if cfg.get('rects') or any(z.fill for z in problem.zones):
                 self._enforce_vector_copper(foil, cfg, rings_mm, artwork)
 
-        pixels = self.layers * self.ny * self.nx
-        require(pixels * 18 < memory.limit_bytes() and pixels <= 50000000,
-                '电气掩膜超出预算，请增大 pixel_mm 或减小模型')
         self.warnings = []
         if self._conflict_mask is None:
             self._conflict_mask = np.zeros(foil.shape, dtype=bool)

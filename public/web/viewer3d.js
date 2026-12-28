@@ -9,6 +9,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { assemblyMesh } from './ecu-view.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   buildColormapLUT,
@@ -542,15 +543,19 @@ export class PCBViewer3D {
     const w = this.boardMeta?.w || this.projectRef?.w || 100;
     const h = this.boardMeta?.h || this.projectRef?.h || 72;
     const total = this.stackInfo?.total || this.projectRef?.thick || 1.6;
-    const zScale = this.viewRef?.view3d?.zScale ?? 3.0;
-    const explode = this.viewRef?.view3d?.explode ?? 0.0;
+    const cad = this.projectRef?.ecu?.enabled;
+    const zScale = cad ? 1 : this.viewRef?.view3d?.zScale ?? 3.0;
+    const explode = cad ? 0 : this.viewRef?.view3d?.explode ?? 0.0;
     const L = this.stackInfo?.L || this.projectRef?.layers || 2;
     const stackHalfH = (total * zScale + Math.max(0, L - 1) * explode) * 0.5;
 
     // Scene half-extents including small margin for components and convection arrows
-    const extX = w * 0.55;
-    const extZ = h * 0.55;
-    const extY = Math.max(stackHalfH + 5, Math.min(w, h) * 0.12);
+    const extents = new THREE.Vector3(w * 0.55, Math.max(stackHalfH + 5, Math.min(w, h) * 0.12), h * 0.55);
+    if (cad) {
+      const box = new THREE.Box3().setFromObject(this.enclosureGroup);
+      extents.max(box.max).max(box.min.negate());
+    }
+    const { x: extX, y: extY, z: extZ } = extents;
 
     const dir = dirVec.clone().normalize();
     const worldUp =
@@ -633,7 +638,8 @@ export class PCBViewer3D {
    */
   _computeStackHeights(project, board) {
     const L = board?.layers || project.layers || 2;
-    const cuMm = (project.cu || Array(L).fill(35)).map((u) => Math.max(0.012, Number(u || 35) / 1000));
+    const cad = project.ecu?.enabled;
+    const cuMm = (project.cu || Array(L).fill(35)).map((u) => Math.max(cad ? 0 : 0.012, Number(u || 35) / 1000));
     const gaps =
       board?.stackup_gaps && board.stackup_gaps.length === Math.max(0, L - 1)
         ? board.stackup_gaps
@@ -650,7 +656,7 @@ export class PCBViewer3D {
       layerY.push(cursor - cuMm[k] / 2);
       cursor -= cuMm[k];
       if (k < L - 1) {
-        const g = Math.max(0.03, Number(gaps[k] || 0.2));
+        const g = cad ? Number(gaps[k]) : Math.max(0.03, Number(gaps[k] || 0.2));
         gapSpecs.push({ yCenter: cursor - g / 2, thick: g });
         cursor -= g;
       }
@@ -923,12 +929,14 @@ export class PCBViewer3D {
       const [layer, x, y, a, c] = pad;
       const lIdx = Math.max(0, Math.min(L - 1, Number(layer) - 1));
       const dir = lIdx === 0 ? 1 : -1;
-      const tPad = 1.0;
+      // An equivalent coefficient does not fix a physical thickness. Show the contact footprint only.
+      const tPad = project.ecu?.enabled ? 0.015 : 1.0;
       const geo = new THREE.BoxGeometry(a, tPad, c);
       const mesh = new THREE.Mesh(geo, timMat);
       mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), timEdgeMat));
       mesh.position.set(x - w / 2, layerY[lIdx] + dir * (tPad / 2 + 0.05), -(y - h / 2));
-      mesh.userData = { attachLayer: lIdx, offsetY: dir * (tPad / 2 + 0.05) };
+      const lift = project.ecu?.enabled ? Number(project.cu[lIdx]) / 2000 : 0.05;
+      mesh.userData = { attachLayer: lIdx, offsetY: dir * (tPad / 2 + lift) };
       this.hardwareGroup.add(mesh);
     }
 
@@ -1000,6 +1008,10 @@ export class PCBViewer3D {
   }
 
   _buildEnclosure(project, w, h, total) {
+    if (project.ecu?.enabled) {
+      this.enclosureGroup.add(assemblyMesh(project.ecu, w, h));
+      return;
+    }
     const env = project.environment || {};
     if (!['sealed', 'metal', 'plastic'].includes(env.mode)) return;
     const isPlastic = env.mode === 'plastic';
@@ -1039,8 +1051,9 @@ export class PCBViewer3D {
   _buildBoundaries(project, w, h, total, fluxInfo) {
     this._clearGroup(this.boundaryGroup);
 
-    const zScale = this.viewRef?.view3d?.zScale ?? 3.0;
-    const explode = this.viewRef?.view3d?.explode ?? 0.0;
+    const cad = this.projectRef?.ecu?.enabled;
+    const zScale = cad ? 1 : this.viewRef?.view3d?.zScale ?? 3.0;
+    const explode = cad ? 0 : this.viewRef?.view3d?.explode ?? 0.0;
     const L = this.stackInfo?.L || project.layers || 2;
     const halfH = (total / 2) * zScale + ((L - 1) * explode) / 2;
 
@@ -1291,8 +1304,9 @@ export class PCBViewer3D {
     if (!view) return;
     this.viewRef = view;
     const v3 = view.view3d || {};
-    const zScale = Math.max(1, Math.min(15, Number(v3.zScale || 3.0)));
-    const explode = Math.max(0, Math.min(18, Number(v3.explode || 0)));
+    const cad = this.projectRef?.ecu?.enabled;
+    const zScale = cad ? 1 : Math.max(1, Math.min(15, Number(v3.zScale || 3.0)));
+    const explode = cad ? 0 : Math.max(0, Math.min(18, Number(v3.explode || 0)));
     const solo = typeof v3.soloLayer === 'number' ? v3.soloLayer : -1;
     const modeMap = { solid: 0, thermal: 1, hybrid: 2 };
     const modeInt = modeMap[v3.displayMode] ?? 2;
@@ -1326,7 +1340,7 @@ export class PCBViewer3D {
 
     // Stretch via barrels smoothly to span outer layers
     this.viaGroup.visible = Boolean(v3.showVias) && solo < 0;
-    const totalSpan =
+    const totalSpan = cad ? this.stackInfo.total :
       L >= 2
         ? Math.abs((layerYMap.get(0) ?? 0) - (layerYMap.get(L - 1) ?? 0)) + 0.2
         : (this.stackInfo?.total || 1.6) * zScale;

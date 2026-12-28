@@ -1,3 +1,5 @@
+import { validatePackagePaths } from './source-pads.js';
+
 const PROJECT_KEYS = ['w', 'h', 'layers', 'cu', 'sources', 'probes', 'files'];
 
 export function validateProjectFile(raw) {
@@ -25,6 +27,7 @@ export function validateProjectFile(raw) {
       raw.files.some((file) => typeof file?.name !== 'string' || typeof file?.text !== 'string'))) {
     throw Error('工程中的 Gerber 文件记录无效');
   }
+  validatePackagePaths(raw);
   return raw;
 }
 

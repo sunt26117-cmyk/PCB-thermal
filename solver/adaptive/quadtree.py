@@ -543,7 +543,8 @@ def _mark_boxes(grid, boxes, x_coords, y_coords):
 
 def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, max_leaves,
                     refine_radius, contact_boxes, source, masks, rings, edge_boxes, ring_tree,
-                    zones, boxes_l1, boxes_l2, local_targets=None, raster_seed=None):
+                    zones, boxes_l1, boxes_l2, local_targets=None, raster_seed=None, via_targets=(),
+                    quadrant_targets=None):
     board = problem.board
     extent = np.array([board.width, board.height], dtype=float)
     nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
@@ -667,6 +668,10 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
             fine_base = fine_base_coarse[np.ix_(row_idx, col_idx)]
             target_size = np.full((th, tw), root, dtype=np.int32)
             target_size[fine_base] = sub
+            if quadrant_targets is not None and sub == 4:
+                q = quadrant_targets[2*b_bot:2*b_top, 2*b_left:2*b_right]
+                q = q.repeat(2, 0).repeat(2, 1)[:th, :tw]
+                target_size[fine_base & (q == -2)] = min(root, 2*sub)
             if boxes_l1:
                 m1 = np.zeros((th, tw), dtype=bool)
                 _mark_boxes(m1, boxes_l1, xs, ys)
@@ -688,11 +693,24 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                         padded = np.zeros((th, tw), dtype=np.uint8)
                         padded[:expanded.shape[0], :expanded.shape[1]] = expanded
                         expanded = padded
-                    chosen = expanded > 0
+                    if quadrant_targets is not None and sub == 4:
+                        expanded = np.where(q >= 0, q, expanded)
+                        chosen = q >= 0
+                    else:
+                        chosen = expanded > 0
                     if np.any(chosen):
                         clamped = np.minimum(expanded, extra_level)
                         sizes = np.maximum(1, sub >> clamped)
                         target_size[chosen] = np.minimum(target_size[chosen], sizes[chosen])
+            # Intersect each finest pixel rectangle with the requested disk.
+            # Only change split targets, never copper, contacts or electrical ports.
+            for vx, vy, radius in via_targets:
+                if (vx + radius < left * pitch[0] or vx - radius > right * pitch[0]
+                        or vy + radius < bottom * pitch[1] or vy - radius > top * pitch[1]):
+                    continue
+                dx = np.maximum(np.abs(xs - vx) - pitch[0] / 2, 0.)
+                dy = np.maximum(np.abs(ys - vy) - pitch[1] / 2, 0.)
+                target_size[dy[:, None]**2 + dx**2 <= radius**2] = 1
             fine = None
 
         def visit(i, j, size):
@@ -887,7 +905,8 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
 
 def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
           refine_radius=0., contact_boxes=(), max_extra_level=2,
-          artwork=None, raster_topology=None, allow_coarse_raster=False):
+          artwork=None, raster_topology=None, allow_coarse_raster=False, via_targets=(), load_focus=None,
+          raster_kernels=None):
     """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
 
     Resolve imported copper at least at native pixel resolution. An input coverage
@@ -963,6 +982,20 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
             local_targets[:nr, :nc] = np.maximum(local_targets[:nr, :nc], rt_targets[:nr, :nc])
         if np.any(local_targets):
             extra_level = max(extra_level, min(allowed_extra, int(local_targets.max())))
+    if via_targets:
+        extra_level = allowed_extra
+    quadrant_targets = None
+    if load_focus is not None:
+        circuit, status, power, data = load_focus
+        if extra_level == 2 and not zones and local_targets is not None:
+            from .load_focus import plan
+            try:
+                quadrant_targets = plan(raster_topology, local_targets, problem, step_base*1000.,
+                                        circuit, contact_boxes, refine, status, power, data, max_level)
+            except (ValueError, MemoryError) as exc:
+                status.update(active=False, reason=str(exc) or '工况分区不可用')
+        else:
+            status.update(active=False, reason='仅支持原始铜图双级细化')
     while True:
         use_l1 = boxes_l1 if extra_level >= 1 else []
         use_l2 = boxes_l2 if extra_level >= 2 else []
@@ -974,16 +1007,36 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 problem, step_base, max_level, extra_level, halo, refine,
                 max_leaves, refine_radius, contact_boxes, source, masks,
                 rings, edge_boxes, ring_tree, zones, use_l1, use_l2,
-                local_targets=local_targets, raster_seed=raster_seed,
+                local_targets=local_targets, raster_seed=raster_seed, via_targets=via_targets,
+                quadrant_targets=quadrant_targets,
             )
+            if raster_kernels is not None:
+                mesh.raster_kernels = raster_kernels
             if source is not None and raster_topology is not None and allow_coarse_raster:
                 mesh.raster_topology = raster_topology
                 mesh.residual_multi_island = raster_topology.residual_multi_island(mesh)
             elif source is not None:
                 mesh.raster_topology = raster_topology
+            if quadrant_targets is not None:
+                from pcbthermal import memory
+                try:
+                    required = memory.process_rss_bytes()+len(mesh.size)*2600+16*2**20
+                    if not memory.check_desktop_budget('load_focus_topology', required)[0]:
+                        raise ValueError('工况网格复核预算不足')
+                    if mesh.residual_multi_island:
+                        raise ValueError('工况网格存在未分离铜岛')
+                    validate_mesh_topology(mesh)
+                except (ValueError, MemoryError) as exc:
+                    load_focus[1].update(active=False, reason=str(exc) or '工况网格复核失败')
+                    quadrant_targets = None
+                    del mesh
+                    continue
             return mesh
         except ValueError as exc:
             if max_leaves and extra_level > 0 and '内存预算' in str(exc):
+                if quadrant_targets is not None:
+                    load_focus[1].update(active=False, reason='触发网格预算保护')
+                    quadrant_targets = None
                 extra_level -= 1
                 continue
             raise

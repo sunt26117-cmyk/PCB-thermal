@@ -1,0 +1,2 @@
+# Optional STEP import, Windows x64 CPython 3.12. Install into the isolated CAD build directory.
+cadquery-ocp-novtk==7.9.3.1.1

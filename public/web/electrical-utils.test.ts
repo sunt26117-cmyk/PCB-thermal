@@ -2,16 +2,42 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createDefaultElectrical,
+  refinementRegion,
   normalizeElectrical,
   serializeElectricalConfig,
+  setCpuOption,
   revalidateElectricalPorts,
   buildElectricalPayload,
+  configureMeshReview,
+  variableCopperCandidate,
+  bindStageArchiveOption,
+  renderStageArchive,
   decodeElectricalMaps,
   sampleElectricalAtMM,
   buildElectricalCsv,
 } from './electrical-utils.js';
 import { createDefaultProject, migrateProjectV061 } from './physics-utils.js';
 import { StateStore } from './state.js';
+
+test('refinement rectangle clips in mm, keeps odd edges and reverses without changing contacts', () => {
+  const store = new StateStore();
+  const el = store.state.project.electrical;
+  const r = refinementRegion(101, 9.27, 4.03, -2, 100, 60);
+  assert.deepEqual(r, [52.015, 4.635, 95.97, 9.27]);
+  assert.deepEqual(refinementRegion(4.03, -2, 101, 9.27, 100, 60), r);
+  assert.equal(refinementRegion(-15, 0, -10, 23, 100, 60), null);
+  assert.equal(refinementRegion(0, NaN, 10, 23, 100, 60), null);
+  el.region_mm = [5, 5, 10, 10];
+  store.pushUndo('region');
+  el.region_mm = r;
+  const contacts = el.ports;
+  assert.ok(store.undo());
+  assert.deepEqual(el.region_mm, [5, 5, 10, 10]);
+  assert.ok(store.redo());
+  assert.deepEqual(el.region_mm, r);
+  assert.equal(el.ports, contacts);
+  assert.deepEqual(serializeElectricalConfig(el).region_mm, r);
+});
 
 test('smart coupled pulse experiments require explicit boolean flags and native GPU selection', () => {
   const store = new StateStore();
@@ -44,6 +70,342 @@ test('smart coupled pulse experiments require explicit boolean flags and native 
     project.electrical.thermal_mode = 'board';
     assert.equal(solve().auto_time_step, undefined);
     assert.equal(solve().quadtree_gpu, undefined);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('Opt-in polynomial solver, GPU size fallback, rejection and sweep are scoped to the chosen action', () => {
+  const store = new StateStore();
+  const p = store.state.project;
+  p.runMode = 'pulse';
+  Object.assign(p.electrical, {
+    thermal_mode:'smart', transient_backend:'cpu',
+    auto_time_step:true, fast_pulse_cpu:true, cpu_chebyshev:true,
+    reject_over_target:true, gpu_cpu_fallback:true,
+    adaptive_mesh:{enabled:true, solver:'auto', max_extra_level:1},
+    ports:[5,25].map((x,i) => ({role:i?'out':'in',layer:1,x_mm:x,y_mm:5,w_mm:2,h_mm:2})),
+  });
+  p.electrical.search.response_model = true;
+  const project = migrateProjectV061(JSON.parse(store.serializeProject()));
+  const previous = Object.getOwnPropertyDescriptor(globalThis,'window');
+  try {
+    Object.defineProperty(globalThis,'window',{configurable:true,value:{__NATIVE_DESKTOP__:true}});
+    const solve = (mode='coupled') => buildElectricalPayload(project,mode);
+    assert.equal(solve().cpu_chebyshev,true);
+    assert.equal(solve().reject_over_target,true);
+    assert.equal(solve().adaptive_mesh.solver,'cg');
+    assert.equal(solve().adaptive_mesh.max_extra_level,1);
+    assert.equal(solve('ampacity').search.response_model,true);
+    assert.equal(solve('ampacity').adaptive_mesh.solver,'auto');
+    assert.equal(solve('ampacity').reject_over_target,undefined);
+    assert.equal(solve('ampacity').cpu_chebyshev,undefined);
+    project.electrical.auto_time_step = false;
+    assert.equal(solve().reject_over_target,undefined);
+    Object.assign(project.electrical,{transient_backend:'gpu', quadtree_gpu:true, fast_pulse_cpu:false});
+    assert.equal(solve().fast_pulse_cpu,true);
+    assert.equal(solve().cpu_chebyshev,true);
+    project.electrical.gpu_cpu_fallback = false;
+    assert.equal(solve().fast_pulse_cpu,undefined);
+    assert.equal(solve().cpu_chebyshev,undefined);
+    const defaults = serializeElectricalConfig({cpu_chebyshev:'true',gpu_cpu_fallback:1,reject_over_target:'false'});
+    assert.ok(!('cpu_chebyshev' in defaults || 'gpu_cpu_fallback' in defaults || 'reject_over_target' in defaults));
+  } finally {
+    if (previous) Object.defineProperty(globalThis,'window',previous);
+    else Reflect.deleteProperty(globalThis,'window');
+  }
+});
+
+test('enclosure Schur acceleration requires explicit native CPU opt-in and a supported fixed boundary', () => {
+  const store = new StateStore();
+  const p = store.state.project;
+  assert.equal(p.electrical.bordered_amg_cpu, false);
+  assert.equal(p.electrical.krylov_history, false);
+  p.runMode = 'pulse';
+  p.environment.mode = 'metal';
+  Object.assign(p.electrical, {
+    thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true, bordered_amg_cpu: true,
+    cpu_chebyshev: true, krylov_history: true,
+    ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })),
+  });
+  const project = migrateProjectV061(JSON.parse(store.serializeProject()));
+  const el = project.electrical;
+  const solve = (overrides = {}, action = 'coupled') => buildElectricalPayload({ ...project, ...overrides }, action);
+  assert.equal(el.bordered_amg_cpu, true);
+  assert.equal(el.krylov_history, true);
+  assert.equal(solve().krylov_history, undefined);
+  assert.equal(solve().bordered_amg_cpu, undefined);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { __NATIVE_DESKTOP__: true } });
+    assert.equal(solve().bordered_amg_cpu, true);
+    assert.equal(solve().krylov_history, true);
+    assert.equal(solve({ environment: {mode:'plastic'} }).krylov_history, true);
+    assert.equal(solve({ ecu: {enabled:true} }).krylov_history, undefined);
+    assert.equal(solve({ environment:{mode:'bare'} }).krylov_history, undefined);
+    assert.equal(solve({}, 'ampacity').krylov_history, undefined);
+    for (const change of [{cpu_chebyshev:false}, {bordered_amg_cpu:false}, {fast_pulse_cpu:false},
+      {transient_backend:'gpu', quadtree_gpu:true, gpu_cpu_fallback:true}, {krylov_history:1}]) {
+      assert.equal(solve({electrical:{...el,...change}}).krylov_history, undefined);
+    }
+    assert.equal(serializeElectricalConfig({krylov_history:'true'}).krylov_history, undefined);
+    assert.equal(solve().adaptive_mesh.solver, 'cg');
+    assert.equal(solve({ environment: { mode: 'plastic' } }).bordered_amg_cpu, true);
+    assert.equal(solve({ environment: { mode: 'bare' } }).bordered_amg_cpu, undefined);
+    const heatsinkBlocks = [{ dynamic: true, pads: [[1, 5, 5, 1, 1, 2]] }];
+    assert.equal(solve({ heatsinkBlocks }).bordered_amg_cpu, undefined);
+    assert.equal(solve({ heatsinkBlocks, ecu: { enabled: true } }).bordered_amg_cpu, true);
+    for (const nonlinear of [{ autoNaturalConv: true }, { copperK: { enabled: true } },
+      { convectionInputMode: 'conv_only', radiation: { enabled: true } }]) {
+      assert.equal(solve({ nonlinear: { ...nonlinear, enabled: true } }).bordered_amg_cpu, undefined);
+      assert.equal(solve({ nonlinear: { ...nonlinear, enabled: false } }).bordered_amg_cpu, true);
+    }
+    assert.equal(solve({}, 'ampacity').bordered_amg_cpu, undefined);
+    assert.equal(solve({ runMode: 'steady' }).bordered_amg_cpu, undefined);
+    for (const change of [{ thermal_mode: 'board' }, { fast_pulse_cpu: false }, { transient_backend: 'auto' },
+      { transient_backend: 'gpu', quadtree_gpu: true, gpu_cpu_fallback: true }]) {
+      assert.equal(solve({ electrical: { ...el, ...change } }).bordered_amg_cpu, undefined);
+    }
+    for (const flag of [undefined, false, 'true', 'false', 1]) {
+      const electrical = { ...el, bordered_amg_cpu: flag };
+      assert.ok(!('bordered_amg_cpu' in serializeElectricalConfig(electrical)));
+      assert.equal(solve({ electrical }).bordered_amg_cpu, undefined);
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('only submitted native smart and regional coupled solves can pause, including restored projects', () => {
+  assert.equal(normalizeElectrical({}).pause_after_mesh, false);
+  assert.equal(normalizeElectrical({pause_after_mesh: 'true'}).pause_after_mesh, false);
+  const store = new StateStore();
+  const p = store.state.project;
+  p.runMode = 'pulse';
+  Object.assign(p.electrical, { enabled: true, thermal_mode: 'smart', action: 'coupled',
+    ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
+  const legacy = buildElectricalPayload(p);
+  assert.equal(configureMeshReview(p, legacy, true), true);
+  assert.ok(!('pause_after_mesh' in legacy));
+  assert.ok(!('pause_after_mesh' in serializeElectricalConfig(p.electrical)));
+  p.electrical.pause_after_mesh = true;
+  const project = migrateProjectV061(JSON.parse(store.serializeProject()));
+  assert.equal(project.electrical.pause_after_mesh, true);
+  const probe = buildElectricalPayload(project);
+  assert.ok(!('pause_after_mesh' in probe));
+  for (const runMode of ['pulse', 'steady']) {
+    for (const thermal_mode of ['smart', 'region']) {
+      const formal = { ...probe, thermal_mode };
+      assert.equal(configureMeshReview({ ...project, runMode }, formal, true), true);
+      assert.equal(formal.pause_after_mesh, true);
+    }
+  }
+  for (const patch of [{ action:'ampacity' }, { action:'dc' }, { thermal_mode:'full_fine' }, { thermal_mode:'board' }]) {
+    const request = { ...probe, ...patch };
+    assert.equal(configureMeshReview(project, request, true), false);
+    assert.ok(!('pause_after_mesh' in request));
+  }
+  assert.equal(configureMeshReview(project, probe, false), false);
+  assert.equal(configureMeshReview({ ...project, runMode:'periodic' }, probe, true), false);
+  assert.ok(!('pause_after_mesh' in probe));
+});
+
+test('archive checkbox controls one submission and cannot migrate to another project or board', () => {
+  const checkbox = Object.assign(new EventTarget(), { checked:true });
+  let project = createDefaultProject();
+  const option = bindStageArchiveOption(checkbox, () => project);
+  const submit = () => {
+    const request = { action:'coupled', thermal_mode:'smart' };
+    configureMeshReview(project, request, true, option.selected());
+    return request;
+  };
+  const enable = () => { checkbox.checked = true; checkbox.dispatchEvent(new Event('change')); };
+  assert.equal(checkbox.checked, false);
+  assert.ok(!('save_stage_data' in submit()));
+  enable();
+  assert.deepEqual(submit(), {action:'coupled',thermal_mode:'smart',save_stage_data:true});
+  option.clear();
+  assert.ok(!('save_stage_data' in submit()));
+  enable();
+  project = createDefaultProject();
+  assert.ok(!('save_stage_data' in submit()));
+  enable();
+  project.files = [];
+  assert.ok(!('save_stage_data' in submit()));
+  assert.equal(checkbox.checked, false);
+});
+
+test('stage archive path and partial-save messages are plain text and clear with the result', () => {
+  const target = { hidden:true, textContent:'', set innerHTML(_value: string) { assert.fail('untrusted markup'); } };
+  const path = String.raw`C:\测试\<img src=x>\run`;
+  renderStageArchive(target, {path, stages:['input','mesh'],warnings:['<b>没有可用空间</b>']});
+  assert.equal(target.hidden,false);
+  assert.ok(target.textContent.includes(path));
+  assert.match(target.textContent, /已保存 2 个阶段.*\n测试数据未完整保存.*<b>没有可用空间<\/b>/);
+  renderStageArchive(target, {path,stages:['input'],warnings:[]});
+  assert.doesNotMatch(target.textContent, /未完整/);
+  renderStageArchive(target, null);
+  assert.equal(target.hidden,true);
+  assert.equal(target.textContent,'');
+});
+
+test('stage archives require fresh explicit consent for a native coupled run, even after import', () => {
+  const store = new StateStore();
+  const raw = JSON.parse(store.serializeProject());
+  raw.runMode = 'pulse';
+  Object.assign(raw.electrical, { enabled: true, action: 'coupled', thermal_mode: 'smart', save_stage_data: true,
+    ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
+  store.loadProject(raw);
+  const p = store.state.project;
+  assert.ok(!('save_stage_data' in p.electrical));
+  assert.ok(!('save_stage_data' in JSON.parse(store.serializeProject()).electrical));
+  for (const action of ['coupled', 'dc', 'ampacity']) {
+    const request = buildElectricalPayload(p, action);
+    assert.ok(!('save_stage_data' in request));
+    configureMeshReview(p, request, true);
+    assert.ok(!('save_stage_data' in request));
+    configureMeshReview(p, request, false, true);
+    assert.ok(!('save_stage_data' in request));
+    configureMeshReview(p, request, true, true);
+    assert.equal(request.save_stage_data, action === 'coupled' ? true : undefined);
+  }
+  for (const thermal_mode of ['smart', 'region', 'board', 'legacy', 'full_fine']) {
+    const request = { ...buildElectricalPayload(p), thermal_mode };
+    configureMeshReview(p, request, true, 'true');
+    assert.ok(!('save_stage_data' in request));
+    configureMeshReview(p, request, true, true);
+    assert.equal(request.save_stage_data, ['smart', 'region'].includes(thermal_mode) ? true : undefined);
+    assert.ok(!('pause_after_mesh' in request));
+  }
+});
+
+test('CPU opt-outs round-trip only as UI preferences, defaults and old projects stay off', () => {
+  const legacy = normalizeElectrical({ transient_backend: 'cpu', thermal_mode: 'smart' });
+  assert.equal(legacy.fast_pulse_cpu, false);
+  assert.equal(legacy.cpu_chebyshev, false);
+  assert.equal(legacy.bordered_amg_cpu, false);
+  assert.ok(!('cpu_opt_out' in serializeElectricalConfig(legacy)));
+  const store = new StateStore();
+  const p = store.state.project;
+  p.runMode = 'pulse';
+  Object.assign(p.electrical, { thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true,
+    ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
+  setCpuOption(p.electrical, 'cpu_chebyshev', false);
+  setCpuOption(p.electrical, 'bordered_amg_cpu', false);
+  const project = migrateProjectV061(JSON.parse(store.serializeProject()));
+  const el = project.electrical;
+  assert.deepEqual(el.cpu_opt_out, ['cpu_chebyshev', 'bordered_amg_cpu']);
+  assert.ok(!('cpu_opt_out' in buildElectricalPayload(project)));
+  setCpuOption(el, 'bordered_amg_cpu', true);
+  assert.deepEqual(el.cpu_opt_out, ['cpu_chebyshev']);
+  setCpuOption(el, 'cpu_chebyshev', true);
+  assert.ok(!('cpu_opt_out' in serializeElectricalConfig(el)));
+  assert.ok(!('cpu_opt_out' in normalizeElectrical({ cpu_opt_out: ['auto_time_step', 1] })));
+});
+
+test('temperature-dependent copper acceleration needs explicit native CPU opt-in and all solver gates', t => {
+  const p = createDefaultProject();
+  p.runMode = 'pulse';
+  p.sources = [];
+  p.heatsinkBlocks = [];
+  p.environment.mode = 'bare';
+  p.nonlinear.enabled = true;
+  p.nonlinear.copperK.enabled = true;
+  p.nonlinear.copperK.level = 1;
+  Object.assign(p.electrical, { enabled:true, action:'coupled', thermal_mode:'smart',
+    transient_backend:'cpu', fast_pulse_cpu:true, fast_pulse_reference:true,
+    ports:[5,25].map((x,i) => ({role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2})) });
+  const el = p.electrical;
+  assert.equal(el.variable_copper_amg, false);
+  assert.ok(!('variable_copper_amg' in serializeElectricalConfig(el)));
+  assert.equal(variableCopperCandidate(p), true);
+  el.variable_copper_amg = true;
+  assert.equal(buildElectricalPayload(p).variable_copper_amg, undefined);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis,'window',previous);
+    else Reflect.deleteProperty(globalThis,'window');
+  });
+  Object.defineProperty(globalThis, 'window', {configurable:true,value:{__NATIVE_DESKTOP__:true}});
+  const payload = buildElectricalPayload(p);
+  assert.equal(payload.variable_copper_amg, true);
+  assert.equal(payload.fast_pulse_cpu, true);
+  assert.equal(payload.fast_pulse_reference, undefined);
+  assert.equal(payload.adaptive_mesh.solver,'cg');
+  assert.equal(normalizeElectrical(serializeElectricalConfig(el)).variable_copper_amg,true);
+  for (const value of [false,undefined,'true',1]) {
+    assert.equal(buildElectricalPayload({...p,electrical:{...el,variable_copper_amg:value}}).variable_copper_amg,undefined);
+  }
+  for (const change of [{fast_pulse_cpu:false}, {transient_backend:'auto'}, {transient_backend:'gpu',quadtree_gpu:true,gpu_cpu_fallback:true},
+    {quadtree_gpu:true}, {auto_time_step:true}, {thermal_mode:'board'}, {action:'dc'}, {action:'ampacity'},
+    {additional_networks:[{name:'W',current_A:2,ports:el.ports}]}]) {
+    const other = {...p,electrical:{...el,...change}};
+    assert.equal(variableCopperCandidate(other),false);
+    assert.equal(buildElectricalPayload(other).variable_copper_amg,undefined);
+  }
+  const nl = p.nonlinear;
+  for (const change of [{runMode:'steady'}, {environment:{mode:'plastic'}}, {ecu:{enabled:true}}, {sources:[['P']]},
+    {heatsinkBlocks:[{dynamic:false}]}, {nonlinear:{...nl,enabled:false}}, {nonlinear:{...nl,copperK:{enabled:false}}},
+    {nonlinear:{...nl,copperK:{enabled:true,level:2}}}, {nonlinear:{...nl,autoNaturalConv:true}},
+    {nonlinear:{...nl,convectionInputMode:'conv_only',radiation:{enabled:true}}}]) {
+    const other = {...p,...change};
+    assert.equal(variableCopperCandidate(other),false);
+    assert.equal(buildElectricalPayload(other).variable_copper_amg,undefined);
+  }
+});
+
+test('CPU initial guess reuse only applies to native CPU smart coupled pulses', () => {
+  const store = new StateStore();
+  const p = store.state.project;
+  assert.equal(p.electrical.fast_pulse_cpu, false);
+  assert.equal(p.electrical.fast_pulse_reference, false);
+  p.sources = [];
+  p.electrical.fast_pulse_reference = true;
+  p.runMode = 'pulse';
+  Object.assign(p.electrical, { thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true,
+    ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
+  const project = migrateProjectV061(JSON.parse(store.serializeProject()));
+  const solve = (action = 'coupled') => buildElectricalPayload(project, action);
+  assert.equal(project.electrical.fast_pulse_cpu, true);
+  assert.equal(project.electrical.fast_pulse_reference, true);
+  assert.equal(solve().fast_pulse_reference, undefined);
+  assert.equal(solve().fast_pulse_cpu, undefined);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { __NATIVE_DESKTOP__: true } });
+    assert.equal(solve().fast_pulse_cpu, true);
+    assert.equal(solve().fast_pulse_reference, true);
+    assert.equal(solve('ampacity').fast_pulse_reference, undefined);
+    project.sources = [['Q',1,20,5,1,1,1]];
+    assert.equal(solve().fast_pulse_reference, undefined);
+    project.sources = [];
+    project.electrical.additional_networks = [{name:'B',current_A:1,ports:project.electrical.ports}];
+    assert.equal(solve().fast_pulse_reference, undefined);
+    project.electrical.additional_networks = [];
+    assert.equal(solve('ampacity').fast_pulse_cpu, undefined);
+    for (const backend of ['auto', 'gpu']) {
+      project.electrical.transient_backend = backend;
+      assert.equal(solve().fast_pulse_cpu, undefined);
+    }
+    project.electrical.transient_backend = 'cpu';
+    project.electrical.auto_time_step = true;
+    assert.equal(solve().fast_pulse_cpu, true);
+    assert.equal(solve().auto_time_step, true);
+    project.electrical.auto_time_step = false;
+    project.runMode = 'periodic';
+    assert.equal(solve().fast_pulse_cpu, undefined);
+    project.runMode = 'pulse';
+    project.electrical.thermal_mode = 'board';
+    assert.equal(solve().fast_pulse_cpu, undefined);
+    project.electrical.thermal_mode = 'smart';
+    for (const flag of [undefined, false, 'true', 'false', 1]) {
+      project.electrical.fast_pulse_cpu = flag;
+      assert.ok(!('fast_pulse_cpu' in serializeElectricalConfig(project.electrical)));
+      assert.equal(solve().fast_pulse_reference, undefined);
+      assert.equal(solve().fast_pulse_cpu, undefined);
+    }
   } finally {
     if (previous) Object.defineProperty(globalThis, 'window', previous);
     else Reflect.deleteProperty(globalThis, 'window');
@@ -164,6 +526,80 @@ test('buildElectricalPayload enforces physical contact areas for solve and split
   assert.equal(dcPayload.ports.length, 3);
   assert.equal(dcPayload.ports[1].share, 0.3);
   assert.equal(dcPayload.ports[2].share, 0.7);
+});
+
+test('picked copper survives IN/OUT edits and view changes without reviving solver fields', () => {
+  const store = new StateStore();
+  const st = store.state;
+  const solved = { network: { shape: [2, 1, 2], mask_bits_le: 'Dw==' }, fields: { J_A_mm2: 'AACAPw==' } };
+  const pick = { network: { shape: [2, 1, 2], mask_bits_le: 'BQ==', via_indices: [2] } };
+  const guide = decodeElectricalMaps(pick);
+  store.setResult({ electrical: solved }, null, {}, {});
+  store.setElectricalRuntime('coupled', solved, decodeElectricalMaps(solved));
+  store.setElectricalRuntime('pick', pick, guide);
+  assert.ok(st.electricalRuntime.decodedMaps.J_A_mm2);
+  assert.equal(st.electricalRuntime.stale, false);
+  store.updateView({ fieldOverlayMode: 'J_A_mm2' });
+
+  const changes = [];
+  store.subscribe((_, channel) => { if (channel === 'project') changes.push(channel); });
+  for (const port of [
+    { role: 'in', layer: 1, x_mm: 1, y_mm: 1, w_mm: 2, h_mm: 2 },
+    { role: 'out', layer: 2, via_index: 2 },
+    { role: 'out', layer: 1, x_mm: 5, y_mm: 5, w_mm: 0, h_mm: 0 },
+  ]) {
+    store.updateView({ tool2d: 'el_' + port.role, activeLayer: port.layer - 1 });
+    store.pushUndo('ports');
+    st.project.electrical.ports.push(port);
+    store.updateView({ tool2d: 'select', zoom2d: 2, pan2d: [4, 8] });
+    store.markProjectDirty('ports');
+    assert.equal(st.electricalRuntime.networkHighlight, guide);
+    assert.equal(st.electricalRuntime.data, solved);
+    assert.ok(st.electricalRuntime.stale && st.result.stale);
+    assert.equal(st.electricalRuntime.decodedMaps, null);
+    assert.equal(st.view.fieldOverlayMode, 'temperature');
+  }
+  assert.equal(changes.length, 3);
+  assert.equal(st.projectRevision, 3);
+  store.undo();
+  assert.equal(st.project.electrical.ports.length, 2);
+  assert.equal(st.electricalRuntime.networkHighlight, guide);
+  store.redo();
+  assert.equal(st.project.electrical.ports.length, 3);
+  assert.equal(st.electricalRuntime.networkHighlight, guide);
+  assert.doesNotMatch(store.serializeProject(), /networkHighlight|mask_bits_le/);
+});
+
+test('a copper pick is replaced, cleared or invalidated without leaking across networks or boards', () => {
+  const store = new StateStore();
+  const st = store.state;
+  st.project.electrical.additional_networks = [{ name: 'B', current_A: 2, ports: [] }];
+  const mask = (bits) => decodeElectricalMaps({ network: { shape: [1, 1, 2], mask_bits_le: bits } });
+  const a = mask('AQ=='), b = mask('Ag==');
+  store.setElectricalRuntime('pick', {}, a);
+  store.setElectricalRuntime('pick', {}, b);
+  assert.equal(st.electricalRuntime.networkHighlight, b);
+  store.updateView({ networkIndex: 1 });
+  assert.equal(st.electricalRuntime.networkHighlight, null);
+  store.setElectricalRuntime('pick', {}, a);
+  store.markProjectDirty('ports');
+  assert.equal(st.electricalRuntime.networkHighlight, a);
+  store.markProjectDirty('excitation');
+  assert.equal(st.electricalRuntime.networkHighlight, a);
+  store.clearNetworkHighlight();
+  assert.equal(st.electricalRuntime.networkHighlight, null);
+  store.setElectricalRuntime('pick', {}, b);
+  store.markProjectDirty('geometry');
+  assert.equal(st.electricalRuntime.networkHighlight, null);
+  store.setElectricalRuntime('pick', {}, a);
+  store.clearElectricalRuntime();
+  assert.equal(st.electricalRuntime.networkHighlight, null);
+  store.setElectricalRuntime('pick', {}, b);
+  store.clearResult({ clearBoard: true });
+  assert.equal(st.electricalRuntime.networkHighlight, null);
+  store.setElectricalRuntime('dc', {}, a);
+  store.markProjectDirty('ports');
+  assert.equal(st.electricalRuntime.networkHighlight, null, 'a solved network is not an explicit pick');
 });
 
 test('decodeElectricalMaps unpacks little-endian bitmask and sparse Float32 fields with NaN outside net', () => {

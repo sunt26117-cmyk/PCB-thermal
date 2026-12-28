@@ -100,6 +100,7 @@ class Circuit:
         n = self.foil_count = len(area)
         self.side = np.sqrt(area) * pitch
         self.size = n + len(selected)*board.layers
+        self.budget_bytes = self.size*2400 + mask.size*24
         require(self.size <= 600000 and self.size * 2400 + mask.size*24 < memory.limit_bytes(),
                 '电网络超出内存预算，请调整电网格或缩小选中网络')
         self.groups, self.terminals, self.injection, self.owners = terminal_groups(
@@ -139,10 +140,18 @@ class Circuit:
         self._last_resistance = None
         self._fixed = None
         self.mapping = None
+        self.wall = None
 
     def map_to_heat(self, net):
         """Area-weighted pixel scatter, with its transpose used for temperature sampling."""
         self._fixed = None
+        self.wall = None
+        self._map_board(net)
+        if self.barrels:
+            from .barrel import BarrelModel
+            self.wall = BarrelModel(self, net)
+
+    def _map_board(self, net):
         if hasattr(net, 'mesh'):
             from adaptive.projection import mapping
             self.mapping = mapping(self, net)
@@ -207,8 +216,28 @@ class Circuit:
         return voltage
 
     def solve(self, current, temperatures):
-        temp = np.broadcast_to(temperatures, (self.size,))
-        resistance = self.r0 * (1+self.alpha*(.5*(temp[self.u]+temp[self.v])-self.reference))
+        temp = np.broadcast_to(np.asarray(temperatures, dtype=float), (self.size,))
+        if self.wall is None or not self.alpha or not current:
+            return self._solve_dc(current, temp)
+        # No thermal DOFs for massless barrels. Close their local electrical
+        # feedback at fixed board temperature, including in rollback probes.
+        trial = temp.copy()
+        correction = np.zeros_like(self.wall.gap)
+        for _ in range(20):
+            sol = self._solve_dc(current, trial, correction)
+            rise, updated = self.wall.feedback(self, sol)
+            wall = temp[self.foil_count:] + rise.ravel()
+            if max(abs(wall-trial[self.foil_count:]).max(), abs(updated-correction).max()) <= 1e-8:
+                return sol
+            trial[self.foil_count:] = wall
+            correction = updated
+        raise ValueError('过孔电热反馈未收敛，请检查过孔接触及电流')
+
+    def _solve_dc(self, current, temp, correction=None):
+        mean = .5*(temp[self.u]+temp[self.v])
+        if correction is not None:
+            mean[self.first_barrel:] += correction.ravel()
+        resistance = self.r0 * (1+self.alpha*(mean-self.reference))
         require(np.all(np.isfinite(resistance) & (resistance > 0)), '温度或电阻率无效')
         voltage = self.unit_voltage(resistance) * current
         dv = voltage[self.a] - voltage[self.b]
@@ -245,6 +274,20 @@ class Circuit:
             self._fixed = q/current**2, watts/current**2
         return q, watts
 
+    def drop_mv(self, current):
+        if not current:
+            return 0.
+        voltage = self._last_voltage[self.terminals]
+        return float(np.max(abs(voltage[0]-voltage[1:]))*abs(current)*1000.)
+
+    def probe_drop(self, current, state, ambient):
+        saved = self._last_voltage, self._last_resistance, self._factor
+        try:
+            self.load(current, state, ambient)
+            return self.drop_mv(current)
+        finally:
+            self._last_voltage, self._last_resistance, self._factor = saved
+
     def _current_density_vectors(self, sol):
         """Recover in-plane (Jx, Jy) and magnitude |J| (A/mm²) per foil node from signed face fluxes."""
         u, v, amps = self.u, self.v, sol['amps']
@@ -262,6 +305,9 @@ class Circuit:
         return jx, jy, np.hypot(jx, jy)
 
     def report(self, current, temperatures, maps, thermal_ctx=None):
+        if thermal_ctx is not None and temperatures is None:
+            temperatures = (self.mapping.T @ thermal_ctx['state'][:self.mapping.shape[0]]
+                            + thermal_ctx['ambient'])
         sol = self.solve(current, temperatures)
         u, v, amps = self.u, self.v, sol['amps']
         power = sol['power_W']
@@ -272,12 +318,16 @@ class Circuit:
         via_rows = []
         j = self.first_barrel
         temperature = np.broadcast_to(temperatures, (self.size,))
-        for i, via, ids in self.barrels:
+        details = (self.wall.report(self, sol, temperature, thermal_ctx)
+                   if self.wall is not None and thermal_ctx is not None else None)
+        for slot, (i, via, ids) in enumerate(self.barrels):
             s = slice(j, j+len(ids)-1)
+            extra = details[slot] if details is not None else {}
             via_rows.append(dict(via_index=i, x_mm=via.x*1000, y_mm=via.y*1000,
                 segments_A=amps[s].tolist(), peak_A=float(abs(amps[s]).max()),
                 peak_A_mm2=float(np.max(abs(amps[s])/self.area[s])),
-                copper_W=float(sol['loss'][s].sum()), layer_C=temperature[ids].tolist()))
+                copper_W=float(sol['loss'][s].sum()), segment_W=sol['loss'][s].tolist(),
+                layer_C=extra.get('board_layer_C', temperature[ids].tolist()), **extra))
             j += len(ids)-1
         via_rows.sort(key=lambda row: -row['peak_A'])
         result = dict(ports=ports, copper_W=power, via_top10=via_rows[:10], vias=via_rows,

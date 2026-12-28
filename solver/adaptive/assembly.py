@@ -116,6 +116,11 @@ class Network:
         self.end = np.r_[idx[:, j].ravel(), idx[lower].ravel(), via_j]
         self.G = np.r_[(links.foil + links.substrate).ravel(), links.vertical.ravel(), via_g]
         self.K = conductance_matrix(self.start, self.end, self.G, self.g.ravel())
+        from stage_archive import current
+        archive = current()
+        if archive is not None:
+            archive.assembly(self)
+            self._stage_capture = True
         self.hanging = np.flatnonzero(mesh.size[i] > mesh.size[j])
         # Extrapolate coarse T to the normal through the fine centre.
         # The resulting extra temperature drop is applied only on the RHS.
