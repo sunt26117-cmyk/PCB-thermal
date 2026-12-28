@@ -51,9 +51,14 @@ hiddenimports = [
 
 # MKL dynamically selects kernels that PyInstaller's static analysis misses.
 from importlib.metadata import distribution
+from PyInstaller.utils.hooks import copy_metadata
 
 hiddenimports.append("pypardiso")
 hiddenimports.extend(["electrical.transient_backend", "electrical.cudss_backend"])
+# pyamg.__init__ calls importlib.metadata.version("pyamg"). Without the
+# dist-info directory the frozen EXE raises PackageNotFoundError and silently
+# falls back from AMG to Jacobi.
+datas.extend(copy_metadata("pyamg"))
 binaries = []
 for package in ("pyamg", "pypardiso", "mkl", "onemkl-license", "intel-openmp", "tbb", "tcmlib", "intel-cmplr-lib-ur", "umf"):
     for entry in distribution(package).files or ():

@@ -410,9 +410,23 @@ class PicardStepper:
                         return solution
             except (RuntimeError, ValueError):
                 self.log['factor_retries'] += 1
+        prev = self.factor
         self.factor = None
         factor = getattr(self.net, 'factor', fvm.lu_factor)
-        self.factor = Bordered(matrix, border) if border else factor(matrix)
+        if border:
+            # Do not keep an old Pardiso factor while building a bordered one.
+            prev = None
+            self.factor = Bordered(matrix, border)
+        elif (not self._probing and factor is fvm.lu_factor
+              and isinstance(prev, fvm._PardisoFactor)):
+            # Symbolic analysis is reusable when the sparsity structure is
+            # unchanged even if dt/weight or nonlinear values changed. The
+            # default factor validates structure and closes `reuse` safely on
+            # any fallback; probe factors remain independent.
+            self.factor = factor(matrix, reuse=prev)
+        else:
+            prev = None
+            self.factor = factor(matrix)
         self.factor_scale = factor_scale
         self.log['factorizations'] += 1
         return self.factor.solve(rhs[:, None])[:, 0]
