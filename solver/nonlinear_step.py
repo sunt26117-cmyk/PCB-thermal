@@ -394,6 +394,13 @@ class PicardStepper:
             from adaptive.boundaries import FrozenFactor
             if self.factor is None or self.factor_scale != factor_scale:
                 self.factor = FrozenFactor(self.net, border)
+                # C/dt + weight*K is often mass dominated at short time steps.
+                # Try cheaper diagonal CG only on a fixed main-step operator.
+                dt, weight = factor_scale
+                self.factor.short_step = (
+                    self._cache_adaptive_matrix and not self._probing and not border
+                    and matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
+                    and 0 < dt * weight <= 5e-4)
                 self.factor_scale = factor_scale
             iterations = self.factor.cg_iterations
             count, retries = self.factor.count, self.factor.retries

@@ -9,11 +9,16 @@ from .projection import copper_area, rectangle_area, _squares
 from .quadtree import build, residual_tier_check
 
 
+class CGNotConverged(ValueError):
+    """CG exhausted its iteration budget or failed true-residual validation."""
+
+
 class JacobiCG:
     """SuperLU-compatible solve interface for memory-limited SPD systems."""
 
-    def __init__(self, matrix, preconditioner=None, on_iteration=None):
+    def __init__(self, matrix, preconditioner=None, on_iteration=None, maxiter=5000):
         self.matrix = matrix.tocsr()
+        self.maxiter = maxiter
         diag = self.matrix.diagonal()
         if not np.all(np.isfinite(diag) & (diag > 0)):
             raise ValueError('CG 需要正对角元')
@@ -32,11 +37,11 @@ class JacobiCG:
             return np.column_stack([self.solve(b, None if initial is None else initial[:, i])
                                     for i, b in enumerate(rhs.T)])
         x, status = cg(self.matrix, rhs, x0=initial, M=self.preconditioner, atol=1e-14, rtol=1e-11,
-                       maxiter=5000, callback=self._count)
+                       maxiter=self.maxiter, callback=self._count)
         residual = float(np.linalg.norm(rhs-self.matrix @ x))
         self.residual = max(self.residual, residual)
         if status or not np.isfinite(residual) or residual > 1e-10*(1+np.linalg.norm(rhs)):
-            raise ValueError(f'热矩阵 CG 未收敛 ({status})')
+            raise CGNotConverged(f'热矩阵 CG 未收敛 ({status})')
         return x
 
 

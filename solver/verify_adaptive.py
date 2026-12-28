@@ -312,6 +312,53 @@ def v15(mode):
     report('V15', **metrics)
 
 
+def verify_short_step():
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    import scipy.sparse as sp
+    from adaptive import coupled
+    from nonlinear_step import PicardStepper
+    from pcbthermal import memory
+
+    n = 100000
+    a = sp.eye(n, format='csr') * 2.
+    rhs = np.ones(n)
+    initial = np.full(n, .1)
+    step = SimpleNamespace(net=SimpleNamespace(mesh=True, iterative=True),
+                           _cache_adaptive_matrix=True, _probing=False, factor=None,
+                           log=dict(factorizations=0, factor_retries=0))
+
+    def solve(dt):
+        y = PicardStepper._cpu_solve(step, a, rhs, 0, (dt, .5), None, initial)
+        np.testing.assert_allclose(y, .5, atol=1e-12, rtol=0)
+
+    real_cg = coupled.cg
+    limits = []
+    def fail_trial(matrix, b, **kw):
+        limits.append(kw['maxiter'])
+        np.testing.assert_array_equal(kw['x0'], initial)
+        if kw['maxiter'] == 40:
+            kw['callback'](kw['x0'])
+            return kw['x0'], 40
+        return real_cg(matrix, b, **kw)
+
+    with patch.object(memory, 'check_desktop_budget', return_value=(False, {})) as guard:
+        solve(.001)
+        assert step.factor.short_step and not guard.called
+        with patch.object(coupled, 'cg', fail_trial):
+            solve(.001)
+            solve(.001)
+        assert limits == [40, 5000, 5000] and guard.call_count == 1
+        assert step.factor.cg_info['fallback'] == 'budget' and not step.factor.short_step
+        assert step.factor.cg_iterations == 4 and step.factor.cg_residual < 1e-10
+        solve(.00101)
+        assert not step.factor.short_step
+        step._probing = True
+        solve(.0001)
+        assert not step.factor.short_step
+    print('short-step CG threshold, retry and probe isolation OK')
+
+
 def verify_adaptive_cache():
     from unittest.mock import patch
     from adaptive.projection import _raster_overlap
@@ -372,3 +419,4 @@ if __name__ == '__main__':
         v14()
         if sys.platform != 'emscripten':
             verify_adaptive_cache()
+            verify_short_step()

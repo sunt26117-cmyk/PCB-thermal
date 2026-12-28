@@ -156,6 +156,7 @@ class FrozenFactor:
         self.cg_iterations = 0
         self.cg_residual = 0.
         self.budget_fallback = None
+        self.short_step = False
         self.preconditioner = None
         self.cg_info = {}
         self._progress_signature = None
@@ -212,6 +213,17 @@ class FrozenFactor:
             self.cg_info.update(setup_s=time.perf_counter()-start, setup_peak_bytes=memory.peak_rss_bytes())
 
     def _cg(self, matrix, rhs, initial):
+        from .coupled import CGNotConverged
+        if self.short_step:
+            try:
+                return self._cg_once(matrix, rhs, initial, trial=True)
+            except CGNotConverged:
+                # Only retry once per (dt, weight). Leave cg_info empty so the
+                # normal AMG budget and complexity checks run on the retry.
+                self.short_step = False
+        return self._cg_once(matrix, rhs, initial, trial=False)
+
+    def _cg_once(self, matrix, rhs, initial, *, trial):
         from .coupled import JacobiCG
         large = matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
         # Sparse CG/AMG work is effectively single-threaded here; the
@@ -219,7 +231,7 @@ class FrozenFactor:
         # (1.51 s vs 1.88/2.25/2.58 s) because MKL/OpenMP pool overhead adds
         # without parallelizing SciPy's sparse matvec.
         with fvm.mkl_threads(1):
-            if not self.cg_info:
+            if not trial and not self.cg_info:
                 self.cg_info['method'] = 'jacobi'
                 if large:
                     self._setup_amg(matrix)
@@ -257,19 +269,20 @@ class FrozenFactor:
                 progress.update(**fields)
 
             solver = JacobiCG(matrix, self.preconditioner,
+                              maxiter=40 if trial else 5000,
                               on_iteration=_report if active else None)
             try:
                 solution = solver.solve(rhs, initial)
             finally:
                 self.cg_iterations += solver.iterations
-                self.cg_residual = max(self.cg_residual, solver.residual)
-                if active:
-                    progress.emit_now(
-                        adaptive_solver=method,
-                        adaptive_fallback=fallback,
-                        cg_iterations=self.cg_iterations,
-                        cg_residual_W=solver.residual,
-                    )
+            self.cg_residual = max(self.cg_residual, solver.residual)
+            if active:
+                progress.emit_now(
+                    adaptive_solver=method,
+                    adaptive_fallback=fallback,
+                    cg_iterations=self.cg_iterations,
+                    cg_residual_W=solver.residual,
+                )
             return solution
 
     def solve(self, matrix, rhs, signature, initial=None):
