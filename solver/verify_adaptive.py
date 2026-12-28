@@ -312,6 +312,52 @@ def v15(mode):
     report('V15', **metrics)
 
 
+def verify_adaptive_cache():
+    from unittest.mock import patch
+    from adaptive.projection import _raster_overlap
+    from nonlinear_step import PicardStepper
+    import engine
+
+    rng = np.random.default_rng(812)
+    mask = rng.integers(0, 256, (301, 307), dtype=np.uint8)
+    p = .00015
+    height = 300.7*p
+    low = rng.uniform(-2, 305, (500, 2))*p
+    high = low + rng.uniform(.1, 12, (500, 2))*p
+    low[0], high[0] = 0., 310*p  # oversized window crosses batch boundary
+    out = np.empty(len(low))
+    _raster_overlap(mask, low, high, height, p, out)
+    xs, ys = np.arange(mask.shape[1])*p, np.arange(mask.shape[0])*p
+    for i, ((x, y), (u, v)) in enumerate(zip(low, high)):
+        dx = np.maximum(0., np.minimum(xs+p, u)-np.maximum(xs, x))
+        dy = np.maximum(0., np.minimum(ys+p, height-y)-np.maximum(ys, height-v))
+        assert abs(out[i] - dy @ mask @ dx / 255.) < 1e-16
+
+    original = PicardStepper.__init__
+    def uncached(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._cache_adaptive_matrix = False
+
+    def pulse(dynamic=False):
+        d, e = coupled_payload(True, 'pulse')
+        e['adaptive_mesh']['solver'] = 'cg'
+        if dynamic:
+            d['nonlinear'] = dict(enabled=True, autoNaturalConv=True)
+        result = engine.run(d)
+        return result, result['electrical']['performance']['trials'][0]
+
+    with patch.object(PicardStepper, '__init__', uncached):
+        ref, before = pulse()
+    actual, after = pulse()
+    assert after['matrix_reuses'] > 0 and after['matrix_builds'] < before['matrix_builds']
+    assert after['event_probes'] and not after['acceleration']['gpu_calls']
+    for key in ('t', 'z', 'transient_balance_W', 'transient_board_peak_C', 'transient_board_peak_s'):
+        np.testing.assert_allclose(actual[key], ref[key], rtol=0, atol=1e-9)
+    assert actual['electrical']['first_exceeded'] == ref['electrical']['first_exceeded']
+    assert not pulse(True)[1]['matrix_reuses']
+    print('adaptive projection and cache OK', before['matrix_builds'], after['matrix_builds'])
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 2:
         assert sys.argv[1] in ('quadtree', 'full_fine')
@@ -324,3 +370,5 @@ if __name__ == '__main__':
         v12()
         v13()
         v14()
+        if sys.platform != 'emscripten':
+            verify_adaptive_cache()

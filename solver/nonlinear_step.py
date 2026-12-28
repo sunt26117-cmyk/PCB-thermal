@@ -256,6 +256,11 @@ class PicardStepper:
         # Only the RHS changes with Joule heating on a fixed regular network.
         # Adaptive boundary.system may change K even when fixed_matrix is true.
         self._cache_stage = joule is not None and self.fixed_matrix and not hasattr(net, 'mesh')
+        # Separate from GPU eligibility and probe-factor caching. Adaptive
+        # boundary.system returns the original K only under these conditions.
+        self._cache_adaptive_matrix = (
+            joule is not None and hasattr(net, 'mesh') and net.iterative
+            and interior is None and not net.boundary.variable and net.boundary.law is None)
         self._probe_slot = None
         self._probing = False
         self._accelerator = None
@@ -520,8 +525,10 @@ class PicardStepper:
                 self.log['matrix_reuses'] = self.log.get('matrix_reuses', 0) + 1
             else:
                 self._stage = None
-                matrix = (sp.diags(C / dt) + weight * K).tocsc()
-                if self._cache_stage:
+                adaptive_cache = self._cache_adaptive_matrix and not self._probing
+                matrix = sp.diags(C / dt) + weight * K
+                matrix = matrix.tocsr() if adaptive_cache else matrix.tocsc()
+                if self._cache_stage or adaptive_cache:
                     self._stage = key, matrix
                 self.log['matrix_builds'] = self.log.get('matrix_builds', 0) + 1
             initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None

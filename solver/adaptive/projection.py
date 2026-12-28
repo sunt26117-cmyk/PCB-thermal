@@ -226,6 +226,41 @@ def layer_islands(problem, mesh):
     return result
 
 
+def _raster_overlap(mask, low, high, height, p, out):
+    """Integrate unaligned gray pixels in batches bounded by pixel count."""
+    x, y = low[:, 0], height - high[:, 1]
+    u, v = high[:, 0], height - low[:, 1]
+    rows, cols = mask.shape
+    a = np.clip(np.floor(x/p), 0, cols).astype(np.intp)
+    b = np.clip(np.floor(y/p), 0, rows).astype(np.intp)
+    w = np.clip(np.ceil(u/p), 0, cols).astype(np.intp) - a
+    h = np.clip(np.ceil(v/p), 0, rows).astype(np.intp) - b
+    out.fill(0.)
+    # Equal-size leaves may straddle different numbers of pixels.
+    key = h * (cols + 1) + w
+    order = np.argsort(key, kind='stable')
+    for group in np.split(order, np.flatnonzero(np.diff(key[order])) + 1):
+        if not group.size:
+            continue
+        nx, ny = w[group[0]], h[group[0]]
+        if not nx or not ny:
+            continue
+        batch = max(1, 65536 // (nx * ny))
+        for start in range(0, group.size, batch):
+            ids = group[start:start+batch]
+            for i in range(0, nx, 65536):
+                ix = a[ids, None] + np.arange(i, min(i+65536, nx))
+                xs = ix*p
+                dx = np.maximum(0., np.minimum(xs+p, u[ids, None])-np.maximum(xs, x[ids, None]))
+                block = 65536 // ix.shape[1]
+                for j in range(0, ny, block):
+                    iy = b[ids, None] + np.arange(j, min(j+block, ny))
+                    ys = iy*p
+                    dy = np.maximum(0., np.minimum(ys+p, v[ids, None])-np.maximum(ys, y[ids, None]))
+                    tile = mask[iy[:, :, None], ix[:, None, :]]
+                    out[ids] += ((dy[:, None, :] @ tile) @ dx[:, :, None])[:, 0, 0] / 255.
+
+
 def copper_area(problem, mesh):
     """Integrate coverage independently of the binary conduction channels."""
     key = (problem_fingerprint(problem),)
@@ -278,15 +313,7 @@ def copper_area(problem, mesh):
                         values = mask[rows[:, :, None], cols[:, None, :]]
                         area[layer, idx] = values.sum(axis=(1, 2), dtype=float)*(p*p/255.)
                 continue
-            for i, ((x, y), (u, v)) in enumerate(zip(low, high)):
-                y, v = problem.board.height-v, problem.board.height-y
-                a, b = max(0, int(x/p)), max(0, int(y/p))
-                tile = mask[b:int(np.ceil(v/p)), a:int(np.ceil(u/p))]
-                xs = (a+np.arange(tile.shape[1]))*p
-                ys = (b+np.arange(tile.shape[0]))*p
-                dx = np.maximum(0., np.minimum(xs+p, u)-np.maximum(xs, x))
-                dy = np.maximum(0., np.minimum(ys+p, v)-np.maximum(ys, y))
-                area[layer, i] = dy @ tile @ dx / 255.
+            _raster_overlap(mask, low, high, problem.board.height, p, area[layer])
     clipped = area.clip(0.0, mesh.area)
     mesh._copper_area_cache = (key, clipped)
     return clipped.copy()
