@@ -1,0 +1,382 @@
+"""Pure-stdlib, zero-overhead-when-disabled progress reporting for PCB Thermal.
+
+Design guarantees:
+- Imports Python standard library modules only (no psutil, ctypes, NumPy, SciPy, or GPU libs).
+- Default state has no emitter; every hook is a fast no-op when inactive.
+- Thread-local stack of scopes lets outer task owners (e.g. ampacity, electrothermal)
+  lock the phase plan so inner calls (e.g. solve_prepared) never overwrite or reset it.
+- Stack-based sub_state_scope restores the previous sub-state cleanly on normal or
+  exceptional exit, including nested calls.
+- Phase transitions and sub-state switches bypass throttling and emit immediately;
+  regular substep updates are throttled (~250 ms).
+- Payloads contain only scalars and short strings (< 1 KB). Callback errors are
+  swallowed so progress reporting can never affect solving, results, or convergence.
+"""
+
+from contextlib import contextmanager
+import math
+import threading
+import time
+
+PLANS = {
+    'et_steady': (
+        ('board', '建板栅格'),
+        ('circuit', '电网络与端口'),
+        ('thermal_mesh', '热网格准备'),
+        ('steady_picard', '稳态 Picard'),
+        ('report', '整理报告'),
+    ),
+    'et_transient': (
+        ('board', '建板栅格'),
+        ('circuit', '电网络与端口'),
+        ('thermal_mesh', '热网格准备'),
+        ('pre_steady', '前置稳态'),
+        ('transient', '瞬态时间推进'),
+        ('report', '整理报告'),
+    ),
+    'thermal_steady': (
+        ('mesh', '建板与热网格'),
+        ('steady', '稳态求解'),
+        ('pack', '整理结果'),
+    ),
+    'thermal_transient': (
+        ('mesh', '建板与热网格'),
+        ('steady_ref', '稳态参考'),
+        ('transient', '瞬态时间推进'),
+        ('pack', '整理结果与云图'),
+    ),
+    'dc': (
+        ('board', '建板栅格'),
+        ('circuit', '电网络求解'),
+        ('report', '整理结果'),
+    ),
+    'ampacity': (
+        ('solve', '载流能力反推 · 求解中'),
+    ),
+    'submodel': (
+        ('solve', '局部子模型 · 求解中'),
+    ),
+    'preview': (
+        ('preview', '预览板框与铜层'),
+    ),
+    'archive': (
+        ('archive', '解析 Gerber 压缩包'),
+    ),
+    'parts': (
+        ('parts', '解析元件与焊盘'),
+    ),
+    'pick': (
+        ('pick', '选网连通分析'),
+    ),
+}
+
+_TASK_LABELS = {
+    'et_steady': '电热稳态耦合',
+    'et_transient': '电热瞬态耦合',
+    'thermal_steady': '纯热稳态',
+    'thermal_transient': '纯热瞬态',
+    'dc': '冷态直流分析',
+    'ampacity': '载流能力反推',
+    'submodel': '局部热子模型',
+    'preview': '板框与铜层预览',
+    'archive': 'Gerber 解析',
+    'parts': '元件焊盘识别',
+    'pick': '连通网络选取',
+}
+
+_ALLOWED_FIELDS = frozenset({
+    'sim_time_s',
+    'sim_time_total_s',
+    'accepted_steps',
+    'planned_steps',
+    'picard_iteration',
+    'requested_backend',
+    'actual_backend',
+    'fallback_reason',
+    'thermal_mesh',
+    'frames_done',
+    'frames_total',
+    'message',
+})
+
+_INT_FIELDS = frozenset({'accepted_steps', 'planned_steps', 'picard_iteration', 'frames_done', 'frames_total'})
+_FLOAT_FIELDS = frozenset({'sim_time_s', 'sim_time_total_s'})
+_MAX_STR_LEN = 180
+
+_TLS = threading.local()
+
+
+def _scopes():
+    stack = getattr(_TLS, 'scopes', None)
+    if stack is None:
+        stack = []
+        _TLS.scopes = stack
+    return stack
+
+
+def _current():
+    stack = getattr(_TLS, 'scopes', None)
+    return stack[-1] if stack else None
+
+
+def _sanitize_value(key, value):
+    if value is None:
+        return None
+    if key in _INT_FIELDS:
+        try:
+            if isinstance(value, bool):
+                return None
+            return int(value)
+        except Exception:
+            return None
+    if key in _FLOAT_FIELDS:
+        try:
+            if isinstance(value, bool):
+                return None
+            fv = float(value)
+            return fv if math.isfinite(fv) else None
+        except Exception:
+            return None
+    try:
+        text = str(value)
+    except Exception:
+        return None
+    if len(text) > _MAX_STR_LEN:
+        text = text[: _MAX_STR_LEN - 3] + '...'
+    return text
+
+
+class _Scope:
+    __slots__ = (
+        'emit',
+        'job_id',
+        'min_interval_s',
+        'seq',
+        'last_emit_mono',
+        'task_type',
+        'task_label',
+        'phases',
+        'phase_map',
+        'phase_idx',
+        'phase_id',
+        'phase_label',
+        'sub_state_stack',
+        'state',
+    )
+
+    def __init__(self, emit, job_id='', min_interval_s=0.25):
+        self.emit = emit
+        self.job_id = str(job_id or '')
+        self.min_interval_s = max(0.0, float(min_interval_s))
+        self.seq = 0
+        self.last_emit_mono = 0.0
+        self.task_type = None
+        self.task_label = None
+        self.phases = ()
+        self.phase_map = {}
+        self.phase_idx = 0
+        self.phase_id = ''
+        self.phase_label = ''
+        self.sub_state_stack = []
+        self.state = {}
+
+    def apply_fields(self, fields):
+        for key, value in fields.items():
+            if key not in _ALLOWED_FIELDS:
+                continue
+            clean = _sanitize_value(key, value)
+            if clean is None:
+                self.state.pop(key, None)
+            else:
+                self.state[key] = clean
+
+    def build_payload(self):
+        st = self.state
+        return {
+            'job_id': self.job_id,
+            'seq': self.seq,
+            'task_type': self.task_type,
+            'task_label': self.task_label,
+            'phase_index': self.phase_idx if self.phase_idx > 0 else None,
+            'phase_total': len(self.phases) if self.phases else None,
+            'phase_id': self.phase_id or None,
+            'phase_label': self.phase_label or None,
+            'phases': [{'id': pid, 'label': plabel} for pid, plabel in self.phases] if self.phases else None,
+            'sub_state': self.sub_state_stack[-1] if self.sub_state_stack else None,
+            'sim_time_s': st.get('sim_time_s'),
+            'sim_time_total_s': st.get('sim_time_total_s'),
+            'accepted_steps': st.get('accepted_steps'),
+            'planned_steps': st.get('planned_steps'),
+            'picard_iteration': st.get('picard_iteration'),
+            'requested_backend': st.get('requested_backend'),
+            'actual_backend': st.get('actual_backend'),
+            'fallback_reason': st.get('fallback_reason'),
+            'thermal_mesh': st.get('thermal_mesh'),
+            'frames_done': st.get('frames_done'),
+            'frames_total': st.get('frames_total'),
+            'message': st.get('message'),
+        }
+
+    def send(self, force=False):
+        if self.emit is None:
+            return
+        now = time.monotonic()
+        if not force and self.last_emit_mono > 0.0 and (now - self.last_emit_mono) < self.min_interval_s:
+            return
+        self.seq += 1
+        self.last_emit_mono = now
+        try:
+            self.emit(self.build_payload())
+        except Exception:
+            pass
+
+
+def is_active():
+    """Return True if a progress emitter is active on the current thread."""
+    scope = _current()
+    return scope is not None and scope.emit is not None
+
+
+@contextmanager
+def progress_scope(emit, job_id='', min_interval_s=0.25):
+    """Bind a progress emitter to the current thread using a scope stack."""
+    stack = _scopes()
+    scope = _Scope(emit, job_id=job_id, min_interval_s=min_interval_s)
+    stack.append(scope)
+    try:
+        yield scope
+    finally:
+        if stack and stack[-1] is scope:
+            stack.pop()
+        elif scope in stack:
+            stack.remove(scope)
+
+
+@contextmanager
+def task_scope(task_type, task_label=None, *, lock=True):
+    """Declare the active task's phase plan.
+
+    If an outer owner already set a plan on this progress scope, this is a
+    strict no-op so inner helper calls never clobber or reset the outer plan.
+    """
+    scope = _current()
+    if scope is None or scope.emit is None or scope.task_type is not None:
+        yield
+        return
+
+    plan = PLANS.get(task_type)
+    if not plan:
+        label = _sanitize_value('message', task_label) or str(task_type)
+        plan = (('solve', label),)
+
+    prev = (
+        scope.task_type,
+        scope.task_label,
+        scope.phases,
+        scope.phase_map,
+        scope.phase_idx,
+        scope.phase_id,
+        scope.phase_label,
+        scope.state.copy(),
+        list(scope.sub_state_stack),
+    )
+    scope.task_type = task_type
+    scope.task_label = _sanitize_value('message', task_label) or _TASK_LABELS.get(task_type, str(task_type))
+    scope.phases = tuple(plan)
+    scope.phase_map = {pid: (idx + 1, label) for idx, (pid, label) in enumerate(scope.phases)}
+    scope.phase_idx = 1
+    scope.phase_id, scope.phase_label = scope.phases[0]
+    scope.sub_state_stack = []
+    scope.state = {}
+    scope.send(force=True)
+    try:
+        yield
+    finally:
+        (
+            scope.task_type,
+            scope.task_label,
+            scope.phases,
+            scope.phase_map,
+            scope.phase_idx,
+            scope.phase_id,
+            scope.phase_label,
+            scope.state,
+            scope.sub_state_stack,
+        ) = prev
+
+
+def enter_phase(*candidate_ids, message=None, reset_metrics=False):
+    """Advance to the first candidate phase ID present in the active task plan.
+
+    If none of the candidate IDs exist in the active plan (for instance when
+    solve_prepared runs inside an outer 'ampacity' or 'submodel' generic plan),
+    the active phase is left untouched.
+    """
+    scope = _current()
+    if scope is None or scope.emit is None or not scope.phase_map:
+        return False
+    matched_id = None
+    for cid in candidate_ids:
+        if cid in scope.phase_map:
+            matched_id = cid
+            break
+    if matched_id is None:
+        return False
+    idx, label = scope.phase_map[matched_id]
+    changed = (matched_id != scope.phase_id)
+    scope.phase_idx = idx
+    scope.phase_id = matched_id
+    scope.phase_label = label
+    if reset_metrics and changed:
+        for key in ('sim_time_s', 'sim_time_total_s', 'accepted_steps', 'planned_steps',
+                    'picard_iteration', 'frames_done', 'frames_total'):
+            scope.state.pop(key, None)
+    if message is not None:
+        clean_msg = _sanitize_value('message', message)
+        if clean_msg is None:
+            scope.state.pop('message', None)
+        else:
+            scope.state['message'] = clean_msg
+    elif changed:
+        scope.state.pop('message', None)
+    scope.send(force=True)
+    return True
+
+
+@contextmanager
+def sub_state_scope(text):
+    """Push a nested sub-state label and restore the previous one on exit."""
+    scope = _current()
+    if scope is None or scope.emit is None:
+        yield
+        return
+    clean = _sanitize_value('message', text)
+    if not clean:
+        yield
+        return
+    scope.sub_state_stack.append(clean)
+    scope.send(force=True)
+    try:
+        yield
+    finally:
+        if scope.sub_state_stack:
+            scope.sub_state_stack.pop()
+        scope.send(force=True)
+
+
+def update(**fields):
+    """Update scalar progress fields and emit if past the throttle interval."""
+    scope = _current()
+    if scope is None or scope.emit is None:
+        return
+    scope.apply_fields(fields)
+    scope.send(force=False)
+
+
+def emit_now(**fields):
+    """Update scalar progress fields and emit immediately (bypassing throttle)."""
+    scope = _current()
+    if scope is None or scope.emit is None:
+        return
+    scope.apply_fields(fields)
+    scope.send(force=True)

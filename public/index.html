@@ -1090,6 +1090,33 @@
             <button id="btnReRunStale" type="button" class="btn btn-xs btn-primary">重新仿真</button>
           </div>
 
+          <!-- Compact Floating Real-Time Solve Progress Overlay (Native Desktop P0) -->
+          <section id="solveProgressPanel" class="solve-progress-panel" aria-live="polite" hidden>
+            <div class="sp-main-row">
+              <div class="sp-title-group">
+                <span id="spPhaseTitle" class="sp-phase-title">准备中…</span>
+                <span id="spSubState" class="sp-sub-pill" hidden></span>
+              </div>
+              <div class="sp-actions">
+                <button id="btnSpToggle" type="button" class="btn btn-xs btn-dark" aria-expanded="false">展开阶段 ▾</button>
+                <button id="btnSpStop" type="button" class="btn btn-xs btn-danger">停止</button>
+              </div>
+            </div>
+            <div class="sp-bar-row">
+              <div id="spBarTrack" class="sp-bar-track" role="progressbar" aria-label="阶段进度">
+                <div id="spBarFill" class="sp-bar-fill indeterminate"></div>
+              </div>
+              <span id="spMetrics" class="sp-metrics mono">已用 0.0 s</span>
+            </div>
+            <div id="spHardwareRow" class="sp-hw-row mono" hidden>
+              <span id="spBackendText"></span>
+            </div>
+            <div id="spDetailDrawer" class="sp-drawer" hidden>
+              <ul id="spTimelineList" class="sp-timeline-list"></ul>
+              <div id="spDetailMeta" class="sp-detail-meta mono"></div>
+            </div>
+          </section>
+
           <!-- 2D Editor Pane -->
           <div id="pane2D" class="pane active">
             <div class="canvas-wrap">

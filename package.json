@@ -33,6 +33,7 @@
     "test:electrical-mesh": "python -B -X utf8 solver/verify_electrical_mesh.py",
     "test:transient-backend": "python -B -X utf8 solver/verify_transient_backend.py",
     "test:pulse-cache": "python -B -X utf8 solver/verify_pulse_cache.py",
+    "test:progress": "python -B -X utf8 solver/verify_progress.py",
     "test:v15:quadtree": "python -B solver/verify_adaptive.py quadtree",
     "test:v15:full_fine": "python -B solver/verify_adaptive.py full_fine",
     "test:electrical": "python -B solver/verify_electrical.py",

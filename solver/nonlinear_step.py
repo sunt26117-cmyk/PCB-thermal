@@ -3,6 +3,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from pcbthermal import fvm
+import progress
 from physics_nonlinear import apply_nonlinear_state, eval_component_powers
 from thermal_ports import Bordered, extend
 
@@ -258,6 +259,7 @@ class PicardStepper:
         self._probe_slot = None
         self._probing = False
         self._accelerator = None
+        self._last_backend_sig = None
         if joule is not None:
             from electrical.transient_backend import TransientBackend
             self._accelerator = TransientBackend(data, self._cache_stage and interior is None)
@@ -332,10 +334,34 @@ class PicardStepper:
             fvm._close_factor(self._probe_slot[2])
             self._probe_slot = None
 
+    def _report_backend(self):
+        if not progress.is_active():
+            return
+        accel = self._accelerator
+        if accel is not None:
+            stats = accel.stats
+            req = stats.get('requested')
+            actual = stats.get('actual', 'cpu')
+            fallback = stats.get('fallback') or stats.get('probe_fallback') or None
+            sig = (req, actual, fallback)
+            if sig != self._last_backend_sig:
+                self._last_backend_sig = sig
+                progress.emit_now(
+                    requested_backend=req,
+                    actual_backend=actual,
+                    fallback_reason=fallback,
+                )
+        elif hasattr(self.net, 'mesh'):
+            sig = (None, 'cpu', None, 'quadtree')
+            if sig != self._last_backend_sig:
+                self._last_backend_sig = sig
+                progress.emit_now(actual_backend='cpu', thermal_mesh='quadtree', fallback_reason=None)
+
     def _solve(self, matrix, rhs, border, factor_scale, signature, initial):
         accel = self._accelerator
         if accel is not None:
             solution = accel.try_gpu(matrix, rhs, border, self._probing)
+            self._report_backend()
             if solution is not None:
                 return solution
         if not self._probing or not self._cache_stage or border or self.interior is not None:
@@ -392,6 +418,7 @@ class PicardStepper:
         return self.factor.solve(rhs[:, None])[:, 0]
 
     def advance(self, before, start, dt, scale, startup=False, boundary_at=None, forced=None):
+        self._report_backend()
         if startup:
             return self._split(before, start, dt, scale, boundary_at, forced, 0, 1.)
         return self._step(before, start, dt, scale, boundary_at, forced, 0, 0.5)
@@ -400,6 +427,10 @@ class PicardStepper:
         """Trial advance with independent factors; restore main log, factor and load state."""
         if dt <= 0.0:
             return before.copy()
+        with progress.sub_state_scope('越限探测 / 局部回退复核'):
+            return self._probe_step_inner(before, start, dt, scale, weight, boundary_at, forced)
+
+    def _probe_step_inner(self, before, start, dt, scale, weight=0.5, boundary_at=None, forced=None):
         if hasattr(self.joule, 'probe_calls'):
             self.joule.probe_calls += 1
         saved_log = self.log
@@ -521,6 +552,12 @@ class PicardStepper:
                     log['worst_step'] = dict(t_s=start + dt, **budget)
                 if peak > log['peak_C']:
                     log.update(peak_C=peak, peak_time_s=start + dt)
+                if not self._probing and progress.is_active():
+                    progress.update(
+                        sim_time_s=float(start + dt),
+                        accepted_steps=int(log['steps']),
+                        picard_iteration=int(iteration),
+                    )
                 if self.on_accept is not None:
                     self.on_accept(self, before, guess, start, dt, scale, weight, boundary_at, forced)
                 return guess, power, budget

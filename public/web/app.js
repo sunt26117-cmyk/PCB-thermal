@@ -83,8 +83,469 @@ let toastTimer = 0;
 let previewSeq = 0;
 let workProgress = null;
 let lastSolve = null;
+let lastRunDiagnostics = null;
+let desktopPollTimer = 0;
+let desktopPollInFlight = false;
+let desktopPollBound = false;
 let recoveryTimer = 0;
 let playTimer = 0;
+
+function newJobId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `job_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+}
+
+const BACKEND_REQ_LABELS = {
+  auto: '自动选择 GPU',
+  cpu: '仅 CPU',
+  gpu: '优先 NVIDIA GPU（cuDSS）',
+};
+
+const MESH_SHORT_LABELS = {
+  quadtree: '四叉树 · ',
+  regular: '',
+  board: '',
+  full_fine: '整板细网格 · ',
+};
+
+function formatEtaClock(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function fmtMiB(bytes) {
+  return Number.isFinite(bytes) ? `${(bytes / 1048576).toFixed(0)} MiB` : '—';
+}
+
+function fmtGiBFromMiB(mib) {
+  return Number.isFinite(mib) ? `${(mib / 1024).toFixed(1)}` : '—';
+}
+
+function updateMemoryChip(info) {
+  const panel = $('nativeMemory');
+  if (!panel || !window.__NATIVE_DESKTOP__ || !info) return;
+  panel.hidden = false;
+  panel.textContent = `主进程 ${fmtMiB(info.launcher?.current)} · 求解进程 ${fmtMiB(info.solver?.current)} · 求解峰值 ${fmtMiB(info.solver?.peak)}`;
+}
+
+function computeTransientEta(wp, prog) {
+  if (!wp || !prog) return null;
+  const staleS = Number(prog.stale_s ?? 0);
+  if (staleS > 2) return '正在估算';
+  const cur = Number(prog.sim_time_s);
+  const total = Number(prog.sim_time_total_s);
+  if (!Number.isFinite(cur) || !Number.isFinite(total) || total <= 0 || cur >= total) {
+    return null;
+  }
+  const samples = wp.etaSamples;
+  if (!Array.isArray(samples) || samples.length < 2) return '正在估算';
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  const dw = last.wall - first.wall;
+  const ds = last.sim - first.sim;
+  if (dw < 1.0 || ds <= 0) return '正在估算';
+  const rate = ds / dw;
+  if (!Number.isFinite(rate) || rate <= 0) return '正在估算';
+  const eta = (total - cur) / rate;
+  if (!Number.isFinite(eta) || eta < 0 || eta > 86400) return '正在估算';
+  return `约 ${formatEtaClock(eta)}（估算）`;
+}
+
+function buildHardwareText(prog, info) {
+  const tel = info?.telemetry;
+  const cpu = tel?.cpu || {};
+  const gpu = tel?.gpu || {};
+  const threads = cpu.configured_threads ?? '—';
+  const coresText = cpu.cores_used == null ? '采样中' : `${Number(cpu.cores_used).toFixed(1)} 核`;
+  const memCur = fmtMiB(info?.solver?.current);
+  const memPeak = fmtMiB(info?.solver?.peak);
+  const memPart = `内存 ${memCur}/${memPeak}`;
+
+  const actual = prog?.actual_backend || null;
+  const requested = prog?.requested_backend || null;
+  const fallbackLabel = prog?.fallback_label || null;
+  const cpuName = prog?.cpu_backend_label || info?.backend || 'CPU';
+  const meshPrefix = MESH_SHORT_LABELS[prog?.thermal_mesh] || '';
+
+  if ((actual === 'gpu' || actual === 'mixed') && gpu.available) {
+    const gpuMem = `${fmtGiBFromMiB(gpu.mem_used_mb)}/${fmtGiBFromMiB(gpu.mem_total_mb)} GB`;
+    const utilTxt = gpu.util_pct != null ? `${gpu.util_pct}%` : '—';
+    const tempTxt = gpu.temp_c != null ? ` · ${gpu.temp_c}°C` : '';
+    const mixTxt = actual === 'mixed' ? '（混合 CPU）' : '';
+    return `实际后端：GPU · ${gpu.name || 'NVIDIA GPU'} · cuDSS FP64${mixTxt} · 整卡 ${utilTxt} · 显存 ${gpuMem}${tempTxt} · ${memPart}`;
+  }
+
+  // GPU may have completed the solve even when launcher-side NVML telemetry is
+  // unavailable. Never label that run as CPU merely because telemetry is missing.
+  if (actual === 'gpu' || actual === 'mixed') {
+    const mixTxt = actual === 'mixed' ? '（混合 CPU）' : '';
+    return `实际后端：GPU · cuDSS FP64${mixTxt} · GPU 遥测不可用${gpu.reason ? `（${gpu.reason}）` : ''} · ${memPart}`;
+  }
+
+  let base = `实际后端：CPU · ${meshPrefix}${cpuName} · 配置 ${threads} 线程 · 实测 ${coresText} · ${memPart}`;
+  if (fallbackLabel && requested && requested !== 'cpu') {
+    base += ` · 原因：${fallbackLabel}`;
+  }
+  return base;
+}
+
+function renderTimelineItems(ul, phases) {
+  if (!ul) return;
+  if (!Array.isArray(phases) || !phases.length) {
+    ul.innerHTML = '';
+    return;
+  }
+  ul.innerHTML = phases
+    .map((ph) => {
+      const st = ph.status || 'pending';
+      const icon = st === 'done' ? '✓' : st === 'active' ? '●' : st === 'stopped' ? '■' : '○';
+      const cls = st === 'done' ? 'is-done' : st === 'active' ? 'is-active' : st === 'stopped' ? 'is-stopped' : 'is-pending';
+      const dur = Number.isFinite(ph.elapsed_s) ? `~${Number(ph.elapsed_s).toFixed(1)}s` : '';
+      return `<li class="sp-timeline-item ${cls}"><span>${icon} ${escapeHtml(ph.label || ph.id || '')}</span><span>${escapeHtml(dur)}</span></li>`;
+    })
+    .join('');
+}
+
+function renderSolveProgressPanel() {
+  const panel = $('solveProgressPanel');
+  const wp = workProgress;
+  if (!wp) {
+    if (panel) panel.hidden = true;
+    return;
+  }
+  const seconds = (performance.now() - wp.start) / 1000;
+  const isNative = Boolean(window.__NATIVE_DESKTOP__);
+  const prog = isNative ? wp.latestProgress : null;
+  const info = isNative ? wp.latestInfo : null;
+
+  // Header fallback line (always used in browser mode; concise in native mode)
+  const fallbackEst = wp.previousMs == null
+    ? '预计剩余时间暂无'
+    : wp.previousMs / 1000 - seconds > 0
+      ? `预计剩余约 ${Math.ceil(wp.previousMs / 1000 - seconds)} 秒（参考上次同参数）`
+      : '已超过上次同参数用时';
+  if ($('workProgressText')) {
+    const hdrLabel = prog?.phase_label || wp.stage;
+    $('workProgressText').textContent = `${hdrLabel} · 已用 ${seconds.toFixed(1)} 秒${isNative ? '' : ` · ${fallbackEst}`}`;
+  }
+
+  if (!panel) return;
+  if (!isNative) {
+    panel.hidden = true;
+    return;
+  }
+
+  panel.hidden = false;
+  const phaseTitle = $('spPhaseTitle');
+  const subPill = $('spSubState');
+  const barFill = $('spBarFill');
+  const metricsEl = $('spMetrics');
+  const hwRow = $('spHardwareRow');
+  const backendText = $('spBackendText');
+  const drawer = $('spDetailDrawer');
+  const toggleBtn = $('btnSpToggle');
+
+  if (phaseTitle) {
+    if (prog && prog.phase_index && prog.phase_total && prog.phase_label) {
+      phaseTitle.textContent = prog.phase_total > 1
+        ? `阶段 ${prog.phase_index}/${prog.phase_total} · ${prog.phase_label}`
+        : prog.phase_label;
+    } else if (prog && prog.phase_label) {
+      phaseTitle.textContent = prog.phase_label;
+    } else {
+      phaseTitle.textContent = wp.stage || '正在准备求解…';
+    }
+  }
+
+  const staleS = Number(prog?.stale_s ?? 0);
+  const isStale = Boolean(prog && staleS > 2);
+  const subState = prog?.sub_state || '';
+  if (subPill) {
+    if (subState && isStale) {
+      subPill.hidden = false;
+      subPill.classList.remove('is-probe');
+      subPill.textContent = `${subState} · 正在底层求解… 最后进度更新 ${Math.floor(staleS)} 秒前`;
+    } else if (isStale) {
+      subPill.hidden = false;
+      subPill.classList.remove('is-probe');
+      subPill.textContent = `正在底层求解… 最后进度更新 ${Math.floor(staleS)} 秒前`;
+    } else if (subState) {
+      subPill.hidden = false;
+      subPill.classList.add('is-probe');
+      subPill.textContent = subState;
+    } else {
+      subPill.hidden = true;
+      subPill.textContent = '';
+    }
+  }
+
+  // Deterministic bar ONLY when an exact denominator exists; never creep by wall clock.
+  let fraction = null;
+  if (prog && Number.isFinite(Number(prog.sim_time_total_s)) && Number(prog.sim_time_total_s) > 0 && prog.sim_time_s != null) {
+    fraction = Math.max(0, Math.min(1, Number(prog.sim_time_s) / Number(prog.sim_time_total_s)));
+  } else if (prog && Number.isFinite(Number(prog.frames_total)) && Number(prog.frames_total) > 0 && prog.frames_done != null) {
+    fraction = Math.max(0, Math.min(1, Number(prog.frames_done) / Number(prog.frames_total)));
+  }
+  if (barFill) {
+    if (fraction !== null) {
+      barFill.classList.remove('indeterminate');
+      barFill.classList.toggle('is-stale', isStale);
+      barFill.style.width = `${(fraction * 100).toFixed(1)}%`;
+    } else {
+      barFill.style.width = '';
+      barFill.classList.add('indeterminate');
+      barFill.classList.toggle('is-stale', isStale);
+    }
+  }
+
+  const parts = [];
+  if (prog && Number(prog.sim_time_total_s) > 0 && prog.sim_time_s != null) {
+    parts.push(`瞬态 ${Number(prog.sim_time_s).toFixed(2)} / ${Number(prog.sim_time_total_s).toFixed(2)} s`);
+  }
+  if (prog && prog.accepted_steps != null) {
+    parts.push(`已接受 ${prog.accepted_steps} 步`);
+  }
+  if (prog && prog.picard_iteration != null && prog.picard_iteration > 0) {
+    parts.push(`Picard 第 ${prog.picard_iteration} 轮`);
+  }
+  if (prog && Number(prog.frames_total) > 0 && prog.frames_done != null && prog.phase_id === 'pack') {
+    parts.push(`云图 ${prog.frames_done}/${prog.frames_total} 帧`);
+  }
+  parts.push(`已用 ${seconds.toFixed(1)} s`);
+  const etaTxt = computeTransientEta(wp, prog);
+  if (etaTxt) {
+    parts.push(`预计剩余 ${etaTxt}`);
+  }
+  if (metricsEl) metricsEl.textContent = parts.join(' · ');
+
+  if (hwRow && backendText) {
+    hwRow.hidden = false;
+    backendText.textContent = buildHardwareText(prog, info);
+  }
+
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-expanded', String(Boolean(wp.expanded)));
+    toggleBtn.textContent = wp.expanded ? '收起阶段 ▴' : '展开阶段 ▾';
+  }
+  if (drawer) {
+    drawer.hidden = !wp.expanded;
+    if (wp.expanded) {
+      renderTimelineItems($('spTimelineList'), prog?.phases || []);
+      const metaEl = $('spDetailMeta');
+      if (metaEl) {
+        const tel = info?.telemetry;
+        const cpu = tel?.cpu || {};
+        const gpu = tel?.gpu || {};
+        const reqLabel = prog?.requested_backend
+          ? (BACKEND_REQ_LABELS[prog.requested_backend] || prog.requested_backend)
+          : '—';
+        const actLabel = prog?.actual_backend
+          ? (prog.actual_backend === 'gpu' ? 'GPU · cuDSS FP64' : prog.actual_backend === 'mixed' ? 'GPU + CPU 混合' : `CPU · ${prog.cpu_backend_label || info?.backend || ''}`)
+          : (info?.backend || '—');
+        const gpuDetail = gpu.available
+          ? `${gpu.name}（整卡 ${gpu.util_pct ?? '—'}% · 显存 ${fmtGiBFromMiB(gpu.mem_used_mb)}/${fmtGiBFromMiB(gpu.mem_total_mb)} GB${gpu.temp_c != null ? ` · ${gpu.temp_c}°C` : ''}）`
+          : `不可用（${gpu.reason || '无可用 NVIDIA NVML'}）`;
+        const lines = [
+          `请求后端：${reqLabel} · 实际后端：${actLabel}`,
+          prog?.fallback_label ? `回退原因：${prog.fallback_label}` : null,
+          `CPU：配置 ${cpu.configured_threads ?? '—'} 线程（上限） · 实测占用 ${cpu.cores_used == null ? '采样中' : `${Number(cpu.cores_used).toFixed(2)} 核`}`,
+          `GPU 整卡遥测：${gpuDetail}`,
+          `内存：求解进程 ${fmtMiB(info?.solver?.current)}（峰值 ${fmtMiB(info?.solver?.peak)}） · 主进程 ${fmtMiB(info?.launcher?.current)}`,
+          prog ? `最后进度更新：${Number(prog.stale_s ?? 0).toFixed(1)} 秒前 · 阶段耗时为父进程接收近似值` : null,
+        ].filter(Boolean);
+        metaEl.innerHTML = lines.map((ln) => escapeHtml(ln)).join('<br>');
+      }
+    }
+  }
+}
+
+function renderWorkProgress() {
+  renderSolveProgressPanel();
+}
+
+function setWorkStage(stage, previousMs = null) {
+  if (!workProgress) return;
+  workProgress.stage = stage;
+  workProgress.previousMs = previousMs;
+  renderWorkProgress();
+}
+
+function applyDesktopStatus(info) {
+  if (!info) return;
+  updateMemoryChip(info);
+  const wp = workProgress;
+  if (!wp) return;
+  // Strictly ignore progress belonging to any other job or superseded project revision.
+  if (wp.revision !== store.state.projectRevision) return;
+  if (info.progress && info.progress.job_id && info.progress.job_id !== wp.jobId) return;
+  if (info.active_job_id && info.active_job_id !== wp.jobId) return;
+
+  wp.latestInfo = info;
+  if (info.progress && info.progress.job_id === wp.jobId) {
+    const p = info.progress;
+    const backendKey = `${p.actual_backend || ''}|${p.fallback_reason || ''}`;
+    if (p.phase_id !== wp.etaLastPhase || backendKey !== wp.etaLastBackend) {
+      wp.etaSamples = [];
+      wp.etaLastPhase = p.phase_id;
+      wp.etaLastBackend = backendKey;
+    }
+    const staleS = Number(p.stale_s ?? 0);
+    if (staleS <= 2 && Number(p.sim_time_total_s) > 0 && p.sim_time_s != null) {
+      const wallS = performance.now() / 1000;
+      const simS = Number(p.sim_time_s);
+      const last = wp.etaSamples[wp.etaSamples.length - 1];
+      if (!last || simS > last.sim) {
+        wp.etaSamples.push({ wall: wallS, sim: simS });
+        const cutoff = wallS - 20.0;
+        while (wp.etaSamples.length > 2 && (wp.etaSamples[0].wall < cutoff || wp.etaSamples.length > 40)) {
+          wp.etaSamples.shift();
+        }
+      }
+    }
+    wp.latestProgress = p;
+  }
+  renderSolveProgressPanel();
+}
+
+async function pollDesktopStatusOnce() {
+  if (desktopPollInFlight || document.hidden || !window.__NATIVE_DESKTOP__ || !window.readDesktopStatus) return;
+  const wp = workProgress;
+  if (!wp) {
+    stopDesktopStatusPolling();
+    return;
+  }
+  desktopPollInFlight = true;
+  try {
+    const info = await window.readDesktopStatus(AbortSignal.timeout(3000), wp.jobId);
+    if (info && workProgress === wp) {
+      applyDesktopStatus(info);
+    }
+  } catch {
+    // Polling error must never interrupt solving
+  } finally {
+    desktopPollInFlight = false;
+  }
+}
+
+function handleDesktopVisibility() {
+  if (!document.hidden && workProgress && window.__NATIVE_DESKTOP__) {
+    pollDesktopStatusOnce();
+  }
+}
+
+function startDesktopStatusPolling() {
+  if (!window.__NATIVE_DESKTOP__ || !window.readDesktopStatus) return;
+  if (!desktopPollBound) {
+    document.addEventListener('visibilitychange', handleDesktopVisibility);
+    desktopPollBound = true;
+  }
+  stopDesktopStatusPolling();
+  desktopPollTimer = setInterval(pollDesktopStatusOnce, 500);
+  pollDesktopStatusOnce();
+}
+
+function stopDesktopStatusPolling() {
+  if (desktopPollTimer) {
+    clearInterval(desktopPollTimer);
+    desktopPollTimer = 0;
+  }
+}
+
+function primeDesktopMemoryOnce() {
+  if (!window.__NATIVE_DESKTOP__ || !window.readDesktopStatus) return;
+  window.readDesktopStatus(AbortSignal.timeout(3000))
+    .then((info) => updateMemoryChip(info))
+    .catch(() => {});
+}
+
+async function finalizeAndArchiveProgress(jobId, status, errorMsg = '') {
+  const wp = workProgress;
+  let archived = null;
+  if (window.__NATIVE_DESKTOP__ && window.readDesktopStatus && jobId) {
+    try {
+      const info = await window.readDesktopStatus(AbortSignal.timeout(1500), jobId);
+      if (info) {
+        updateMemoryChip(info);
+        if (info.last_run && info.last_run.job_id === jobId) {
+          archived = {
+            ...info.last_run,
+            telemetry: info.telemetry || null,
+          };
+        }
+      }
+    } catch {
+      // Never let archive fetch disrupt solve result handling
+    }
+  }
+  if (!archived && wp && wp.jobId === jobId) {
+    const p = wp.latestProgress;
+    const finalStatus = wp.cancelled ? 'cancelled' : status;
+    archived = {
+      job_id: jobId,
+      status: finalStatus,
+      error: errorMsg || (finalStatus === 'cancelled' ? '用户已取消' : null),
+      elapsed_s: Number(((performance.now() - wp.start) / 1000).toFixed(2)),
+      task_label: p?.task_label || wp.stage,
+      last_phase_label: p?.phase_label || wp.stage,
+      phases: p?.phases || [],
+      requested_backend: p?.requested_backend || null,
+      actual_backend: p?.actual_backend || null,
+      fallback_label: p?.fallback_label || null,
+      cpu_backend_label: p?.cpu_backend_label || null,
+      peak_solver_bytes: wp.latestInfo?.solver?.peak ?? null,
+      telemetry: wp.latestInfo?.telemetry || null,
+    };
+  }
+  if (archived) {
+    lastRunDiagnostics = archived;
+    renderResultTabs();
+  }
+}
+
+function renderRunArchiveCard() {
+  const arc = lastRunDiagnostics;
+  if (!arc) return '';
+  const statusMap = { done: '已完成', error: '失败', cancelled: '已取消' };
+  const stKey = arc.status || 'done';
+  const stLabel = statusMap[stKey] || stKey;
+  const phaseItems = Array.isArray(arc.phases) && arc.phases.length
+    ? `<ul class="sp-timeline-list" style="margin-top:6px;">${arc.phases.map((ph) => {
+        const st = ph.status || 'pending';
+        const icon = st === 'done' ? '✓' : st === 'stopped' ? '■' : st === 'active' ? '●' : '○';
+        const cls = st === 'done' ? 'is-done' : st === 'stopped' ? 'is-stopped' : st === 'active' ? 'is-active' : 'is-pending';
+        const dur = Number.isFinite(ph.elapsed_s) ? `~${Number(ph.elapsed_s).toFixed(1)}s` : '';
+        return `<li class="sp-timeline-item ${cls}"><span>${icon} ${escapeHtml(ph.label || ph.id || '')}</span><span>${escapeHtml(dur)}</span></li>`;
+      }).join('')}</ul>`
+    : '';
+  const actTxt = arc.actual_backend === 'gpu'
+    ? 'GPU · cuDSS FP64'
+    : arc.actual_backend === 'mixed'
+      ? 'GPU + CPU 混合'
+      : `CPU · ${arc.cpu_backend_label || 'SciPy / Pardiso'}`;
+  const reqTxt = arc.requested_backend ? (BACKEND_REQ_LABELS[arc.requested_backend] || arc.requested_backend) : null;
+  const memTxt = window.__NATIVE_DESKTOP__ ? ` · 求解峰值 ${fmtMiB(arc.peak_solver_bytes)}` : '';
+  const errTxt = arc.error ? `<div class="note-hint" style="color:var(--danger-text);margin-top:4px;">原因：${escapeHtml(arc.error)}</div>` : '';
+  const fbTxt = arc.fallback_label ? ` · 回退：${escapeHtml(arc.fallback_label)}` : '';
+  return `
+    <div class="sub-box sp-archive-box">
+      <div class="sub-box-title">
+        <span>最近运行时间线与诊断${arc.task_label ? ` · ${escapeHtml(arc.task_label)}` : ''}</span>
+        <span class="sp-archive-status ${escapeHtml(stKey)}">${escapeHtml(stLabel)}</span>
+      </div>
+      <div class="mono" style="font-size:11px;line-height:1.6;">
+        总耗时 ${Number(arc.elapsed_s ?? 0).toFixed(2)} s · 最后阶段：${escapeHtml(arc.last_phase_label || '—')}${memTxt}<br>
+        ${reqTxt ? `请求后端：${escapeHtml(reqTxt)} · ` : ''}实际后端：${escapeHtml(actTxt)}${fbTxt}
+      </div>
+      ${errTxt}
+      ${phaseItems}
+    </div>
+  `;
+}
 
 function stopTimelinePlayback() {
   if (playTimer) {
@@ -274,45 +735,6 @@ function generatePickedPointCurve(pointOverride = null, customLabel = '') {
   showToast(`已生成 ${curve.label} 温升曲线（峰 ${curve.peakC.toFixed(1)} °C @ ${formatTimeLabel(curve.peakT)}）`);
 }
 
-function renderWorkProgress() {
-  if (!workProgress) return;
-  const seconds = (performance.now() - workProgress.start) / 1000;
-  const remaining = workProgress.previousMs == null ? null : workProgress.previousMs / 1000 - seconds;
-  const estimate = remaining == null ? '预计剩余时间暂无'
-    : remaining > 0 ? `预计剩余约 ${Math.ceil(remaining)} 秒（参考上次同参数）` : '已超过上次同参数用时';
-  $('workProgressText').textContent = `${workProgress.stage} · 已用 ${seconds.toFixed(1)} 秒 · ${estimate}`;
-}
-
-function setWorkStage(stage, previousMs = null) {
-  if (!workProgress) return;
-  workProgress.stage = stage;
-  workProgress.previousMs = previousMs;
-  renderWorkProgress();
-}
-
-function monitorDesktopMemory() {
-  const panel = $('nativeMemory');
-  let running = false;
-  const refresh = async () => {
-    if (running || document.hidden || !window.__NATIVE_DESKTOP__ || !window.readDesktopStatus) return;
-    running = true;
-    const miB = (value) => Number.isFinite(value) ? `${(value / 1048576).toFixed(0)} MiB` : '—';
-    try {
-      const info = await window.readDesktopStatus(AbortSignal.timeout(3000));
-      if (!info) return;
-      panel.hidden = false;
-      panel.textContent = `主进程 ${miB(info.launcher?.current)} · 求解进程 ${miB(info.solver?.current)} · 求解峰值 ${miB(info.solver?.peak)}`;
-    } catch {
-      panel.hidden = false;
-      panel.textContent = '暂时无法读取进程内存';
-    } finally {
-      running = false;
-    }
-  };
-  setInterval(refresh, 1500);
-  refresh();
-}
-
 async function updateRecoveryStatus() {
   try {
     const saved = await readRecovery();
@@ -332,18 +754,38 @@ function showToast(msg, ms = 3200) {
   toastTimer = setTimeout(() => el.classList.remove('visible'), ms);
 }
 
-function setBusy(busy, label = '') {
+function setBusy(busy, label = '', jobId = '', revision = null) {
   store.state.busy = busy;
   $('workProgress').hidden = !busy;
   if (busy) {
-    if (!workProgress) {
-      workProgress = { start: performance.now(), stage: label, previousMs: null };
-      workProgress.timer = setInterval(renderWorkProgress, 250);
+    const activeRev = revision ?? store.state.projectRevision;
+    if (!workProgress || (jobId && workProgress.jobId !== jobId)) {
+      if (workProgress?.timer) clearInterval(workProgress.timer);
+      workProgress = {
+        jobId: jobId || newJobId(),
+        revision: activeRev,
+        start: performance.now(),
+        stage: label,
+        previousMs: null,
+        latestProgress: null,
+        latestInfo: null,
+        etaSamples: [],
+        etaLastPhase: null,
+        etaLastBackend: null,
+        expanded: false,
+        cancelled: false,
+        timer: setInterval(renderWorkProgress, 250),
+      };
+      startDesktopStatusPolling();
     }
     setWorkStage(label);
-  } else if (workProgress) {
-    clearInterval(workProgress.timer);
-    workProgress = null;
+  } else {
+    stopDesktopStatusPolling();
+    if (workProgress) {
+      clearInterval(workProgress.timer);
+      workProgress = null;
+    }
+    renderSolveProgressPanel();
   }
   const runBtn = $('btnRunSolve');
   const cancelBtn = $('cancelWork');
@@ -360,9 +802,10 @@ function setBusy(busy, label = '') {
   }
 }
 
-async function apiJson(path, payload) {
+async function apiJson(path, payload, opts = {}) {
   const res = await window.localRequest(path, {
     body: JSON.stringify(payload),
+    ...(opts.jobId ? { jobId: opts.jobId } : {}),
   });
   return res.json();
 }
@@ -684,10 +1127,13 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     dc: '冷态直流求解中',
     ampacity: '载流能力反推中',
   };
+  const jobId = newJobId();
+  const revision = store.state.projectRevision;
+  let archiveStatus = 'done';
+  let archiveErr = '';
   try {
-    setBusy(true, labelMap[action] || '电学求解中');
+    setBusy(true, labelMap[action] || '电学求解中', jobId, revision);
     await waitForEngineReady();
-    const revision = store.state.projectRevision;
     const payload = buildSolverPayload({ electrical: elPayload });
 
     // Ensure board preview exists and matches current geometry
@@ -698,9 +1144,11 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     }
 
     setWorkStage(labelMap[action] || '电学求解中');
-    const res = await apiJson('/run', payload);
+    const res = await apiJson('/run', payload, { jobId });
     if (revision !== store.state.projectRevision) {
-      showToast('计算期间工程已修改，已丢弃过期电学结果', 4000);
+      archiveStatus = 'cancelled';
+      archiveErr = '计算期间工程已修改，已丢弃过期电学结果';
+      showToast(archiveErr, 4000);
       return;
     }
 
@@ -754,11 +1202,18 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
       showToast(`载流反推完成：${statusTxt}`, 5000);
     }
   } catch (err) {
-    if (action !== 'pick' && !/已取消|abort/i.test(String(err?.message || ''))) {
+    const msg = String(err?.message || '');
+    const isCancel = /已停止|已取消|cancelled|abort/i.test(msg);
+    archiveStatus = isCancel ? 'cancelled' : 'error';
+    archiveErr = msg;
+    if (action !== 'pick' && !isCancel) {
       playSolveSound('error');
     }
     showToast('电学求解失败: ' + err.message, 6000);
   } finally {
+    if (action !== 'pick') {
+      await finalizeAndArchiveProgress(jobId, archiveStatus, archiveErr);
+    }
     setBusy(false);
   }
 }
@@ -790,13 +1245,17 @@ async function runSimulation() {
     }
   }
 
+  const jobId = newJobId();
+  const revision = store.state.projectRevision;
+  let archiveStatus = 'done';
+  let archiveErr = '';
   try {
     const clearance = validateEnclosureClearance(p.environment, p.thick);
     if (!clearance.ok) {
       showToast('外壳净空不足：' + clearance.message, 5000);
       return;
     }
-    setBusy(true, '等待求解器');
+    setBusy(true, '等待求解器', jobId, revision);
     stopTimelinePlayback();
     store.updateView({ lastPick: null, pickedCurves: [], chartCursorT: null });
     $('hoverBadge2D').textContent = '仿真计算中，已清除旧选点与曲线…';
@@ -818,7 +1277,6 @@ async function runSimulation() {
       showToast('已自动切换至「同时发热」实际功耗直算模式');
     }
     setWorkStage('检查网格与材料');
-    const revision = store.state.projectRevision;
     const payload = buildSolverPayload(useElectricalCoupled ? { electrical: elPayload } : {});
 
     // Ensure board preview matches current board parameters before solving
@@ -834,7 +1292,7 @@ async function runSimulation() {
           : 'FVM 求解中',
       lastSolve?.revision === revision ? lastSolve.duration : null
     );
-    const res = await apiJson(useSubmodel ? '/submodel' : '/run', payload);
+    const res = await apiJson(useSubmodel ? '/submodel' : '/run', payload, { jobId });
     if (revision !== store.state.projectRevision) throw Error('计算期间工程已更改');
     lastSolve = { revision, duration: performance.now() - workProgress.start };
     setWorkStage('整理结果');
@@ -877,11 +1335,16 @@ async function runSimulation() {
     playSolveSound('success');
     showToast(`仿真完成${subTag}${frameTag} · 最高板温 ${summary.maxBoardC.toFixed(1)} °C${cuTxt}${exceedTag}`);
   } catch (err) {
-    if (!/已取消|abort/i.test(String(err?.message || ''))) {
+    const msg = String(err?.message || '');
+    const isCancel = /已停止|已取消|cancelled|abort/i.test(msg);
+    archiveStatus = isCancel ? 'cancelled' : 'error';
+    archiveErr = msg;
+    if (!isCancel) {
       playSolveSound('error');
     }
     showToast('仿真失败: ' + err.message, 6000);
   } finally {
+    await finalizeAndArchiveProgress(jobId, archiveStatus, archiveErr);
     setBusy(false);
   }
 }
@@ -2771,8 +3234,9 @@ function renderResultTabs() {
   // Tab 4: Convergence & Boundary Heat Flux Log
   if (!res.data || res.stale) $('verifyHost').textContent = '请先按当前参数完成仿真。';
   const logHost = $('logHost');
+  const archiveHtml = renderRunArchiveCard();
   if (!res.data) {
-    logHost.innerHTML = '<p class="note-hint">仿真后此处显示 Picard 迭代日志、各边界散热量分配与物理核查提示。</p>';
+    logHost.innerHTML = archiveHtml + '<p class="note-hint">仿真后此处显示 Picard 迭代日志、各边界散热量分配与物理核查提示。</p>';
   } else {
     const flux = res.data.boundary_flux?.[st.view.momentIdx]?.[st.view.caseIdx] || null;
     const nl = res.data.nonlinear_log;
@@ -2984,7 +3448,7 @@ function renderResultTabs() {
         </div>
       `;
     }
-    logHost.innerHTML = subHtml + fluxHtml + nlHtml;
+    logHost.innerHTML = archiveHtml + subHtml + fluxHtml + nlHtml;
   }
 
   // Tab: Electrical, Vias Top-10, Ampacity & Precise Exceedance Event Locator
@@ -4981,10 +5445,14 @@ function bindEvents() {
     if (result.data.electrical) return showToast('自动复核仅适用于纯热分析。请保持端口和电流不变，调整电热网格或时间步后重新仿真。');
     const mesh = kind === 'mesh';
     const title = mesh ? '网格复核' : '时间步复核';
-    setBusy(true, title + '…');
+    const jobId = newJobId();
+    const revision = store.state.projectRevision;
+    let archiveStatus = 'done';
+    let archiveErr = '';
+    setBusy(true, title + '…', jobId, revision);
     try {
       const request = verificationRequest(buildSolverPayload(), result.data, kind);
-      const fine = await apiJson(request.path, request.body);
+      const fine = await apiJson(request.path, request.body, { jobId });
       if (result.stale || result !== store.state.result) throw Error('工程已变化，请重新仿真');
       if ([result.data, fine].some((r) => r.nonlinear_log && r.nonlinear_log.status !== 'converged')) {
         throw Error('存在未收敛或超限工况，请先检查迭代日志');
@@ -5005,8 +5473,12 @@ function bindEvents() {
       const change = pct == null ? `绝对差 ${delta.toPrecision(3)} K` : `相对差 ${pct.toFixed(2)}%`;
       $('verifyHost').innerHTML = `<div class="closure-bar ${pct > (mesh ? 5 : 3) ? 'warn' : ''}">${title}（${label}）· ${base.label}${mesh ? '稳态' : '末刻'}温升 ${base.val.toFixed(2)} K → ${next.val.toFixed(2)} K，${change}</div>`;
     } catch (err) {
+      const msg = String(err?.message || '');
+      archiveStatus = /已停止|已取消|cancelled|abort/i.test(msg) ? 'cancelled' : 'error';
+      archiveErr = msg;
       showToast(title + '失败 · ' + err.message, 5000);
     } finally {
+      await finalizeAndArchiveProgress(jobId, archiveStatus, archiveErr);
       setBusy(false);
     }
   }
@@ -5336,7 +5808,26 @@ function init() {
   });
 
   bindEvents();
-  monitorDesktopMemory();
+  if ($('btnSpToggle')) {
+    $('btnSpToggle').onclick = () => {
+      if (!workProgress) return;
+      workProgress.expanded = !workProgress.expanded;
+      renderSolveProgressPanel();
+    };
+  }
+  if ($('btnSpStop')) {
+    $('btnSpStop').onclick = () => {
+      if (workProgress) workProgress.cancelled = true;
+      window.restartThermalEngine?.();
+    };
+  }
+  const cancelBtn = $('cancelWork');
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', () => {
+      if (workProgress) workProgress.cancelled = true;
+    }, { capture: true });
+  }
+  primeDesktopMemoryOnce();
   updateRecoveryStatus();
   store.subscribe((state, channel) => {
     if (!['geometry', 'project'].includes(channel)) return;

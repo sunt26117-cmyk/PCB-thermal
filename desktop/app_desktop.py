@@ -9,6 +9,7 @@ inside a native desktop window (pywebview) or local browser on 127.0.0.1.
 from __future__ import annotations
 
 import argparse
+import collections
 import gzip
 import multiprocessing
 import json
@@ -18,6 +19,7 @@ import secrets
 import struct
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 import webbrowser
@@ -26,9 +28,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if __package__:
-    from .runtime_status import working_set_bytes
+    from .runtime_status import RuntimeTelemetrySampler, working_set_bytes
 else:
-    from runtime_status import working_set_bytes
+    from runtime_status import RuntimeTelemetrySampler, working_set_bytes
 
 # Enable 64-bit native solver headroom before importing solver modules
 os.environ.setdefault("PCB_THERMAL_NATIVE_64BIT", "1")
@@ -92,6 +94,230 @@ mimetypes.add_type("application/json; charset=utf-8", ".json")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 
+_FALLBACK_REASON_ZH = (
+    ('adaptive_or_variable_matrix', '自适应四叉树或动态热矩阵使用 CPU 求解'),
+    ('native_windows_x64_required', '仅支持 Windows 原生 64 位环境'),
+    ('disabled_by_environment', '环境变量已禁用 GPU'),
+    ('bordered_matrix', '含边界扩展矩阵，使用 CPU 求解'),
+    ('outside_validated_size_range', '矩阵规模不在 GPU 适用范围，使用 CPU 求解'),
+    ('cuDSS runtime not installed', '未安装 cuDSS 运行库，使用 CPU 求解'),
+    ('VRAM budget', '探测显存预算不足，已自动回退 CPU'),
+    ('insufficient VRAM', '可用显存不足，已自动回退 CPU'),
+    ('NoRoom', '可用显存不足，已自动回退 CPU'),
+    ('residual rejected', 'GPU 数值校验未通过，已自动回退 CPU'),
+    ('numerical failure', 'GPU 数值分解失败，已自动回退 CPU'),
+)
+
+
+def translate_fallback_reason(reason: str | None) -> str | None:
+    if not reason:
+        return None
+    text = str(reason).strip()
+    if not text:
+        return None
+    for key, label in _FALLBACK_REASON_ZH:
+        if key in text:
+            return label
+    short = text if len(text) <= 80 else text[:77] + '...'
+    return f'GPU 不可用或求解失败，已自动回退 CPU（{short}）'
+
+
+def _new_active_progress(job_id: str, action: str, cpu_backend_label: str) -> dict:
+    now = time.monotonic()
+    return dict(
+        job_id=job_id,
+        action=action,
+        started_mono=now,
+        last_event_mono=now,
+        seq=0,
+        task_type=None,
+        task_label=None,
+        phases=[],
+        phase_index=None,
+        phase_total=None,
+        phase_id=None,
+        phase_label=None,
+        sub_state=None,
+        sim_time_s=None,
+        sim_time_total_s=None,
+        accepted_steps=None,
+        planned_steps=None,
+        picard_iteration=None,
+        requested_backend=None,
+        actual_backend=None,
+        fallback_reason=None,
+        fallback_label=None,
+        thermal_mesh=None,
+        frames_done=None,
+        frames_total=None,
+        message=None,
+        cpu_backend_label=cpu_backend_label,
+    )
+
+
+def _apply_progress_payload(active: dict, payload: dict, now: float) -> None:
+    if not isinstance(payload, dict):
+        return
+    seq = payload.get('seq')
+    if isinstance(seq, int):
+        if seq <= active['seq']:
+            return
+        active['seq'] = seq
+    active['last_event_mono'] = now
+
+    raw_phases = payload.get('phases')
+    if isinstance(raw_phases, list) and raw_phases:
+        cur_ids = [p['id'] for p in active['phases']]
+        new_ids = [str(item.get('id', '')) for item in raw_phases if isinstance(item, dict)]
+        if new_ids and new_ids != cur_ids:
+            active['phases'] = [
+                dict(
+                    id=str(item.get('id', '')),
+                    label=str(item.get('label', '')),
+                    status='pending',
+                    started_mono=None,
+                    ended_mono=None,
+                    elapsed_s=None,
+                )
+                for item in raw_phases
+                if isinstance(item, dict)
+            ]
+
+    new_phase_id = payload.get('phase_id')
+    if new_phase_id and active['phases']:
+        prev_phase_id = active.get('phase_id')
+        new_idx = None
+        for idx, ph in enumerate(active['phases']):
+            if ph['id'] == new_phase_id:
+                new_idx = idx
+                break
+        if new_idx is not None:
+            for idx, ph in enumerate(active['phases']):
+                if idx < new_idx:
+                    if ph['status'] == 'active':
+                        ph['ended_mono'] = now
+                        if ph['started_mono'] is not None:
+                            ph['elapsed_s'] = round(max(0.0, now - ph['started_mono']), 3)
+                    ph['status'] = 'done'
+                elif idx == new_idx:
+                    if prev_phase_id != new_phase_id or ph['status'] != 'active':
+                        ph['started_mono'] = ph['started_mono'] if ph['started_mono'] is not None else now
+                        ph['ended_mono'] = None
+                    ph['status'] = 'active'
+                elif ph['status'] == 'active':
+                    ph['ended_mono'] = now
+                    if ph['started_mono'] is not None:
+                        ph['elapsed_s'] = round(max(0.0, now - ph['started_mono']), 3)
+                    ph['status'] = 'done'
+
+    for key in (
+        'task_type', 'task_label', 'phase_index', 'phase_total', 'phase_id', 'phase_label',
+        'sub_state', 'sim_time_s', 'sim_time_total_s', 'accepted_steps', 'planned_steps',
+        'picard_iteration', 'requested_backend', 'actual_backend', 'fallback_reason',
+        'thermal_mesh', 'frames_done', 'frames_total', 'message',
+    ):
+        if key in payload:
+            active[key] = payload[key]
+    active['fallback_label'] = translate_fallback_reason(active.get('fallback_reason'))
+
+
+def _serialize_phases(phases: list[dict], now: float, finalized: bool = False) -> list[dict]:
+    out = []
+    for ph in phases:
+        elapsed = ph.get('elapsed_s')
+        if ph.get('status') == 'active' and ph.get('started_mono') is not None:
+            elapsed = round(max(0.0, now - ph['started_mono']), 3)
+        status = ph.get('status', 'pending')
+        if finalized and status == 'active':
+            status = 'stopped'
+        out.append(dict(id=ph.get('id'), label=ph.get('label'), status=status, elapsed_s=elapsed))
+    return out
+
+
+def _serialize_active_progress(active: dict | None, now: float) -> dict | None:
+    if active is None:
+        return None
+    return dict(
+        job_id=active['job_id'],
+        action=active['action'],
+        seq=active['seq'],
+        elapsed_s=round(max(0.0, now - active['started_mono']), 2),
+        stale_s=round(max(0.0, now - active['last_event_mono']), 2),
+        timing_note='approximate_parent_receipt',
+        task_type=active['task_type'],
+        task_label=active['task_label'],
+        phase_index=active['phase_index'],
+        phase_total=active['phase_total'],
+        phase_id=active['phase_id'],
+        phase_label=active['phase_label'],
+        phases=_serialize_serialize_or_empty(active['phases'], now, finalized=False),
+        sub_state=active['sub_state'],
+        sim_time_s=active['sim_time_s'],
+        sim_time_total_s=active['sim_time_total_s'],
+        accepted_steps=active['accepted_steps'],
+        planned_steps=active['planned_steps'],
+        picard_iteration=active['picard_iteration'],
+        requested_backend=active['requested_backend'],
+        actual_backend=active['actual_backend'],
+        fallback_reason=active['fallback_reason'],
+        fallback_label=active['fallback_label'],
+        thermal_mesh=active['thermal_mesh'],
+        frames_done=active['frames_done'],
+        frames_total=active['frames_total'],
+        message=active['message'],
+        cpu_backend_label=active['cpu_backend_label'],
+    )
+
+
+def _serialize_serialize_or_empty(phases, now, finalized=False):
+    return _serialize_phases(phases, now, finalized=finalized) if phases else []
+
+
+def _finalize_progress(active: dict | None, status: str, error: str | None, peak_bytes: int | None) -> dict | None:
+    if active is None:
+        return None
+    if peak_bytes is None:
+        peak_bytes = active.get('peak_solver_bytes')
+    now = time.monotonic()
+    phases = []
+    for ph in active.get('phases') or []:
+        st = ph.get('status', 'pending')
+        elapsed = ph.get('elapsed_s')
+        if st == 'active':
+            if ph.get('started_mono') is not None:
+                elapsed = round(max(0.0, now - ph['started_mono']), 3)
+            st = 'done' if status == 'done' else 'stopped'
+        phases.append(dict(id=ph.get('id'), label=ph.get('label'), status=st, elapsed_s=elapsed))
+    return dict(
+        job_id=active['job_id'],
+        action=active['action'],
+        status=status,
+        error=(str(error)[:400] if error else None),
+        elapsed_s=round(max(0.0, now - active['started_mono']), 2),
+        timing_note='approximate_parent_receipt',
+        task_type=active['task_type'],
+        task_label=active['task_label'],
+        phase_index=active['phase_index'],
+        phase_total=active['phase_total'],
+        last_phase_id=active['phase_id'],
+        last_phase_label=active['phase_label'],
+        phases=phases,
+        sub_state=active['sub_state'],
+        sim_time_s=active['sim_time_s'],
+        sim_time_total_s=active['sim_time_total_s'],
+        accepted_steps=active['accepted_steps'],
+        picard_iteration=active['picard_iteration'],
+        requested_backend=active['requested_backend'],
+        actual_backend=active['actual_backend'],
+        fallback_reason=active['fallback_reason'],
+        fallback_label=active['fallback_label'],
+        thermal_mesh=active['thermal_mesh'],
+        cpu_backend_label=active['cpu_backend_label'],
+        peak_solver_bytes=peak_bytes,
+        finished_at=time.time(),
+    )
+
+
 class _SolverRuntime:
     """Lazy-initialized, thread-safe wrapper around the native Python FVM solver."""
 
@@ -102,6 +328,7 @@ class _SolverRuntime:
         self._submodel = None
         self._archive = None
         self._parts = None
+        self._progress = None
         self._backend = "SciPy SuperLU (64-bit)"
 
     def ensure_loaded(self) -> None:
@@ -111,11 +338,13 @@ class _SolverRuntime:
             if self._loaded:
                 return
             import engine
+            import progress
             import submodel
             from intake import archive, parts
             from pcbthermal import fvm
 
             self._engine = engine
+            self._progress = progress
             self._submodel = submodel
             self._archive = archive
             self._parts = parts
@@ -130,25 +359,28 @@ class _SolverRuntime:
         except Exception as exc:
             return f"加载异常: {exc}"
 
-    def dispatch(self, action: str, raw_body: bytes) -> tuple[bytes, bytes | None]:
+    def dispatch(self, action: str, raw_body: bytes, progress_emit=None, job_id: str = "") -> tuple[bytes, bytes | None]:
         """Run a solver action and return (json_utf8_bytes, optional_float32_bytes)."""
         self.ensure_loaded()
         with self._lock:
             self._engine.LAST_FIELD_BYTES = None
-            if action == "archive":
-                value = self._archive(raw_body)
-            else:
-                payload = json.loads(raw_body.decode("utf-8"))
-                if action == "parts":
-                    value = self._parts(payload)
-                elif action == "submodel":
-                    value = self._submodel.run_submodel_ui(payload)
-                elif action == "preview":
-                    value = self._engine.run(payload, True)
-                elif action == "run":
-                    value = self._engine.run(payload, False)
+            with self._progress.progress_scope(progress_emit, job_id=job_id):
+                if action == "archive":
+                    with self._progress.task_scope("archive", "解析 Gerber 压缩包"):
+                        value = self._archive(raw_body)
                 else:
-                    raise ValueError(f"Unsupported solver action: {action}")
+                    payload = json.loads(raw_body.decode("utf-8"))
+                    if action == "parts":
+                        with self._progress.task_scope("parts", "解析元件与焊盘"):
+                            value = self._parts(payload)
+                    elif action == "submodel":
+                        value = self._submodel.run_submodel_ui(payload)
+                    elif action == "preview":
+                        value = self._engine.run(payload, True)
+                    elif action == "run":
+                        value = self._engine.run(payload, False)
+                    else:
+                        raise ValueError(f"Unsupported solver action: {action}")
 
             field_bytes = self._engine.LAST_FIELD_BYTES
             self._engine.LAST_FIELD_BYTES = None
@@ -160,15 +392,33 @@ def _solver_child(pipe):
     runtime = _SolverRuntime()
     try:
         while True:
-            action, raw = pipe.recv()
+            msg = pipe.recv()
+            job_id, action, raw = msg
+            pipe_broken = False
+
+            def _emit(payload):
+                nonlocal pipe_broken
+                if pipe_broken or action == '_backend':
+                    return
+                try:
+                    pipe.send(('progress', job_id, payload))
+                except (EOFError, OSError, BrokenPipeError):
+                    pipe_broken = True
+                except Exception:
+                    pass
+
             try:
-                value = runtime.backend_name if action == '_backend' else runtime.dispatch(action, raw)
-                pipe.send((True, value))
+                value = (
+                    runtime.backend_name
+                    if action == '_backend'
+                    else runtime.dispatch(action, raw, progress_emit=_emit, job_id=job_id)
+                )
+                pipe.send(('result', job_id, value))
                 del value
             except Exception as exc:
                 if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                     traceback.print_exc()
-                pipe.send((False, str(exc) or type(exc).__name__))
+                pipe.send(('error', job_id, str(exc) or type(exc).__name__))
             finally:
                 del raw
     except (EOFError, OSError):
@@ -188,8 +438,24 @@ class _ProcessRuntime:
         self.jobs = {}
         self.early_cancels = {}
         self._backend = None
+        self._active_progress = None
+        self._last_runs = collections.OrderedDict()
+        self._sampler = RuntimeTelemetrySampler()
 
-    def _discard(self):
+    def _record_last_run_locked(self, entry):
+        if not entry:
+            return
+        jid = entry['job_id']
+        self._last_runs.pop(jid, None)
+        self._last_runs[jid] = entry
+        while len(self._last_runs) > 8:
+            self._last_runs.popitem(last=False)
+
+    def _discard(self, final_status=None, final_error=None):
+        if self._active_progress is not None and final_status:
+            self._record_last_run_locked(_finalize_progress(self._active_progress, final_status, final_error, None))
+        self._active_progress = None
+        self._sampler.set_busy(False, None)
         if self.worker is not None:
             if self.worker.is_alive():
                 self.worker.terminate()
@@ -212,6 +478,7 @@ class _ProcessRuntime:
             finally:
                 child.close()
             self.worker, self.pipe = worker, parent
+            self._active_progress = None
 
     def cancel(self, job):
         with self.state:
@@ -225,6 +492,9 @@ class _ProcessRuntime:
                 return False
             self.jobs[job] = True
             if job == self.active and self.worker and self.worker.is_alive():
+                mem = working_set_bytes(self.worker.pid)
+                if self._active_progress is not None and mem:
+                    self._active_progress['peak_solver_bytes'] = mem.get('peak')
                 self.worker.terminate()
             return True
 
@@ -235,6 +505,7 @@ class _ProcessRuntime:
                 self.worker.terminate()
         with self.serial, self.state:
             self._discard()
+        self._sampler.close()
 
     def ensure_loaded(self):
         if self._backend is None:
@@ -245,39 +516,136 @@ class _ProcessRuntime:
         self.ensure_loaded()
         return self._backend
 
+    def status_snapshot(self, job_id: str = "") -> dict:
+        with self.state:
+            pid = self.worker.pid if self.worker and self.worker.is_alive() else None
+            active_id = self.active
+            busy = bool(active_id)
+            now = time.monotonic()
+            progress_snap = _serialize_active_progress(self._active_progress, now)
+            if job_id:
+                last_run = self._last_runs.get(job_id)
+            elif self._last_runs:
+                last_run = next(reversed(self._last_runs.values()))
+            else:
+                last_run = None
+            backend = self._backend
+        launcher_mem, solver_mem, telemetry = self._sampler.snapshot(pid, busy)
+        return dict(
+            launcher=launcher_mem,
+            solver=solver_mem,
+            solver_pid=pid,
+            busy=busy,
+            active_job_id=active_id,
+            backend=backend,
+            telemetry=telemetry,
+            progress=progress_snap,
+            last_run=dict(last_run) if last_run else None,
+        )
+
     def dispatch(self, action, raw_body, job=''):
         job = job or secrets.token_hex(16)
+        track_progress = action != '_backend'
         with self.state:
             if self.closed or job in self.jobs or len(self.jobs) >= 8:
                 raise ValueError('Solver unavailable or duplicate job')
             self.jobs[job] = self.early_cancels.pop(job, False)
         with self.serial:
+            outcome = 'error'
+            outcome_err = None
+            peak_solver = None
             try:
                 with self.state:
                     if self.closed or self.jobs[job]:
+                        outcome = 'cancelled'
+                        outcome_err = 'Solve cancelled'
                         raise ValueError('Solve cancelled')
                     self._start()
                     self.active = job
+                    pid = self.worker.pid if self.worker else None
+                    if track_progress:
+                        self._active_progress = _new_active_progress(job, action, self._backend or '')
+                        self._sampler.set_busy(True, pid)
                 try:
-                    self.pipe.send((action, raw_body))
-                    success, result = self.pipe.recv()
+                    self.pipe.send((job, action, raw_body))
+                    while True:
+                        msg = self.pipe.recv()
+                        if not isinstance(msg, tuple) or len(msg) != 3:
+                            if os.environ.get("PCB_THERMAL_DEBUG") == "1":
+                                print(f"[progress] ignored malformed worker message: {type(msg)}", file=sys.stderr)
+                            continue
+                        kind, msg_job, payload = msg
+                        if msg_job != job:
+                            if os.environ.get("PCB_THERMAL_DEBUG") == "1":
+                                print(f"[progress] ignored stale worker message for {msg_job}: {kind}", file=sys.stderr)
+                            continue
+                        if kind == 'progress':
+                            try:
+                                if not track_progress:
+                                    continue
+                                now = time.monotonic()
+                                with self.state:
+                                    if (
+                                        self.closed
+                                        or self.active != job
+                                        or msg_job != job
+                                        or self.jobs.get(job)
+                                        or self._active_progress is None
+                                    ):
+                                        continue
+                                    _apply_progress_payload(self._active_progress, payload, now)
+                            except Exception as pexc:
+                                if os.environ.get("PCB_THERMAL_DEBUG") == "1":
+                                    print(f"[progress] update error ignored: {pexc}", file=sys.stderr)
+                            continue
+                        if kind == 'result':
+                            success, result = True, payload
+                            break
+                        if kind == 'error':
+                            success, result = False, payload
+                            break
+                        if os.environ.get("PCB_THERMAL_DEBUG") == "1":
+                            print(f"[progress] ignored unknown worker message kind: {kind}", file=sys.stderr)
                 except (EOFError, OSError) as exc:
                     with self.state:
                         cancelled = self.jobs[job] or self.closed
-                        self._discard()
-                    raise ValueError('Solve cancelled' if cancelled else
-                                     'Solver process exited. Retry with a coarser mesh.') from exc
+                        outcome = 'cancelled' if cancelled else 'error'
+                        outcome_err = 'Solve cancelled' if cancelled else 'Solver process exited. Retry with a coarser mesh.'
+                        self._discard(
+                            final_status=outcome if track_progress else None,
+                            final_error=outcome_err if track_progress else None,
+                        )
+                    raise ValueError(outcome_err) from exc
                 with self.state:
                     if self.jobs[job]:
+                        outcome = 'cancelled'
+                        outcome_err = 'Solve cancelled'
                         raise ValueError('Solve cancelled')
-                    self.active = None
                 if not success:
+                    outcome = 'error'
+                    outcome_err = str(result)
                     raise ValueError(result)
+                outcome = 'done'
+                outcome_err = None
                 return result
+            except Exception as exc:
+                if outcome_err is None:
+                    outcome_err = str(exc) or type(exc).__name__
+                raise
             finally:
+                if track_progress:
+                    with self.state:
+                        pid = self.worker.pid if self.worker and self.worker.is_alive() else None
+                    mem = working_set_bytes(pid)
+                    peak_solver = mem.get('peak') if mem else None
                 with self.state:
+                    if track_progress and self._active_progress is not None and self._active_progress['job_id'] == job:
+                        self._record_last_run_locked(_finalize_progress(self._active_progress, outcome, outcome_err, peak_solver))
+                        self._active_progress = None
                     self.active = None
-                    if self.jobs.pop(job):
+                    if track_progress:
+                        self._sampler.set_busy(False, None)
+                    if self.jobs.pop(job, False):
                         self._discard()
 
 
@@ -359,12 +727,9 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 if not valid:
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid desktop session"})
                     return
-                with runtime.state:
-                    pid = runtime.worker.pid if runtime.worker and runtime.worker.is_alive() else None
-                    active = bool(runtime.active)
-                self._send_json(HTTPStatus.OK, dict(
-                    launcher=working_set_bytes(os.getpid()), solver=working_set_bytes(pid),
-                    solver_pid=pid, busy=active))
+                query = urllib.parse.parse_qs(parsed.query)
+                req_job = (query.get("job") or [""])[0]
+                self._send_json(HTTPStatus.OK, runtime.status_snapshot(req_job))
                 return
 
             if route == "/api/native-info":

@@ -3,6 +3,7 @@ let nativeMode = false;
 let nativeToken = '';
 let nativeBackend = '';
 let activeAbort = null;
+let activeSolveJobId = null;
 
 function setEngineLabel(text, stateClass = '') {
   const el = document.getElementById('offline');
@@ -102,8 +103,14 @@ async function nativeRequest(path, o) {
     : o.body;
 
   const ctrl = new AbortController();
-  ctrl.job = crypto.randomUUID();
+  const jobId =
+    o && typeof o.jobId === 'string' && o.jobId
+      ? o.jobId
+      : crypto.randomUUID();
+  ctrl.job = jobId;
   activeAbort = ctrl;
+  const isSolveAction = path === '/run' || path === '/submodel';
+  if (isSolveAction) activeSolveJobId = jobId;
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -162,6 +169,7 @@ async function nativeRequest(path, o) {
     throw err;
   } finally {
     if (activeAbort === ctrl) activeAbort = null;
+    if (isSolveAction && activeSolveJobId === jobId) activeSolveJobId = null;
   }
 }
 
@@ -200,6 +208,7 @@ function restartEngine() {
       }).catch(() => {});
       activeAbort.abort();
       activeAbort = null;
+      activeSolveJobId = null;
     }
     setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
     return;
@@ -216,9 +225,12 @@ function restartEngine() {
   bootOffline();
 }
 
-window.readDesktopStatus = async (signal) => {
+window.getActiveSolverJobId = () => (nativeMode ? activeSolveJobId : null);
+
+window.readDesktopStatus = async (signal, jobId = '') => {
   if (!nativeMode) return null;
-  const response = await fetch('/api/runtime-status', {
+  const qs = jobId ? `?job=${encodeURIComponent(jobId)}` : '';
+  const response = await fetch('/api/runtime-status' + qs, {
     headers: { 'X-Desktop-Token': nativeToken },
     cache: 'no-store',
     signal,

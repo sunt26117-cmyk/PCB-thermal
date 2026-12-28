@@ -1525,6 +1525,228 @@ summary:focus-visible {
   display: inline-flex;
 }
 
+/* Compact Floating Real-Time Solve Progress Overlay */
+.solve-progress-panel {
+  position: absolute;
+  top: 10px;
+  left: 58px;
+  right: 76px;
+  max-width: 780px;
+  margin: 0 auto;
+  z-index: 16;
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  color: var(--hud-fg);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.solve-progress-panel[hidden] {
+  display: none !important;
+}
+
+.sp-main-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sp-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.sp-phase-title {
+  font-weight: 600;
+  color: var(--hud-fg);
+  font-size: 12px;
+}
+
+.sp-sub-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.sp-sub-pill[hidden] {
+  display: none !important;
+}
+
+.sp-sub-pill.is-probe {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-text);
+}
+
+.sp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sp-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-bar-track {
+  position: relative;
+  flex: 1 1 160px;
+  min-width: 100px;
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.sp-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.2s ease-out;
+}
+
+.sp-bar-fill.indeterminate {
+  width: 34%;
+  animation: spIndeterminate 1.4s ease-in-out infinite;
+}
+
+.sp-bar-fill.is-stale {
+  animation: none !important;
+  opacity: 0.72;
+}
+
+@keyframes spIndeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(310%); }
+}
+
+.sp-metrics {
+  font-size: 11px;
+  color: var(--hud-muted);
+  white-space: nowrap;
+}
+
+.sp-hw-row {
+  font-size: 11px;
+  color: var(--hud-muted);
+  padding-top: 4px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  line-height: 1.45;
+}
+
+.sp-hw-row[hidden] {
+  display: none !important;
+}
+
+.sp-drawer {
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-drawer[hidden] {
+  display: none !important;
+}
+
+.sp-timeline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 4px 8px;
+}
+
+.sp-timeline-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  font-size: 11px;
+  color: var(--hud-muted);
+}
+
+.sp-timeline-item.is-done {
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
+.sp-timeline-item.is-active {
+  color: var(--hud-fg);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.sp-timeline-item.is-stopped {
+  color: var(--warn-text);
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.sp-detail-meta {
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--hud-muted);
+}
+
+.sp-archive-box {
+  grid-column: 1 / -1;
+}
+
+.sp-archive-status {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.sp-archive-status.done {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  border: 1px solid var(--ok-border);
+}
+
+.sp-archive-status.error {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border: 1px solid var(--danger-border);
+}
+
+.sp-archive-status.cancelled {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
+}
+
 .pane {
   position: relative;
   flex: 1;

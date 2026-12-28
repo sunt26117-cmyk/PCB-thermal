@@ -16,6 +16,7 @@ from nonlinear_step import (
 )
 from thermal_ports import extend, Bordered
 from pcbthermal import fvm, gerber, copper, memory
+import progress
 from pcbthermal.geometry import part_weights, exact_coverage, part_board_share
 from pcbthermal.model import Problem, Dielectric, load_stackup_templates
 from physics_nonlinear import (
@@ -368,6 +369,8 @@ def check_budget(problem, d, layers, nx, ny, extra=0):
 
 
 def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0):
+    if not preview and progress.is_active():
+        progress.enter_phase('mesh', 'thermal_mesh')
     artwork = dict(gerber_layers=None, edge_outline=None, board_box_mm=None)
     cfg = d.get('nonlinear') or {}
     if not preview:
@@ -596,13 +599,16 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
 def run(d, preview=False):
     global LAST_FIELD_BYTES
     LAST_FIELD_BYTES = None
-    if not preview and (d.get('electrical') or {}).get('enabled'):
+    if preview:
+        with progress.task_scope('preview', '预览板框与铜层'):
+            return prepare(d, preview)
+    if (d.get('electrical') or {}).get('enabled'):
         from electrical.coupling import run_electrical
         return run_electrical(d)
-    context = prepare(d, preview)
-    if preview:
-        return context
-    return solve_prepared(d, context)
+    task_type = 'thermal_steady' if d.get('runMode', 'pulse') == 'steady' else 'thermal_transient'
+    with progress.task_scope(task_type):
+        context = prepare(d, False)
+        return solve_prepared(d, context)
 
 
 def solve_prepared(d, context, observer=None):
@@ -706,6 +712,15 @@ def solve_prepared(d, context, observer=None):
     final_powers = [float(r[6]) for r in d['sources']]
 
     # --- Steady-state solve (linear or shared Picard nonlinear) ---
+    progress.enter_phase('steady_picard', 'pre_steady', 'steady', 'steady_ref', reset_metrics=True)
+    if progress.is_active():
+        _req_backend = (d.get('electrical') or {}).get('transient_backend') if joule is not None else None
+        progress.emit_now(
+            thermal_mesh='quadtree' if adaptive else 'regular',
+            requested_backend=_req_backend,
+            actual_backend='cpu',
+            fallback_reason=None,
+        )
     if is_nl:
         t_limit = float(nl_cfg.get('tLimitC', 175.0))
         p_models = nl_cfg.get('powerModels') or {}
@@ -719,6 +734,7 @@ def solve_prepared(d, context, observer=None):
 
         def _global_picard_step(cur_theta, _it):
             nonlocal K, C, Q, ambient_g, aux, border, W, Q_ext_unit
+            progress.update(picard_iteration=int(_it))
             T_vec_C = cur_theta[:, 0] + amb
             if adaptive:
                 K, ambient_g, eff_h_step, hanging, signature = net.boundary.system(base_matrix, base_ground, cur_theta[:, 0])
@@ -1015,9 +1031,12 @@ def solve_prepared(d, context, observer=None):
             maps=[],
         )
         if field_moments:
+            progress.enter_phase('pack')
+            progress.emit_now(frames_done=0, frames_total=len(field_moments))
             _guard_result_pack()
             stacked = np.stack(field_moments, axis=0)
             LAST_FIELD_BYTES = stacked.tobytes()
+            progress.emit_now(frames_done=len(field_moments), frames_total=len(field_moments))
             info['fields_meta'] = dict(
                 moments=int(stacked.shape[0]),
                 cases=int(stacked.shape[1]),
@@ -1102,6 +1121,18 @@ def solve_prepared(d, context, observer=None):
             snap_cursor += 1
 
     stepper = None
+    lin_steps = 0
+    progress.enter_phase('transient', reset_metrics=True)
+    if progress.is_active():
+        progress.emit_now(
+            sim_time_s=0.0,
+            sim_time_total_s=float(total_dur_s),
+            accepted_steps=0,
+            frames_done=0 if snap_targets else None,
+            frames_total=(len(snap_targets) if snap_targets else None),
+            actual_backend='cpu',
+            fallback_reason=None,
+        )
     if is_nl:
         on_accept = joule.attach_tracker(aux_map) if joule is not None else None
         stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept)
@@ -1124,7 +1155,7 @@ def solve_prepared(d, context, observer=None):
         return sink, float(np.max(abs(err)))
 
     def advance_segment(duration, Q_seg, n_steps, is_first_seg=False, seg_power_scale=None):
-        nonlocal x, loss, energy_error, snap_cursor, peak_tr_rise, peak_time, peak_state
+        nonlocal x, loss, energy_error, snap_cursor, peak_tr_rise, peak_time, peak_state, lin_steps
         if duration <= 0:
             return
         count = (
@@ -1167,6 +1198,7 @@ def solve_prepared(d, context, observer=None):
                         )
                         out_loss = ambient_g @ audit_state if startup else loss
                         loss, err = audit(before, x, out_loss, Q_seg, dt)
+                        lin_steps += 1
                     energy_error = max(energy_error, err)
                     t_curr = t_prev + dt
                     extra.append(x[aux].T.tolist())
@@ -1193,6 +1225,14 @@ def solve_prepared(d, context, observer=None):
                                 x_cap = before + alpha * (x - before)
                             _record_snap_frame(t_cap, x_cap)
                             snap_cursor += 1
+                    if progress.is_active():
+                        _steps_done = int(stepper.log['steps']) if is_nl else int(lin_steps)
+                        progress.update(
+                            sim_time_s=float(t_curr),
+                            sim_time_total_s=float(total_dur_s),
+                            accepted_steps=_steps_done,
+                            frames_done=(len(field_moments) - 1 if snap_targets else None),
+                        )
             finally:
                 lu = None
                 B = None
@@ -1305,9 +1345,12 @@ def solve_prepared(d, context, observer=None):
         maps=[],
     )
     if field_moments:
+        progress.enter_phase('pack')
+        progress.emit_now(frames_done=0, frames_total=len(field_moments))
         _guard_result_pack()
         stacked = np.stack(field_moments, axis=0)
         LAST_FIELD_BYTES = stacked.tobytes()
+        progress.emit_now(frames_done=len(field_moments), frames_total=len(field_moments))
         info['fields_meta'] = dict(
             moments=int(stacked.shape[0]),
             cases=int(stacked.shape[1]),

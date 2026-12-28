@@ -1844,6 +1844,17 @@ def _window_bounds_signature(infos):
 @_trace_memory
 def run_submodel(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirectional_power=True,
                  outer_max_iter=6, outer_relax=.6, outer_tol_pct=.25, theta_init_global=None):
+    import progress
+    with progress.task_scope('submodel', '局部子模型 · 求解中'):
+        return _run_submodel_impl(
+            d, margin_mm=margin_mm, fine_cell_mm=fine_cell_mm, target_names=target_names,
+            bidirectional_power=bidirectional_power, outer_max_iter=outer_max_iter,
+            outer_relax=outer_relax, outer_tol_pct=outer_tol_pct, theta_init_global=theta_init_global,
+        )
+
+
+def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirectional_power=True,
+                       outer_max_iter=6, outer_relax=.6, outer_tol_pct=.25, theta_init_global=None):
     cfg = d.get('submodel') or {}
     if not all(np.isfinite(float(x)) and float(x) >= 0 for x in
                (margin_mm, cfg.get('flux_tol_pct', 5), cfg.get('seam_tol_K', 1))):
@@ -2321,12 +2332,19 @@ def run_submodel_ui(d):
     existing 2D/3D/Charts/KPI/Export workbench plus full Phase 2A engineering diagnostics.
     """
     import engine as _eng
+    import progress
 
     _eng.LAST_FIELD_BYTES = None
     sub_cfg = d.get('submodel') or {}
     if (d.get('electrical') or {}).get('enabled'):
         from electrical.coupling import run_electrical
         return run_electrical(d, fine=True)
+    with progress.task_scope('submodel', '局部子模型 · 求解中'):
+        return _run_submodel_ui_pure(d, sub_cfg)
+
+
+def _run_submodel_ui_pure(d, sub_cfg):
+    import engine as _eng
     margin_mm = float(sub_cfg.get('margin_mm', 15.0))
     fine_cell_mm = float(sub_cfg.get('fine_cell_mm', 0.5))
     bidirectional_power = bool(sub_cfg.get('bidirectional_power', True))

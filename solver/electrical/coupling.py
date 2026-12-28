@@ -4,6 +4,7 @@ from time import perf_counter
 import numpy as np
 
 from pcbthermal import memory
+import progress
 from .ampacity import search
 from .dc import Circuit
 from .events import ExceedanceTracker
@@ -141,10 +142,28 @@ class JouleLoad:
 
 
 def run_electrical(project, fine=False):
+    cfg = dict(project['electrical'])
+    action = cfg.get('action', 'coupled')
+    run_mode = project.get('runMode', 'pulse')
+    if action == 'pick':
+        task_type = 'pick'
+    elif action == 'dc':
+        task_type = 'dc'
+    elif action == 'ampacity':
+        task_type = 'ampacity'
+    else:
+        task_type = 'et_steady' if run_mode == 'steady' else 'et_transient'
+    with progress.task_scope(task_type):
+        return _run_electrical_impl(project, fine=fine)
+
+
+def _run_electrical_impl(project, fine=False):
     import engine
     start = perf_counter()
     cfg = dict(project['electrical'])
     action = cfg.get('action', 'coupled')
+    if progress.is_active() and action in ('coupled', 'ampacity'):
+        progress.emit_now(requested_backend=cfg.get('transient_backend', 'cpu'))
     require(action in ('pick', 'dc', 'coupled', 'ampacity'), '未知电气任务')
     require(cfg.get('transient_backend', 'cpu') in ('auto', 'cpu', 'gpu'), '未知瞬态求解后端')
     ports = cfg.get('ports') or []
@@ -192,12 +211,14 @@ def run_electrical(project, fine=False):
     required = int(select_mask.sum()) * 2400 + int(select_mask.size) * 24
     ok_circuit, _ = memory.check_desktop_budget('pre_circuit', required)
     require(ok_circuit, '电路网络组装超出桌面内存预算')
+    progress.enter_phase('circuit')
     circuit_cfg = dict(cfg, _sources=d['sources']) if d['sources'] else cfg
     circuit = Circuit(topo, circuit_cfg)
     circuit_done = perf_counter()
     notes.extend(circuit.topology_warnings)
     maps = bool(cfg.get('maps', True)) and d.get('fields') is not False
     if action == 'dc':
+        progress.enter_phase('report')
         temperature = number(cfg.get('temperature_C', d['ambient']), -100, 2000, '铜温')
         return dict(electrical=circuit.report(rated, temperature, maps), notes=notes)
     require(d['mode'] == 'load' and d['runMode'] in ('steady', 'pulse'),
@@ -211,6 +232,7 @@ def run_electrical(project, fine=False):
     adaptive = requested.get('enabled') and not fine
     if adaptive:
         d['adaptive_mesh'] = requested
+    progress.enter_phase('thermal_mesh')
     ctx = engine.prepare(d, distributed=True, circuit=circuit if adaptive else None)
     meta = ctx['info'].get('adaptive_mesh')
     if not hasattr(ctx['net'], 'mesh'):
@@ -219,6 +241,11 @@ def run_electrical(project, fine=False):
     mesh_mode = meta['mode'] if meta else ('full_fine' if fine else 'board')
     spacing = meta['fine_cell_mm'] if meta else d['cell']
     circuit.map_to_heat(ctx['net'])
+    if progress.is_active():
+        progress.emit_now(
+            thermal_mesh=mesh_mode,
+            requested_backend=cfg.get('transient_backend', 'cpu'),
+        )
     prepared = perf_counter()
     trials = []
 
@@ -273,6 +300,7 @@ def run_electrical(project, fine=False):
             limit_C=load.limit,
             sources=d.get('sources') or [],
         )
+        progress.enter_phase('report')
         report_start = perf_counter()
         electrical = circuit.report(current, temperatures, maps, thermal_ctx=thermal_ctx)
         trial['report_s'] = perf_counter()-report_start
