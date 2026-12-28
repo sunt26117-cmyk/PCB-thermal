@@ -121,6 +121,7 @@ const ADAPTIVE_FALLBACK_LABELS = {
 
 function adaptiveSolverLabel(prog) {
   const solver = prog?.adaptive_solver;
+  if (solver === 'gpu') return 'cuDSS FP64';
   if (!solver) return '';
   if (solver === 'direct') return '直接法（多核）';
   if (solver === 'cg+amg') return 'CG + AMG（单线程）';
@@ -222,6 +223,7 @@ function buildHardwareText(prog, info) {
 
   if (prog?.adaptive_solver) {
     const solverTxt = adaptiveSolverLabel(prog);
+    if (prog.adaptive_solver === 'gpu') return `实际后端：GPU · 四叉树 ${solverTxt} · ${memPart}`;
     const fb = prog.adaptive_fallback
       ? ` · ${ADAPTIVE_FALLBACK_LABELS[prog.adaptive_fallback] || `回退：${prog.adaptive_fallback}`}`
       : '';
@@ -391,7 +393,7 @@ function renderSolveProgressPanel() {
           ? (BACKEND_REQ_LABELS[prog.requested_backend] || prog.requested_backend)
           : '—';
         const actLabel = prog?.adaptive_solver
-          ? `CPU · 四叉树 ${adaptiveSolverLabel(prog)}`
+          ? `${prog.adaptive_solver === 'gpu' ? 'GPU' : 'CPU'} · 四叉树 ${adaptiveSolverLabel(prog)}`
           : prog?.actual_backend
           ? (prog.actual_backend === 'gpu' ? 'GPU · cuDSS FP64' : prog.actual_backend === 'mixed' ? 'GPU + CPU 混合' : `CPU · ${prog.cpu_backend_label || info?.backend || ''}`)
           : (info?.backend || '—');
@@ -572,7 +574,7 @@ function renderRunArchiveCard() {
       }).join('')}</ul>`
     : '';
   const actTxt = arc.adaptive_solver
-    ? `CPU · 四叉树 ${adaptiveSolverLabel(arc)}`
+    ? `${arc.adaptive_solver === 'gpu' ? 'GPU' : 'CPU'} · 四叉树 ${adaptiveSolverLabel(arc)}`
     : arc.actual_backend === 'gpu'
     ? 'GPU · cuDSS FP64'
     : arc.actual_backend === 'mixed'
@@ -1830,6 +1832,13 @@ function syncElectricalForm() {
   const mode = el.thermal_mode ?? 'legacy';
   $('elThermalMode').value = mode;
   $('elTransientBackend').value = el.transient_backend ?? 'cpu';
+  $('elNativeBackend').style.display = window.__NATIVE_DESKTOP__ ? '' : 'none';
+  const smartPulse = mode === 'smart' && p.runMode === 'pulse' && $('selElAction').value === 'coupled';
+  $('elAutoStepPanel').hidden = !smartPulse;
+  $('elAutoStep').checked = el.auto_time_step === true;
+  $('elTreeGpuPanel').hidden = !smartPulse;
+  $('elTreeGpu').disabled = el.transient_backend !== 'gpu';
+  $('elTreeGpu').checked = el.quadtree_gpu === true && !$('elTreeGpu').disabled;
   $('legacyAdaptive').style.display = mode === 'legacy' ? '' : 'none';
   $('elFinePanel').style.display = mode === 'full_fine' ? 'flex' : 'none';
   $('elFineMm').value = el.fine_cell_mm ?? 0.5;
@@ -5203,7 +5212,18 @@ function bindEvents() {
     bindNum('inElSearchTol', (v) => (ensureElectrical().search.tolerance_A = Math.max(0.001, v)));
     bindNum('inElSearchTrials', (v) => (ensureElectrical().search.max_trials = Math.max(3, Math.min(64, Math.round(v)))));
     $('elTransientBackend').onchange = () => {
-      ensureElectrical().transient_backend = $('elTransientBackend').value;
+      const el = ensureElectrical();
+      el.transient_backend = $('elTransientBackend').value;
+      if (el.transient_backend !== 'gpu') el.quadtree_gpu = false;
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
+    $('elAutoStep').onchange = () => {
+      ensureElectrical().auto_time_step = $('elAutoStep').checked;
+      store.markProjectDirty();
+    };
+    $('elTreeGpu').onchange = () => {
+      ensureElectrical().quadtree_gpu = $('elTreeGpu').checked;
       store.markProjectDirty();
     };
     $('elThermalMode').onchange = () => {

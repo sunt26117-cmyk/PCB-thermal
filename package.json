@@ -30,6 +30,7 @@
     "test:seam-location": "python -B -X utf8 solver/verify_seam_location.py",
     "test:board-metrics": "python -B -X utf8 solver/verify_board_metrics.py",
     "test:adaptive": "python -B solver/verify_adaptive.py",
+    "test:priority": "python -B -X utf8 solver/verify_priority.py",
     "test:electrical-mesh": "python -B -X utf8 solver/verify_electrical_mesh.py",
     "test:transient-backend": "python -B -X utf8 solver/verify_transient_backend.py",
     "test:pulse-cache": "python -B -X utf8 solver/verify_pulse_cache.py",

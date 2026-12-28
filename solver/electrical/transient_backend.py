@@ -13,15 +13,23 @@ def _session(stats):
 
 
 class TransientBackend:
-    def __init__(self, data, eligible):
+    def __init__(self, data, eligible, *, quadtree=False):
         requested = (data.get('electrical') or {}).get('transient_backend', 'cpu')
+        self.quadtree = bool(quadtree)
         self.stats = dict(requested=requested, actual='cpu', gpu_calls=0, cpu_calls=0,
                           cpu_probe_hits=0, cpu_probe_factors=0, gpu_seconds=0.,
                           main=dict(factors=0, reuse=0, max_l1_W=0.),
                           probe=dict(factors=0, reuse=0, max_l1_W=0.))
         self.session = None
         self.enabled = requested in ('auto', 'gpu')
-        if self.enabled:
+        if self.enabled and self.quadtree:
+            if not eligible:
+                self.disable('quadtree_ineligible')
+            elif sys.platform != 'win32' or np.dtype(np.intp).itemsize != 8 or os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1':
+                self.disable('native_windows_x64_required')
+            elif os.getenv('PCB_THERMAL_DISABLE_GPU') == '1':
+                self.disable('disabled_by_environment')
+        elif self.enabled:
             if not eligible:
                 self.disable('adaptive_or_variable_matrix')
             elif sys.platform != 'win32' or np.dtype(np.intp).itemsize != 8 or os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1':
@@ -53,9 +61,69 @@ class TransientBackend:
         self.enabled = False
         self.stats['fallback'] = reason
         self.close()
+        if self.quadtree:
+            try:
+                import progress
+                if progress.is_active():
+                    progress.emit_now(adaptive_solver=None, actual_backend='cpu', fallback_reason=reason)
+            except Exception:
+                pass
 
     def try_gpu(self, matrix, rhs, border, probe):
         s = self.stats
+        if self.quadtree:
+            # An adaptive probe must stay on the authoritative CPU factor and
+            # must not disable a healthy main session.
+            if probe:
+                s['cpu_calls'] += 1
+                if s['gpu_calls']:
+                    s['actual'] = 'mixed'
+                return None
+            n = matrix.shape[0]
+            if border:
+                self.disable('bordered_matrix')
+            if self.enabled and not (100000 <= n <= 500000 and 0 < matrix.nnz <= 6000000):
+                self.disable('outside_validated_size_range')
+            if self.enabled:
+                rhs = np.asarray(rhs)
+                if rhs.ndim == 2 and rhs.shape[1] == 1:
+                    rhs = rhs[:, 0]
+                if rhs.ndim != 1 or rhs.shape[0] != n:
+                    self.disable('invalid_rhs')
+            if self.enabled:
+                try:
+                    ok_host = memory.check_desktop_budget(
+                        'quadtree_gpu_host', 512*2**20 + 160*(matrix.nnz+n))[0]
+                    reason = 'quadtree_host_budget'
+                except Exception as exc:
+                    ok_host = False
+                    reason = f'{type(exc).__name__}: {exc}'[:160]
+                if not ok_host:
+                    self.disable(reason)
+            if self.enabled:
+                start = perf_counter()
+                try:
+                    if self.session is None:
+                        self.session = _session(s)
+                    result = self.session.solve(matrix, np.ascontiguousarray(rhs), False)
+                    if result is not None:
+                        s['gpu_calls'] += 1
+                        s['actual'] = 'mixed' if s['cpu_calls'] else 'gpu'
+                        try:
+                            import progress
+                            if progress.is_active():
+                                progress.emit_now(adaptive_solver='gpu', actual_backend=s['actual'], fallback_reason=None)
+                        except Exception:
+                            pass
+                        return result
+                except Exception as exc:
+                    self.disable(f'{type(exc).__name__}: {exc}'[:200])
+                finally:
+                    s['gpu_seconds'] += perf_counter() - start
+            s['cpu_calls'] += 1
+            if s['gpu_calls']:
+                s['actual'] = 'mixed'
+            return None
         if self.enabled and border:
             self.disable('bordered_matrix')
         if self.enabled and not (100000 <= matrix.shape[0] <= 500000 and matrix.nnz <= 6000000):

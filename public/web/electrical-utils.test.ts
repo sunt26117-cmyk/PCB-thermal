@@ -13,6 +13,43 @@ import {
 import { createDefaultProject, migrateProjectV061 } from './physics-utils.js';
 import { StateStore } from './state.js';
 
+test('smart coupled pulse experiments require explicit boolean flags and native GPU selection', () => {
+  const store = new StateStore();
+  const p = store.state.project;
+  p.runMode = 'pulse';
+  Object.assign(p.electrical, { thermal_mode: 'smart', transient_backend: 'gpu',
+    ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
+  for (const flag of [undefined, false, 'true', 'false', 1]) {
+    const saved = serializeElectricalConfig({ ...p.electrical, auto_time_step: flag, quadtree_gpu: flag });
+    assert.ok(!('auto_time_step' in saved) && !('quadtree_gpu' in saved));
+  }
+  Object.assign(p.electrical, { auto_time_step: true, quadtree_gpu: true });
+  const project = migrateProjectV061(JSON.parse(store.serializeProject()));
+  const solve = (action = 'coupled') => buildElectricalPayload(project, action);
+  assert.equal(solve().auto_time_step, true);
+  assert.equal(solve().quadtree_gpu, undefined);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { __NATIVE_DESKTOP__: true } });
+    assert.equal(solve().quadtree_gpu, true);
+    assert.equal(solve('ampacity').quadtree_gpu, undefined);
+    assert.equal(solve('ampacity').auto_time_step, undefined);
+    project.electrical.transient_backend = 'auto';
+    assert.equal(solve().quadtree_gpu, undefined);
+    project.electrical.transient_backend = 'gpu';
+    project.runMode = 'periodic';
+    assert.equal(solve().auto_time_step, undefined);
+    assert.equal(solve().quadtree_gpu, undefined);
+    project.runMode = 'pulse';
+    project.electrical.thermal_mode = 'board';
+    assert.equal(solve().auto_time_step, undefined);
+    assert.equal(solve().quadtree_gpu, undefined);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
 test('electrical mesh policy survives project round trips and matches both solve actions', () => {
   const store = new StateStore();
   const p = store.state.project;

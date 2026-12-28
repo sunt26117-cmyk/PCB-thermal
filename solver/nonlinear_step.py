@@ -236,7 +236,8 @@ def advance_linear_cn_step(lu, C_vec, x_prev, Q_step, dt, startup=False,
 class PicardStepper:
     """One instance per transient pass. Internal retries preserve requested output times."""
 
-    def __init__(self, net, base, data, unit, aux, interior=None, boundary=None, master=None, joule=None, on_accept=None):
+    def __init__(self, net, base, data, unit, aux, interior=None, boundary=None, master=None, joule=None,
+                 on_accept=None, tree_backend=None):
         self.joule = joule
         self.on_accept = on_accept
         self.net = net
@@ -264,8 +265,11 @@ class PicardStepper:
         self._probe_slot = None
         self._probing = False
         self._accelerator = None
+        self._owns_accelerator = tree_backend is None
         self._last_backend_sig = None
-        if joule is not None:
+        if tree_backend is not None:
+            self._accelerator = tree_backend
+        elif joule is not None:
             from electrical.transient_backend import TransientBackend
             self._accelerator = TransientBackend(data, self._cache_stage and interior is None)
         self._stage = None
@@ -286,7 +290,7 @@ class PicardStepper:
 
     def close(self):
         """Release cached sparse LU factor and assembled system matrices."""
-        if self._accelerator is not None:
+        if self._accelerator is not None and self._owns_accelerator:
             self._accelerator.close()
         self._drop_probe()
         self.factor = None

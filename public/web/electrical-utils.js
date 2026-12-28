@@ -9,6 +9,8 @@ export function createDefaultElectrical() {
     temperature_C: 25,
     thermal_mode: 'board',
     transient_backend: 'auto',
+    auto_time_step: false,
+    quadtree_gpu: false,
     fine_cell_mm: 0.5,
     region_mm: null,
     adaptive_mesh: { enabled: false },
@@ -107,6 +109,8 @@ export function normalizeElectrical(raw) {
     enabled: Boolean(raw.enabled),
     thermal_mode: mode,
     transient_backend: ['cpu', 'auto', 'gpu'].includes(raw.transient_backend) ? raw.transient_backend : 'cpu',
+    auto_time_step: raw.auto_time_step === true,
+    quadtree_gpu: raw.quadtree_gpu === true,
     fine_cell_mm: raw.fine_cell_mm ?? 0.5,
     region_mm: Array.isArray(raw.region_mm) && raw.region_mm.length === 4 ? [...raw.region_mm] : null,
     adaptive_mesh: {
@@ -150,6 +154,8 @@ export function serializeElectricalConfig(raw) {
     enabled: norm.enabled,
     thermal_mode: norm.thermal_mode,
     transient_backend: norm.transient_backend,
+    ...(norm.auto_time_step && { auto_time_step: true }),
+    ...(norm.quadtree_gpu && { quadtree_gpu: true }),
     fine_cell_mm: norm.fine_cell_mm,
     region_mm: norm.region_mm,
     adaptive_mesh: { ...norm.adaptive_mesh },
@@ -302,6 +308,12 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
   if (['coupled', 'ampacity'].includes(action)) {
     out.transient_backend = el.transient_backend;
     const mode = el.thermal_mode;
+    if (mode === 'smart' && action === 'coupled' && project.runMode === 'pulse') {
+      if (el.auto_time_step) out.auto_time_step = true;
+      if (globalThis.window?.__NATIVE_DESKTOP__ && el.quadtree_gpu && el.transient_backend === 'gpu') {
+        out.quadtree_gpu = true;
+      }
+    }
     if (mode !== 'legacy') out.thermal_mode = mode;
     if (mode === 'smart' || mode === 'region' || (mode === 'legacy' && el.adaptive_mesh.enabled)) {
       out.adaptive_mesh = { ...el.adaptive_mesh, enabled: true };

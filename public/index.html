@@ -969,15 +969,24 @@
                 <label class="field">高（mm）<input id="elRegionH" type="number" step="any"></label>
               </div>
               <p id="elMeshHint" class="note-hint"></p>
-              <div class="field">
-                <label for="elTransientBackend">电热脉冲 · 瞬态热求解</label>
+              <div id="elNativeBackend" style="display:none">
+                <label class="field">电热脉冲 · 瞬态热求解
                 <select id="elTransientBackend">
                   <option value="auto">自动选择</option>
                   <option value="cpu">仅 CPU</option>
                   <option value="gpu">优先 NVIDIA GPU（cuDSS）</option>
                 </select>
+                </label>
+                <p class="note-hint">GPU 默认仅用于 Windows 大型固定规则热网格。动态热边界或显存不足时使用 CPU。显存预算 2 GiB，预留 3 GiB。</p>
+                <div id="elTreeGpuPanel" hidden>
+                  <label><input id="elTreeGpu" type="checkbox"> 四叉树 GPU（实验）</label>
+                  <p class="note-hint">请先选择「优先 NVIDIA GPU」。仅用于固定边界、10–50 万节点的迭代四叉树电热耦合脉冲，超出范围使用 CPU。</p>
+                </div>
               </div>
-              <p class="note-hint">GPU 用于 Windows 大型固定规则热网格。智能四叉树、动态热边界或显存不足时使用 CPU。显存预算 2 GiB，预留 3 GiB。</p>
+              <div id="elAutoStepPanel" hidden>
+                <label><input id="elAutoStep" type="checkbox"> 自动时间步（实验）</label>
+                <p class="note-hint">仅用于电热耦合脉冲。根据已接受步的全场温度曲率指标调整下一步，目标 0.01 K，不保证误差上限。</p>
+              </div>
               <details class="sub-box" style="padding:5px 8px;">
                 <summary class="summary-sub">铜电阻率 ρ(T) 与网格精度</summary>
                 <label id="legacyAdaptive" title="仅旧工程使用。密集加密时可能回退到整板细网格。">

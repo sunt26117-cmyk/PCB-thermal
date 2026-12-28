@@ -612,6 +612,25 @@ def run(d, preview=False):
 
 
 def solve_prepared(d, context, observer=None):
+    # Never share a CUDA session between trials, including failed steady solves.
+    net = context['net']
+    cfg = d.get('electrical') or {}
+    eligible = (observer is None and context.get('joule') is not None
+                and d.get('runMode') == 'pulse' and cfg.get('action', 'coupled') == 'coupled'
+                and hasattr(net, 'mesh') and not net.boundary.variable and net.boundary.law is None)
+    backend = None
+    if (eligible and net.iterative and cfg.get('quadtree_gpu') is True
+            and cfg.get('transient_backend') == 'gpu'):
+        from electrical.transient_backend import TransientBackend
+        backend = TransientBackend(d, True, quadtree=True)
+    try:
+        return _solve_prepared(d, context, observer, backend, eligible and cfg.get('auto_time_step') is True)
+    finally:
+        if backend is not None:
+            backend.close()
+
+
+def _solve_prepared(d, context, observer, tree_backend, auto_time):
     global LAST_FIELD_BYTES
     p = context['prob']
     net = context['net']
@@ -726,7 +745,7 @@ def solve_prepared(d, context, observer=None):
             iterative = bool(getattr(factor_obj, 'net', net).iterative) if factor_obj is not None else bool(getattr(net, 'iterative', False))
             am = info.get('adaptive_mesh') or {}
             fields = dict(
-                adaptive_solver='cg' if iterative else 'direct',
+                adaptive_solver='gpu' if tree_backend is not None and tree_backend.enabled else ('cg' if iterative else 'direct'),
                 adaptive_fallback=(getattr(factor_obj, 'cg_info', {}) or {}).get('fallback'),
             )
             if am.get('estimated_direct_bytes') is not None:
@@ -776,7 +795,11 @@ def solve_prepared(d, context, observer=None):
             del info['notes'][saved_notes:]
 
             if adaptive:
-                theta_new = context['thermal_factor'].solve(K, Q, signature, cur_theta)
+                gpu = tree_backend.try_gpu(K, Q[:, 0], border, False) if tree_backend is not None else None
+                if gpu is not None:
+                    theta_new = gpu[:, None]
+                else:
+                    theta_new = context['thermal_factor'].solve(K, Q, signature, cur_theta)
             elif joule is not None and run_mode == 'steady' and not border:
                 # Reuse only identical thermal operators within this electrical search.
                 cached = context.get('thermal_lu')
@@ -1147,7 +1170,8 @@ def solve_prepared(d, context, observer=None):
         )
     if is_nl:
         on_accept = joule.attach_tracker(aux_map) if joule is not None else None
-        stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept)
+        stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept,
+                                tree_backend=tree_backend)
         nl_log['transient'] = stepper.log
         nl_log['steady_reference'] = dict(status=nl_log['status'], converged=nl_log['converged'],
                                           peak_C=nl_log['peak_C'])
@@ -1179,6 +1203,10 @@ def solve_prepared(d, context, observer=None):
         if observer is not None:
             observer.start(start, x[:, 0])
         snap_dt_cap = snap_meta['effective_step_s'] if snap_meta else None
+        clock = None
+        if auto_time:
+            from adaptive_time import ThermalClock
+            clock = ThermalClock(stepper.log)
         for stage in range(count):
             stage_dur = duration * (2 ** stage) / ((2 ** count) - 1)
             stage_steps = n_steps
@@ -1192,13 +1220,21 @@ def solve_prepared(d, context, observer=None):
                 lu = factor((D + 0.5 * K).tocsc(), border)
                 B = (D - 0.5 * K).tocsr()
             try:
-                for i in range(stage_steps):
+                if clock is not None:
+                    stage_end = start + duration * ((2 ** (stage+1))-1) / ((2 ** count)-1)
+                    intervals = clock.intervals(time[-1], stage_end, dt, snap_dt_cap)
+                else:
+                    intervals = (dt for _ in range(stage_steps))
+                for i, dt in enumerate(intervals):
                     t_prev = time[-1]
                     before = x
                     startup = stage == 0 and i == 0
                     if is_nl:
                         forced = observer.forced(t_prev + 0.5 * dt) if observer is not None else None
+                        subdivisions = stepper.log['subdivisions']
                         state, applied, _ = stepper.advance(x[:, 0], t_prev, dt, seg_power_scale, startup, forced=forced)
+                        if clock is not None:
+                            clock.accepted(x[:, 0], state, dt, stepper.log['subdivisions'] != subdivisions)
                         x = state[:, None]
                         err = stepper.log['max_balance_W']
                         nl_log['transient_end_powers_W'] = applied.tolist()
