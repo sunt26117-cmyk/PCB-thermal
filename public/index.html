@@ -159,7 +159,9 @@
               <input id="inCompSearch" type="text" placeholder="搜索位号或型号（如 Q1、Rs、MOSFET）…" class="cae-input">
               <select id="selComponentType" aria-label="按元件候选类型筛选">
                 <option value="all">全部元件与焊盘</option>
-                <option value="mos">MOS 候选</option>
+                <option value="power">全部发热候选 (MOS/芯片/分流)</option>
+                <option value="mos">MOS / IGBT 候选</option>
+                <option value="ic">功率芯片 / QFN / 驱动 / LDO</option>
                 <option value="shunt">分流电阻候选</option>
                 <option value="pad">未确认焊盘</option>
                 <option value="other">其他元件</option>
@@ -623,12 +625,10 @@
             <!-- Multistage Mode Controls -->
             <div id="modeMultistagePanel" class="sub-box" style="display:none;">
               <div class="row-between">
-                <span style="font-size:11.5px;font-weight:600;">时间-功率表</span>
-                <div class="row-bar">
-                  <button id="btnImportProfile" type="button" class="btn btn-xs">导入 TXT/Excel</button>
-                  <button id="btnAddStage" type="button" class="btn btn-xs">+ 节点</button>
-                </div>
+                <span style="font-size:12px;font-weight:600;">时间-功率表</span>
+                <button id="btnAddStage" type="button" class="btn btn-xs">+ 节点</button>
               </div>
+              <svg id="multistageMiniChart" class="ms-sparkline" viewBox="0 0 300 48" preserveAspectRatio="none" style="display:none;"></svg>
               <div id="multistageSummary" class="note-hint" style="display:none;"></div>
               <div id="multistageList" style="display:flex;flex-direction:column;gap:4px;max-height:220px;overflow-y:auto;"></div>
             </div>
@@ -1038,7 +1038,7 @@
 
           <div class="viewport-controls">
             <select id="selStageBg" aria-label="画布背景" title="切换 2D/3D 画布背景色">
-              <option value="slate">工程深灰</option>
+              <option value="slate">炭灰底</option>
               <option value="midgray">CAD 灰底</option>
               <option value="light">浅白底</option>
               <option value="black">纯黑底</option>
@@ -1143,6 +1143,9 @@
                 <label class="check-label"><input id="chkShowHeat2D" type="checkbox" checked> 温度云图</label>
               </div>
 
+              <!-- Active 2D Drawing Tool Mode Banner -->
+              <div id="tool2dModePill" class="tool-mode-pill" hidden></div>
+
               <!-- Gerber 3-Step Onboarding Checklist -->
               <div id="gerberGuideCard" class="gerber-guide-card" hidden>
                 <div class="gerber-guide-head">
@@ -1172,6 +1175,7 @@
                 <div id="hoverBadge2D" class="pick-badge">L1 · 就绪</div>
                 <button id="btnPickCurve2D" type="button" class="btn btn-xs btn-primary pick-curve-btn" disabled title="先在 2D 热图点选发热点，再点击生成该点的完整温升曲线">+ 追踪曲线</button>
               </div>
+              <button id="btnZoomBadge2D" type="button" class="zoom-pill-2d mono" title="点击复位 1.00× 适配全板">1.00×</button>
             </div>
           </div>
 
@@ -1179,6 +1183,7 @@
           <div id="pane3D" class="pane">
             <div class="canvas-wrap">
               <div id="viewer3dHost"></div>
+              <canvas id="triad3d" class="triad-3d" width="88" height="88" title="点击轴端切换视角，点击中心复位 ISO" aria-label="3D 坐标轴指示器"></canvas>
               <div id="ansysLegend" class="ansys-legend">
                 <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>顶面对流</span>
                 <span class="legend-item"><span class="swatch" style="background:#34d399;"></span>底面对流</span>
@@ -1276,18 +1281,21 @@
         <div id="hSplitHandle" class="h-split-handle" role="separator" aria-orientation="horizontal" aria-label="调整结果区高度"></div>
 
         <!-- Unified Resizable Results Dock with Merged KPI Verdict Bar -->
-        <section id="resultsDock" class="results-dock" aria-label="详细分析结果">
+        <section id="resultsDock" class="results-dock is-collapsed" aria-label="详细分析结果">
           <div class="kpi-strip" aria-label="仿真核心指标">
             <div class="kpi-cell kpi-status-cell">
-              <span id="kpiStatus" class="kpi-val">待仿真</span>
+              <span id="kpiStatusDot" class="kpi-status-dot"></span>
+              <span id="kpiStatus">待仿真</span>
             </div>
             <div class="kpi-cell">
               <span class="kpi-label">板面最高</span>
               <span id="kpiMaxBoard" class="kpi-val">—</span>
+              <span id="kpiMaxBoardDelta" class="kpi-delta" hidden></span>
             </div>
             <div class="kpi-cell">
               <span class="kpi-label">结温 Tj</span>
               <span id="kpiMaxTj" class="kpi-val">—</span>
+              <span id="kpiMaxTjDelta" class="kpi-delta" hidden></span>
             </div>
             <div class="kpi-cell">
               <span class="kpi-label">ΣP</span>
@@ -1302,8 +1310,8 @@
               <span id="kpiBalance" class="kpi-val">—</span>
             </div>
             <div class="dock-size-controls" aria-label="结果区高度">
-              <button id="btnDockCollapse" type="button" class="dock-size-btn" title="收起结果区 (])">收起</button>
-              <button id="btnDockNormal" type="button" class="dock-size-btn active" title="标准高度">标准</button>
+              <button id="btnDockCollapse" type="button" class="dock-size-btn active" title="收起结果区 (])">收起</button>
+              <button id="btnDockNormal" type="button" class="dock-size-btn" title="标准高度">标准</button>
               <button id="btnDockExpand" type="button" class="dock-size-btn" title="展开结果区">放大</button>
             </div>
           </div>
@@ -1311,17 +1319,21 @@
           <div class="results-tabs">
             <div class="tab-list" role="tablist">
               <button type="button" class="tab-btn active" data-rtab="curves">温升曲线</button>
-              <button type="button" class="tab-btn" data-rtab="hotspots">热点 Top-5 & 测点</button>
+              <button type="button" class="tab-btn" data-rtab="hotspots">热点与测点</button>
               <button type="button" class="tab-btn" data-rtab="electrical">电热与过孔</button>
               <button type="button" class="tab-btn" data-rtab="mix">多器件试算</button>
-              <button type="button" class="tab-btn" data-rtab="log">收敛与边界热流</button>
+              <button type="button" class="tab-btn" data-rtab="log">求解诊断</button>
               <button type="button" class="tab-btn" data-rtab="verify">复核与导出</button>
             </div>
-            <div class="row-bar">
-              <button id="btnExportElCsv" type="button" class="btn btn-xs" style="display:none;">导出电热 CSV</button>
-              <button id="btnExportCsv" type="button" class="btn btn-xs">导出曲线 CSV</button>
-              <button id="btnExportReport" type="button" class="btn btn-xs">导出报告 JSON</button>
-              <button id="btnPrintReport" type="button" class="btn btn-xs">打印 / PDF</button>
+            <div class="popover-anchor">
+              <button id="btnExportMenu" type="button" class="btn btn-xs" aria-haspopup="true" aria-expanded="false">导出 ▾</button>
+              <div id="exportMenuPopover" class="cae-popover export-popover" role="menu" hidden>
+                <button id="btnExportCsv" type="button" class="menu-item" role="menuitem">导出曲线 CSV</button>
+                <button id="btnExportElCsv" type="button" class="menu-item" role="menuitem" style="display:none;">导出电热 CSV</button>
+                <button id="btnExportReport" type="button" class="menu-item" role="menuitem">导出报告 JSON</button>
+                <div class="menu-divider"></div>
+                <button id="btnPrintReport" type="button" class="menu-item" role="menuitem">打印 / PDF 报告</button>
+              </div>
             </div>
           </div>
 

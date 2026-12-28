@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { componentCategory, fitRegion, nextRegionName, validateProjectFile } from './project-tools.js';
+import { componentCategory, largeThermalPad, fitRegion, nextRegionName, validateProjectFile } from './project-tools.js';
 import { resultCsv, calculationReport } from './result-export.js';
 import { computeFieldBounds, localFieldMetadata, sampleActiveThermalAtMM } from './physics-utils.js';
 
@@ -15,6 +15,19 @@ test('candidate hints and bounded rectangle editing preserve valid operations af
   assert.equal(componentCategory({ ref: 'Q1', source: 'x3' }), 'mos');
   assert.equal(componentCategory({ ref: 'RSH3', source: 'pos' }), 'shunt');
   assert.equal(componentCategory({ ref: 'Q1', source: 'pad' }), 'pad');
+  assert.equal(componentCategory({ ref: 'U1', pad_count: 20, source: 'pos' }), 'ic');
+  assert.equal(componentCategory({ ref: 'U3', label: 'SOT-223 LDO', pad_count: 4, source: 'pos' }), 'ic');
+  assert.equal(componentCategory({ ref: 'IC_T1', source: 'ic_cluster', pad_count: 9 }), 'ic');
+  assert.equal(componentCategory({ ref: 'R1', pad_count: 2, source: 'pos' }), 'other');
+  // largeThermalPad generalized to MOS, SOT-223 LDO, and QFN center exposed pads
+  const q1Tab = largeThermalPad({ ref: 'Q1', x: 10, y: 10, w: 16, h: 11, pads: [[10, 10, 7.2, 10.6], [4, 7, 3.4, 1.1], [4, 13, 3.4, 1.1]] });
+  assert.ok(q1Tab && q1Tab.area > 70);
+  const u3Tab = largeThermalPad({ ref: 'U3', x: 20, y: 20, w: 8.4, h: 5.7, pads: [[20, 22, 2.34, 3.6], [17, 18, 1.1, 2.5], [20, 18, 1.1, 2.5], [23, 18, 1.1, 2.5]] });
+  assert.ok(u3Tab && u3Tab.area > 8);
+  const qfnTab = largeThermalPad({ ref: 'U9', x: 30, y: 30, w: 6, h: 6, pads: [[30, 30, 3.4, 3.4], [27.5, 29, 0.8, 0.3], [32.5, 29, 0.8, 0.3]] });
+  assert.ok(qfnTab && qfnTab.w === 3.4);
+  assert.equal(largeThermalPad({ ref: 'U1', x: 10, y: 10, w: 7, h: 6, pads: [[8, 8, 1.7, 0.4], [12, 8, 1.7, 0.4]] }), null);
+  assert.equal(largeThermalPad({ ref: 'PAD_T1', source: 'pad', x: 10, y: 10, w: 6, h: 6, pads: [[10, 10, 6, 6]] }), null);
   assert.equal(nextRegionName([['Q1'], ['Q3']], 'Q'), 'Q2');
   assert.deepEqual(fitRegion(29, 0, 4, 6, 30, 20), { x: 28, y: 3, a: 4, c: 6 });
 });

@@ -528,6 +528,7 @@ export class PCBEditor2D {
                 y_mm: Math.round(((y0 + y1) / 2) * 100) / 100,
                 w_mm: Math.round(rw * 100) / 100,
                 h_mm: Math.round(rh * 100) / 100,
+                shiftKey: Boolean(e.shiftKey),
               });
             } else {
               const snapRadius = Math.max(0.8, 12 / Math.max(this.lastTransform.scale, 1));
@@ -539,6 +540,7 @@ export class PCBEditor2D {
                   x_mm: Math.round(snapped.x_mm * 100) / 100,
                   y_mm: Math.round(snapped.y_mm * 100) / 100,
                   via_index: snapped.via_index,
+                  shiftKey: Boolean(e.shiftKey),
                 });
               } else {
                 this.onElectricalAction(ds.kind, {
@@ -546,6 +548,7 @@ export class PCBEditor2D {
                   layer: this.stateRef.view.activeLayer + 1,
                   x_mm: Math.round(x0 * 100) / 100,
                   y_mm: Math.round(y0 * 100) / 100,
+                  shiftKey: Boolean(e.shiftKey),
                 });
               }
             }
@@ -558,6 +561,7 @@ export class PCBEditor2D {
               y_mm: Math.round(((y0 + y1) / 2) * 100) / 100,
               w_mm: Math.round(rw * 100) / 100,
               h_mm: Math.round(rh * 100) / 100,
+              shiftKey: Boolean(e.shiftKey),
             });
           }
         } else if (rw >= 0.6 && rh >= 0.6 && this.onAddRect) {
@@ -567,6 +571,7 @@ export class PCBEditor2D {
             y: Math.round(((y0 + y1) / 2) * 100) / 100,
             a: Math.round(rw * 100) / 100,
             c: Math.round(rh * 100) / 100,
+            shiftKey: Boolean(e.shiftKey),
           });
         }
         this.render();
@@ -668,7 +673,7 @@ export class PCBEditor2D {
     const stageBg =
       rootStyle.getPropertyValue('--stage-bg').trim() ||
       rootStyle.getPropertyValue('--bg-stage').trim() ||
-      '#1e2430';
+      '#232427';
     const stageKey = document.documentElement.dataset.stageBg || 'slate';
     const isLightBg = stageKey === 'midgray' || stageKey === 'light';
     ctx.fillStyle = stageBg;
@@ -1494,15 +1499,19 @@ export class PCBEditor2D {
       ctx.setLineDash([]);
     }
 
-    // Ruler / dimensions + zoom caption (bottom-right, clear of bottom-left pick badge)
-    ctx.fillStyle = isLightBg ? '#334155' : '#cbd5e1';
+    // Ruler / dimensions caption (shifted left of clickable zoom pill)
+    ctx.fillStyle = isLightBg ? '#334155' : '#c4c7ce';
     ctx.font = '600 11px "JetBrains Mono", "Consolas", monospace';
     ctx.textAlign = 'right';
     ctx.fillText(
-      `L${activeL1}/${totalLayers} · ${w.toFixed(1)} × ${h.toFixed(1)} mm · ${(st.view.zoom2d || 1).toFixed(2)}×`,
-      cssW - 12,
-      cssH - 10
+      `L${activeL1}/${totalLayers} · ${w.toFixed(1)} × ${h.toFixed(1)} mm`,
+      cssW - 68,
+      cssH - 13
     );
     ctx.textAlign = 'left';
+    const zoomBtn = typeof document !== 'undefined' ? document.getElementById('btnZoomBadge2D') : null;
+    if (zoomBtn) {
+      zoomBtn.textContent = `${(st.view.zoom2d || 1).toFixed(2)}×`;
+    }
   }
 }

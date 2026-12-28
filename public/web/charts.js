@@ -2,8 +2,19 @@
 
 import { buildColormapLUT, formatTimeLabel } from './physics-utils.js';
 
-const CURVE_PALETTE = [
-  '#0d9488',
+const CURVE_PALETTE_DARK = [
+  '#2dd4bf',
+  '#60a5fa',
+  '#fb7185',
+  '#fbbf24',
+  '#c084fc',
+  '#4ade80',
+  '#38bdf8',
+  '#f472b6',
+];
+
+const CURVE_PALETTE_LIGHT = [
+  '#0f766e',
   '#2563eb',
   '#e11d48',
   '#d97706',
@@ -13,7 +24,16 @@ const CURVE_PALETTE = [
   '#db2777',
 ];
 
-const PICKED_PALETTE = [
+const PICKED_PALETTE_DARK = [
+  '#f87171',
+  '#d8b4fe',
+  '#fb923c',
+  '#38bdf8',
+  '#4ade80',
+  '#fda4af',
+];
+
+const PICKED_PALETTE_LIGHT = [
   '#dc2626',
   '#9333ea',
   '#ea580c',
@@ -21,6 +41,10 @@ const PICKED_PALETTE = [
   '#16a34a',
   '#be123c',
 ];
+
+function isLightUiTheme() {
+  return typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'light';
+}
 
 function escapeSvgText(text) {
   return String(text ?? '')
@@ -129,6 +153,8 @@ export function renderTransientChart(
   const amb = Number(resultData.snapshotAmbient ?? project.ambient ?? 25);
   const cIdx = Math.max(0, Math.min((resultData.z?.[0]?.length || 1) - 1, view.caseIdx || 0));
 
+  const seriesPalette = isLightUiTheme() ? CURVE_PALETTE_LIGHT : CURVE_PALETTE_DARK;
+  const pickedPalette = isLightUiTheme() ? PICKED_PALETTE_LIGHT : PICKED_PALETTE_DARK;
   const series = [];
   // Probe curves
   (project.probes || []).forEach((probe, pIdx) => {
@@ -137,7 +163,7 @@ export function renderTransientChart(
       name: probe[0],
       times: t,
       values: vals,
-      color: CURVE_PALETTE[series.length % CURVE_PALETTE.length],
+      color: seriesPalette[series.length % seriesPalette.length],
       dashed: false,
       isPicked: false,
     });
@@ -157,7 +183,7 @@ export function renderTransientChart(
         name: aname,
         times: t,
         values: vals,
-        color: CURVE_PALETTE[series.length % CURVE_PALETTE.length],
+        color: seriesPalette[series.length % seriesPalette.length],
         dashed: aname.startsWith('Tj_') ? false : true,
         isPicked: false,
       });
@@ -178,7 +204,7 @@ export function renderTransientChart(
       name: pc.label || `L${pc.layer}(${pc.xMm},${pc.yMm})`,
       times: pc.times,
       values: pc.tempsC,
-      color: PICKED_PALETTE[idx % PICKED_PALETTE.length],
+      color: pickedPalette[idx % pickedPalette.length],
       dashed: false,
       isPicked: true,
     }));
@@ -261,13 +287,13 @@ export function renderTransientChart(
     const yv = yMin + ((yMax - yMin) * i) / 4;
     const py = sy(yv);
     gridSvg += `<line x1="${ml}" y1="${py.toFixed(1)}" x2="${W - mr}" y2="${py.toFixed(1)}" stroke="${ct.grid}" stroke-width="1"/>`;
-    gridSvg += `<text x="${ml - 6}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" fill="${ct.axis}" font-size="10" font-family="IBM Plex Mono, monospace">${yv.toFixed(1)}</text>`;
+    gridSvg += `<text x="${ml - 6}" y="${(py + 4).toFixed(1)}" text-anchor="end" fill="${ct.axis}" font-size="11" font-family="JetBrains Mono, Consolas, monospace">${yv.toFixed(1)}</text>`;
   }
   for (let i = 0; i <= 5; i++) {
     const tv = (maxT * i) / 5;
     const px = sx(tv);
     gridSvg += `<line x1="${px.toFixed(1)}" y1="${mt}" x2="${px.toFixed(1)}" y2="${mt + ph}" stroke="${ct.gridSub}" stroke-width="1"/>`;
-    gridSvg += `<text x="${px.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="${ct.axis}" font-size="10" font-family="IBM Plex Mono, monospace">${formatTimeLabel(tv)}</text>`;
+    gridSvg += `<text x="${px.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="${ct.axis}" font-size="11" font-family="JetBrains Mono, Consolas, monospace">${formatTimeLabel(tv)}</text>`;
   }
 
   let pathsSvg = '';
@@ -370,7 +396,7 @@ export function renderTransientChart(
       ${emptyOverlaySvg}
       ${cursorSvg}
       <rect x="${ml}" y="${mt}" width="${pw}" height="${ph}" fill="transparent" data-plot-area="1"/>
-      <text x="${ml - 6}" y="11" text-anchor="end" fill="${ct.axis}" font-size="10" font-weight="600" font-family="IBM Plex Mono, monospace">°C</text>
+      <text x="${ml - 6}" y="11" text-anchor="end" fill="${ct.axis}" font-size="11" font-weight="600" font-family="JetBrains Mono, Consolas, monospace">°C</text>
     </svg>
   `;
 

@@ -79,6 +79,12 @@ function flashTarget(node) {
   node.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
 }
 
+let _refreshRunButtonLabelFn = () => {};
+
+export function refreshRunButtonLabel() {
+  _refreshRunButtonLabelFn();
+}
+
 export function initUiShell(ctx) {
   const {
     store,
@@ -201,6 +207,7 @@ export function initUiShell(ctx) {
     ['btnProjectMenu', 'projectMenuPopover'],
     ['btnColorbarCfg', 'colorbarPopover'],
     ['btn3dLayersToggle', 'dock3dLayersPopover'],
+    ['btnExportMenu', 'exportMenuPopover'],
   ];
 
   const closeAllPopovers = (exceptId = null) => {
@@ -225,7 +232,7 @@ export function initUiShell(ctx) {
       btn.setAttribute('aria-expanded', String(willOpen));
     });
     pop.addEventListener('click', (e) => {
-      if (popId === 'projectMenuPopover' && e.target.closest('button, a')) {
+      if ((popId === 'projectMenuPopover' || popId === 'exportMenuPopover') && e.target.closest('button, a')) {
         closeAllPopovers();
       } else {
         e.stopPropagation();
@@ -337,13 +344,21 @@ export function initUiShell(ctx) {
   const staleBtn = el('btnReRunStale');
 
   const updateRunButtonLabel = () => {
+    const elCfg = store.state.project?.electrical;
+    if (elCfg?.enabled && ['coupled', 'ampacity'].includes(elCfg.action)) {
+      solveMode = elCfg.action;
+    } else if (!elCfg?.enabled && solveMode !== 'thermal') {
+      solveMode = 'thermal';
+    }
     if (!runBtn) return;
     const labels = {
       thermal: '开始热仿真',
       coupled: '运行电热耦合',
       ampacity: '反推最大载流',
     };
-    runBtn.textContent = labels[solveMode] || '开始仿真';
+    if (!store.state.busy) {
+      runBtn.textContent = labels[solveMode] || '开始仿真';
+    }
     runBtn.classList.toggle('mode-elec', solveMode !== 'thermal');
     modeBtns.forEach((b) => {
       const on = b.dataset.solveMode === solveMode;
@@ -351,19 +366,21 @@ export function initUiShell(ctx) {
       b.setAttribute('aria-selected', String(on));
     });
   };
+  _refreshRunButtonLabelFn = updateRunButtonLabel;
 
   const setSolveMode = (mode) => {
     solveMode = ['thermal', 'coupled', 'ampacity'].includes(mode) ? mode : 'thermal';
-    if (solveMode !== 'thermal') {
-      const elCfg = ensureElectrical();
-      if (!elCfg.enabled) {
+    const elCfg = ensureElectrical();
+    if (solveMode === 'thermal') {
+      if (elCfg.enabled) {
+        elCfg.enabled = false;
+        syncFormFromState();
+      }
+    } else {
+      if (!elCfg.enabled || elCfg.action !== solveMode) {
         elCfg.enabled = true;
         elCfg.action = solveMode;
         syncFormFromState();
-      } else if (elCfg.action !== solveMode) {
-        elCfg.action = solveMode;
-        const sel = el('selElAction');
-        if (sel) sel.value = solveMode;
       }
     }
     updateRunButtonLabel();
@@ -427,7 +444,7 @@ export function initUiShell(ctx) {
   const btnDockNormal = el('btnDockNormal');
   const btnDockExpand = el('btnDockExpand');
 
-  let dockPreset = 'normal';
+  let dockPreset = store.state.result?.data ? 'normal' : 'collapsed';
   let lastDockH = DOCK_DEFAULT_H;
 
   const syncDockButtons = () => {
@@ -464,7 +481,11 @@ export function initUiShell(ctx) {
   if (btnDockCollapse) btnDockCollapse.onclick = () => setDockState('collapsed');
   if (btnDockNormal) btnDockNormal.onclick = () => setDockState('normal');
   if (btnDockExpand) btnDockExpand.onclick = () => setDockState('expanded');
-  syncDockButtons();
+  setDockState(dockPreset);
+
+  // Clickable 2D zoom pill resets zoom to 1.00×
+  const zoomPill = el('btnZoomBadge2D');
+  if (zoomPill) zoomPill.onclick = () => el('btnZoomReset')?.click();
 
   // Auto-expand if user clicks a result tab while collapsed
   document.querySelectorAll('.tab-btn[data-rtab]').forEach((tab) => {
@@ -684,12 +705,47 @@ export function initUiShell(ctx) {
     }
   };
 
-  store.subscribe(() => {
+  const TOOL_MODE_HINTS = {
+    source: '框选热源中 · 拖拽绘制（Shift 连续绘制 · Esc 退出）',
+    probe: '框选测点中 · 拖拽绘制（Shift 连续绘制 · Esc 退出）',
+    pad: '框选导热垫中 · 拖拽绘制（Esc 退出）',
+    inspect: '点选测温中 · 点击热图读取温度（Esc 退出）',
+    el_pick: '选网预览中 · 点击铜皮或过孔高亮网络（Esc 退出）',
+    el_in: '框选入口 IN 接触区（或点选过孔 · Esc 退出）',
+    el_out: '框选出口 OUT 接触区（或点选过孔 · Esc 退出）',
+    el_rect: '绘制手动铜皮条 · 拖拽矩形（Esc 退出）',
+  };
+
+  const syncToolModePill = () => {
+    const pill = el('tool2dModePill');
+    if (!pill) return;
+    const tool = store.state.view?.tool2d || 'select';
+    const msg = TOOL_MODE_HINTS[tool];
+    if (msg) {
+      pill.textContent = msg;
+      pill.hidden = false;
+    } else {
+      pill.hidden = true;
+    }
+  };
+
+  store.subscribe((_, channel) => {
     syncRailBadgesAndGuide();
     syncContextBar();
+    syncToolModePill();
+    updateRunButtonLabel();
+    if (
+      (channel === 'result' && store.state.result?.data) ||
+      (channel === 'electrical' && store.state.electricalRuntime?.action && store.state.electricalRuntime.action !== 'pick')
+    ) {
+      if (resultsDock?.classList.contains('is-collapsed')) {
+        setDockState('normal', lastDockH);
+      }
+    }
   });
   syncRailBadgesAndGuide();
   syncContextBar();
+  syncToolModePill();
 
   // -----------------------------------------------------------------
   // 8. Engineering Workstation Keyboard Shortcuts
@@ -706,8 +762,23 @@ export function initUiShell(ctx) {
 
     if (e.key === 'Escape') {
       closeAllPopovers();
-      if (!isTyping) clickTool('select');
+      if (!isTyping) {
+        if (store.state.view.selectedItem) {
+          store.updateView({ selectedItem: null });
+          renderAllViews?.();
+        }
+        clickTool('select');
+      }
       return;
+    }
+
+    if ((e.key === 'Delete' || e.key === 'Backspace') && !isTyping) {
+      const sel = store.state.view.selectedItem;
+      if (sel && ['source', 'probe', 'pad'].includes(sel.kind)) {
+        e.preventDefault();
+        el('ctxEditDel')?.click();
+        return;
+      }
     }
 
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {

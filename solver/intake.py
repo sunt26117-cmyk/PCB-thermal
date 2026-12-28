@@ -476,10 +476,26 @@ def build_components(parts_dict, flashes, box, n_layers):
             for f in by_layer.get(layer, []):
                 dist = math.hypot(f[1] - lx, f[2] - ly)
                 pad_rad = 0.5 * math.hypot(f[3], f[4])
-                if dist <= max(2.2, pad_rad + 0.8):
+                if dist <= max(2.6, pad_rad + 1.0):
                     near.append((dist, f))
             near.sort(key=lambda t: t[0])
-            matched = [f for _, f in near[:16]]
+            matched = [f for _, f in near[:32]]
+        else:
+            # Also catch unattached exposed thermal pads (e.g. QFN center EP) inside component pad bbox
+            min_x = min(f[1] - f[3] / 2.0 for f in matched)
+            max_x = max(f[1] + f[3] / 2.0 for f in matched)
+            min_y = min(f[2] - f[4] / 2.0 for f in matched)
+            max_y = max(f[2] + f[4] / 2.0 for f in matched)
+            seen_ids = {id(f) for f in matched}
+            for f in by_layer.get(layer, []):
+                if f[5] or id(f) in seen_ids:
+                    continue
+                if f[3] * f[4] >= 1.5 and min_x <= f[1] <= max_x and min_y <= f[2] <= max_y:
+                    matched.append(f)
+                    seen_ids.add(id(f))
+
+        # Sort pads descending by area so exposed thermal pads / drain tabs are never truncated
+        matched.sort(key=lambda f: f[3] * f[4], reverse=True)
 
         if obj.get('w') and obj.get('h'):
             cw, ch = float(obj['w']), float(obj['h'])
@@ -507,7 +523,8 @@ def build_components(parts_dict, flashes, box, n_layers):
             w=round(cw, 3),
             h=round(ch, 3),
             poly=poly_local,
-            pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in matched[:12]],
+            pad_count=len(matched),
+            pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in matched[:24]],
             source=obj.get('source', 'pos'),
         ))
         seen_refs.add(ref)
@@ -516,29 +533,71 @@ def build_components(parts_dict, flashes, box, n_layers):
     for ref, grp in by_ref.items():
         if ref in seen_refs or not grp:
             continue
-        layer = grp[0][0]
-        min_x = min(f[1] - f[3] / 2.0 for f in grp)
-        max_x = max(f[1] + f[3] / 2.0 for f in grp)
-        min_y = min(f[2] - f[4] / 2.0 for f in grp)
-        max_y = max(f[2] + f[4] / 2.0 for f in grp)
+        grp_sorted = sorted(grp, key=lambda f: f[3] * f[4], reverse=True)
+        layer = grp_sorted[0][0]
+        min_x = min(f[1] - f[3] / 2.0 for f in grp_sorted)
+        max_x = max(f[1] + f[3] / 2.0 for f in grp_sorted)
+        min_y = min(f[2] - f[4] / 2.0 for f in grp_sorted)
+        max_y = max(f[2] + f[4] / 2.0 for f in grp_sorted)
         components.append(dict(
             ref=ref,
-            label=f'{len(grp)} 焊盘',
+            label=f'{len(grp_sorted)} 焊盘',
             layer=layer,
             x=round(0.5 * (min_x + max_x), 3),
             y=round(0.5 * (min_y + max_y), 3),
             w=round(max(0.8, max_x - min_x), 3),
             h=round(max(0.8, max_y - min_y), 3),
             poly=None,
-            pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in grp[:12]],
+            pad_count=len(grp_sorted),
+            pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in grp_sorted[:24]],
             source='x2',
         ))
         seen_refs.add(ref)
 
-    # Fallback: if no BOM/POS/X3/X2 refs exist, expose top candidate copper pads so user can still locate & click
+    # Fallback: if no BOM/POS/X3/X2 refs exist, detect multi-pad power-IC clusters first, then lone large pads
     if not components and flashes:
+        consumed = set()
+        ic_counts = {top_l: 0, bot_l: 0}
+        seeds = sorted(
+            [f for f in flashes if f[3] * f[4] >= 1.5 and max(f[3], f[4]) <= 20.0],
+            key=lambda f: f[3] * f[4],
+            reverse=True,
+        )
+        for seed in seeds:
+            if id(seed) in consumed:
+                continue
+            s_layer, sx, sy = seed[0], seed[1], seed[2]
+            cluster = [
+                f for f in flashes
+                if id(f) not in consumed and f[0] == s_layer and max(f[3], f[4]) <= 20.0
+                and math.hypot(f[1] - sx, f[2] - sy) <= 4.5
+            ]
+            if len(cluster) >= 3:
+                cluster.sort(key=lambda f: f[3] * f[4], reverse=True)
+                for f in cluster:
+                    consumed.add(id(f))
+                ic_counts[s_layer] = ic_counts.get(s_layer, 0) + 1
+                side_tag = 'T' if s_layer == top_l else 'B'
+                min_x = min(f[1] - f[3] / 2.0 for f in cluster)
+                max_x = max(f[1] + f[3] / 2.0 for f in cluster)
+                min_y = min(f[2] - f[4] / 2.0 for f in cluster)
+                max_y = max(f[2] + f[4] / 2.0 for f in cluster)
+                components.append(dict(
+                    ref=f'IC_{side_tag}{ic_counts[s_layer]}',
+                    label=f'多焊盘芯片 · {len(cluster)} 焊盘',
+                    layer=int(s_layer),
+                    x=round(0.5 * (min_x + max_x), 3),
+                    y=round(0.5 * (min_y + max_y), 3),
+                    w=round(max(1.0, max_x - min_x), 3),
+                    h=round(max(1.0, max_y - min_y), 3),
+                    poly=None,
+                    pad_count=len(cluster),
+                    pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)] for f in cluster[:24]],
+                    source='ic_cluster',
+                ))
+
         ranked = sorted(
-            [f for f in flashes if f[3] * f[4] >= 0.8],
+            [f for f in flashes if id(f) not in consumed and f[3] * f[4] >= 0.8],
             key=lambda f: f[3] * f[4],
             reverse=True,
         )[:60]
@@ -553,6 +612,7 @@ def build_components(parts_dict, flashes, box, n_layers):
                 w=round(f[3], 3),
                 h=round(f[4], 3),
                 poly=None,
+                pad_count=1,
                 pads=[[round(f[1], 3), round(f[2], 3), round(f[3], 3), round(f[4], 3)]],
                 source='pad',
             ))

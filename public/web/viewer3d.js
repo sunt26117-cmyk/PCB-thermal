@@ -179,9 +179,12 @@ const THERMAL_FRAG = /* glsl */ `
 `;
 
 export class PCBViewer3D {
-  constructor(container, { onPick = null } = {}) {
+  constructor(container, { onPick = null, triadCanvas = null, onPresetChange = null } = {}) {
     this.container = container;
     this.onPick = onPick;
+    this.triadCanvas = triadCanvas;
+    this.onPresetChange = onPresetChange;
+    this.triadHitTargets = [];
     this.disposed = false;
     this.pendingRaf = 0;
     this.syncPending = false;
@@ -220,10 +223,11 @@ export class PCBViewer3D {
     container.innerHTML = '';
     container.appendChild(this.renderer.domElement);
 
-    // Scene & subtle studio engineering lighting
+    // Scene & subtle studio engineering lighting with vertical gradient backdrop
     this.scene = new THREE.Scene();
-    const { bgColor, isLight } = this._getStageBgStyle();
-    this.scene.background = new THREE.Color(bgColor);
+    const { stageKey, isLight } = this._getStageBgStyle();
+    this.bgTex = this._makeBackgroundGradientTexture(stageKey);
+    this.scene.background = this.bgTex;
 
     // Environment map via RoomEnvironment for realistic metallic copper & aluminum speculars
     try {
@@ -249,19 +253,25 @@ export class PCBViewer3D {
     this.gridHelper = this._makeGridHelper(isLight);
     this.scene.add(this.gridHelper);
 
-    // Camera & OrbitControls (tight natural front-left ISO tilt matching Image 1 framing)
+    // Camera & OrbitControls (28° engineering FOV, classic ANSYS ISO orientation)
     const w = Math.max(1, container.clientWidth);
     const h = Math.max(1, container.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(40, w / h, 0.2, 2500);
-    this.camera.position.set(-35, 74, 81);
+    this.camera = new THREE.PerspectiveCamera(28, w / h, 0.2, 3000);
+    this.camera.position.set(115, 108, 98);
     this._hasAutoFramed = false;
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.08;
     this.controls.minDistance = 12;
-    this.controls.maxDistance = 800;
+    this.controls.maxDistance = 1200;
     this.controls.addEventListener('change', () => this.requestRender());
+    this.controls.addEventListener('start', () => this.onPresetChange?.(null));
+
+    if (this.triadCanvas) {
+      this._onTriadClick = (e) => this._handleTriadClick(e);
+      this.triadCanvas.addEventListener('click', this._onTriadClick);
+    }
 
     // Scene hierarchy groups
     this.rootGroup = new THREE.Group();
@@ -364,15 +374,40 @@ export class PCBViewer3D {
     const bgColor =
       cs.getPropertyValue('--stage-bg').trim() ||
       cs.getPropertyValue('--bg-stage').trim() ||
-      '#1e2430';
+      '#232427';
     const stageKey = document.documentElement.dataset.stageBg || 'slate';
     const isLight = stageKey === 'midgray' || stageKey === 'light';
-    return { bgColor, isLight };
+    return { bgColor, stageKey, isLight };
+  }
+
+  _makeBackgroundGradientTexture(stageKey) {
+    const palette = {
+      slate: ['#2e3035', '#1b1c1f'],
+      midgray: ['#ced4dd', '#eef1f5'],
+      light: ['#e6ebf1', '#f8f9fb'],
+      black: ['#16171a', '#0a0b0d'],
+    };
+    const [topCol, botCol] = palette[stageKey] || palette.slate;
+    const c = document.createElement('canvas');
+    c.width = 2;
+    c.height = 256;
+    const ctx = c.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 0, 256);
+    g.addColorStop(0, topCol);
+    g.addColorStop(1, botCol);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 2, 256);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    return tex;
   }
 
   _makeGridHelper(isLight) {
-    const major = isLight ? 0x94a3b8 : 0x32425c;
-    const minor = isLight ? 0xcbd5e1 : 0x222d40;
+    const major = isLight ? 0xa0a8b4 : 0x3e4148;
+    const minor = isLight ? 0xcfd5de : 0x2b2d32;
     const grid = new THREE.GridHelper(240, 24, major, minor);
     grid.position.y = -24;
     return grid;
@@ -380,8 +415,11 @@ export class PCBViewer3D {
 
   updateTheme() {
     if (this.disposed || !this.scene) return;
-    const { bgColor, isLight } = this._getStageBgStyle();
-    this.scene.background = new THREE.Color(bgColor);
+    const { stageKey, isLight } = this._getStageBgStyle();
+    const oldBg = this.bgTex;
+    this.bgTex = this._makeBackgroundGradientTexture(stageKey);
+    this.scene.background = this.bgTex;
+    if (oldBg) oldBg.dispose();
     if (this._gridIsLight !== isLight || !this.gridHelper) {
       const oldY = this.gridHelper ? this.gridHelper.position.y : -24;
       if (this.gridHelper) {
@@ -400,6 +438,89 @@ export class PCBViewer3D {
     this.requestRender();
   }
 
+  _renderTriad() {
+    const canvas = this.triadCanvas;
+    if (!canvas || !this.camera) return;
+    const css = 88;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (canvas.width !== Math.round(css * dpr) || canvas.height !== Math.round(css * dpr)) {
+      canvas.width = Math.round(css * dpr);
+      canvas.height = Math.round(css * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, css, css);
+
+    const cx = css / 2;
+    const cy = css / 2;
+    const arm = 29;
+    const invQ = this.camera.quaternion.clone().invert();
+    const { isLight } = this._getStageBgStyle();
+
+    const axes = [
+      { key: 'X', preset: 'side', color: isLight ? '#dc2626' : '#f87171', vec: new THREE.Vector3(1, 0, 0) },
+      { key: 'Y', preset: 'front', color: isLight ? '#16a34a' : '#4ade80', vec: new THREE.Vector3(0, 0, -1) },
+      { key: 'Z', preset: 'top', color: isLight ? '#2563eb' : '#60a5fa', vec: new THREE.Vector3(0, 1, 0) },
+    ].map((a) => {
+      const p = a.vec.clone().applyQuaternion(invQ);
+      return { ...a, px: cx + p.x * arm, py: cy - p.y * arm, pz: p.z };
+    });
+    axes.sort((a, b) => a.pz - b.pz);
+
+    // Subtle circular ring backdrop
+    ctx.beginPath();
+    ctx.arc(cx, cy, arm + 10, 0, Math.PI * 2);
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.55)' : 'rgba(28, 29, 31, 0.55)';
+    ctx.fill();
+    ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.25)' : 'rgba(255, 255, 255, 0.08)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const targets = [];
+    for (const a of axes) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(a.px, a.py);
+      ctx.strokeStyle = a.color;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(a.px, a.py, 9, 0, Math.PI * 2);
+      ctx.fillStyle = a.color;
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 10.5px "Segoe UI", Consolas, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(a.key, a.px, a.py + 0.5);
+      targets.push({ x: a.px, y: a.py, r: 12, preset: a.preset });
+    }
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
+    ctx.fillStyle = isLight ? '#334155' : '#e5e7eb';
+    ctx.fill();
+    targets.push({ x: cx, y: cy, r: 9, preset: 'iso' });
+    this.triadHitTargets = targets;
+  }
+
+  _handleTriadClick(e) {
+    const canvas = this.triadCanvas;
+    if (!canvas || !this.triadHitTargets.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    // Check in reverse draw order so front-most axis wins
+    for (let i = this.triadHitTargets.length - 1; i >= 0; i--) {
+      const t = this.triadHitTargets[i];
+      if (Math.hypot(x - t.x, y - t.y) <= t.r) {
+        this.setCameraPreset(t.preset);
+        return;
+      }
+    }
+    this.setCameraPreset('iso');
+  }
+
   requestRender() {
     if (this.disposed || this.pendingRaf) return;
     this.pendingRaf = requestAnimationFrame(() => {
@@ -409,6 +530,7 @@ export class PCBViewer3D {
         this.controls.update();
       }
       this.renderer.render(this.scene, this.camera);
+      this._renderTriad();
       if (this.isSoftwareGl) {
         const gl = this.renderer.getContext();
         if (gl && typeof gl.flush === 'function') gl.flush();
@@ -416,28 +538,77 @@ export class PCBViewer3D {
     });
   }
 
-  setCameraPreset(preset) {
+  _fitCameraToDirection(dirVec, presetName) {
     const w = this.boardMeta?.w || this.projectRef?.w || 100;
     const h = this.boardMeta?.h || this.projectRef?.h || 72;
-    const span = Math.max(w, h, 40);
-    const d = span * 1.25;
-    this.controls.target.set(0, 0, 0);
-    if (preset === 'top') {
-      this.camera.position.set(0, d * 1.15, 0.05);
-    } else if (preset === 'bottom') {
-      this.camera.position.set(0, -d * 1.15, 0.05);
-    } else if (preset === 'front') {
-      this.camera.position.set(0, span * 0.12, d * 1.15);
-    } else if (preset === 'side') {
-      this.camera.position.set(d * 1.15, span * 0.12, 0);
-    } else {
-      // iso / reset: preserve natural board orientation with ~23° yaw, ~40° elevation & tight framing
-      const r = span * 1.16;
-      this.controls.target.set(0, -span * 0.02, 0);
-      this.camera.position.set(-r * 0.30, r * 0.64, r * 0.70);
+    const total = this.stackInfo?.total || this.projectRef?.thick || 1.6;
+    const zScale = this.viewRef?.view3d?.zScale ?? 3.0;
+    const explode = this.viewRef?.view3d?.explode ?? 0.0;
+    const L = this.stackInfo?.L || this.projectRef?.layers || 2;
+    const stackHalfH = (total * zScale + Math.max(0, L - 1) * explode) * 0.5;
+
+    // Scene half-extents including small margin for components and convection arrows
+    const extX = w * 0.55;
+    const extZ = h * 0.55;
+    const extY = Math.max(stackHalfH + 5, Math.min(w, h) * 0.12);
+
+    const dir = dirVec.clone().normalize();
+    const worldUp =
+      presetName === 'top'
+        ? new THREE.Vector3(0, 0, -1)
+        : presetName === 'bottom'
+          ? new THREE.Vector3(0, 0, 1)
+          : new THREE.Vector3(0, 1, 0);
+    const right = new THREE.Vector3().crossVectors(worldUp, dir).normalize();
+    const up = new THREE.Vector3().crossVectors(dir, right).normalize();
+
+    let halfW = 0;
+    let halfH = 0;
+    let halfD = 0;
+    const corner = new THREE.Vector3();
+    for (const sx of [-extX, extX]) {
+      for (const sy of [-extY, extY]) {
+        for (const sz of [-extZ, extZ]) {
+          corner.set(sx, sy, sz);
+          halfW = Math.max(halfW, Math.abs(corner.dot(right)));
+          halfH = Math.max(halfH, Math.abs(corner.dot(up)));
+          halfD = Math.max(halfD, Math.abs(corner.dot(dir)));
+        }
+      }
     }
+
+    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const tanHalf = Math.tan(fovRad / 2);
+    const aspect = Math.max(0.5, this.camera.aspect || 1.6);
+    const dist = Math.max(halfH / tanHalf, halfW / (tanHalf * aspect)) * 1.32 + halfD;
+
+    const target = new THREE.Vector3(0, 0, 0);
+    // Lift board slightly above the bottom floating 3D capsule on angled views
+    if (presetName !== 'top' && presetName !== 'bottom') {
+      target.addScaledVector(up, -halfH * 0.11);
+    }
+    this.controls.target.copy(target);
+    this.camera.up.copy(worldUp);
+    this.camera.position.copy(target).addScaledVector(dir, dist);
+    this.camera.updateProjectionMatrix();
     this.controls.update();
+    this.onPresetChange?.(presetName);
     this.requestRender();
+  }
+
+  setCameraPreset(preset) {
+    if (preset === 'top') {
+      this._fitCameraToDirection(new THREE.Vector3(0, 1, 0.001), 'top');
+    } else if (preset === 'bottom') {
+      this._fitCameraToDirection(new THREE.Vector3(0, -1, 0.001), 'bottom');
+    } else if (preset === 'front') {
+      this._fitCameraToDirection(new THREE.Vector3(0, 0.12, 1), 'front');
+    } else if (preset === 'side') {
+      this._fitCameraToDirection(new THREE.Vector3(1, 0.12, 0), 'side');
+    } else {
+      // Classic ANSYS Mechanical isometric view: +X down-right, +Y up-right, +Z up
+      this._fitCameraToDirection(new THREE.Vector3(0.62, 0.58, 0.53), 'iso');
+    }
   }
 
   _clearGroup(group) {
@@ -1259,6 +1430,9 @@ export class PCBViewer3D {
     this.renderer.domElement.removeEventListener('pointerdown', this._onPointerDown);
     this.renderer.domElement.removeEventListener('pointerup', this._onPointerUp);
     this.renderer.domElement.removeEventListener('dblclick', this._onDblClick);
+    if (this.triadCanvas && this._onTriadClick) {
+      this.triadCanvas.removeEventListener('click', this._onTriadClick);
+    }
     this.controls.dispose();
     for (const e of this.layerEntries) {
       if (e.copperTex) e.copperTex.dispose();
@@ -1266,6 +1440,7 @@ export class PCBViewer3D {
       if (e.localTex) e.localTex.dispose();
     }
     if (this.lutTex) this.lutTex.dispose();
+    if (this.bgTex) this.bgTex.dispose();
     if (this.envRT) this.envRT.dispose();
     this.renderer.dispose();
   }

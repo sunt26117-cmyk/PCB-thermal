@@ -58,12 +58,48 @@ export function readRecovery() {
   return recoveryTransaction('readonly', (store) => store.get('latest'));
 }
 
+export function largeThermalPad(comp) {
+  if (!comp || comp.source === 'pad' || !Array.isArray(comp.pads)) return null;
+  const pads = comp.pads.filter(
+    (pad) =>
+      Array.isArray(pad) &&
+      pad.length === 4 &&
+      pad.every(Number.isFinite) &&
+      pad[2] > 0 &&
+      pad[3] > 0
+  );
+  const area = (pad) => pad[2] * pad[3];
+  pads.sort((a, b) => area(b) - area(a));
+  if (pads.length < 2 || area(pads[0]) < 1.5 || area(pads[0]) < 1.8 * area(pads[1])) {
+    return null;
+  }
+  const [x, y, w, h] = pads[0];
+  if (
+    Math.abs(x - comp.x) > comp.w / 2 + 0.6 ||
+    Math.abs(y - comp.y) > comp.h / 2 + 0.6
+  ) {
+    return null;
+  }
+  return { x, y, w, h, area: Number(area(pads[0]).toFixed(2)) };
+}
+
 export function componentCategory(component) {
+  if (!component) return 'other';
   if (component.source === 'pad') return 'pad';
   const ref = String(component.ref ?? '').toUpperCase();
   const label = String(component.label ?? '').toUpperCase();
-  if (/\b(MOSFET|MOS|FET)\b/.test(label) || /^Q\d/.test(ref)) return 'mos';
+  if (/\b(MOSFET|MOS|FET|IGBT)\b/.test(label) || /^Q\d/.test(ref)) return 'mos';
   if (/\b(SHUNT|RSH|[0-9.]+\s*MΩ)\b/.test(label) || /^(RSH|RS)\d*$/.test(ref)) return 'shunt';
+  const padCount = Number(component.pad_count || component.pads?.length || 0);
+  const hasThermalTab = Boolean(largeThermalPad(component));
+  if (
+    component.source === 'ic_cluster' ||
+    /\b(QFN|DFN|LDO|REG|DRV|DRIVER|PMIC|BUCK|BOOST|DCDC|SOIC|ESOP|HSOP|TSSOP|SSOP|SOT-?223|TO-?263|TO-?252|DPAK|D2PAK|IC)\b/.test(label) ||
+    (/^(U|IC|VR|REG|LDO|DRV|PMIC)\d/.test(ref) && (padCount >= 3 || hasThermalTab)) ||
+    (padCount >= 3 && hasThermalTab)
+  ) {
+    return 'ic';
+  }
   return 'other';
 }
 

@@ -2,12 +2,12 @@
 // Connects StateStore, Pyodide FVM Worker (/bridge.js), 2D Editor, Three.js 3D Viewer, and Charts.
 
 import { StateStore } from './state.js';
-import { validateProjectFile, saveRecovery, readRecovery, componentCategory, nextRegionName, fitRegion } from './project-tools.js';
+import { validateProjectFile, saveRecovery, readRecovery, componentCategory, largeThermalPad, nextRegionName, fitRegion } from './project-tools.js';
 import { resultCsv, calculationReport, downloadResult } from './result-export.js';
 import { PCBEditor2D } from './canvas2d.js';
 import { PCBViewer3D } from './viewer3d.js';
 import { renderColorbar, renderCouplingMatrix, renderTransientChart } from './charts.js';
-import { initUiShell, unlockAudio, playSolveSound } from './ui-shell.js';
+import { initUiShell, unlockAudio, playSolveSound, refreshRunButtonLabel } from './ui-shell.js';
 import { parseProfileFile, buildMultistageFromTable } from './profile-import.js';
 import {
   CONVECTION_PRESETS,
@@ -349,7 +349,11 @@ function setBusy(busy, label = '') {
   const cancelBtn = $('cancelWork');
   if (runBtn) {
     runBtn.disabled = busy;
-    runBtn.textContent = busy ? label || '计算中…' : '开始仿真';
+    if (busy) {
+      runBtn.textContent = label || '计算中…';
+    } else {
+      refreshRunButtonLabel();
+    }
   }
   if (cancelBtn) {
     cancelBtn.style.display = busy ? 'inline-flex' : 'none';
@@ -1636,15 +1640,7 @@ function focusComponentIn2D(comp) {
 }
 
 function largeMosPad(comp) {
-  if (componentCategory(comp) !== 'mos' || !Array.isArray(comp.pads)) return null;
-  const pads = comp.pads.filter(pad => Array.isArray(pad) && pad.length === 4 &&
-    pad.every(Number.isFinite) && pad[2] > 0 && pad[3] > 0);
-  const area = pad => pad[2] * pad[3];
-  pads.sort((a, b) => area(b) - area(a));
-  if (pads.length < 2 || area(pads[0]) < 2 * area(pads[1])) return null;
-  const [x, y, w, h] = pads[0];
-  if (Math.abs(x - comp.x) > comp.w / 2 || Math.abs(y - comp.y) > comp.h / 2) return null;
-  return { x, y, w, h };
+  return largeThermalPad(comp);
 }
 
 function convertComponentToSource(comp, pad = null) {
@@ -1713,7 +1709,12 @@ function renderComponentsPanel() {
   box.style.display = 'flex';
   const query = (store.state.view.componentSearch || '').trim().toLowerCase();
   const category = $('selComponentType').value;
-  const listed = category === 'all' ? allComps : allComps.filter((comp) => componentCategory(comp) === category);
+  const listed =
+    category === 'all'
+      ? allComps
+      : category === 'power'
+        ? allComps.filter((comp) => ['mos', 'ic', 'shunt'].includes(componentCategory(comp)))
+        : allComps.filter((comp) => componentCategory(comp) === category);
   const filtered = query
     ? listed.filter(
         (c) =>
@@ -1738,9 +1739,13 @@ function renderComponentsPanel() {
       .map((c) => {
         const isSel = selRef === c.ref;
         const sideLbl = c.layer === 1 ? 'L1 顶' : `L${c.layer}`;
-        const metaTxt = `${c.label && c.label !== c.ref ? `${c.label} · ` : ''}${({ mos: 'MOS 候选 · ', shunt: '分流候选 · ', pad: '焊盘候选 · ' })[componentCategory(c)] || ''}${c.w.toFixed(1)}×${c.h.toFixed(1)}mm @ (${c.x.toFixed(1)},${c.y.toFixed(1)})`;
+        const cat = componentCategory(c);
+        const catLbl = { mos: 'MOS', ic: '功率芯片', shunt: '分流电阻', pad: '焊盘' }[cat] || '';
+        const padCount = Number(c.pad_count || c.pads?.length || 0);
+        const pad = largeThermalPad(c);
+        const padInfo = pad ? ` · 大焊盘 ${pad.w.toFixed(1)}×${pad.h.toFixed(1)}` : padCount >= 3 ? ` · ${padCount}焊盘` : '';
+        const metaTxt = `${c.label && c.label !== c.ref ? `${c.label} · ` : ''}${catLbl ? `${catLbl} · ` : ''}${c.w.toFixed(1)}×${c.h.toFixed(1)}mm${padInfo} @ (${c.x.toFixed(1)},${c.y.toFixed(1)})`;
         const escRef = escapeHtml(c.ref);
-        const pad = largeMosPad(c);
         return `
           <div class="comp-item ${isSel ? 'active' : ''}" data-ref="${escRef}">
             <button type="button" class="comp-info comp-focus-btn" data-ref="${escRef}" aria-label="定位元件 ${escRef}" style="background:none;border:none;padding:0;text-align:left;cursor:pointer;color:inherit;">
@@ -1751,7 +1756,7 @@ function renderComponentsPanel() {
               <div class="comp-meta">${escapeHtml(metaTxt)}</div>
             </button>
             <div class="comp-actions">
-              ${pad ? `<button type="button" class="btn btn-xs comp-add-src" data-pad="large" data-ref="${escRef}" title="仅在最大焊盘注热 · ${pad.w}×${pad.h} mm · 请核对封装">+大焊盘</button>` : ''}
+              ${pad ? `<button type="button" class="btn btn-xs comp-add-src" data-pad="large" data-ref="${escRef}" title="仅在最大热焊盘注热 · ${pad.w}×${pad.h} mm (${pad.area} mm²)">+大焊盘</button>` : ''}
               <button type="button" class="btn btn-xs comp-add-src" data-ref="${escRef}" aria-label="将 ${escRef} 设为热源">+热源</button>
               <button type="button" class="btn btn-xs comp-add-prb" data-ref="${escRef}" aria-label="在 ${escRef} 添加测点">+测点</button>
             </div>
@@ -2021,6 +2026,17 @@ function renderSourcesTable() {
     };
   });
 
+  tbody.querySelectorAll('tr[data-idx]').forEach((tr) => {
+    tr.addEventListener('click', (e) => {
+      if (e.target.closest('input, button, select')) return;
+      const idx = Number(tr.dataset.idx);
+      store.updateView({ selectedItem: { kind: 'source', index: idx } });
+      renderSourcesTable();
+      renderProbesTable();
+      editor2d?.render(store.state);
+    });
+  });
+
   tbody.querySelectorAll('.src-f').forEach((inp) => {
     inp.onchange = () => {
       const tr = inp.closest('tr');
@@ -2138,6 +2154,17 @@ function renderProbesTable() {
     };
   });
 
+  tbody.querySelectorAll('tr[data-idx]').forEach((tr) => {
+    tr.addEventListener('click', (e) => {
+      if (e.target.closest('input, button, select')) return;
+      const idx = Number(tr.dataset.idx);
+      store.updateView({ selectedItem: { kind: 'probe', index: idx } });
+      renderSourcesTable();
+      renderProbesTable();
+      editor2d?.render(store.state);
+    });
+  });
+
   tbody.querySelectorAll('.prb-f').forEach((inp) => {
     inp.onchange = () => {
       const idx = Number(inp.closest('tr').dataset.idx);
@@ -2249,10 +2276,38 @@ function renderMultistageEditor() {
     .join('');
   host.innerHTML = headHtml + rowsHtml;
 
+  const miniSvg = $('multistageMiniChart');
+  if (miniSvg) {
+    if (schedule.length >= 2) {
+      const sorted = [...schedule].sort((a, b) => Number(a.t || 0) - Number(b.t || 0));
+      const totals = sorted.map((st) =>
+        Object.values(st.powers || {}).reduce((a, b) => a + Math.max(0, Number(b || 0)), 0)
+      );
+      const W = 300;
+      const H = 48;
+      const padX = 6;
+      const padY = 6;
+      const tMax = Math.max(1e-6, Number(sorted[sorted.length - 1].t || 1));
+      const pMax = Math.max(1, ...totals) * 1.12;
+      const xOf = (tv) => padX + (Number(tv || 0) / tMax) * (W - padX * 2);
+      const yOf = (pv) => H - padY - (pv / pMax) * (H - padY * 2);
+      const pts = sorted.map((st, i) => `${xOf(st.t).toFixed(1)},${yOf(totals[i]).toFixed(1)}`).join(' ');
+      const areaPts = `${xOf(sorted[0].t).toFixed(1)},${(H - padY).toFixed(1)} ${pts} ${xOf(sorted[sorted.length - 1].t).toFixed(1)},${(H - padY).toFixed(1)}`;
+      miniSvg.style.display = 'block';
+      miniSvg.innerHTML = `
+        <polygon points="${areaPts}" fill="var(--accent-soft)"/>
+        <polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linejoin="round"/>
+      `;
+    } else {
+      miniSvg.style.display = 'none';
+    }
+  }
+
   host.querySelectorAll('.ms-t').forEach((inp) => {
     inp.onchange = () => {
       p.multistage[Number(inp.dataset.idx)].t = Math.max(0, Number(inp.value) || 0);
       store.markProjectDirty();
+      renderMultistageEditor();
       syncSnapshotControls();
     };
   });
@@ -2436,14 +2491,21 @@ function renderAllViews() {
 function renderKpiStrip() {
   const st = store.state;
   const res = st.result;
+  const dotEl = $('kpiStatusDot');
+  const boardDeltaEl = $('kpiMaxBoardDelta');
+  const tjDeltaEl = $('kpiMaxTjDelta');
   if (!res.data) {
     $('kpiMaxBoard').textContent = '—';
     $('kpiMaxTj').textContent = '—';
     $('kpiTotalP').textContent = `${st.project.sources.reduce((s, r) => s + Number(r[6] || 0), 0).toFixed(2)} W`;
-    $('kpiMargin').textContent = `${st.project.ambient}°C / 待算`;
+    $('kpiMargin').textContent = '—';
+    $('kpiMargin').className = 'kpi-val';
     $('kpiBalance').textContent = '—';
     $('kpiStatus').textContent = '待仿真';
-    $('kpiStatus').className = 'kpi-val';
+    $('kpiStatus').className = '';
+    if (dotEl) dotEl.className = 'kpi-status-dot';
+    if (boardDeltaEl) boardDeltaEl.hidden = true;
+    if (tjDeltaEl) tjDeltaEl.hidden = true;
     return;
   }
 
@@ -2463,6 +2525,7 @@ function renderKpiStrip() {
         )
       : { maxC: amb };
   const sum = res.snapshotSummary;
+  const prevSum = res.previousSummary;
   const momentTjC = getMaxTjForMoment(res.data, amb, st.view.momentIdx, st.view.caseIdx, st.project);
   const tLimit = Number(res.data.t_limit_C ?? st.project.nonlinear?.tLimitC ?? 175);
   const peakRef = momentTjC !== null ? Math.max(bAll.maxC, momentTjC) : bAll.maxC;
@@ -2486,25 +2549,48 @@ function renderKpiStrip() {
   const electricMesh = res.data.electrical?.thermal_mesh;
   const meshTag = electricMesh === 'quadtree' ? '四叉树' : electricMesh ? `整板 ${res.data.electrical.thermal_cell_mm}mm` : sub ? `细 ${fineCellTxt}` : '粗网格';
 
-  $('kpiMaxBoard').textContent = `${bAll.maxC.toFixed(1)} °C (${electricMesh ? meshTag : sub ? '含细' : '粗'})`;
-  $('kpiMaxTj').textContent = momentTjC !== null ? `${momentTjC.toFixed(1)} °C` : '无结温结论';
+  $('kpiMaxBoard').textContent = `${bAll.maxC.toFixed(1)} °C`;
+  $('kpiMaxBoard').title = electricMesh ? meshTag : sub ? '含子模型细网格' : '粗网格';
+  $('kpiMaxTj').textContent = momentTjC !== null ? `${momentTjC.toFixed(1)} °C` : '—';
+  $('kpiMaxTj').title = momentTjC !== null ? '最高结温 Tj' : '无结温结论（未配 Cauer）';
   $('kpiTotalP').textContent = `${sum.totalP.toFixed(2)} W`;
   $('kpiMargin').textContent = verdict.marginK != null
-    ? `${amb}°C / ${verdict.marginK >= 0 ? '+' : ''}${verdict.marginK.toFixed(1)} K`
-    : `${amb}°C / 无法判定`;
+    ? `${verdict.marginK >= 0 ? '+' : ''}${verdict.marginK.toFixed(1)} K`
+    : '无法判定';
+  $('kpiMargin').title = `环境 ${amb}°C · 限值 ${tLimit}°C`;
   $('kpiMargin').className = verdict.verdict === 'exceeded' || verdict.verdict === 'undetermined'
     ? 'kpi-val danger'
     : (verdict.marginK < 15 ? 'kpi-val warn' : 'kpi-val ok');
   $('kpiBalance').title = '稳态与瞬态中最大的绝对能量收支差额，子模型模式仅统计局部内部区域';
   $('kpiBalance').textContent = `${sum.balanceW.toExponential(1)} W`;
 
-  const vCls = verdict.verdict === 'pass' ? 'ok' : (verdict.verdict === 'exceeded' ? 'danger' : 'warn');
+  const applyDelta = (el, cur, prev) => {
+    if (!el) return;
+    if (!Number.isFinite(cur) || !Number.isFinite(prev)) {
+      el.hidden = true;
+      return;
+    }
+    const diff = cur - prev;
+    if (Math.abs(diff) < 0.05) {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    el.textContent = `${diff > 0 ? '+' : ''}${diff.toFixed(1)} K`;
+    el.className = `kpi-delta ${diff < 0 ? 'ok' : 'danger'}`;
+  };
+  applyDelta(boardDeltaEl, sum?.maxBoardC, prevSum?.maxBoardC);
+  applyDelta(tjDeltaEl, sum?.maxTjC, prevSum?.maxTjC);
+
+  const vCls = res.stale ? 'warn' : (verdict.verdict === 'pass' ? 'ok' : (verdict.verdict === 'exceeded' ? 'danger' : 'warn'));
   const iterSuffix = nl && nl.enabled ? ` · ${nl.iterations}轮` : '';
   const refineSuffix = fused || !converged
     ? ` · ${stopTxt}`
     : (sub ? ` · ${meshTag}` : '');
-  $('kpiStatus').textContent = `${verdict.label}${iterSuffix}${refineSuffix}`;
-  $('kpiStatus').className = `kpi-val ${vCls}`;
+  const staleSuffix = res.stale ? ' · 已过期' : '';
+  $('kpiStatus').textContent = `${verdict.label}${iterSuffix}${refineSuffix}${staleSuffix}`;
+  $('kpiStatus').className = vCls;
+  if (dotEl) dotEl.className = `kpi-status-dot ${vCls}`;
   $('kpiStatus').title = `限值 ${tLimit}°C · ${meshTag} · ${stopTxt}${momentTjC === null ? ' · 无结温结论（未配 Cauer）' : ''}`;
 }
 
@@ -2578,7 +2664,7 @@ function renderResultTabs() {
             <td class="mono">${hs.yMm.toFixed(1)}</td>
             <td class="mono" style="font-weight:700;color:var(--danger-text);">${hs.tempC.toFixed(2)}</td>
             <td class="mono">+${hs.riseK.toFixed(2)}</td>
-            <td class="mono" style="font-size:10.5px;color:${hs.source === 'submodel' ? '#0369a1' : '#64748b'};">${hs.source === 'submodel' ? `细 ${hs.cellMm}mm` : `粗 ${hs.cellMm}mm`}</td>
+            <td class="mono" style="font-size:11px;color:${hs.source === 'submodel' ? 'var(--info-text)' : 'var(--text-muted)'};">${hs.source === 'submodel' ? `细 ${hs.cellMm}mm` : `粗 ${hs.cellMm}mm`}</td>
             <td><button type="button" class="btn btn-xs hs-curve-btn" data-layer="${hs.layer}" data-x="${hs.xMm}" data-y="${hs.yMm}" data-rank="${hs.rank}" ${hasTr ? '' : 'disabled'} title="生成该热点的瞬态温升曲线">+ 曲线</button></td>
           </tr>
         `
@@ -2598,8 +2684,13 @@ function renderResultTabs() {
           lastPick: { layer: lIdx + 1, xMm, yMm, tempC, riseK },
         });
         $('hoverBadge2D').textContent = `热点定位 · L${lIdx + 1} (${xMm.toFixed(1)}, ${yMm.toFixed(1)}) mm · T = ${tempC.toFixed(2)} °C (+${riseK.toFixed(2)} K)`;
+        if ($('pickBadge3D')) {
+          $('pickBadge3D').textContent = `热点定位 · L${lIdx + 1} (${xMm.toFixed(1)}, ${yMm.toFixed(1)}) mm · T = ${tempC.toFixed(2)} °C (+${riseK.toFixed(2)} K)`;
+        }
         if (viewer3d && st.view.viewportTab === '3d') {
           viewer3d.focusPoint(lIdx, xMm, yMm);
+        } else if (editor2d && st.view.viewportTab === '2d') {
+          editor2d.focusOnPoint(xMm, yMm, 6, 6, { animate: true, overlay: { layer: lIdx + 1, x: xMm, y: yMm, w: 3, h: 3 } });
         }
         renderLayerStrip();
         renderAllViews();
@@ -5032,6 +5123,12 @@ function bindEvents() {
 function ensureViewer3D() {
   if (viewer3d) return viewer3d;
   viewer3d = new PCBViewer3D($('viewer3dHost'), {
+    triadCanvas: $('triad3d'),
+    onPresetChange: (preset) => {
+      document.querySelectorAll('.cam3d-btn').forEach((btn) => {
+        btn.classList.toggle('active', Boolean(preset) && btn.dataset.cam === preset);
+      });
+    },
     onPick: (info) => {
       store.updateView({ lastPick: info });
       const resTag =
@@ -5075,13 +5172,23 @@ function init() {
       const fitted = fitRegion(rect.x, rect.y, rect.a, rect.c, p.w, p.h);
       rect = { ...rect, ...fitted };
       store.pushUndo();
+      let nextSel = null;
       if (kind === 'source') {
         p.sources.push([nextRegionName(p.sources, 'U'), rect.layer, rect.x, rect.y, rect.a, rect.c, 3.0]);
+        nextSel = { kind: 'source', index: p.sources.length - 1 };
       } else if (kind === 'probe') {
         p.probes.push([nextRegionName(p.probes, 'P'), rect.layer, rect.x, rect.y, rect.a, rect.c]);
+        nextSel = { kind: 'probe', index: p.probes.length - 1 };
       } else if (kind === 'pad') {
         const layer = rect.layer === 1 ? 1 : p.layers;
         p.pads.push([layer, rect.x, rect.y, rect.a, rect.c, 800]);
+        nextSel = { kind: 'pad', index: p.pads.length - 1 };
+      }
+      if (!rect.shiftKey) {
+        document.querySelectorAll('.tool2d-btn').forEach((b) => b.classList.toggle('btn-active', b.dataset.tool === 'select'));
+        store.updateView({ tool2d: 'select', selectedItem: nextSel });
+      } else if (nextSel) {
+        store.updateView({ selectedItem: nextSel });
       }
       store.markProjectDirty();
       syncFormFromState();
@@ -5172,6 +5279,10 @@ function init() {
           w_mm: payload.w_mm,
           h_mm: payload.h_mm,
         });
+        if (!payload.shiftKey) {
+          document.querySelectorAll('.tool2d-btn').forEach((b) => b.classList.toggle('btn-active', b.dataset.tool === 'select'));
+          store.updateView({ tool2d: 'select' });
+        }
         store.markProjectDirty();
         syncElectricalForm();
         renderAllViews();
@@ -5200,6 +5311,10 @@ function init() {
           else el.ports.unshift(portObj);
         } else {
           el.ports.push(portObj);
+        }
+        if (!payload.shiftKey) {
+          document.querySelectorAll('.tool2d-btn').forEach((b) => b.classList.toggle('btn-active', b.dataset.tool === 'select'));
+          store.updateView({ tool2d: 'select' });
         }
         store.markProjectDirty();
         syncElectricalForm();
