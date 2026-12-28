@@ -12,7 +12,7 @@ from .quadtree import build, residual_tier_check
 class JacobiCG:
     """SuperLU-compatible solve interface for memory-limited SPD systems."""
 
-    def __init__(self, matrix, preconditioner=None):
+    def __init__(self, matrix, preconditioner=None, on_iteration=None):
         self.matrix = matrix.tocsr()
         diag = self.matrix.diagonal()
         if not np.all(np.isfinite(diag) & (diag > 0)):
@@ -20,9 +20,12 @@ class JacobiCG:
         self.preconditioner = sp.diags(1./diag) if preconditioner is None else preconditioner
         self.iterations = 0
         self.residual = 0.
+        self.on_iteration = on_iteration
 
-    def _count(self, _):
+    def _count(self, xk):
         self.iterations += 1
+        if self.on_iteration is not None:
+            self.on_iteration(self.iterations, xk)
 
     def solve(self, rhs, initial=None):
         if rhs.ndim == 2:

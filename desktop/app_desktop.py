@@ -151,6 +151,12 @@ def _new_active_progress(job_id: str, action: str, cpu_backend_label: str) -> di
         frames_done=None,
         frames_total=None,
         message=None,
+        adaptive_solver=None,
+        adaptive_fallback=None,
+        cg_iterations=None,
+        cg_residual_W=None,
+        direct_est_mb=None,
+        direct_budget_mb=None,
         cpu_backend_label=cpu_backend_label,
     )
 
@@ -215,6 +221,8 @@ def _apply_progress_payload(active: dict, payload: dict, now: float) -> None:
         'sub_state', 'sim_time_s', 'sim_time_total_s', 'accepted_steps', 'planned_steps',
         'picard_iteration', 'requested_backend', 'actual_backend', 'fallback_reason',
         'thermal_mesh', 'frames_done', 'frames_total', 'message',
+        'adaptive_solver', 'adaptive_fallback', 'cg_iterations', 'cg_residual_W',
+        'direct_est_mb', 'direct_budget_mb',
     ):
         if key in payload:
             active[key] = payload[key]
@@ -265,6 +273,12 @@ def _serialize_active_progress(active: dict | None, now: float) -> dict | None:
         frames_done=active['frames_done'],
         frames_total=active['frames_total'],
         message=active['message'],
+        adaptive_solver=active['adaptive_solver'],
+        adaptive_fallback=active['adaptive_fallback'],
+        cg_iterations=active['cg_iterations'],
+        cg_residual_W=active['cg_residual_W'],
+        direct_est_mb=active['direct_est_mb'],
+        direct_budget_mb=active['direct_budget_mb'],
         cpu_backend_label=active['cpu_backend_label'],
     )
 
@@ -312,6 +326,12 @@ def _finalize_progress(active: dict | None, status: str, error: str | None, peak
         fallback_reason=active['fallback_reason'],
         fallback_label=active['fallback_label'],
         thermal_mesh=active['thermal_mesh'],
+        adaptive_solver=active['adaptive_solver'],
+        adaptive_fallback=active['adaptive_fallback'],
+        cg_iterations=active['cg_iterations'],
+        cg_residual_W=active['cg_residual_W'],
+        direct_est_mb=active['direct_est_mb'],
+        direct_budget_mb=active['direct_budget_mb'],
         cpu_backend_label=active['cpu_backend_label'],
         peak_solver_bytes=peak_bytes,
         finished_at=time.time(),

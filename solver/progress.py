@@ -97,10 +97,18 @@ _ALLOWED_FIELDS = frozenset({
     'frames_done',
     'frames_total',
     'message',
+    'adaptive_solver',
+    'adaptive_fallback',
+    'cg_iterations',
+    'cg_residual_W',
+    'direct_est_mb',
+    'direct_budget_mb',
 })
 
-_INT_FIELDS = frozenset({'accepted_steps', 'planned_steps', 'picard_iteration', 'frames_done', 'frames_total'})
-_FLOAT_FIELDS = frozenset({'sim_time_s', 'sim_time_total_s'})
+_INT_FIELDS = frozenset({'accepted_steps', 'planned_steps', 'picard_iteration', 'frames_done', 'frames_total',
+                         'cg_iterations'})
+_FLOAT_FIELDS = frozenset({'sim_time_s', 'sim_time_total_s', 'cg_residual_W',
+                           'direct_est_mb', 'direct_budget_mb'})
 _MAX_STR_LEN = 180
 
 _TLS = threading.local()
@@ -215,6 +223,12 @@ class _Scope:
             'frames_done': st.get('frames_done'),
             'frames_total': st.get('frames_total'),
             'message': st.get('message'),
+            'adaptive_solver': st.get('adaptive_solver'),
+            'adaptive_fallback': st.get('adaptive_fallback'),
+            'cg_iterations': st.get('cg_iterations'),
+            'cg_residual_W': st.get('cg_residual_W'),
+            'direct_est_mb': st.get('direct_est_mb'),
+            'direct_budget_mb': st.get('direct_budget_mb'),
         }
 
     def send(self, force=False):

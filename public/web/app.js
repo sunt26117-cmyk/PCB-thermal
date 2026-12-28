@@ -110,6 +110,39 @@ const MESH_SHORT_LABELS = {
   full_fine: '整板细网格 · ',
 };
 
+const ADAPTIVE_FALLBACK_LABELS = {
+  budget: 'AMG 内存预算不足，回退 Jacobi',
+  complexity: 'AMG 复杂度保护，回退 Jacobi',
+  MemoryError: 'AMG 内存不足，回退 Jacobi',
+  RuntimeError: 'AMG 初始化失败，回退 Jacobi',
+  ValueError: 'AMG 初始化失败，回退 Jacobi',
+  ImportError: '未安装 PyAMG，回退 Jacobi',
+};
+
+function adaptiveSolverLabel(prog) {
+  const solver = prog?.adaptive_solver;
+  if (!solver) return '';
+  if (solver === 'direct') return '直接法（多核）';
+  if (solver === 'cg+amg') return 'CG + AMG（单线程）';
+  if (solver === 'cg+jacobi') return 'CG + Jacobi（单线程）';
+  return 'CG（预条件器准备中）';
+}
+
+function fmtResidualW(value) {
+  return Number.isFinite(Number(value)) ? `${Number(value).toExponential(2)} W` : '—';
+}
+
+function adaptiveResultSolver(el) {
+  if (el?.adaptive_mesh?.solver === 'direct') return '直接法（多核）';
+  const method = el?.cg_preconditioner?.method === 'amg' ? 'CG + AMG（单线程）' : 'CG + Jacobi（单线程）';
+  const fallback = el?.cg_preconditioner?.fallback
+    ? ` · ${ADAPTIVE_FALLBACK_LABELS[el.cg_preconditioner.fallback] || `回退：${el.cg_preconditioner.fallback}`}`
+    : '';
+  const it = el?.cg_iterations != null ? ` · CG ${el.cg_iterations} 次` : '';
+  const residual = el?.cg_max_residual_W != null ? ` · 残差 ${fmtResidualW(el.cg_max_residual_W)}` : '';
+  return `${method}${fallback}${it}${residual}`;
+}
+
 function formatEtaClock(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0));
   if (s < 60) return `${s} 秒`;
@@ -185,6 +218,19 @@ function buildHardwareText(prog, info) {
   if (actual === 'gpu' || actual === 'mixed') {
     const mixTxt = actual === 'mixed' ? '（混合 CPU）' : '';
     return `实际后端：GPU · cuDSS FP64${mixTxt} · GPU 遥测不可用${gpu.reason ? `（${gpu.reason}）` : ''} · ${memPart}`;
+  }
+
+  if (prog?.adaptive_solver) {
+    const solverTxt = adaptiveSolverLabel(prog);
+    const fb = prog.adaptive_fallback
+      ? ` · ${ADAPTIVE_FALLBACK_LABELS[prog.adaptive_fallback] || `回退：${prog.adaptive_fallback}`}`
+      : '';
+    if (prog.adaptive_solver === 'direct') {
+      return `实际后端：CPU · 四叉树直接法 · ${cpuName} · ${memPart}${fb}`;
+    }
+    const cg = prog.cg_iterations != null ? ` · CG ${prog.cg_iterations} 次` : '';
+    const residual = prog.cg_residual_W != null ? ` · 残差 ${fmtResidualW(prog.cg_residual_W)}` : '';
+    return `实际后端：CPU · 四叉树 ${solverTxt}${fb}${cg}${residual} · ${memPart}`;
   }
 
   let base = `实际后端：CPU · ${meshPrefix}${cpuName} · 配置 ${threads} 线程 · 实测 ${coresText} · ${memPart}`;
@@ -344,7 +390,9 @@ function renderSolveProgressPanel() {
         const reqLabel = prog?.requested_backend
           ? (BACKEND_REQ_LABELS[prog.requested_backend] || prog.requested_backend)
           : '—';
-        const actLabel = prog?.actual_backend
+        const actLabel = prog?.adaptive_solver
+          ? `CPU · 四叉树 ${adaptiveSolverLabel(prog)}`
+          : prog?.actual_backend
           ? (prog.actual_backend === 'gpu' ? 'GPU · cuDSS FP64' : prog.actual_backend === 'mixed' ? 'GPU + CPU 混合' : `CPU · ${prog.cpu_backend_label || info?.backend || ''}`)
           : (info?.backend || '—');
         const gpuDetail = gpu.available
@@ -353,6 +401,7 @@ function renderSolveProgressPanel() {
         const lines = [
           `请求后端：${reqLabel} · 实际后端：${actLabel}`,
           prog?.fallback_label ? `回退原因：${prog.fallback_label}` : null,
+          prog?.adaptive_solver ? `自适应求解：${adaptiveSolverLabel(prog)}${prog.adaptive_fallback ? ` · ${ADAPTIVE_FALLBACK_LABELS[prog.adaptive_fallback] || `回退：${prog.adaptive_fallback}`}` : ''} · CG 迭代 ${prog.cg_iterations ?? '—'} 次 · 残差 ${prog.cg_residual_W != null ? fmtResidualW(prog.cg_residual_W) : '待完成'} · 直接法估算 ${prog.direct_est_mb != null ? `${Number(prog.direct_est_mb).toFixed(1)} MB` : '—'} / 预算 ${prog.direct_budget_mb != null ? `${Number(prog.direct_budget_mb).toFixed(1)} MB` : '—'}` : null,
           `CPU：配置 ${cpu.configured_threads ?? '—'} 线程（上限） · 实测占用 ${cpu.cores_used == null ? '采样中' : `${Number(cpu.cores_used).toFixed(2)} 核`}`,
           `GPU 整卡遥测：${gpuDetail}`,
           `内存：求解进程 ${fmtMiB(info?.solver?.current)}（峰值 ${fmtMiB(info?.solver?.peak)}） · 主进程 ${fmtMiB(info?.launcher?.current)}`,
@@ -522,7 +571,9 @@ function renderRunArchiveCard() {
         return `<li class="sp-timeline-item ${cls}"><span>${icon} ${escapeHtml(ph.label || ph.id || '')}</span><span>${escapeHtml(dur)}</span></li>`;
       }).join('')}</ul>`
     : '';
-  const actTxt = arc.actual_backend === 'gpu'
+  const actTxt = arc.adaptive_solver
+    ? `CPU · 四叉树 ${adaptiveSolverLabel(arc)}`
+    : arc.actual_backend === 'gpu'
     ? 'GPU · cuDSS FP64'
     : arc.actual_backend === 'mixed'
       ? 'GPU + CPU 混合'
@@ -531,6 +582,9 @@ function renderRunArchiveCard() {
   const memTxt = window.__NATIVE_DESKTOP__ ? ` · 求解峰值 ${fmtMiB(arc.peak_solver_bytes)}` : '';
   const errTxt = arc.error ? `<div class="note-hint" style="color:var(--danger-text);margin-top:4px;">原因：${escapeHtml(arc.error)}</div>` : '';
   const fbTxt = arc.fallback_label ? ` · 回退：${escapeHtml(arc.fallback_label)}` : '';
+  const adaptiveTxt = arc.adaptive_solver
+    ? `<br>自适应求解：${escapeHtml(adaptiveSolverLabel(arc))}${arc.adaptive_fallback ? ` · ${escapeHtml(ADAPTIVE_FALLBACK_LABELS[arc.adaptive_fallback] || `回退：${arc.adaptive_fallback}`)}` : ''} · CG 迭代 ${arc.cg_iterations ?? '—'} 次 · 残差 ${escapeHtml(arc.cg_residual_W != null ? fmtResidualW(arc.cg_residual_W) : '待完成')} · 直接法估算 ${arc.direct_est_mb != null ? `${Number(arc.direct_est_mb).toFixed(1)} MB` : '—'} / 预算 ${arc.direct_budget_mb != null ? `${Number(arc.direct_budget_mb).toFixed(1)} MB` : '—'}`
+    : '';
   return `
     <div class="sub-box sp-archive-box">
       <div class="sub-box-title">
@@ -540,6 +594,7 @@ function renderRunArchiveCard() {
       <div class="mono" style="font-size:11px;line-height:1.6;">
         总耗时 ${Number(arc.elapsed_s ?? 0).toFixed(2)} s · 最后阶段：${escapeHtml(arc.last_phase_label || '—')}${memTxt}<br>
         ${reqTxt ? `请求后端：${escapeHtml(reqTxt)} · ` : ''}实际后端：${escapeHtml(actTxt)}${fbTxt}
+        ${adaptiveTxt}
       </div>
       ${errTxt}
       ${phaseItems}
@@ -3513,6 +3568,9 @@ function renderElectricalResults() {
             ? `四叉树 · 参考 ${el.thermal_cell_mm} mm · 自由度 ${(100 * el.adaptive_mesh.dof_ratio).toFixed(1)}%`
             : `整板 ${el.thermal_cell_mm} mm${el.adaptive_mesh?.reason === 'dense_refinement' ? '（密集加密回退）' : ''}`,
         }
+      : null,
+    el.thermal_mesh === 'quadtree'
+      ? { label: '自适应线性求解', val: adaptiveResultSolver(el) }
       : null,
     el.peak_C != null
       ? {

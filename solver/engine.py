@@ -721,6 +721,18 @@ def solve_prepared(d, context, observer=None):
             actual_backend='cpu',
             fallback_reason=None,
         )
+        if adaptive:
+            factor_obj = context.get('thermal_factor')
+            iterative = bool(getattr(factor_obj, 'net', net).iterative) if factor_obj is not None else bool(getattr(net, 'iterative', False))
+            am = info.get('adaptive_mesh') or {}
+            fields = dict(
+                adaptive_solver='cg' if iterative else 'direct',
+                adaptive_fallback=(getattr(factor_obj, 'cg_info', {}) or {}).get('fallback'),
+            )
+            if am.get('estimated_direct_bytes') is not None:
+                fields['direct_est_mb'] = round(float(am['estimated_direct_bytes']) / 1048576, 2)
+                fields['direct_budget_mb'] = round(float(memory.desktop_budget_bytes()) / 1048576, 2)
+            progress.emit_now(**fields)
     if is_nl:
         t_limit = float(nl_cfg.get('tLimitC', 175.0))
         p_models = nl_cfg.get('powerModels') or {}

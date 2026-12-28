@@ -309,6 +309,10 @@ def _run_electrical_impl(project, fine=False):
                           thermal_mesh=mesh_mode, thermal_cell_mm=spacing)
         if meta:
             electrical['adaptive_mesh'] = meta
+            for key in ('cg_preconditioner', 'cg_iterations', 'cg_max_residual_W',
+                        'boundary_factorizations', 'boundary_refactors'):
+                if key in result:
+                    electrical[key] = result[key]
         result['electrical'] = electrical
         if not summary['resolved']:
             result.update(verdict='undetermined', verdict_label='无法判定')

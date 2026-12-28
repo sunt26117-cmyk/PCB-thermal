@@ -2,6 +2,7 @@
 import time
 import numpy as np
 import scipy.sparse as sp
+import progress
 
 from pcbthermal import fvm, memory
 from physics_nonlinear import film_coefficients
@@ -157,6 +158,7 @@ class FrozenFactor:
         self.budget_fallback = None
         self.preconditioner = None
         self.cg_info = {}
+        self._progress_signature = None
 
     def close(self):
         self.preconditioner = None
@@ -212,16 +214,62 @@ class FrozenFactor:
     def _cg(self, matrix, rhs, initial):
         from .coupled import JacobiCG
         large = matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
-        with fvm.mkl_threads(1 if large else None):
+        # Sparse CG/AMG work is effectively single-threaded here; the
+        # 1/2/4/8-thread benchmark on an adaptive case showed 1 thread fastest
+        # (1.51 s vs 1.88/2.25/2.58 s) because MKL/OpenMP pool overhead adds
+        # without parallelizing SciPy's sparse matvec.
+        with fvm.mkl_threads(1):
             if not self.cg_info:
                 self.cg_info['method'] = 'jacobi'
                 if large:
                     self._setup_amg(matrix)
+                if self.preconditioner is None:
+                    self.cg_info['method'] = 'jacobi'
+                else:
+                    self.cg_info['method'] = 'amg'
             # Picard changes the operator: reuse only the fixed SPD preconditioner.
-            solver = JacobiCG(matrix, self.preconditioner)
-            solution = solver.solve(rhs, initial)
-            self.cg_iterations += solver.iterations
-            self.cg_residual = max(self.cg_residual, solver.residual)
+            method = 'cg+amg' if self.preconditioner is not None else 'cg+jacobi'
+            fallback = self.cg_info.get('fallback')
+            active = progress.is_active()
+            signature = (method, fallback)
+            if active and signature != self._progress_signature:
+                self._progress_signature = signature
+                progress.emit_now(adaptive_solver=method, adaptive_fallback=fallback)
+
+            # Engine Q is (n, 1); avoid broadcasting a 1-D CG vector against
+            # a 2-D RHS into a dense (n, n) temporary while sampling residuals.
+            rhs_flat = None
+            if np.ndim(rhs) == 1:
+                rhs_flat = rhs
+            elif np.ndim(rhs) == 2 and rhs.shape[1] == 1:
+                rhs_flat = rhs[:, 0]
+
+            def _report(iteration, xk):
+                fields = dict(
+                    adaptive_solver=method,
+                    adaptive_fallback=fallback,
+                    cg_iterations=self.cg_iterations + iteration,
+                )
+                # Residual evaluation costs one extra matvec; sample it sparsely
+                # so the iteration counter remains live without slowing CG.
+                if rhs_flat is not None and (iteration == 1 or iteration % 50 == 0):
+                    fields['cg_residual_W'] = float(np.linalg.norm(rhs_flat - matrix @ xk))
+                progress.update(**fields)
+
+            solver = JacobiCG(matrix, self.preconditioner,
+                              on_iteration=_report if active else None)
+            try:
+                solution = solver.solve(rhs, initial)
+            finally:
+                self.cg_iterations += solver.iterations
+                self.cg_residual = max(self.cg_residual, solver.residual)
+                if active:
+                    progress.emit_now(
+                        adaptive_solver=method,
+                        adaptive_fallback=fallback,
+                        cg_iterations=self.cg_iterations,
+                        cg_residual_W=solver.residual,
+                    )
             return solution
 
     def solve(self, matrix, rhs, signature, initial=None):

@@ -117,6 +117,26 @@ def test_task_routing_and_invariance():
     assert ev_ets[0]['phase_total'] == 5
     assert r_ets['electrical']['resolved']
 
+    # Adaptive quadtree reports its real linear solver, not just the global CPU label.
+    d_ad, _ = coupled_payload(True, 'steady', cell=0.25)
+    ev_ad = []
+    with progress.progress_scope(ev_ad.append, job_id='ad', min_interval_s=0.0):
+        r_ad = engine.run(d_ad)
+    assert r_ad['electrical']['resolved']
+    assert any(e.get('adaptive_solver') == 'direct' for e in ev_ad), 'direct adaptive solver not reported'
+    assert any(e.get('direct_est_mb') is not None for e in ev_ad), 'direct estimate not reported'
+
+    d_cg, cfg_cg = coupled_payload(True, 'steady', cell=0.25)
+    cfg_cg['adaptive_mesh']['solver'] = 'cg'
+    ev_cg = []
+    with progress.progress_scope(ev_cg.append, job_id='adcg', min_interval_s=0.0):
+        r_cg = engine.run(d_cg)
+    assert r_cg['electrical']['resolved']
+    cg_events = [e for e in ev_cg if e.get('adaptive_solver') in ('cg+amg', 'cg+jacobi')]
+    assert cg_events, 'adaptive CG solver not reported'
+    assert any((e.get('cg_iterations') or 0) > 0 for e in cg_events), 'CG iterations not reported'
+    assert any(e.get('cg_residual_W') is not None for e in cg_events), 'CG residual not reported'
+
     # 5. Electrothermal transient (6 phases + probe_step nested sub_state + numerical invariance)
     d_ett, cfg_ett = coupled_payload(False, 'pulse', cell=0.5)
     cfg_ett['rise_limit_K'] = 1.0  # Trigger event probe rollback inside transient phase
@@ -189,7 +209,7 @@ def test_task_routing_and_invariance():
     assert ev_sub_et[0]['phase_total'] == 5
 
     # Payload size check on all real events
-    for ev in ev_st + ev_tr + ev_pv + ev_ets + ev_ett + ev_dc + ev_amp + ev_sub_th + ev_sub_et:
+    for ev in ev_st + ev_tr + ev_pv + ev_ets + ev_ett + ev_dc + ev_amp + ev_sub_th + ev_sub_et + ev_ad + ev_cg:
         raw = json.dumps(ev, ensure_ascii=False).encode('utf-8')
         assert len(raw) < 1024, f'oversized payload ({len(raw)}B): {ev}'
 
