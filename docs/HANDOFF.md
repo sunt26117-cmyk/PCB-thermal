@@ -1,8 +1,16 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。本轮基于 49ffa34，包含桌面交互、四叉树局部重采样、GPU 与 CPU 热矩阵复用和验证脚本。[Windows K 版说明](win64k-pulse.md)列出操作、实测和复现命令。
+**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L 版基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
 
-**接手时先看[第 6 节](#6-给下一位本地模型的首条指令)**　K 版已完成六窗局部重采样和同机 GPU 对照。当前 GPU 开发缺口是桌面端的 AMGX 运行库发现、选择和部署。精度工作还需解决 V24 规则参考网格收敛，再验收 150 °C 板温下的载流反推。**整板 V24 尚未通过，35.16 A 只能作为历史试算值。**
+## L 版交接
+
+- **大板 CPU**　超过 65 万节点的智能电热耦合已经增加 2、4、8 线程的原生 AMGCL 路径，含短步、前置稳态、独立的越限探测缓存和实际线程统计。PCB2 的 869,664 行真板重建工况，K 单线程 2,134.32 s，L 标准 703.07 s，快速 556.21 s。详见[基准、假设和复现命令](win64l-large-board.md)。测量用两核 Linux 配额，ZIP 和完整场仅本地保存。
+- **GPU**　[可选 AMGX](amgx-large-board.md) 已接独立子进程自检、桌面选择、同一步 CPU 回退和[配对测试工具](amgx-benchmark.md)。需显式指定可信运行库。K 版 RTX 5060 记录限于旧版本与当时的网格，L 的扩围需要 NVIDIA Windows 硬件重新核验。
+- **交互与信号**　2D 与 3D 共用层选择。3D 可独显一层、切回全部，拾取和色标跟随。补了[金属化槽的信号与回流路径](si-plated-slots.md)。PWM 的实测回路端接、连接器和波形标定仍需硬件数据。
+- **V24**　先读[同几何规则参考](v24-reference-stages.md)、[整板分块](v24-blocks.md)和[局部复核](v24-block-windows.md)。规则 0.50 与 0.25 mm 的最大差为 8.573616 K，主要来自固定器件的注热响应。**在满足正式参考条件前，35.16 A 仅属历史试算。** 150 °C 限值针对 PCB 最高温度。各网格必须独立搜索、核验热平衡及投影，保持区间宽度与最坏交叉端点门槛。
+- **交付边界**　浏览器单文件与 `thermal.zip` 保持 K 基线。使用 `npm run check:frozen-browser` 核对冻结物，在干净 checkout 中用 `npm run build:desktop && npm run check:desktop-kit` 核对新的桌面源码包。桌面代码与冻结压缩包不同步时，原 `check:solver-bundle` 仍会严格报差异。需要新版本时从源码构建，避免使用仓库中历史套件。Windows 完整构建为手动触发的 `windows-full.yml`，EXE 不进入 Git。
+
+### K 版历史基线
 
 **本轮范围**　Windows x64 本地完整版已构建，内置 MKL、AMGCL、cuDSS 和 CAD。可选 AMGX 运行库单独构建。EXE、构建缓存和大型场数据留在本机。请勿依赖旧版 `public/BLDC_PCB_Thermal_Windows_EXE_Kit.zip` 还原最新源码。旧版 [Light J 记录](HANDOFF-2026-12-29.md) 仅供追溯。
 
@@ -155,7 +163,7 @@ foreach ($suite in 'adaptive','boundaries','enclosure','tree_balance','geometry_
 }
 ```
 
-## 6. 给下一位本地模型的首条指令
+## 6. K 版接手指令与设备记录（历史）
 
 > 从 main 继续。先检查分支、未提交改动和远端版本，保留工作区和 stash。确认当前历史包含 K 版开发提交 `d86e53f`。读完本文件、[实测基线](win64k-pulse.md)、[AMGX 构建说明](amgx-build.md)和[局部重采样](v24-source-patch.md)。先复用已验证的后端，优先补齐桌面 AMGX 接入。向用户分开报告源码测试、成品测试与未验证项。
 
