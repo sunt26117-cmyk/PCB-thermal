@@ -213,6 +213,17 @@ export function editPadGroup(comp, project, hasPackage, commit) {
   };
   dlg.oninput = update;
   dlg.onchange = update;
+  const largest = candidates.reduce((best, [, , w, h], i) =>
+    best < 0 || w * h > candidates[best][2] * candidates[best][3] ? i : best, -1);
+  for (const id of ['spAll', 'spLargest', 'spNone']) {
+    $(id).disabled = !rows.length;
+    $(id).onclick = () => {
+      rows.forEach((row, i) => {
+        row.querySelector('input[type="checkbox"]').checked = id === 'spAll' || (id === 'spLargest' && i === largest);
+      });
+      update();
+    };
+  }
   $('spCancel').onclick = () => dlg.close();
   $('spApply').onclick = () => {
     const result = update();

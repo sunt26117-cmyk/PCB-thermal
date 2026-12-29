@@ -16,7 +16,7 @@ from verify_v24_patch import pixel_metrics, run_grid
 from verify_v24_windows import DIGEST, FIXTURE, NAMES, verify_inputs, window_problem
 
 
-def capture(path, detail=False):
+def capture(path, detail=False, *, patch=False, dense=False):
     """Optional production run. Keep only leaf geometry, copper rise and heat."""
     from electrical.coupling import _run_electrical_impl
 
@@ -34,6 +34,18 @@ def capture(path, detail=False):
                     circuit.mapping.data.min() >= 0, 'Invalid power map')
             status = ctx['info']['adaptive_mesh'].get('source_edge_detail', {})
             require(bool(status.get('active')) == detail, 'Different source edge refinement')
+            meta = ctx['info']['adaptive_mesh']
+            if patch:
+                state = meta.get('source_patch_detail', {})
+                print('Patch', state, flush=True)
+                require(state.get('active') and state.get('dense') == dense, 'Source patch inactive')
+                field = ctx['net'].mesh.raster_topology.raw
+                with np.load(FIXTURE, allow_pickle=False) as fixture:
+                    verify_inputs(fixture)
+                    for name in NAMES:
+                        x, y = np.rint(fixture[name+'_box'][:2]*40).astype(int)
+                        require(np.array_equal(field[:, y:y+240, x:x+240],
+                                               fixture[name+'_raw'][:, ::-1]), name+' artwork mismatch')
             print('Whole-board mesh', len(ctx['net'].mesh.size), status, flush=True)
 
         def trial(self, ctx, load, result, summary):
@@ -48,12 +60,19 @@ def capture(path, detail=False):
                                theta=load.powered_state[:net.board_size].reshape(4, -1),
                                joule=heat.reshape(net.nl, -1), ambient_C=load.ambient,
                                current_A=load.current, copper_W=watts, peak_C=summary['peak_C'],
-                               source_W=6., board_sha256=BOARD_SHA, source_edge_detail=detail)
+                               source_W=6., board_sha256=BOARD_SHA, source_edge_detail=detail,
+                               source_patch_detail=patch, source_patch_dense=dense,
+                               balance_W=result['balance'], capacity_J_K=float(net.C.sum()),
+                               drop_mV=load.last_drop, iterations=result['nonlinear_log']['iterations'])
+            print('Endpoint', summary['peak_C'], 'C', watts, 'W', load.last_drop, 'mV',
+                  'balance', result['balance'], 'W', flush=True)
 
     d = payload('full', 'smart', None)
     d['nonlinear']['tLimitC'] = 150.
     d['rasterMM'] = d['electrical']['pixel_mm'] = .1
     d['electrical']['adaptive_mesh'].update(max_level=1, halo=2, load_focus=False, source_edge_detail=detail)
+    if patch:
+        d['electrical']['adaptive_mesh'].update(source_patch_detail=True, source_patch_dense=dense)
     hook = Hook()
     _run_electrical_impl(d, _verification=hook)
     require(hook.fields is not None, 'No resolved trial to capture')
@@ -82,17 +101,20 @@ def owner_grid(origin, size, n):
 
 
 class Parent:
-    """Read only the coupled steady 100 um artwork case, no display interpolation."""
+    """Read board-aligned 25, 50 or 100 um fields without display interpolation."""
 
     def __init__(self, data):
         require(str(data['board_sha256']) == BOARD_SHA and float(data['ambient_C']) == 25.
                 and float(data['source_W']) == 6. and float(data['current_A']) == 10.,
                 'Expected the 10 A, 6 x 1 W BLDC case')
         self.origin, self.size = data['origin'], data['size']
-        self.owner = owner_grid(self.origin, self.size, 1000)
         pitch = data['pitch']
-        require(pitch.shape == (2,) and np.allclose(pitch, .0001, atol=1e-16, rtol=0),
+        require(pitch.shape == (2,) and np.isfinite(pitch).all() and pitch.min() > 0,
+                'Invalid pitch')
+        self.scale = round(float(pitch[0])/.000025)
+        require(self.scale in (1, 2, 4) and np.allclose(pitch, self.scale*.000025, atol=1e-16, rtol=0),
                 'Unexpected parent pitch')
+        self.owner = owner_grid(self.origin, self.size, 4000//self.scale)
         self.theta, self.q = data['theta'], data['joule']
         n = len(self.size)
         require(self.theta.shape == (4, n) and np.isfinite(self.theta).all() and self.theta.min() > 0.
@@ -105,23 +127,29 @@ class Parent:
         self.info = dict(board_sha256=BOARD_SHA, leaves=n, rows=self.q.size, peak_C=peak,
                          current_A=10., ambient_C=25., copper_W=loss, source_W=6.,
                          source_edge_detail=bool(data.get('source_edge_detail', False)),
-                         leaves_by_um={str(100*s): int(np.count_nonzero(self.size == s))
+                         pitch_um=25*self.scale, source_patch_detail=bool(data.get('source_patch_detail')),
+                         leaves_by_um={str(25*self.scale*s): int(np.count_nonzero(self.size == s))
                                        for s in np.unique(self.size)},
                          power_error_W=abs(float(self.q.sum())-loss),
                          state_sha256=fingerprint(self.origin, self.size, pitch, self.theta, self.q))
+        for key in ('balance_W', 'drop_mV', 'capacity_J_K', 'iterations'):
+            if key in data:
+                self.info[key] = float(data[key])
 
     def window(self, x0, y0):
-        lo = np.rint(np.array([x0, y0])*10).astype(int)
+        pos = np.array([x0, y0])*40/self.scale
+        lo = np.rint(pos).astype(int)
         x, y = lo
-        require(np.allclose(lo, [x0*10, y0*10], atol=1.e-10, rtol=0) and
-                min(x, y) >= 0 and max(x, y) <= 940, 'Window not aligned to parent')
-        owner = self.owner[y:y+60, x:x+60].repeat(4, axis=0).repeat(4, axis=1)
+        side = 240//self.scale
+        require(np.allclose(lo, pos, atol=1.e-10, rtol=0) and
+                min(x, y) >= 0 and max(x, y)+side <= len(self.owner), 'Window not aligned to parent')
+        owner = self.owner[y:y+side, x:x+side].repeat(self.scale, 0).repeat(self.scale, 1)
         # Independent intersection on leaf rectangles, including partial cuts.
-        width = np.minimum(self.origin+self.size[:, None], lo+60) - np.maximum(self.origin, lo)
+        width = np.minimum(self.origin+self.size[:, None], lo+side) - np.maximum(self.origin, lo)
         overlap = np.maximum(width, 0).prod(1)
-        require(overlap.sum() == 3600, 'Window coverage mismatch')
+        require(overlap.sum() == side**2, 'Window coverage mismatch')
         by_layer = self.q @ (overlap / self.size**2)
-        heat = self.q[:, owner] / (4*self.size[owner])**2
+        heat = self.q[:, owner] / (self.scale*self.size[owner])**2
         return Window(self.theta[:, owner], heat, by_layer, owner)
 
 
@@ -215,7 +243,7 @@ def parent_metrics(parent, window, truth, box):
     x0, y0, x, y, w, h = box
     actual = window.metrics(window.theta, truth, (x0, y0))
     actual.update(peak_C=float(window.theta.max()+25))
-    side = 100*parent.size[window.owner]
+    side = 25*parent.scale*parent.size[window.owner]
     actual['area_by_um'] = {str(s): float(np.mean(side == s)) for s in np.unique(side)}
     pad = pad_areas(box)
     actual['pad_by_um'] = {str(s): float(pad[side == s].sum()/(w*h)) for s in np.unique(side)}
@@ -304,6 +332,7 @@ def self_test():
     """A partial leaf at each corner exposes x/y swaps and incorrect scaling."""
     from types import SimpleNamespace
     p = Parent.__new__(Parent)
+    p.scale = 4
     p.size = np.full(125**2, 8)
     p.origin = 8*np.indices((125, 125)).reshape(2, -1).T[:, ::-1]
     p.owner = owner_grid(p.origin, p.size, 1000)
@@ -339,6 +368,7 @@ if __name__ == '__main__':
     parser.add_argument('--capture', action='store_true', help='Run and save new board field(s), then exit')
     parser.add_argument('--self-test', action='store_true', help='Check the transfer without any board solve')
     parser.add_argument('--report', type=Path)
+    parser.add_argument('--source-patch', choices=('normal', 'dense'), help='Capture one hybrid board')
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -347,11 +377,14 @@ if __name__ == '__main__':
             raise SystemExit(0)
     if not args.board:
         parser.error('--board is required')
+    if args.source_patch and (not args.capture or args.other_board):
+        parser.error('--source-patch requires --capture and a single output path')
     if args.capture:
         if args.report or args.board == args.other_board or any(
                 p and p.exists() for p in [args.board, args.other_board]):
             parser.error('Capture requires new, distinct board paths and no report')
-        capture(args.board)
+        capture(args.board, bool(args.source_patch), patch=bool(args.source_patch),
+                dense=args.source_patch == 'dense')
         if args.other_board:
             capture(args.other_board, True)
         raise SystemExit(0)

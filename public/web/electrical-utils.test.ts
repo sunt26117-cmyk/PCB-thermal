@@ -9,6 +9,8 @@ import {
   revalidateElectricalPorts,
   buildElectricalPayload,
   configureMeshReview,
+  sourcePatchCandidate,
+  sourcePatchResultLabel,
   variableCopperCandidate,
   bindStageArchiveOption,
   renderStageArchive,
@@ -281,6 +283,74 @@ test('stage archives require fresh explicit consent for a native coupled run, ev
   }
 });
 
+test('source patches round-trip as an opt-in for eligible desktop Gerber steady solves', () => {
+  const store = new StateStore();
+  const raw = JSON.parse(store.serializeProject());
+  raw.runMode = 'steady';
+  raw.files = [{ name:'top.gtl', text:'M02*' }];
+  Object.assign(raw.electrical, { enabled:true, action:'coupled', thermal_mode:'smart',
+    ports: [5, 25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
+  const flag = (p, action = 'coupled') => buildElectricalPayload(p, action).adaptive_mesh?.source_patch_detail;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __NATIVE_DESKTOP__:true } });
+    assert.equal(sourcePatchCandidate(raw), true);
+    assert.equal(flag(raw), undefined);
+    raw.electrical.adaptive_mesh.source_patch_detail = 'true';
+    assert.equal(flag(raw), undefined);
+    Object.assign(raw.electrical.adaptive_mesh, {source_patch_detail:true, source_patch_dense:true, load_focus:true});
+    store.loadProject(raw);
+    const p = store.state.project;
+    const saved = JSON.parse(store.serializeProject());
+    assert.equal(saved.electrical.adaptive_mesh.source_patch_detail, true);
+    assert.ok(!('source_patch_dense' in saved.electrical.adaptive_mesh));
+    assert.equal(flag(p), true);
+    assert.equal(flag(p, 'ampacity'), true);
+    assert.equal(flag(p, 'dc'), undefined);
+    assert.equal(buildElectricalPayload(p).adaptive_mesh.load_focus, true);
+    assert.ok(!('source_patch_dense' in buildElectricalPayload(p).adaptive_mesh));
+
+    const archive = buildElectricalPayload(p);
+    assert.ok(configureMeshReview(p, archive, true, true));
+    assert.equal(archive.save_stage_data, true);
+    assert.ok(!('source_patch_detail' in archive.adaptive_mesh));
+    assert.equal(archive.adaptive_mesh.load_focus, true);
+    assert.equal(flag(p), true);
+
+    for (const disallowed of [{runMode:'pulse'}, {files:[]}, {environment:{mode:'metal'}},
+      {ecu:{enabled:true}}, {heatsinkBlocks:[{}]}]) {
+      assert.equal(flag({...p, ...disallowed}), undefined);
+    }
+    for (const electrical of [{...p.electrical, thermal_mode:'board'},
+      {...p.electrical, thermal_mode:'region', region_mm:[30,30,6,6]},
+      {...p.electrical, additional_networks:[{name:'other', current_A:2, ports:p.electrical.ports}]}]) {
+      assert.equal(flag({...p, electrical}), undefined);
+    }
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{} });
+    assert.equal(flag(p), undefined);
+    store.setElectricalRuntime('ampacity', { adaptive_mesh:{ source_patch_detail:{ active:true } } });
+    const revision = store.state.projectRevision;
+    p.electrical.adaptive_mesh.source_patch_detail = false;
+    store.markProjectDirty();
+    assert.equal(store.state.projectRevision, revision+1);
+    assert.equal(store.state.electricalRuntime.stale, true);
+    assert.ok(!('source_patch_detail' in JSON.parse(store.serializeProject()).electrical.adaptive_mesh));
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('source patch result labels report the effective mesh and fallback reason', () => {
+  assert.equal(sourcePatchResultLabel(null), '');
+  assert.equal(sourcePatchResultLabel({active:false}), '沿用原网格');
+  assert.equal(sourcePatchResultLabel({active:false, reason:'铜图边界未对齐'}), '已回退 · 铜图边界未对齐');
+  assert.equal(sourcePatchResultLabel({active:false, reason:'候选过密', scale:2, sampled_mm2:6}),
+    '已回退 · 候选过密 · 候选网格 2× · 6 mm²');
+  assert.equal(sourcePatchResultLabel({active:true, native_mm:.03125, scale:4,
+    sampled_mm2:14.109375, leaves:4762, halo:1}), '已启用 · 31.25 μm（4×） · 14.109 mm² · 4,762 个叶元 · 1 圈缓冲');
+});
+
 test('CPU opt-outs round-trip only as UI preferences, defaults and old projects stay off', () => {
   const legacy = normalizeElectrical({ transient_backend: 'cpu', thermal_mode: 'smart' });
   assert.equal(legacy.fast_pulse_cpu, false);
@@ -335,6 +405,25 @@ test('temperature-dependent copper acceleration needs explicit native CPU opt-in
   assert.equal(payload.fast_pulse_reference, undefined);
   assert.equal(payload.adaptive_mesh.solver,'cg');
   assert.equal(normalizeElectrical(serializeElectricalConfig(el)).variable_copper_amg,true);
+  assert.equal(payload.reuse_thermal_pattern, undefined);
+  const reuse = {...el, reuse_thermal_pattern:true};
+  assert.equal(normalizeElectrical(serializeElectricalConfig(reuse)).reuse_thermal_pattern, true);
+  const withReuse = electrical => buildElectricalPayload({...p, electrical});
+  assert.equal(withReuse(reuse).reuse_thermal_pattern, true);
+  assert.equal(withReuse(reuse).cudss_refine_reuse, undefined);
+  const gpu = {...reuse, transient_backend:'gpu', fast_pulse_cpu:false, variable_copper_amg:false,
+    quadtree_gpu:true, quadtree_gpu_extended:true};
+  const opted = withReuse(gpu);
+  assert.equal(opted.reuse_thermal_pattern, true);
+  assert.equal(opted.cudss_refine_reuse, true);
+  assert.equal(opted.cache_gpu_symmetry, true);
+  for (const off of [{quadtree_gpu_extended:false}, {auto_time_step:true}, {transient_backend:'auto'},
+    {reuse_thermal_pattern:'true'}, {quadtree_gpu:false}]) {
+    const result = withReuse({...gpu, ...off});
+    assert.equal(result.reuse_thermal_pattern, undefined);
+    assert.equal(result.cudss_refine_reuse, undefined);
+    assert.equal(result.cache_gpu_symmetry, undefined);
+  }
   for (const value of [false,undefined,'true',1]) {
     assert.equal(buildElectricalPayload({...p,electrical:{...el,variable_copper_amg:value}}).variable_copper_amg,undefined);
   }

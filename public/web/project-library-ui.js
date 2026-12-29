@@ -1,3 +1,5 @@
+import { confirmChoice, prepareDialog } from './modal.js';
+
 // Desktop project library. Only compact metadata is passed to this view.
 // Selecting a row must never load a board or replace the active workspace.
 const TYPES = {
@@ -10,7 +12,6 @@ const PATHS = {
   star: 'm12 2 3 6.5 7 .9-5.2 5 .9 7L12 18l-5.7 3.4.9-7-5.2-5 7-.9z',
   trash: 'M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7',
   add: 'M12 5v14 M5 12h14',
-  close: 'M6 6l12 12 M18 6 6 18',
   refresh: 'M20 10a8.2 8.2 0 1 0-.6 6 M20 4v6h-6',
   search: 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0z M15 15l6 6',
   import: 'M12 3v12 M7 10l5 5 5-5 M4 15v5h16v-5',
@@ -41,6 +42,7 @@ function makeDialog(id, markup) {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') event.preventDefault();
   });
   document.body.append(dialog);
+  prepareDialog(dialog);
   return dialog;
 }
 
@@ -104,34 +106,6 @@ function formDialog() {
   };
 }
 
-function confirmationDialog() {
-  const box = makeDialog('dlgProjectConfirm', `
-    <header class="modal-head"><h2></h2></header>
-    <div class="modal-content"></div>
-    <footer class="modal-foot">
-      <button id="plDiscard" class="btn">放弃更改</button>
-      <button id="plDismiss" class="btn" autofocus>取消</button>
-      <button id="plConfirm" class="btn"></button>
-    </footer>`);
-  box.querySelector('#plDiscard').onclick = () => box.close('discard');
-  box.querySelector('#plDismiss').onclick = () => box.close('cancel');
-  box.querySelector('#plConfirm').onclick = () => box.close('save');
-  return (title, message, submitLabel, leave = false) => {
-    if (box.open) return Promise.resolve('cancel');
-    box.querySelector('h2').textContent = title;
-    box.querySelector('.modal-content').textContent = message;
-    box.querySelector('#plDiscard').hidden = !leave;
-    const submit = box.querySelector('#plConfirm');
-    submit.textContent = submitLabel;
-    submit.className = 'btn ' + (leave ? 'btn-primary' : 'btn-danger');
-    return new Promise(resolve => {
-      box.returnValue = 'cancel';
-      box.onclose = () => resolve(box.returnValue);
-      box.showModal();
-    });
-  };
-}
-
 function managerDialog() {
   return makeDialog('dlgProjectLibrary', `
     <header class="modal-head">
@@ -140,7 +114,7 @@ function managerDialog() {
       <button class="btn" id="plImport">${icon('import')}导入 JSON</button>
       <input id="plFile" type="file" accept=".json" hidden>
       <button class="btn btn-primary" id="plSaveAs">当前工程另存为…</button>
-      <button id="plClose" class="pl-icon" title="关闭" aria-label="关闭">${icon('close')}</button>
+      <button id="plClose" class="pl-icon" title="关闭" aria-label="关闭">×</button>
     </header>
     <div class="pl-body">
       <nav class="pl-sidebar" aria-label="工程分类">
@@ -267,7 +241,6 @@ function renderPreview(host, item) {
 export function createProjectLibraryUI(actions) {
   const box = managerDialog();
   const edit = formDialog();
-  const confirm = confirmationDialog();
   const $ = id => box.querySelector('#' + id);
   for (const [key, label] of Object.entries(TYPES)) $('plType').add(new Option(label, key));
 
@@ -488,7 +461,7 @@ export function createProjectLibraryUI(actions) {
     filter('category', value.name);
   });
   $('plRemoveCategory').onclick = () => run(async () => {
-    if (await confirm('删除分类', `删除「${category}」后，其中的工程将移回未分类。`, '删除分类') === 'save') {
+    if (await confirmChoice('删除分类', `删除「${category}」后，其中的工程将移回未分类。`, '删除分类') === 'save') {
       await change(() => actions.removeCategory(category), '已删除分类');
       filter('category');
     }
@@ -530,12 +503,12 @@ export function createProjectLibraryUI(actions) {
     if (copy) await change(() => actions.copy(item, copy.name), '已复制工程', true);
   });
   $('plDelete').onclick = withItem(async item => {
-    if (await confirm('移入回收站', `将「${item.name}」移入回收站？可在回收站内恢复。`, '移入回收站') === 'save')
+    if (await confirmChoice('移入回收站', `将「${item.name}」移入回收站？可在回收站内恢复。`, '移入回收站') === 'save')
       await change(() => actions.trash(item), '已移入回收站');
   });
   $('plRestore').onclick = withItem(item => change(() => actions.restore(item), '已恢复工程', true));
   $('plPurge').onclick = withItem(async item => {
-    if (await confirm('永久删除工程', `「${item.name}」的本地工程与保存的结果将被永久删除，无法恢复。`, '永久删除') === 'save')
+    if (await confirmChoice('永久删除工程', `「${item.name}」的本地工程与保存的结果将被永久删除，无法恢复。`, '永久删除') === 'save')
       await change(() => actions.purge(item), '已永久删除');
   });
 
@@ -552,6 +525,6 @@ export function createProjectLibraryUI(actions) {
     },
     hide,
     edit,
-    confirmLeave: () => confirm('当前工程尚未保存', '要在离开前保存当前工程的更改吗？', '保存并继续', true),
+    confirmLeave: () => confirmChoice('当前工程尚未保存', '要在离开前保存当前工程的更改吗？', '保存并继续', { leave: true }),
   };
 }

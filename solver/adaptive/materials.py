@@ -58,26 +58,35 @@ class CopperLaw:
             return None
         return float(nominal)
 
+    def raster_delta(self, rise):
+        """Layer-average copper increments and total conductance at hanging faces."""
+        net = self.net
+        links = net.links
+        layers = len(self.thickness)
+        temp = np.asarray(rise).reshape(-1)[:net.board_size].reshape(net.mesh.copper.shape)
+        # At one k per layer, di/k + dj/k = (di+dj)/k. Only the copper
+        # channel scales linearly. Series contacts are updated separately.
+        # The immutable reference uses the board material, not cfg.kRef.
+        k = copper_k_at_temp(net.ambient + (temp @ self.area_weights)[:, None], *self.params)
+        delta = links.foil_copper[:layers] * ((k - self.raster_k0) / self.raster_k0)
+        add_contact_conductance(delta, self.contacts, self.thickness, self.resin, k, self.raster_k0)
+        add_corner_conductance(delta, self.corners, self.thickness, self.resin, k, self.raster_k0)
+        h = net.hanging
+        hanging = links.foil[:, h] + links.substrate[:, h]
+        hanging[:layers] += delta[:, h]
+        return delta, hanging
+
     def update(self, rise):
         """Return a symmetric signed Laplacian and full hanging-face conductances."""
+        if self.raster_k0 is not None:
+            delta, hanging = self.raster_delta(rise)
+            return self._laplacian(delta), hanging
         net = self.net
         mesh, links = net.mesh, net.links
         layers = len(self.thickness)
         temp = np.asarray(rise).reshape(-1)[:net.board_size].reshape(mesh.copper.shape)
         if not self.local:
             temp = (temp @ self.area_weights)[:, None]
-        if self.raster_k0 is not None:
-            # At one k per layer, di/k + dj/k = (di+dj)/k. Only the copper
-            # channel scales linearly. Series contacts are updated separately.
-            # The immutable reference uses the board material, not cfg.kRef.
-            k = copper_k_at_temp(net.ambient + temp, *self.params)
-            delta = links.foil_copper[:layers] * ((k - self.raster_k0) / self.raster_k0)
-            add_contact_conductance(delta, self.contacts, self.thickness, self.resin, k, self.raster_k0)
-            add_corner_conductance(delta, self.corners, self.thickness, self.resin, k, self.raster_k0)
-            h = net.hanging
-            hanging = links.foil[:, h] + links.substrate[:, h]
-            hanging[:layers] += delta[:, h]
-            return self._laplacian(delta), hanging
         copper = np.broadcast_to(copper_k_at_temp(net.ambient + temp, *self.params),
                                  mesh.copper.shape)
         k = np.where(mesh.copper, copper, self.resin[:, None])

@@ -231,6 +231,7 @@ const fallbackLabels = {
   quadtree_host_budget: '四叉树主存预算不足',
   quadtree_ineligible: '当前四叉树热矩阵不支持 GPU',
   'RuntimeError: extended cuDSS residual rejected': '扩展求解残差未通过校验',
+  'RuntimeError: extended GPU residual rejected': '扩展求解残差未通过校验',
   outside_validated_size_range: '矩阵规模不适用',
   'VRAM budget': '探测显存预算不足',
   'NoRoom: insufficient VRAM headroom': '显存预算不足',
@@ -254,7 +255,7 @@ export function adaptiveFallbackLabel(prog) {
 
 export function adaptiveSolverLabel(prog) {
   const solver = prog?.adaptive_solver;
-  if (solver === 'gpu') return 'cuDSS FP64';
+  if (solver === 'gpu') return progressGpuSolverLabel(prog);
   if (!solver) return '';
   if (solver === 'direct') return '直接法（多核）';
   if (solver === 'cg+amg') return 'CG + AMG（单线程）';
@@ -264,6 +265,14 @@ export function adaptiveSolverLabel(prog) {
   if (solver === 'cg+diagonal_omp') return `低内存 Jacobi PCG（${threads} 线程）`;
   if (solver === 'cg+jacobi') return 'CG + Jacobi（单线程）';
   return 'CG（预条件器准备中）';
+}
+
+export function progressGpuSolverLabel(prog) {
+  const actual = prog?.actual_backend;
+  if (actual === 'gpu' || actual === 'mixed' || (!actual && prog?.adaptive_solver === 'gpu')) {
+    return prog.gpu_solver === 'amgx' ? 'NVIDIA AMGX FP64' : 'cuDSS FP64';
+  }
+  return '';
 }
 
 export function fmtResidualW(value) {
@@ -330,21 +339,30 @@ export function actualAmgRoute(runs) {
 
 export function actualTransientBackend(electrical) {
   const runs = (electrical?.performance?.trials || []).map(trial => trial.acceleration).filter(Boolean);
-  const gpu = runs.some(run => run.gpu_calls > 0);
+  const gpu = runs.filter(run => run.gpu_calls > 0);
   const cpu = runs.some(run => run.cpu_calls > 0);
-  if (!gpu && !cpu) return '';
-  const devices = [...new Set(runs.filter(r => r.gpu_calls > 0 && r.device_name)
-    .map(r => `${r.device_name} [CUDA ${r.device_index}]`))];
-  const backend = gpu ? (cpu ? 'GPU（cuDSS）+ CPU' : 'GPU · cuDSS')
+  if (!gpu.length && !cpu) return '';
+  const solvers = [...new Set(gpu.map(run => run.gpu_solver === 'amgx' ? 'NVIDIA AMGX FP64' : 'cuDSS'))].join('、');
+  const devices = [...new Set(gpu.filter(r => r.device_name)
+    .map(r => Number.isInteger(r.device_index) ? `${r.device_name} [CUDA ${r.device_index}]` : r.device_name))];
+  const backend = gpu.length ? (cpu ? `GPU（${solvers}）+ CPU` : `GPU · ${solvers}`)
     + (devices.length ? ' · ' + devices.join('、') : '') : 'CPU';
-  const extended = runs.filter(r => r.experimental_extended && r.gpu_calls > 0);
+  const extended = gpu.filter(r => r.experimental_extended);
   const parts = [backend];
   if (extended.length) {
     const refactors = extended.reduce((count, r) => count + (r.main?.refactors || 0), 0);
     parts.push(extended.some(r => r.variable_copper) ? '四叉树扩展（分层温变铜）' : '四叉树扩展');
     if (refactors) parts.push(`数值重分解 ${refactors} 次`);
   }
-  const fallback = runs.map(run => run.fallback || run.probe_fallback).find(Boolean);
+  const rejected = runs.find(run => run.fallback || run.probe_fallback);
+  const fallback = rejected?.fallback || rejected?.probe_fallback;
+  const snapshot = rejected?.host_rejection;
+  if (fallback === 'quadtree_host_budget' && snapshot
+      && Number.isFinite(snapshot.required_bytes) && Number.isFinite(snapshot.budget_bytes)
+      && snapshot.required_bytes > snapshot.budget_bytes && snapshot.budget_bytes >= 0) {
+    const mib = bytes => Math.round(bytes / 2 ** 20).toLocaleString('zh-CN');
+    parts.push(`主存需求 ${mib(snapshot.required_bytes)} MiB，预算 ${mib(snapshot.budget_bytes)} MiB`);
+  }
   const label = parts.join(' · ');
   return fallback ? `${label}（${fallbackLabels[fallback] || fallback}）` : label;
 }

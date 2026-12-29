@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption } from './electrical-utils.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother,
-  actualTransientBackend, desktopHardwareLabel, formatSolverProbe, isSolverProbe, recommendSolver,
+  actualTransientBackend, desktopHardwareLabel, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings } from './solver-choice.js';
 
 test('actual AMGCL smoothing uses hierarchy results, not the requested option', () => {
@@ -435,6 +435,13 @@ test('initial estimates and actual execution use independent reported values', (
   assert.match(actualTransientBackend(withRuns({ ...extended, gpu_calls:28 })), /分层温变铜.*重分解 26 次/);
   assert.equal(actualTransientBackend(withRuns({ ...extended, gpu_calls:0, cpu_calls:2,
     fallback:'quadtree_host_budget' })), 'CPU（四叉树主存预算不足）');
+  const rejected = { ...extended, gpu_calls:84, cpu_calls:1, fallback:'quadtree_host_budget',
+    host_required_bytes: 3 * 2 ** 30,
+    host_rejection: { required_bytes: 2600 * 2 ** 20, budget_bytes: 2400 * 2 ** 20 } };
+  assert.match(actualTransientBackend(withRuns(rejected)),
+    /主存需求 2,600 MiB，预算 2,400 MiB（四叉树主存预算不足）/);
+  assert.equal(actualTransientBackend(withRuns({ cpu_calls: 1, fallback: 'bordered_matrix' }, rejected))
+    .includes('主存需求'), false);
 });
 
 test('desktop worker CPU limits and selected GPU flow through recommendations and actual routes', () => {
@@ -461,4 +468,25 @@ test('desktop worker CPU limits and selected GPU flow through recommendations an
     { ...card, gpu_calls, cpu_calls: 1 } }] } });
   assert.match(actualTransientBackend(result(2)), /Test Card \[CUDA 1\]/);
   assert.equal(actualTransientBackend(result(0)), 'CPU');
+});
+
+test('GPU labels report the accepted solver and preserve CPU fallback', () => {
+  const amgx = { gpu_solver:'amgx', adaptive_solver:'gpu' };
+  assert.equal(progressGpuSolverLabel({ gpu_solver:'amgx' }), '');
+  assert.equal(progressGpuSolverLabel({ ...amgx, actual_backend:'cpu' }), '');
+  assert.equal(adaptiveSolverLabel({ ...amgx, actual_backend:'cpu' }), '');
+  assert.equal(adaptiveSolverLabel({ ...amgx, actual_backend:'gpu' }), 'NVIDIA AMGX FP64');
+  assert.equal(progressGpuSolverLabel({ ...amgx, actual_backend:'mixed' }), 'NVIDIA AMGX FP64');
+  assert.equal(progressGpuSolverLabel({ actual_backend:'gpu' }), 'cuDSS FP64');
+
+  const result = (...runs: unknown[]) => actualTransientBackend({performance:{
+    trials:runs.map(acceleration => ({acceleration})),
+  }});
+  assert.equal(result({ gpu_solver:'amgx', gpu_calls:0 }), '');
+  assert.equal(result({ gpu_solver:'amgx', cpu_calls:3, gpu_calls:0,
+    fallback:'RuntimeError: extended GPU residual rejected' }), 'CPU（扩展求解残差未通过校验）');
+  assert.equal(result({ gpu_solver:'amgx', gpu_calls:2, device_name:'Card' }), 'GPU · NVIDIA AMGX FP64 · Card');
+  assert.equal(result({ gpu_solver:'amgx', gpu_calls:1 }, { cpu_calls:1 }), 'GPU（NVIDIA AMGX FP64）+ CPU');
+  assert.equal(result({ gpu_solver:'amgx', cpu_calls:1 }, { gpu_calls:1 }), 'GPU（cuDSS）+ CPU');
+  assert.equal(result({ gpu_solver:'amgx', gpu_calls:1 }, { gpu_calls:1 }), 'GPU · NVIDIA AMGX FP64、cuDSS');
 });

@@ -143,6 +143,9 @@ a = Analysis(
     noarchive=False,
 )
 
+# Local test runs can leave stale interpreter caches in the data tree.
+a.datas = [item for item in a.datas if '__pycache__' not in Path(item[0]).parts]
+
 if bundle_cudss:
     # Analysis also collects cuBLASLt as a dependency of cuBLAS. The backend
     # loads the explicit NVIDIA path before loading cuBLAS itself.

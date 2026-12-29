@@ -1,0 +1,536 @@
+{
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "top": "Gerber_TopLayer.GTL",
+  "paste": "Gerber_TopPasteMaskLayer.GTP",
+  "top_flashes": 601,
+  "top_with_x2_net": 0,
+  "verified_nets": 78,
+  "datum_mm": [
+    0.0,
+    0.0
+  ],
+  "warnings": [
+    "钻孔统计：导入金属化过孔 307 个，精确去重 268 个。",
+    "钻孔按导入的镀层标记及通孔设置处理，请核对未标注孔的金属化属性。",
+    "网络按铜面和金属化通孔连通，不跨接元件。请核对顶到底层序，圆弧按多边形近似。"
+  ],
+  "source_size_mm": [
+    4.5,
+    4.0
+  ],
+  "power_per_source_W": 1.0,
+  "sources": {
+    "Q1": {
+      "center_mm": [
+        32.20001688,
+        31.60001808
+      ],
+      "pins": {
+        "1": {
+          "net": "$1N3112",
+          "copper_op": 3771,
+          "paste_op": 234,
+          "center_mm": [
+            26.91415,
+            34.14002
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "3": {
+          "net": "U",
+          "copper_op": 3772,
+          "paste_op": 235,
+          "center_mm": [
+            26.91415,
+            29.06002
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "4": {
+          "net": "VIN",
+          "copper_op": 3773,
+          "paste_op": 236,
+          "center_mm": [
+            37.48588,
+            31.60002
+          ],
+          "size_mm": [
+            7.18053,
+            10.5664
+          ],
+          "area_mm2": 75.87235219,
+          "overlap_mm2": 2.21760752
+        }
+      },
+      "via_lands": [
+        {
+          "copper_op": 4016,
+          "net": "VIN",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4019,
+          "net": "VIN",
+          "ring_overlap_mm2": 0.21874138
+        }
+      ],
+      "top_copper_by_net_mm2": {
+        "GND": 2.05105248,
+        "VIN": 14.77695993
+      },
+      "partition_mm2": {
+        "pin4": 2.21760752,
+        "pin4_net_elsewhere": 12.55935241,
+        "other_nets": 2.05105248,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 1.02616,
+        "drill": 0.14582759
+      },
+      "uniform_W": {
+        "pin4": 0.12320042,
+        "pin4_net_elsewhere": 0.6977418,
+        "other_nets": 0.11394736,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 0.05700889,
+        "drill": 0.00810153
+      }
+    },
+    "Q2": {
+      "center_mm": [
+        11.40000514,
+        31.20001634
+      ],
+      "pins": {
+        "1": {
+          "net": "$1N3117",
+          "copper_op": 3774,
+          "paste_op": 237,
+          "center_mm": [
+            6.11414,
+            33.74002
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "3": {
+          "net": "U_SL",
+          "copper_op": 3775,
+          "paste_op": 238,
+          "center_mm": [
+            6.11414,
+            28.66002
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "4": {
+          "net": "U",
+          "copper_op": 3776,
+          "paste_op": 239,
+          "center_mm": [
+            16.68587,
+            31.20002
+          ],
+          "size_mm": [
+            7.18053,
+            10.5664
+          ],
+          "area_mm2": 75.87235219,
+          "overlap_mm2": 2.21760056
+        }
+      },
+      "via_lands": [],
+      "top_copper_by_net_mm2": {
+        "GND": 5.06104253,
+        "U": 11.11121493
+      },
+      "partition_mm2": {
+        "pin4": 2.21760056,
+        "pin4_net_elsewhere": 8.89361437,
+        "other_nets": 5.06104253,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 1.82774254,
+        "drill": 0.0
+      },
+      "uniform_W": {
+        "pin4": 0.12320003,
+        "pin4_net_elsewhere": 0.49408969,
+        "other_nets": 0.28116903,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 0.10154125,
+        "drill": 0.0
+      }
+    },
+    "Q3": {
+      "center_mm": [
+        43.50937958,
+        49.3898428
+      ],
+      "pins": {
+        "1": {
+          "net": "$1N3120",
+          "copper_op": 3813,
+          "paste_op": 246,
+          "center_mm": [
+            38.22351,
+            51.92984
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "3": {
+          "net": "V",
+          "copper_op": 3814,
+          "paste_op": 247,
+          "center_mm": [
+            38.22351,
+            46.84984
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "4": {
+          "net": "VIN",
+          "copper_op": 3815,
+          "paste_op": 248,
+          "center_mm": [
+            48.79525,
+            49.38984
+          ],
+          "size_mm": [
+            7.18053,
+            10.5664
+          ],
+          "area_mm2": 75.87235219,
+          "overlap_mm2": 2.21757832
+        }
+      },
+      "via_lands": [],
+      "top_copper_by_net_mm2": {
+        "GND": 11.04873818,
+        "VIN": 5.27693439
+      },
+      "partition_mm2": {
+        "pin4": 2.21757832,
+        "pin4_net_elsewhere": 3.05935607,
+        "other_nets": 11.04873818,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 1.67432743,
+        "drill": 0.0
+      },
+      "uniform_W": {
+        "pin4": 0.1231988,
+        "pin4_net_elsewhere": 0.16996423,
+        "other_nets": 0.61381879,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 0.09301819,
+        "drill": 0.0
+      }
+    },
+    "Q4": {
+      "center_mm": [
+        23.30936664,
+        51.72345002
+      ],
+      "pins": {
+        "1": {
+          "net": "$1N3125",
+          "copper_op": 3816,
+          "paste_op": 249,
+          "center_mm": [
+            18.0235,
+            54.26345
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "3": {
+          "net": "V_SL",
+          "copper_op": 3817,
+          "paste_op": 250,
+          "center_mm": [
+            18.0235,
+            49.18345
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "4": {
+          "net": "V",
+          "copper_op": 3818,
+          "paste_op": 251,
+          "center_mm": [
+            28.59523,
+            51.72345
+          ],
+          "size_mm": [
+            7.18053,
+            10.5664
+          ],
+          "area_mm2": 75.87235219,
+          "overlap_mm2": 2.21760656
+        }
+      },
+      "via_lands": [
+        {
+          "copper_op": 4002,
+          "net": "V",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4003,
+          "net": "V",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4004,
+          "net": "V",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4005,
+          "net": "V",
+          "ring_overlap_mm2": 0.21874138
+        }
+      ],
+      "top_copper_by_net_mm2": {
+        "GND": 2.05105344,
+        "V": 14.63113138
+      },
+      "partition_mm2": {
+        "pin4": 2.21760656,
+        "pin4_net_elsewhere": 12.41352482,
+        "other_nets": 2.05105344,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 1.02616,
+        "drill": 0.29165518
+      },
+      "uniform_W": {
+        "pin4": 0.12320036,
+        "pin4_net_elsewhere": 0.68964027,
+        "other_nets": 0.11394741,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 0.05700889,
+        "drill": 0.01620307
+      }
+    },
+    "Q5": {
+      "center_mm": [
+        27.93694438,
+        87.0570776
+      ],
+      "pins": {
+        "1": {
+          "net": "$1N3128",
+          "copper_op": 3819,
+          "paste_op": 252,
+          "center_mm": [
+            22.65108,
+            89.59708
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "3": {
+          "net": "W",
+          "copper_op": 3820,
+          "paste_op": 253,
+          "center_mm": [
+            22.65108,
+            84.51708
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "4": {
+          "net": "VIN",
+          "copper_op": 3821,
+          "paste_op": 254,
+          "center_mm": [
+            33.22281,
+            87.05708
+          ],
+          "size_mm": [
+            7.18053,
+            10.5664
+          ],
+          "area_mm2": 75.87235219,
+          "overlap_mm2": 2.21759752
+        }
+      },
+      "via_lands": [
+        {
+          "copper_op": 4006,
+          "net": "VIN",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4007,
+          "net": "VIN",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4008,
+          "net": "VIN",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4009,
+          "net": "VIN",
+          "ring_overlap_mm2": 0.21874138
+        }
+      ],
+      "top_copper_by_net_mm2": {
+        "GND": 2.04775329,
+        "VIN": 13.81630833
+      },
+      "partition_mm2": {
+        "pin4": 2.21759752,
+        "pin4_net_elsewhere": 11.59871081,
+        "other_nets": 2.04775329,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 1.84428321,
+        "drill": 0.29165518
+      },
+      "uniform_W": {
+        "pin4": 0.12319986,
+        "pin4_net_elsewhere": 0.64437282,
+        "other_nets": 0.11376407,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 0.10246018,
+        "drill": 0.01620307
+      }
+    },
+    "Q6": {
+      "center_mm": [
+        10.536936,
+        79.79067862
+      ],
+      "pins": {
+        "1": {
+          "net": "$1N3133",
+          "copper_op": 3822,
+          "paste_op": 255,
+          "center_mm": [
+            5.25107,
+            82.33068
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "3": {
+          "net": "W_SL",
+          "copper_op": 3823,
+          "paste_op": 256,
+          "center_mm": [
+            5.25107,
+            77.25068
+          ],
+          "size_mm": [
+            3.35854,
+            1.13401
+          ],
+          "area_mm2": 3.80861795,
+          "overlap_mm2": 0.0
+        },
+        "4": {
+          "net": "W",
+          "copper_op": 3824,
+          "paste_op": 257,
+          "center_mm": [
+            15.8228,
+            79.79068
+          ],
+          "size_mm": [
+            7.18053,
+            10.5664
+          ],
+          "area_mm2": 75.87235219,
+          "overlap_mm2": 2.217604
+        }
+      },
+      "via_lands": [
+        {
+          "copper_op": 4014,
+          "net": "W",
+          "ring_overlap_mm2": 0.21874138
+        },
+        {
+          "copper_op": 4015,
+          "net": "W",
+          "ring_overlap_mm2": 0.21874138
+        }
+      ],
+      "top_copper_by_net_mm2": {
+        "GND": 1.826096,
+        "W": 15.00191641
+      },
+      "partition_mm2": {
+        "pin4": 2.217604,
+        "pin4_net_elsewhere": 12.78431241,
+        "other_nets": 1.826096,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 1.02616,
+        "drill": 0.14582759
+      },
+      "uniform_W": {
+        "pin4": 0.12320022,
+        "pin4_net_elsewhere": 0.71023958,
+        "other_nets": 0.10144978,
+        "unassigned_copper": 0.0,
+        "non_copper_gap": 0.05700889,
+        "drill": 0.00810153
+      }
+    }
+  },
+  "method": "FlyingProbeTesting.json pins, top copper/paste flash centres within 1 µm, connected copper",
+  "note": "Overlaps of pads and via lands are already included in net areas. Uniform geometric projection only.",
+  "thermal_solve": false,
+  "formal_pass": false
+}

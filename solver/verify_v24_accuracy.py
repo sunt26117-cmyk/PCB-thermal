@@ -79,71 +79,8 @@ def check_room(stage, extra):
 
 
 def check_connectivity(circuit, thermal):
-    """Match corrected four-neighbour foil islands touching VIN before drilling.
-
-    Do not compare numeric label IDs between grids. A split or merge, including
-    a link to copper outside VIN, invalidates the comparison. Check plated rim
-    contacts on the same physical layers separately after matching the islands.
-    """
-    from scipy.ndimage import binary_dilation
-    dc = circuit.topology
-    original = dc.raster_topology
-    scale = round(dc.pitch / thermal.pitch)
-    require(scale in (1, 2) and math.isclose(dc.pitch, scale*thermal.pitch)
-            and (thermal.layers, thermal.ny, thermal.nx) == (dc.layers, dc.ny*scale, dc.nx*scale)
-            and abs(original.y_origin-thermal.y_origin) < 1e-9, 'Raster registration mismatch')
-    if thermal is original:
-        return dict(scale=1, selected_vias=len(circuit.selected))
-    matched = {}
-    for k, (a, b) in enumerate(zip(original.labels, thermal.labels, strict=True)):
-        vin = np.unique(a[circuit.mask[k]])
-        if not vin.size:
-            continue
-        require(vin.min() > 0, 'VIN outside corrected foil')
-        # Scan one row band at a time, bounding memory independently of board area.
-        stride = int(b.max())+1
-        pairs = set()
-        for start in range(0, len(a), 64):
-            band = a[start:start+64]
-            for y in range(scale):
-                for x in range(scale):
-                    sub = b[start*scale+y:(start+len(band))*scale:scale, x::scale]
-                    common = (band > 0) & (sub > 0)
-                    keys = band[common].astype(np.int64)*stride + sub[common]
-                    pairs.update(np.unique(keys).tolist())
-        forward, reverse = {}, {}
-        for key in pairs:
-            left, right = divmod(key, stride)
-            forward.setdefault(left, set()).add(right)
-            reverse.setdefault(right, set()).add(left)
-        for label in vin:
-            targets = forward.get(label, set())
-            require(len(targets) == 1, f'L{k+1} VIN island split or missing at thermal resolution')
-            target, = targets
-            require(reverse[target] == {label}, f'L{k+1} VIN thermal island bridges distinct DC islands')
-            matched[int(label)] = target
-        active = np.isin(b, list(matched.values()))
-        require(not np.any(binary_dilation(active) & thermal.unresolved_mask[k]),
-                f'L{k+1} unresolved thermal copper at VIN')
-    for p in circuit.cfg['ports']:
-        k, iy, ix = dc.contact(p)[1]
-        expected = {matched[int(i)] for i in np.unique(original.labels[k, iy, ix])}
-        sx = thermal._span(thermal.x, p['x_mm'], p['w_mm'])
-        sy = thermal._span(thermal.y, p['y_mm'], p['h_mm'])
-        actual = set(np.unique(thermal.labels[k, sy, sx])) - {0}
-        require(expected == actual, f"{p['name']} contact changed across rasters")
-    for i, (v, rim) in enumerate(zip(dc.problem.vias, dc.rims, strict=True)):
-        x, y, diameter = v.x*1000, v.y*1000, v.diameter*1000
-        sx = thermal._span(thermal.x, x, diameter+4*thermal.pitch)
-        sy = thermal._span(thermal.y, y, diameter+4*thermal.pitch)
-        disk = ((thermal.x[sx][None, :]-x)**2 + (thermal.y[sy][:, None]-y)**2 <= (diameter/2)**2)
-        fine_rim = thermal.labels[:, sy, sx][:, binary_dilation(disk) & ~disk]
-        old = original.labels[:, rim[0], rim[1]]
-        expected = {matched[int(j)] for j in np.unique(old) if j in matched}
-        actual = set(np.unique(fine_rim)) - {0}
-        if expected or actual.intersection(matched.values()):
-            require(i in circuit.selected and expected == actual, f'PTH {i} VIN rim connectivity changed')
-    return dict(scale=scale, selected_vias=len(circuit.selected), matched_islands=len(matched))
+    from electrical.thermal_registration import check_connectivity as validate
+    return validate(circuit, thermal, require)
 
 
 def payload(suite, kind, limit, tiny=False):

@@ -4,7 +4,7 @@
 any main-step fallback. Add --board for the 637,882-node guarded BLDC case.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes as ct
 import gc
 import json
@@ -102,6 +102,64 @@ def request(**changes):
                 nonlinear=dict(copperK=dict(enabled=True, level=1)))
 
 
+class NativeFallback(Exception):
+    """The verifier stopped after GPU cleanup, before recomputing this equation."""
+
+
+@contextmanager
+def stop_on_gpu_fallback():
+    # Only the verification process opts in. Let the production policy reject
+    # the solve and release the session before interrupting its caller.
+    original = policy.TransientBackend.try_gpu
+
+    def checked(backend, matrix, rhs, border, probe, **kwargs):
+        inspect = not probe and backend.extended
+        if inspect:
+            before = int(memory.process_rss_bytes())
+        result = original(backend, matrix, rhs, border, probe, **kwargs)
+        if inspect:
+            after = int(memory.process_rss_bytes())
+            stats = backend.stats
+            # Snapshots bound net change only. The process high-water mark
+            # includes all assembly stages, including work outside cuDSS.
+            if 'fallback' in stats:
+                stats['peak_process_rss_bytes'] = memory.peak_rss_bytes()
+                raise NativeFallback(stats)
+            if result is not None:
+                field = 'initial' if stats['gpu_calls'] == 1 else 'subsequent'
+                samples = stats.setdefault('host_rss_samples', {})
+                previous = samples.get(field)
+                if previous is None or after-before > previous['delta_bytes']:
+                    samples[field] = dict(call=stats['gpu_calls'], before_bytes=before,
+                                          after_bytes=after, delta_bytes=after-before)
+        return result
+
+    with patch.object(policy.TransientBackend, 'try_gpu', checked):
+        yield
+
+
+def check_stop_on_gpu_fallback():
+    matrix, rhs = sp.eye(100000, format='csr'), np.ones(100000)
+    with emulate() as create:
+        backend = policy.TransientBackend(request(), True, quadtree=True)
+        with stop_on_gpu_fallback():
+            assert backend.try_gpu(matrix, rhs, 0, True) is None
+            np.testing.assert_array_equal(backend.try_gpu(matrix, rhs, 0, False), rhs)
+            slot = backend.session
+            with patch.object(slot, 'guard', side_effect=gpu.NoRoom('insufficient VRAM headroom')):
+                try:
+                    backend.try_gpu(matrix, rhs, 0, False)
+                except NativeFallback as exc:
+                    assert 'insufficient VRAM headroom' in exc.args[0]['fallback']
+                    assert exc.args[0]['host_rss_samples']['initial']['call'] == 1
+                    assert 'subsequent' not in exc.args[0]['host_rss_samples']
+                else:
+                    raise AssertionError('GPU fallback failed to stop verification')
+            assert slot.closed and backend.session is None
+        assert backend.try_gpu(matrix, rhs, 0, False) is None and create.call_count == 1
+    print('PASS optional stop after GPU fallback, preserving independent probes and cleanup')
+
+
 def check_routes():
     def admitted(*, variable=False, local=False, observer=None, iterative=True, **changes):
         data = request(**changes)
@@ -147,10 +205,15 @@ def check_admission():
         a = sp.eye(100000, format='csr')
         b = np.ones(100000)
         backend = policy.TransientBackend(request(), True, quadtree=True)
-        with patch.object(memory, 'check_desktop_budget', return_value=(False, {})) as guard:
+        snapshot = dict(available_bytes=256000000, rss_bytes=120000000, budget_bytes=204800000)
+        with patch.object(memory, 'check_desktop_budget', return_value=(False, snapshot)) as guard:
             assert backend.try_gpu(a, b, 0, False) is None
             assert backend.stats['fallback'] == 'quadtree_host_budget'
             assert guard.call_args.args[1] > 512*2**20 + 160*(a.nnz+len(b))
+            rejected = dict(snapshot, required_bytes=guard.call_args.args[1], accepted_gpu_calls=0)
+            assert backend.stats['host_rejection'] == rejected
+            assert backend.try_gpu(a, b, 0, False) is None and guard.call_count == 1
+            assert backend.stats['host_rejection'] == rejected
         create.assert_not_called()
     with emulate() as create:
         d = request()
@@ -311,7 +374,10 @@ def replay_snapshot(folder):
 
 def fixture(board, use_gpu):
     if board:
-        from benchmark_bldc_pulse import reconstructed
+        from benchmark_bldc_pulse import fingerprint, reconstructed
+        from verify_stage4_v24 import BOARD
+        from verify_v24_accuracy import BOARD_SHA
+        assert fingerprint(BOARD) == BOARD_SHA, 'Unexpected BLDC fixture checksum'
         d = reconstructed()
         d['electrical']['adaptive_mesh']['load_focus'] = True
     else:
@@ -326,16 +392,34 @@ def fixture(board, use_gpu):
     return d
 
 
-def pulse(board, use_gpu):
-    result = engine.run(fixture(board, use_gpu))
+def pulse(board, use_gpu, measurements=None, experiments=None):
+    data = fixture(board, use_gpu)
+    if use_gpu and experiments:
+        data['electrical'].update(experiments)
+    if measurements is None:
+        result = engine.run(data)
+    else:
+        from benchmark_bldc_pulse import Profile
+        profile = Profile()
+        with ExitStack() as stack:
+            profile.install(stack)
+            result = profile.run(data)
+        measurements.update(wall_s=profile.elapsed, cpu_s=sum(profile.cpu.values()),
+                            exclusive_wall_s=dict(profile.wall), meshes=profile.meshes,
+                            process_peak_rss_bytes=memory.peak_rss_bytes())
     el = result['electrical']
     assert el['resolved'] and el['thermal_mesh'] == 'quadtree'
     assert el['adaptive_mesh']['candidate_nodes'] == (637882 if board else 109662)
+    if board:
+        assert el['adaptive_mesh']['load_focus']['active'] is True
     assert result['transient_balance_W'] < 1e-8 and abs(el['projected_W']-el['copper_W']) < 1e-9
     trial = el['performance']['trials'][0]
     assert trial['matrix_builds'] == trial['transient_iterations'] and not trial['matrix_reuses']
     if use_gpu:
         stats = trial['acceleration']
+        if 'fallback' in stats or 'cleanup_error' in stats:
+            print(json.dumps(dict(status='fallback' if 'fallback' in stats else 'failed',
+                                  acceleration=stats), allow_nan=False), flush=True)
         assert 'fallback' not in stats and 'cleanup_error' not in stats, stats
         assert stats['experimental_extended'] and stats['variable_copper']
         assert stats['gpu_calls'] == trial['steady_iterations'] + trial['transient_iterations']
@@ -344,16 +428,49 @@ def pulse(board, use_gpu):
         assert not stats['probe']['factors'] and not stats['probe']['reuse']
         if not board:
             assert trial['event_probes'] > 0 and stats['actual'] == 'mixed'
+        if experiments:
+            if experiments.get('quadtree_amgx'):
+                assert stats['gpu_solver'] == 'amgx' and stats['amgx_mode'] == 'dDDI'
+                assert stats['amgx_reuse'] == experiments['amgx_reuse']
+                assert stats['main']['iterations'] > 0
+            if experiments.get('cache_gpu_symmetry'):
+                assert stats['main'].get('symmetry_hits', 0) > 0
+            if experiments.get('cudss_refine_reuse'):
+                assert bool(stats['main'].get('refinement_accepted')) == board
+            if experiments.get('reuse_thermal_pattern'):
+                # The 109,662-row event case has a separate powered device.
+                p = result['nonlinear_log']['transient']['pattern_reuse']
+                assert p['active'] == board and (board or p['fallback'] == 'unsupported_pulse')
     return result, np.frombuffer(engine.LAST_FIELD_BYTES, dtype='<f4').copy()
 
 
-def compare(native=False, board=False):
-    base, ref = pulse(board, False)
+def diagnose_gpu(board):
+    """Inspect a real device independently. Never label this run a paired pass."""
+    from verify_gpu_devices import verify_vram_stats
+    measurements = {}
+    result, field = pulse(board, True, measurements)
+    assert field.size and np.isfinite(field).all()
+    electrical = result['electrical']
+    stats = result['nonlinear_log']['transient']['acceleration']
+    verify_vram_stats(stats)
+    print(json.dumps(dict(status='diagnostic_only', paired=False, path='native',
+                          nodes=electrical['adaptive_mesh']['candidate_nodes'],
+                          measurements=measurements, acceleration=stats,
+                          balance_W=result['transient_balance_W'],
+                          electrical={key: electrical[key] for key in (
+                              'peak_C', 'max_drop_mV', 'copper_W', 'projected_W',
+                              'exceeded', 'first_exceeded', 'substeps_accepted')}), allow_nan=False))
+
+
+def compare(native=False, board=False, experiments=None):
+    cpu, device = {}, {}
+    base, ref = pulse(board, False, cpu if native else None)
     gc.collect()
     if native:
         from verify_gpu_devices import verify_vram_stats
-        current, fields = pulse(board, True)
+        current, fields = pulse(board, True, device, experiments)
         verify_vram_stats(current['nonlinear_log']['transient']['acceleration'])
+        assert cpu['meshes'] and cpu['meshes'] == device['meshes']
     else:
         events = []
         with emulate() as create, check_temperature_updates(), progress.progress_scope(events.append):
@@ -373,8 +490,15 @@ def compare(native=False, board=False):
         np.testing.assert_allclose(old[key], new[key], rtol=0, atol=1e-7)
     np.testing.assert_allclose(base['t'], current['t'], rtol=0, atol=1e-10)
     np.testing.assert_allclose(base['z'], current['z'], rtol=0, atol=1e-6)
+    assert ref.size and np.all(np.isfinite(ref)) and np.all(np.isfinite(fields))
     np.testing.assert_allclose(ref, fields, rtol=0, atol=1e-5)
+    for row, values in ((cpu, old), (device, new)):
+        row.update({key: values[key] for key in ('peak_C', 'max_drop_mV', 'copper_W', 'projected_W',
+                                                 'exceeded', 'first_exceeded', 'substeps_accepted')})
     print(json.dumps(dict(path='native' if native else 'CPU emulation', nodes=new['adaptive_mesh']['candidate_nodes'],
+                          cpu=cpu, candidate=device, status='passed',
+                          drop_delta_mV=abs(new['max_drop_mV']-old['max_drop_mV']),
+                          copper_delta_W=abs(new['copper_W']-old['copper_W']),
                           peak_delta_K=abs(new['peak_C']-old['peak_C']),
                           field_delta_K=float(np.max(abs(fields-ref))),
                           balance_W=current['transient_balance_W'],
@@ -385,15 +509,45 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
     parser.add_argument('--board', action='store_true')
+    route = parser.add_mutually_exclusive_group()
+    route.add_argument('--amgx', choices=('rebuild', 'resetup'))
+    route.add_argument('--refine', action='store_true')
+    parser.add_argument('--mirror', action='store_true')
+    parser.add_argument('--pattern', action='store_true')
+    parser.add_argument('--gpu-only', action='store_true',
+                        help='Native diagnostic only. Skip CPU reference and stop on GPU fallback')
+    parser.add_argument('--stop-on-gpu-fallback', action='store_true',
+                        help='Stop native validation before a rejected main solve is repeated on CPU')
     parser.add_argument('--snapshot', type=Path, help='CPU replay only: directory with BLDC K.npz and arrays.npz')
     args = parser.parse_args()
+    if not __debug__:
+        parser.error('Verification requires Python assertions')
+    if args.gpu_only and not args.native:
+        parser.error('--gpu-only requires --native')
+    if args.stop_on_gpu_fallback and not args.native:
+        parser.error('--stop-on-gpu-fallback requires --native')
+    experiments = {}
+    if args.amgx:
+        experiments.update(quadtree_amgx=True, amgx_reuse=args.amgx)
+    if args.refine:
+        experiments.update(cudss_refine_reuse=True)
+    if args.mirror:
+        experiments.update(cache_gpu_symmetry=True)
+    if args.pattern:
+        experiments.update(reuse_thermal_pattern=True)
+    if experiments and (not args.native or args.gpu_only):
+        parser.error('Backend experiments require a paired --native comparison')
     if args.native:
         if args.snapshot:
             parser.error('--snapshot is a separate CPU emulation test')
         if (sys.platform != 'win32' or ct.sizeof(ct.c_void_p) != 8
                 or os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1' or os.getenv('PCB_THERMAL_DISABLE_GPU') == '1'):
             parser.error('requires enabled Windows x64 native GPU backend')
-        gpu.libraries()
+        if args.amgx:
+            from electrical import amgx_backend
+            amgx_backend.libraries()
+        else:
+            gpu.libraries()
     else:
         if args.board:
             parser.error('--board requires --native')
@@ -404,4 +558,16 @@ if __name__ == '__main__':
         check_admission()
         check_wrong_result()
         check_live_fallback()
-    compare(args.native, args.board)
+        check_stop_on_gpu_fallback()
+    try:
+        with ExitStack() as stack:
+            if args.stop_on_gpu_fallback or args.gpu_only:
+                stack.enter_context(stop_on_gpu_fallback())
+            if args.gpu_only:
+                diagnose_gpu(args.board)
+            else:
+                compare(args.native, args.board, experiments)
+    except NativeFallback as exc:
+        print(json.dumps(dict(status='fallback', stopped_before_cpu_retry=True,
+                              acceleration=exc.args[0]), allow_nan=False), flush=True)
+        sys.exit(2)

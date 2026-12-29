@@ -149,6 +149,8 @@ def pulse_input(args, bench):
         hw.require(bench.fingerprint(board) == BOARD_SHA, 'Unexpected BLDC fixture checksum')
         with patch.object(fixture, 'BOARD', board):
             data = bench.reconstructed()
+        if args.load_focus:
+            data['electrical']['adaptive_mesh']['load_focus'] = True
     data['electrical'].update(pause_after_mesh=False, save_stage_data=False)
     return data
 
@@ -222,6 +224,9 @@ def pulse_sample(args, row, bench):
     metrics = sample['metrics']
     hw.require(methods and sample['meshes'] and metrics['resolved'] and metrics['thermal_mesh'] == 'quadtree',
                'Pulse did not complete a quadtree solve')
+    if args.load_focus:
+        hw.require((sample['refinement']['load_focus'] or {}).get('active') is True,
+                   'Requested load focus was not active')
     hw.require(not sample['fields_requested'] or sample['fields_bytes'], 'No display fields')
     if bench.fvm.pardiso_stats()['fallbacks']:
         failures.add('pardiso_rejected')
@@ -234,6 +239,7 @@ def pulse_sample(args, row, bench):
                 failures.add('memory_paused')
             hw.require(not (trial.get('acceleration') or {}).get('gpu_calls'), 'Unexpected GPU work')
     row.update({k: sample[k] for k in ('metrics', 'runs', 'meshes', 'field_data', 'field_layouts',
+                                       'exclusive_wall_s', 'exclusive_cpu_s', 'calls', 'refinement',
                                        'wall_s', 'cpu_s', 'cg_iterations', 'cg_residual_W')})
     row.update(backend='+'.join(sorted(methods)), thermal_calls=methods, direct_calls=direct,
                fallback=', '.join(sorted(failures)) or None, residual_scaled=residual,
@@ -301,6 +307,8 @@ def launch(args, folder, number, route, team):
         cmd.append('--pulse')
     if args.smoke:
         cmd.append('--smoke')
+    if args.load_focus:
+        cmd.append('--load-focus')
     for key in ('board', 'request', 'amgcl_dir'):
         if value := getattr(args, key):
             cmd.extend(['--'+key.replace('_', '-'), str(value)])
@@ -363,6 +371,8 @@ def summarize(samples, repeats):
                          max_residual_scaled=max(r['residual_scaled'] for r in rows),
                          mean_active_cores_median=median(r['mean_active_cores'] for r in rows),
                          fallback=sorted({r['fallback'] for r in rows if r.get('fallback')}))
+            if all(r.get('peak_rss_bytes') is not None for r in rows):
+                entry['max_peak_rss_bytes'] = max(r['peak_rss_bytes'] for r in rows)
             # Do not attribute backend changes, mixed pulse work or a fallback to scaling.
             if not entry['fallback'] and entry['backend'] in ('MKL-Pardiso', 'amgcl') and route != 'pulse':
                 first = 1 if route == 'direct' else 4
@@ -468,6 +478,7 @@ def main(argv=None):
     case.add_argument('--request', type=Path, help='Archived smart CPU pulse input.json')
     case.add_argument('--smoke', action='store_true', help='Small smart CPU pulse')
     parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--load-focus', action='store_true', help='Require load focus on the reconstructed BLDC pulse')
     parser.add_argument('--amgcl-dir', type=Path, help='Trusted local absolute directory of built DLLs')
     parser.add_argument('--report', type=Path, required=True, help='New JSON output path')
     parser.add_argument('--summary-file', type=Path, help='New, human-readable UTF-8 text file')
@@ -475,6 +486,8 @@ def main(argv=None):
     parser.add_argument('--worker', choices=['direct', 'iterative', 'pulse'], help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.load_focus and not (args.pulse or args.board):
+        parser.error('--load-focus requires --pulse or --board')
     if getattr(sys, 'frozen', False) and args.amgcl_dir:
         parser.error('Packaged CPU checks use bundled libraries only')
     if args.worker:

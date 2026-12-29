@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -57,6 +58,8 @@ def check_summary():
             altered = [*records[:-1], dict(records[-1], **change)]
             assert 'speedup' not in cpu.summarize(records + altered, 2)[-1]
         assert cpu.summarize(direct*2, 2)[1]['speedup'] == 3.
+        rss = [dict(direct[0], peak_rss_bytes=n) for n in (115, 125)]
+        assert cpu.summarize(rss, 2)[0]['max_peak_rss_bytes'] == 125
         for pair in (records[2:], direct):
             missing = [dict(runtime_environment='wine'), dict(runtime_environment='unknown'),
                        dict(thread_configuration={'affinity': None}), dict(dll_sha256={})]
@@ -76,6 +79,14 @@ def check_summary():
             groups = cpu.summarize((direct + records)*2, 2)
             assert all(r['status'] == 'passed' and 'speedup' not in r for r in groups)
             assert not cpu.measured_choices(groups)
+
+
+def check_load_focus():
+    args = SimpleNamespace(smoke=False, request=None, board=None, load_focus=False)
+    with patch.object(bench, 'reconstructed', side_effect=lambda: dict(electrical=dict(adaptive_mesh={}))):
+        assert 'load_focus' not in cpu.pulse_input(args, bench)['electrical']['adaptive_mesh']
+        args.load_focus = True
+        assert cpu.pulse_input(args, bench)['electrical']['adaptive_mesh']['load_focus'] is True
 
 
 def check_pulse(folder):
@@ -111,6 +122,7 @@ def check_pulse(folder):
 if __name__ == '__main__':
     check_environment()
     check_summary()
+    check_load_focus()
     with TemporaryDirectory() as tmp:
         check_pulse(Path(tmp))
     print('CPU scaling and pulse acceptance checks passed')

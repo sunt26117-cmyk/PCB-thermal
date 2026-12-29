@@ -1,5 +1,6 @@
 import { CHART_SERIES, FILTER_FIELDS, WAVE_FIELDS, finite, formatValue, nearestSample, zoomRange } from './signal-integrity-core.js';
 import { graphFraction, paintWave } from './signal-integrity-canvas.js';
+import { confirmAction } from './modal.js';
 import { createSignalDownloads } from './si-export.js';
 import { assignLoop, assignReturns, bindResistor, boardRun, boardScenario, capacitanceSplit,
   checkReturns, componentChoices, loopTarget, missingTerms } from './si-board-links.js';
@@ -758,18 +759,19 @@ export function initSignalMulti({ pane, run, onEdit }) {
     load(manual);
   }
 
-  function applyBoard(data) {
+  async function applyBoard(data) {
     const next = boardScenario(data, current(), makeSource(1), makeReceiver(1, []),
       [...SOURCE_KEYS, 'frequency_kHz'], RECEIVER_KEYS);
-    if (board && !window.confirm('更新板图参数将替换现有支路、回路、共地及 RC 选择。继续吗？')) return false;
+    if (board && !(await confirmAction('更新板图参数', '将替换现有支路、回路、共地及 RC 选择。', '更新参数', false))) return false;
     if (!original) original = structuredClone({ ...current(), frequency: settings.frequency_kHz });
     load(next);
     return true;
   }
 
-  function applyLoop(data) {
+  async function applyLoop(data) {
     const pair = loopTarget(current(), data);
-    if (pair.mutual_nH != null && pair.mutual_nH !== '' && !window.confirm('替换该网对的互感与回路方向吗？')) return false;
+    if (pair.mutual_nH != null && pair.mutual_nH !== '' &&
+        !(await confirmAction('更新回路', '替换该网对的互感与回路方向吗？', '替换参数', false))) return false;
     assignLoop(current(), data);
     edit();
     drawEditors();

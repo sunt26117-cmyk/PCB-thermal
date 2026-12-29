@@ -27,6 +27,8 @@ export function createInitialState() {
       showThermalOverlay: true,
       fieldOverlayMode: 'temperature', // 'temperature' | 'J_A_mm2' | 'drop_mV'
       showSilkscreen: true,
+      showMarkerLabels: true,
+      snap2d: 0,
       tool2d: 'select', // 'select' | 'source' | 'probe' | 'pad' | 'inspect' | 'el_pick' | 'el_in' | 'el_out' | 'el_rect'
       selectedItem: null, // { kind: 'source'|'probe'|'pad'|'el_port'|'el_rect', index: number }
       selectedComponentRef: null,
@@ -528,6 +530,13 @@ export class StateStore {
     if (['unified', 'layer', 'timeline', 'locked'].includes(savedSim.scaleMode)) {
       this.state.view.scaleMode = savedSim.scaleMode;
     }
+    if (Number.isFinite(savedSim.lockMinC) && Number.isFinite(savedSim.lockMaxC) && savedSim.lockMinC < savedSim.lockMaxC) {
+      this.state.view.lockMinC = savedSim.lockMinC;
+      this.state.view.lockMaxC = savedSim.lockMaxC;
+    } else if (savedSim.scaleMode === 'locked') {
+      this.state.view.lockMinC = 25;
+      this.state.view.lockMaxC = 125;
+    }
     this.state.view.pickedCurves = Array.isArray(savedSim.pickedCurves) ? savedSim.pickedCurves.slice() : [];
     this.state.view.hideDefaultCurves = Boolean(savedSim.hideDefaultCurves);
     this.state.view.hiddenSeriesKeys = Array.isArray(savedSim.hiddenSeriesKeys)
@@ -572,6 +581,8 @@ export class StateStore {
         snapshotSummary: res.snapshotSummary,
         momentIdx: this.state.view.momentIdx,
         scaleMode: this.state.view.scaleMode,
+        lockMinC: this.state.view.lockMinC,
+        lockMaxC: this.state.view.lockMaxC,
         pickedCurves: this.state.view.pickedCurves || [],
         hideDefaultCurves: Boolean(this.state.view.hideDefaultCurves),
         hiddenSeriesKeys: Array.isArray(this.state.view.hiddenSeriesKeys) ? this.state.view.hiddenSeriesKeys : [],

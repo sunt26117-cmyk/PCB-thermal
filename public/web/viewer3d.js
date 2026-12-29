@@ -376,15 +376,16 @@ export class PCBViewer3D {
     const bgColor =
       cs.getPropertyValue('--stage-bg').trim() ||
       cs.getPropertyValue('--bg-stage').trim() ||
-      '#232427';
+      '#14171c';
     const stageKey = document.documentElement.dataset.stageBg || 'slate';
-    const isLight = stageKey === 'midgray' || stageKey === 'light';
+    const isLight = stageKey === 'midgray' || stageKey === 'light' ||
+      (stageKey === 'slate' && document.documentElement.dataset.theme === 'light');
     return { bgColor, stageKey, isLight };
   }
 
   _makeBackgroundGradientTexture(stageKey) {
     const palette = {
-      slate: ['#2e3035', '#1b1c1f'],
+      slate: ['#252b36', '#14171c'],
       midgray: ['#ced4dd', '#eef1f5'],
       light: ['#e6ebf1', '#f8f9fb'],
       black: ['#16171a', '#0a0b0d'],
@@ -419,7 +420,7 @@ export class PCBViewer3D {
     if (this.disposed || !this.scene) return;
     const { stageKey, isLight } = this._getStageBgStyle();
     const oldBg = this.bgTex;
-    this.bgTex = this._makeBackgroundGradientTexture(stageKey);
+    this.bgTex = this._makeBackgroundGradientTexture(stageKey === 'slate' && isLight ? 'midgray' : stageKey);
     this.scene.background = this.bgTex;
     if (oldBg) oldBg.dispose();
     if (this._gridIsLight !== isLight || !this.gridHelper) {

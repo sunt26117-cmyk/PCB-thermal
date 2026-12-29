@@ -310,6 +310,10 @@ class PicardStepper:
         self._accelerator = None
         self._owns_accelerator = tree_backend is None
         self._last_backend_sig = None
+        self._refine_stage = None
+        self._pattern = None
+        self._try_pattern = (el.get('reuse_thermal_pattern') is True and joule is not None
+                             and interior is None and hasattr(net, 'mesh'))
         if tree_backend is not None:
             self._accelerator = tree_backend
         elif joule is not None:
@@ -321,6 +325,8 @@ class PicardStepper:
         self.log = dict(steps=0, iterations=0, max_iterations=0, subdivisions=0,
                         factorizations=0, factor_retries=0, peak_C=self.ambient, peak_time_s=0.0,
                         max_dT_K=0., max_dP_pct=0., max_residual_W=0., max_balance_W=0.)
+        if self._try_pattern:
+            self.log['pattern_reuse'] = dict(active=False, builds=0, updates=0)
         if self._warm_enabled:
             self.log.update(warm_starts=0, warm_retries=0, cpu_linear_s=0., amg_setup_s=0., amg_setups=0)
         if self._accelerator is not None:
@@ -346,6 +352,27 @@ class PicardStepper:
         self.factor_scale = None
         self.system = None
         self._stage = None
+        self._pattern = None
+
+    def _discard_pattern(self, exc):
+        self._pattern = None
+        self._try_pattern = False
+        self.log['pattern_reuse'].update(active=False,
+                                         fallback='memory' if isinstance(exc, MemoryError) else str(exc))
+
+    def _pattern_system(self, matrix, state, border):
+        """Keep all changes local to this stepper. Probes use the original assembly."""
+        from adaptive.pulse_pattern import PatternUnavailable, PulsePattern
+        stats = self.log['pattern_reuse']
+        try:
+            if border:
+                raise PatternUnavailable('bordered_operator')
+            if self._pattern is None:
+                self._pattern = PulsePattern(self.net, matrix, self.data, stats)
+            return self._pattern.assemble(matrix, state)
+        except (PatternUnavailable, MemoryError) as exc:
+            self._discard_pattern(exc)
+            return None
 
     def _assemble(self, state, scale, forced):
         temp = state + self.ambient
@@ -384,7 +411,13 @@ class PicardStepper:
         K, C, Q, ground, border, cross = self.system
         rhs = Q @ power
         if hasattr(net, 'mesh'):
-            K, ground, _, hanging, signature = net.boundary.system(K, ground, state)
+            assembled = (self._pattern_system(K, state, border)
+                         if self._try_pattern and not self._probing else None)
+            if assembled is None:
+                K, ground, _, hanging, signature = net.boundary.system(K, ground, state)
+            else:
+                K, hanging = assembled
+                signature = net.boundary.initial
             # Evaluate both R(T) and the tangential flux at the implicit stage.
             rhs[:net.C.size] += net.correction_rhs(state, hanging)
         if self.joule is not None:
@@ -426,7 +459,10 @@ class PicardStepper:
     def _solve(self, matrix, rhs, border, factor_scale, signature, initial):
         accel = self._accelerator
         if accel is not None:
-            solution = accel.try_gpu(matrix, rhs, border, self._probing)
+            if self._refine_stage is not None and not self._probing:
+                solution = accel.try_gpu(matrix, rhs, border, False, stage=self._refine_stage)
+            else:
+                solution = accel.try_gpu(matrix, rhs, border, self._probing)
             self._report_backend()
             if solution is not None:
                 return solution
@@ -684,14 +720,37 @@ class PicardStepper:
                 gpu_copper = (not self._probing and not border and getattr(accel, 'extended', False)
                               and accel.enabled and accel.stats.get('variable_copper'))
                 current_csr = gpu_copper or (self.log.get('native_amg') or {}).get('variable_copper')
-                if current_csr and (gpu_copper or self._warm_copper) and K.has_canonical_format:
-                    matrix = _copper_stage(K, C, dt, weight)
-                else:
-                    matrix = sp.diags(C / dt) + weight * K
-                    matrix = matrix.tocsr() if adaptive_cache or current_csr else matrix.tocsc()
+                matrix = None
+                if self._pattern is not None and not self._probing:
+                    from adaptive.pulse_pattern import PatternUnavailable
+                    try:
+                        matrix = self._pattern.stage(K, C, dt, weight)
+                    except (PatternUnavailable, MemoryError) as exc:
+                        self._discard_pattern(exc)
+                if matrix is None:
+                    if current_csr and (gpu_copper or self._warm_copper) and K.has_canonical_format:
+                        matrix = _copper_stage(K, C, dt, weight)
+                    else:
+                        matrix = sp.diags(C / dt) + weight * K
+                        matrix = matrix.tocsr() if adaptive_cache or current_csr else matrix.tocsc()
                 if self._cache_stage or adaptive_cache:
                     self._stage = key, matrix
                 self.log['matrix_builds'] = self.log.get('matrix_builds', 0) + 1
+            self._refine_stage = None
+            accel = self._accelerator
+            if (accel is not None and accel.enabled and accel.stats.get('cudss_refine_reuse')
+                    and not self._probing and not border and not depth and self.interior is None
+                    and boundary_at is None and forced is None and np.isscalar(scale)
+                    and not self.data.get('sources') and not self.data.get('ecu')
+                    and not self.data.get('heatsinkBlocks')
+                    and not self.data['electrical'].get('additional_networks')
+                    and not getattr(getattr(self.joule, 'circuit', None), 'profile_times', ())
+                    and not self.data['electrical'].get('auto_time_step')):
+                # Only transient, unbordered graph operators have a strictly
+                # positive heat-capacity floor. Steady and probe solves omit it.
+                floor = float(np.min(C)) / dt
+                if np.isfinite(floor) and floor > 0:
+                    self._refine_stage = (dt, weight, float(scale), floor)
             if (self.log.get('native_amg') or {}).get('krylov_history'):
                 # A missing warm seed invalidates the previous accepted-step
                 # history (e.g. rollback). Never share it with an event probe.

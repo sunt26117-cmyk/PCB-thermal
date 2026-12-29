@@ -3,6 +3,22 @@ import assert from 'node:assert/strict';
 import { StateStore } from './state.js';
 import { blankProject, createProjectLibrary, projectSummary } from './project-library.js';
 
+test('saved simulation restores locked temperature limits without inheriting an older project range', () => {
+  const store = new StateStore();
+  store.setResult({t:[0]}, null, {maxBoardC:50}, {});
+  store.updateView({scaleMode:'locked', lockMinC:28.5, lockMaxC:76.75});
+  const snapshot = store.projectSnapshot({includeSimulation:true});
+  const restored = new StateStore();
+  restored.loadProject(snapshot);
+  assert.equal(restored.state.view.scaleMode, 'locked');
+  assert.equal(restored.state.view.lockMinC, 28.5);
+  assert.equal(restored.state.view.lockMaxC, 76.75);
+  delete snapshot.savedSimulation.lockMinC;
+  delete snapshot.savedSimulation.lockMaxC;
+  restored.loadProject(snapshot);
+  assert.equal(restored.state.view.lockMinC, 25);
+  assert.equal(restored.state.view.lockMaxC, 125);
+});
 function rig() {
   const store = new StateStore();
   const writes: any[] = [];

@@ -1,0 +1,164 @@
+/* Native top-layer dialogs. Keep actions reachable while only the form scrolls. */
+dialog.cae-modal { border-radius: 10px; font-size: 12.5px; }
+dialog.cae-modal[open] { animation: modal-in 130ms ease-out; }
+dialog.cae-modal::backdrop { background: rgb(6 12 22 / 42%); }
+dialog.cae-modal [hidden] { display: none !important; }
+@keyframes modal-in { from { opacity: .4; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  dialog.cae-modal[open] { animation: none; }
+}
+dialog.cae-modal:is([data-movable], #dlgGuide, #dlgProjectConfirm)[open],
+#dlgProjectEdit form {
+  display: flex;
+  flex-direction: column;
+  max-height: 92dvh;
+  overflow: hidden;
+}
+dialog.cae-modal[data-moved] {
+  position: fixed;
+  inset: var(--dialog-y) auto auto var(--dialog-x);
+  margin: 0;
+}
+dialog.cae-modal .modal-content {
+  min-height: 0;
+  max-height: none;
+  padding: 14px 16px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+dialog.cae-modal .modal-content > * { flex-shrink: 0; }
+dialog.cae-modal .modal-head,
+dialog.cae-modal#ecuDialog .modal-head {
+  min-height: 58px;
+  padding: 9px 16px;
+  gap: 10px;
+  color: var(--text-primary);
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border-mid);
+  flex-shrink: 0;
+}
+dialog[data-movable] .modal-head { cursor: grab; user-select: none; touch-action: none; }
+dialog[data-movable] .modal-head:active { cursor: grabbing; }
+.modal-head .modal-icon {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  color: var(--accent-text);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.modal-head .modal-caption { margin-right: auto; min-width: 0; overflow-wrap: anywhere; }
+.modal-head .modal-caption h2 { font: 600 15px/1.35 var(--font-sans); }
+.modal-head .modal-caption p {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font: 12px/1.4 var(--font-sans);
+}
+dialog.cae-modal .modal-head .modal-dismiss {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: var(--text-secondary);
+  font: 21px/1 var(--font-sans);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+dialog.cae-modal .modal-head .modal-dismiss:hover {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+}
+dialog.cae-modal .modal-foot, dialog#ecuDialog footer {
+  padding: 10px 16px;
+  align-items: center;
+  flex-shrink: 0;
+  background: var(--bg-card-elev);
+  border-top: 1px solid var(--border-mid);
+}
+dialog.cae-modal .modal-foot .btn, #ecuDialog footer .btn { min-height: 32px; flex-shrink: 0; }
+.modal-foot .modal-status {
+  margin-right: auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+dialog.cae-modal :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+dialog#dlgProjectConfirm { width: min(430px, 94vw); }
+#dlgProjectConfirm .modal-content { padding-block: 22px; overflow-wrap: anywhere; line-height: 1.6; }
+#plDiscard { margin-right: auto; }
+#ecuDialog .ecu-actions { padding: 9px 16px; border-bottom: 1px solid var(--border-mid); }
+#ecuDialog .ecu-actions .btn { min-height: 28px; }
+
+.pm-tabs { display: flex; flex: none; gap: 6px; padding: 0 16px; border-bottom: 1px solid var(--border-mid); }
+.pm-tabs button {
+  background: transparent;
+  padding: 9px 14px;
+  color: var(--text-secondary);
+  font: inherit;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+.pm-tabs button:hover { background: var(--row-hover); }
+.pm-tabs [aria-selected=true] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+.pm-panel, .cauer-presets { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+#pmParamsGrid:empty, #pmFeedbackNote:empty, #cauerLibraryStatus:empty { display: none; }
+#pmMeasuredMode { width: auto; max-width: 100%; min-height: 28px; font-family: var(--font-sans); }
+.pm-panel .row-between, .cauer-presets .row-bar, .pad-select-bar { flex-wrap: wrap; gap: 8px; }
+#csvFitSummary { max-height: 9em; overflow: auto; overflow-wrap: anywhere; }
+#pmTablePreview {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 5px 9px;
+  border-radius: 5px;
+}
+#pmTablePreview[data-state=warning] { background: var(--warn-bg); color: var(--warn-text); }
+#pmTablePreview[data-state=invalid] { background: var(--danger-bg); color: var(--danger-text); }
+.modal-foot .modal-status[data-state=invalid] { color: var(--danger-text); }
+.pad-select-bar { display: flex; }
+
+.cauer-diagram, #dlgCauer details, .guide-grid section {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--bg-card-elev);
+  border: 1px solid var(--border-mid);
+  border-radius: 6px;
+}
+.cauer-diagram figcaption { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cauer-presets .btn[aria-pressed=true] {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+#cauerDiagramTotal { color: var(--accent-text); font-weight: 600; font-variant-numeric: tabular-nums; }
+#cauerDiagram { display: block; width: 100%; margin: 4px 0; color: var(--accent-text); fill: currentColor; }
+#cauerDiagram path { stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linejoin: round; }
+#cauerDiagram text { fill: var(--text-primary); font: 13px var(--font-mono); }
+#dlgCauer details { display: block; }
+#dlgCauer summary { cursor: pointer; font-weight: 600; }
+#dlgCauer summary::marker { color: var(--accent-text); }
+#dlgCauer .mini-table-wrap { overflow-x: auto; }
+.guide-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 10px; }
+.guide-grid h3 { margin: 0 0 6px; color: var(--accent-text); font-size: 13px; }
+.guide-grid section > div { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding-block: 3px; }
+.guide-grid kbd { background: var(--bg-input); border: 1px solid var(--border-strong); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+@media (max-width: 560px) {
+  dialog.cae-modal .modal-foot { flex-wrap: wrap; }
+  .modal-foot .modal-status:not(:empty) { flex-basis: 100%; }
+  .pm-panel .form-grid, #dlgShunt .form-grid-3 { grid-template-columns: minmax(0, 1fr); }
+}

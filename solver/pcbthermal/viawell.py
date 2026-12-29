@@ -92,6 +92,38 @@ def lattice_kernel(dx, dy):
     return np.where(inside, _TABLE[np.minimum(x, n), np.minimum(y, n)], far)
 
 
+def _footprint_energy(keys, w):
+    """Sum the same pair kernel by integer displacement for large footprints."""
+    lo = keys.min(axis=0)
+    rows, cols = (int(b) - int(a) + 1 for a, b in zip(lo, keys.max(axis=0)))
+    if rows * cols <= min(4 * len(w), 1 << 18):
+        # A zero-padded autocorrelation gives sum_a w[a] w[a+d] for each
+        # lattice offset d. Doubling both extents prevents circular overlap.
+        plane = np.zeros((rows, cols))
+        plane[tuple((keys - lo).T)] = w
+        spectrum = np.fft.rfft2(plane, s=(2 * rows, 2 * cols), axes=(0, 1))
+        corr = np.fft.irfft2(spectrum * spectrum.conj())
+        # The kernel is even in each axis. Fold negative offsets onto
+        # positive ones, omitting the two impossible half-period offsets.
+        corr[1:rows] += corr[:rows:-1]
+        corr[:rows, 1:cols] += corr[:rows, :cols:-1]
+        kernel = lattice_kernel(np.arange(rows)[:, None], np.arange(cols)[None, :])
+        return float(np.sum(corr[:rows, :cols] * kernel))
+
+    # Very sparse or huge index ranges must not allocate a dense rectangle.
+    # Visit only the lower triangle of blocks, including full diagonal blocks.
+    def terms():
+        for i in range(0, len(w), 128):
+            a = slice(i, i + 128)
+            for j in range(0, i + 1, 128):
+                b = slice(j, j + 128)
+                d = keys[a, None, :] - keys[None, b, :]
+                kernel = lattice_kernel(d[..., 0], d[..., 1])
+                yield (1 if i == j else 2) * float(np.einsum('i,ij,j->', w[a], kernel, w[b]))
+
+    return math.fsum(terms())
+
+
 def effective_radius(weights, dx):
     """!
     @brief Effective radius of a distributed sink on the lattice (the mean-potential sense).
@@ -101,8 +133,11 @@ def effective_radius(weights, dx):
     """
     keys = np.array(list(weights), dtype=int)
     w = np.array(list(weights.values()), dtype=float)
-    d = keys[:, None, :] - keys[None, :, :]
-    e = float(w @ lattice_kernel(d[..., 0], d[..., 1]) @ w)
+    if len(w) <= 256:
+        d = keys[:, None, :] - keys[None, :, :]
+        e = float(w @ lattice_kernel(d[..., 0], d[..., 1]) @ w)
+    else:
+        e = _footprint_energy(keys, w)
     return dx * math.exp(math.pi / 2.0 * (e - KAPPA))
 
 
@@ -509,6 +544,12 @@ def barrel_length(board, d):
     return d + BARREL_COPPER_FRACTION * 0.5 * (t[:-1] + t[1:])
 
 
+def rim_sampling(pitch):
+    """Return physical mask reach (m) and number of outward radial steps."""
+    reach = max(RIM_MASK_REACH_MM * 1.e-3, 3.0 * pitch)
+    return reach, int(math.ceil(reach / pitch))
+
+
 class RimMasks:
     """!
     @brief The imported masks of a problem as the rim test of the vias reads them, built once per `build` (the masks are unpacked once, not per via).
@@ -527,8 +568,7 @@ class RimMasks:
         self.height = height
         self.rasters = {l: source.raster(l) for l in source.layers}
         # The reach is RIM_MASK_REACH_MM but never fewer than three pixels, so that a coarse raster still sees the clearance beyond the pad
-        self.reach = max(RIM_MASK_REACH_MM * 1e-3, 3.0 * self.pix)
-        self.steps = int(math.ceil(self.reach / self.pix))
+        self.reach, self.steps = rim_sampling(self.pix)
 
     def rays(self, layer, v, ang):
         """!

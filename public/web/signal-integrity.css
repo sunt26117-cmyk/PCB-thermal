@@ -50,7 +50,6 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
   color: var(--text-primary);
 }
 
-.si-close { font-size: 21px !important; min-width: 30px; line-height: 1 !important; }
 .si-pane { display: grid; gap: 10px; padding: 10px 12px 12px; min-height: 0; overflow: hidden; }
 .si-board-layout { grid-template-columns: minmax(0, 1fr) minmax(315px, 390px); }
 .si-wave-layout { grid-template-columns: minmax(276px, 325px) minmax(0, 1fr); }
@@ -83,7 +82,7 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 .si-map-tools, .si-wave-tools { justify-content: flex-start; margin-bottom: 8px; }
 
 .si-modal .si-button, .si-modal input:not([type="checkbox"]), .si-modal select {
-  min-height: 27px;
+  min-height: 28px;
   border: 1px solid var(--border-strong);
   border-radius: 4px;
   padding: 4px 7px;
@@ -122,7 +121,7 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
 }
-.si-map-stage { background: #17272b; }
+.si-map-stage { background: var(--bg-stage); }
 .si-wave-stage { background: var(--bg-stage); height: clamp(265px, 44vh, 460px); }
 .si-map-stage canvas, .si-wave-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .si-map-stage canvas { cursor: crosshair; touch-action: none; }
@@ -139,7 +138,7 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
   line-height: 1.55;
   color: var(--text-muted);
 }
-.si-map-stage .si-overlay { color: #a4bdc1; }
+.si-map-stage .si-overlay { color: var(--text-secondary); }
 
 .si-map-foot, .si-wave-cursor, .si-help { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
 .si-map-foot { margin-top: 5px; }

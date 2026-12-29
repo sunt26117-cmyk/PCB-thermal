@@ -1,3 +1,4 @@
+import { confirmAction } from './modal.js';
 import {
   BUILTIN_PACKAGE_MODELS,
   PACKAGE_CONTACT_BOUNDARY,
@@ -155,9 +156,9 @@ export function setupPackageLibrary({ getDraft, setDraft }) {
       status(`导出失败 · ${error.message}`);
     }
   };
-  deleteBtn.onclick = () => {
+  deleteBtn.onclick = async () => {
     const model = userModels.find(({ id }) => id === select.value);
-    if (!model || !window.confirm(`从用户库删除「${model.name}」？已保存到工程的热源绑定会保留。`)) return;
+    if (!model || !(await confirmAction('删除用户模型', `从用户库删除「${model.name}」？已保存到工程的热源绑定会保留。`, '删除模型'))) return;
     try {
       load();
       save(userModels.filter(({ id }) => id !== model.id));

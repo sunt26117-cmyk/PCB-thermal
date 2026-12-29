@@ -4,6 +4,7 @@ import {
 } from './signal-integrity-core.js';
 import { createBoardPainter, graphFraction, paintWave } from './signal-integrity-canvas.js';
 import { createSignalDownloads } from './si-export.js';
+import { prepareDialog } from './modal.js';
 import { initSignalMulti } from './signal-integrity-multi.js';
 import { initScreen, cellEvidence } from './signal-integrity-screen.js';
 import { initReturns } from './signal-integrity-returns.js';
@@ -280,6 +281,7 @@ function renderTable(container, headings, rows) {
 export function initSignalIntegrity({ button, request, getBoard, getProject, hasBoard, cancel, onDraftChange, onSave }) {
   const dialog = buildDialog();
   document.body.append(dialog);
+  prepareDialog(dialog);
   const find = selector => dialog.querySelector(selector);
   const list = selector => [...dialog.querySelectorAll(selector)];
   const id = value => find('#si-' + value);
@@ -351,11 +353,11 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     if (kind === 'screen' && id('screen-origin').childElementCount) invalidate('pair');
     edited();
   }
-  function bringToMulti(data, statusKey) {
+  async function bringToMulti(data, statusKey) {
     if (working) return;
     try {
       const apply = { board_caps: multi.applyBoard, loop: multi.applyLoop, returns: multi.applyReturns }[data.action];
-      if (apply(data)) setTab('multi');
+      if (await apply(data)) setTab('multi');
     } catch (error) {
       setStatus(statusKey, error.message, 'error');
     }

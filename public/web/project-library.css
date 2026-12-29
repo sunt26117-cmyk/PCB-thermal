@@ -9,16 +9,12 @@
 .pl-dialog .field { gap: 6px; }
 .pl-dialog .modal-head h2 { font-size: 15px; }
 .pl-dialog .btn { min-height: 30px; }
-.pl-dialog .btn-primary { background: #087b70; border-color: #128f83; }
-.pl-dialog .btn-primary:hover:not(:disabled) { background: #076a61; border-color: #128f83; }
 .pl-dialog .pl-danger { color: var(--danger-text); }
 .pl-dialog .btn.pl-danger:hover { background: var(--danger-bg); border-color: var(--danger-border); }
-dialog#dlgProjectEdit, dialog#dlgProjectConfirm { width: min(430px, 94vw); max-height: 95vh; }
+dialog#dlgProjectEdit { width: min(430px, 94vw); max-height: 95vh; }
 #plMeta { display: grid; gap: 13px; }
 #plMeta textarea { resize: vertical; }
 #plMeta .check-label { font-size: 13px; }
-#dlgProjectConfirm .modal-content { padding-block: 22px; overflow-wrap: anywhere; }
-#plDiscard { margin-right: auto; }
 dialog#dlgProjectLibrary {
   width: min(1150px, 96vw);
   height: min(720px, 91vh);
@@ -28,9 +24,6 @@ dialog#dlgProjectLibrary {
 }
 #dlgProjectLibrary[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
 #dlgProjectLibrary[aria-busy=true] { cursor: progress; }
-#dlgProjectLibrary .modal-head { gap: 8px; padding: 12px 15px; }
-#dlgProjectLibrary h2 { display: flex; align-items: center; gap: 9px; margin-right: auto; }
-#dlgProjectLibrary h2 svg { width: 21px; height: 21px; color: var(--accent); }
 .pl-dialog svg { flex: none; pointer-events: none; }
 .pl-dialog .pl-icon {
   display: inline-grid;
@@ -44,7 +37,6 @@ dialog#dlgProjectLibrary {
 }
 .pl-dialog .pl-icon:hover { color: var(--text-primary); background: var(--row-hover); }
 #plClose { margin-left: 5px; }
-#plClose svg { width: 19px; height: 19px; }
 
 .pl-body {
   display: grid;

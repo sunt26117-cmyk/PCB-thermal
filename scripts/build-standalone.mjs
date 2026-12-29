@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Build a self-contained single-file runnable HTML bundle:
- *   - Inlines styles.css
+ *   - Inlines styles.css and modal.css
  *   - Bundles Three.js + OrbitControls + RoomEnvironment + all /public/web/*.js into a single IIFE
  *   - Embeds /public/thermal.zip (complete MIT FVM Python solver) & /public/sample/BLDC.zip as Base64
  *   - Uses inline Blob Web Worker with automatic Main-Thread Pyodide fallback for strict file:// browsers
@@ -349,7 +349,8 @@ onmessage = ({ data }) => {
 function main() {
   runPython(['scripts/pack-thermal.py'], { cwd: ROOT });
   const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
-  const stylesCss = fs.readFileSync(path.join(PUBLIC_DIR, 'web', 'styles.css'), 'utf8');
+  const stylesCss = ['styles.css', 'modal.css']
+    .map(name => fs.readFileSync(path.join(PUBLIC_DIR, 'web', name), 'utf8')).join('\n');
   const thermalZipB64 = fs.readFileSync(path.join(PUBLIC_DIR, 'thermal.zip')).toString('base64');
   const sampleBldcB64 = fs
     .readFileSync(path.join(PUBLIC_DIR, 'sample', 'BLDC.zip'))
@@ -360,6 +361,7 @@ function main() {
   let html = indexHtml;
   // The SI dialog requires the native Windows engine. Keep offline HTML self-contained.
   html = html.replace(/<link\s+rel="stylesheet"\s+href="\/web\/signal-integrity\.css"\s*\/?>/i, '');
+  html = html.replace(/<link\s+rel="stylesheet"\s+href="\/web\/modal\.css"\s*\/?>/i, '');
 
   // Replace external stylesheet link with inline <style>
   html = html.replace(
@@ -380,7 +382,7 @@ function main() {
   );
 
   // Sanity assertions: no lingering relative /web/, /vendor/, /bridge.js links
-  for (const forbidden of ['/web/styles.css', '/web/app.js', '/vendor/three', '/bridge.js']) {
+  for (const forbidden of ['/web/styles.css', '/web/modal.css', '/web/app.js', '/vendor/three', '/bridge.js']) {
     if (html.includes(forbidden)) {
       throw new Error(`Standalone HTML still contains external reference: ${forbidden}`);
     }

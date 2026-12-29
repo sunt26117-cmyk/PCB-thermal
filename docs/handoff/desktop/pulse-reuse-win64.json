@@ -1,0 +1,1221 @@
+{
+  "description": "8 A VIN, 5 s, reconstructed BLDC pulse, one measurement per configuration. CPU timings overlap compiler activity.",
+  "gpu": "RTX 5060 Laptop GPU",
+  "baseline": "49ffa34 plus local solver changes before pulse reuse",
+  "runs": {
+    "old-cpu4-b": {
+      "route": "cpu4",
+      "case_sha": "70746c70d55e0789b38eb966daf9ddddd23e750cbb210f63b51bebb1a2bb1d24",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 261.64224680000916,
+      "cpu_s": 814.0,
+      "peak_rss_bytes": 1068875776.0,
+      "peak_commit_bytes": 1402163200,
+      "exclusive_wall_s": {
+        "prepare.other": 2.6676563999790233,
+        "prepare.factor": 0.008830000006128103,
+        "prepare.tree_checks": 0.19337460002861917,
+        "prepare.leaves": 0.07208739998168312,
+        "prepare.reference_dof": 0.17318240000167862,
+        "prepare.thermal_assembly": 0.887380200001644,
+        "prepare.map": 0.13688630002434365,
+        "steady.other": 0.5117380999145098,
+        "steady.dc_load": 0.3601807000231929,
+        "steady.boundary": 0.4228173001029063,
+        "steady.copper_k": 0.6761026999447495,
+        "steady.linear": 56.36949499999173,
+        "steady.native_setup": 0.5066774000006262,
+        "steady.resample": 0.2554736000020057,
+        "main.other": 29.728674699843396,
+        "main.assemble": 5.481764999945881,
+        "main.boundary": 8.772420499677537,
+        "main.copper_k": 15.41131030023098,
+        "main.dc_load": 9.537273700087098,
+        "main.linear": 125.68919510018895,
+        "main.native_setup": 3.1727708999824245,
+        "event.events": 0.36742280004546046,
+        "main.resample": 0.0021532000100705773,
+        "pack.other": 0.010871200007386506,
+        "report.other": 0.0035568999883253127,
+        "report.electrical_report": 0.22295039999880828
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": true
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.88784665877494,
+        "first_exceeded": null,
+        "max_drop_mV": 21.643212897602044,
+        "copper_W": 0.17314570318081235,
+        "kcl_error_A": 2.4112267738019e-11,
+        "projected_W": 0.17314570318081235,
+        "power_error_W": 2.731148640577885e-14,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.88784665877494,
+        "margin_K": 149.11215334122505,
+        "balance_W": 2.609024107869118e-14,
+        "max_step_balance_W": 2.609024107869118e-14
+      },
+      "fields_sha256": "cf6b609074591b072b53e2e18567b71a57bffd0915ac421f5acf016e0a78394d",
+      "capture_sha256": "df3db43b30469c97cecb4b66d6864928e88cc2a92a6c17eb29e127edf900b945",
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 2.609024107869118e-14,
+      "native_amg": {
+        "threads": 4,
+        "calls": 229,
+        "setups": 11,
+        "steady_calls": 11
+      },
+      "acceleration": {
+        "actual": "cpu",
+        "gpu_calls": 0,
+        "cpu_calls": 218,
+        "gpu_seconds": 0.0,
+        "main": {
+          "factors": 0,
+          "reuse": 0,
+          "max_l1_W": 0.0
+        }
+      }
+    },
+    "new-cpu4-a": {
+      "route": "cpu4",
+      "case_sha": "6665c42ff745840d386161f78c272510803df5ac18790b780577e5aa9bb8186e",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 202.74982100000489,
+      "cpu_s": 693.03125,
+      "peak_rss_bytes": 999153664.0,
+      "peak_commit_bytes": 1295478784,
+      "exclusive_wall_s": {
+        "prepare.other": 2.882684899988817,
+        "prepare.factor": 0.010087000002386048,
+        "prepare.tree_checks": 0.21805879997555166,
+        "prepare.leaves": 0.07519210001919419,
+        "prepare.reference_dof": 0.17545959999551997,
+        "prepare.thermal_assembly": 0.9478525000158697,
+        "prepare.map": 0.1390153999964241,
+        "steady.other": 0.5158390000287909,
+        "steady.dc_load": 0.33010269995429553,
+        "steady.boundary": 0.38953440004843287,
+        "steady.copper_k": 0.6749062000017148,
+        "steady.linear": 58.73567499994533,
+        "steady.native_setup": 0.5789053000044078,
+        "steady.resample": 0.29455350001808256,
+        "main.other": 16.794362899963744,
+        "main.assemble": 16.14677970018238,
+        "main.dc_load": 8.236880899959942,
+        "main.linear": 92.38963179985876,
+        "main.native_setup": 2.7034311000898015,
+        "event.events": 0.31632549993810244,
+        "main.resample": 0.0016079000197350979,
+        "pack.other": 0.008650599978864193,
+        "report.other": 0.0028897000302094966,
+        "report.electrical_report": 0.18139449998852797
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": true
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.88784665877494,
+        "first_exceeded": null,
+        "max_drop_mV": 21.643212897602044,
+        "copper_W": 0.17314570318081235,
+        "kcl_error_A": 2.4112267738019e-11,
+        "projected_W": 0.17314570318081235,
+        "power_error_W": 2.731148640577885e-14,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.88784665877494,
+        "margin_K": 149.11215334122505,
+        "balance_W": 2.609024107869118e-14,
+        "max_step_balance_W": 2.609024107869118e-14
+      },
+      "fields_sha256": "cf6b609074591b072b53e2e18567b71a57bffd0915ac421f5acf016e0a78394d",
+      "capture_sha256": "e83c94e6134c839134767697a6882a1d3dc119c9ac84c0b8d9f7b0c483fdb8f8",
+      "pattern_reuse": {
+        "active": true,
+        "builds": 1,
+        "updates": 218,
+        "stored_index_bytes": 8750376
+      },
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 2.609024107869118e-14,
+      "native_amg": {
+        "threads": 4,
+        "calls": 229,
+        "setups": 11,
+        "steady_calls": 11
+      },
+      "acceleration": {
+        "actual": "cpu",
+        "gpu_calls": 0,
+        "cpu_calls": 218,
+        "gpu_seconds": 0.0,
+        "main": {
+          "factors": 0,
+          "reuse": 0,
+          "max_l1_W": 0.0
+        }
+      }
+    },
+    "old-gpu-b": {
+      "route": "gpu",
+      "case_sha": "ce176ba0e656153626578cfb814651b50a5d9b0961eb967b06451674e90f4252",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 193.91527890000725,
+      "cpu_s": 185.9375,
+      "peak_rss_bytes": 1517232128.0,
+      "peak_commit_bytes": 2951106560,
+      "exclusive_wall_s": {
+        "prepare.other": 2.8290882999426685,
+        "prepare.factor": 0.009645900019677356,
+        "prepare.tree_checks": 0.19702190000680275,
+        "prepare.leaves": 0.07190890001947992,
+        "prepare.reference_dof": 0.17452760000014678,
+        "prepare.thermal_assembly": 3.0699410999950487,
+        "prepare.map": 0.1985228000266943,
+        "steady.other": 10.405722800060175,
+        "steady.dc_load": 0.2751021999574732,
+        "steady.boundary": 0.33968109998386353,
+        "steady.copper_k": 1.3851900000008754,
+        "steady.resample": 0.23987119999947026,
+        "main.other": 125.0944888004451,
+        "main.assemble": 4.849055200233124,
+        "main.boundary": 7.5625323997519445,
+        "main.copper_k": 29.10988930001622,
+        "main.dc_load": 7.541947799734771,
+        "event.events": 0.348625999817159,
+        "main.resample": 0.0012527999933809042,
+        "pack.other": 0.020021400006953627,
+        "report.other": 0.002950299996882677,
+        "report.electrical_report": 0.1882910999993328
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": false
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.88784665877495,
+        "first_exceeded": null,
+        "max_drop_mV": 21.643212897604833,
+        "copper_W": 0.1731457031807896,
+        "kcl_error_A": 2.4097168704884098e-11,
+        "projected_W": 0.1731457031807896,
+        "power_error_W": 4.393707619954057e-14,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.88784665877495,
+        "margin_K": 149.11215334122505,
+        "balance_W": 6.161737786669619e-15,
+        "max_step_balance_W": 6.161737786669619e-15
+      },
+      "fields_sha256": "566731c9aa7a7cdd3949310130d2ab0fb0bcd80ed7f7b7a525c3e94cec4a5fd4",
+      "capture_sha256": "04e6d8edaf12672c14f9a2894c314dcd6a7128c80b445a4d1e209c638c2e6fcc",
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 6.161737786669619e-15,
+      "acceleration": {
+        "actual": "gpu",
+        "gpu_calls": 229,
+        "cpu_calls": 0,
+        "gpu_seconds": 110.02713480012608,
+        "main": {
+          "factors": 229,
+          "reuse": 0,
+          "max_l1_W": 2.05904909596303e-12,
+          "refactors": 228,
+          "max_scaled_residual": 5.605452350374392e-15,
+          "max_balance_W": 2.238603508468174e-14
+        },
+        "observed_delta_mib": 1281,
+        "min_free_mib": 5132,
+        "start_free_mib": 6413,
+        "reserve_mib": 3072,
+        "budget_mib": 2048,
+        "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU"
+      }
+    },
+    "new-gpu-a": {
+      "route": "gpu",
+      "case_sha": "cffb7d89036adc17d8613a17ca933ca831af99c6b6e4acf3fddd11eb47ea1aaa",
+      "source_sha256": "3fc2ae7bd50c270260c649fea4cefbb9a3caba3057812e430b6f70e56f0fe5e7",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 160.74035579999327,
+      "cpu_s": 154.875,
+      "peak_rss_bytes": 1485770752.0,
+      "peak_commit_bytes": 2901049344,
+      "exclusive_wall_s": {
+        "prepare.other": 2.839977600000566,
+        "prepare.factor": 0.008054300007643178,
+        "prepare.tree_checks": 0.21728310000617057,
+        "prepare.leaves": 0.08020539997960441,
+        "prepare.reference_dof": 0.1638904999999795,
+        "prepare.thermal_assembly": 3.1576951000024565,
+        "prepare.map": 0.15015510001103394,
+        "steady.other": 10.413879899977474,
+        "steady.dc_load": 0.29070230000070296,
+        "steady.boundary": 0.38359750001109205,
+        "steady.copper_k": 1.4314403000171296,
+        "steady.resample": 0.2859531999856699,
+        "main.other": 116.36585049968562,
+        "main.assemble": 4.84204470019904,
+        "main.pattern": 11.831836900062626,
+        "main.dc_load": 7.697542100009741,
+        "event.events": 0.35968960003810935,
+        "main.resample": 0.00170829999842681,
+        "pack.other": 0.02057789999525994,
+        "report.other": 0.004521199996815994,
+        "report.electrical_report": 0.19375030000810511
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": false
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.88784665877476,
+        "first_exceeded": null,
+        "max_drop_mV": 21.643212897594225,
+        "copper_W": 0.17314570318070605,
+        "kcl_error_A": 2.4084290117798446e-11,
+        "projected_W": 0.17314570318070605,
+        "power_error_W": 1.3405943022348765e-14,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.88784665877476,
+        "margin_K": 149.11215334122525,
+        "balance_W": 1.0047518372857667e-14,
+        "max_step_balance_W": 1.0047518372857667e-14
+      },
+      "fields_sha256": "566731c9aa7a7cdd3949310130d2ab0fb0bcd80ed7f7b7a525c3e94cec4a5fd4",
+      "capture_sha256": "8e8d4e60d41a5c50f48a5dbf4a62d5458cd174787b003a1bbb50d4f702b8078c",
+      "pattern_reuse": {
+        "active": true,
+        "builds": 1,
+        "updates": 218,
+        "stored_index_bytes": 8750376
+      },
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 1.0047518372857667e-14,
+      "acceleration": {
+        "actual": "gpu",
+        "gpu_calls": 229,
+        "cpu_calls": 0,
+        "gpu_seconds": 109.73692260001553,
+        "main": {
+          "factors": 229,
+          "reuse": 0,
+          "max_l1_W": 2.0537586257974768e-12,
+          "refactors": 228,
+          "max_scaled_residual": 5.598460508628712e-15,
+          "max_balance_W": 3.3629037092809455e-14
+        },
+        "observed_delta_mib": 1335,
+        "min_free_mib": 5094,
+        "start_free_mib": 6429,
+        "reserve_mib": 3072,
+        "budget_mib": 2048,
+        "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU"
+      }
+    },
+    "refine-gpu-a": {
+      "route": "gpu",
+      "case_sha": "e0f5687c21a8ce9584508ff4c8585300bcf46c175cf5f1d72ca07b348fa328ac",
+      "source_sha256": "dab3466b90b6f7cce2425627e56847ab2aae7fafb9bac6223c7105dac6c01e7e",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 101.38964290000149,
+      "cpu_s": 97.5625,
+      "peak_rss_bytes": 1443033088.0,
+      "peak_commit_bytes": 2841747456,
+      "exclusive_wall_s": {
+        "prepare.other": 2.8223637999908533,
+        "prepare.factor": 0.010453400027472526,
+        "prepare.tree_checks": 0.21781349999946542,
+        "prepare.leaves": 0.0734109999903012,
+        "prepare.reference_dof": 0.16844490001676604,
+        "prepare.thermal_assembly": 3.0600292999879457,
+        "prepare.map": 0.15581419999944046,
+        "steady.other": 10.370779999997467,
+        "steady.dc_load": 0.26471220000530593,
+        "steady.boundary": 0.36401970000588335,
+        "steady.copper_k": 1.353855499997735,
+        "steady.resample": 0.26352149999001995,
+        "main.other": 57.64686460036319,
+        "main.assemble": 4.791325100290123,
+        "main.pattern": 11.716945399995893,
+        "main.dc_load": 7.570159299502848,
+        "event.events": 0.335145499848295,
+        "main.resample": 0.001570799999171868,
+        "pack.other": 0.021947600005660206,
+        "report.other": 0.0032695999834686518,
+        "report.electrical_report": 0.17719600000418723
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": false
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.88784665877521,
+        "first_exceeded": null,
+        "max_drop_mV": 21.643212897600268,
+        "copper_W": 0.17314570318082143,
+        "kcl_error_A": 2.4140689447449404e-11,
+        "projected_W": 0.17314570318082143,
+        "power_error_W": 2.250977182427505e-14,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.88784665877521,
+        "margin_K": 149.1121533412248,
+        "balance_W": 1.0047518372857667e-14,
+        "max_step_balance_W": 1.0047518372857667e-14
+      },
+      "fields_sha256": "566731c9aa7a7cdd3949310130d2ab0fb0bcd80ed7f7b7a525c3e94cec4a5fd4",
+      "capture_sha256": "c9ec139035025a00eb16ad81d4a5f9edbe73e02a9e86c4602366b78c39f4f5b9",
+      "pattern_reuse": {
+        "active": true,
+        "builds": 1,
+        "updates": 218,
+        "stored_index_bytes": 8750376
+      },
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 1.0047518372857667e-14,
+      "acceleration": {
+        "actual": "gpu",
+        "gpu_calls": 229,
+        "cpu_calls": 0,
+        "gpu_seconds": 51.020894599932944,
+        "main": {
+          "factors": 21,
+          "reuse": 0,
+          "max_l1_W": 2.0556280799772066e-12,
+          "refactors": 20,
+          "max_scaled_residual": 5.599376034870345e-15,
+          "max_balance_W": 3.2811045566976814e-14,
+          "symmetry_seconds": 13.000999999931082,
+          "analysis_seconds": 4.453000000008615,
+          "factor_seconds": 0.39100000000325963,
+          "solve_seconds": 6.0009999998728745,
+          "refactor_seconds": 6.000000000029104,
+          "refinement_attempts": 208,
+          "refinement_corrections": 208,
+          "refinement_accepted": 208,
+          "max_refinement_K": 9.315892158897985e-13
+        },
+        "observed_delta_mib": 1099,
+        "min_free_mib": 5271,
+        "start_free_mib": 6369,
+        "reserve_mib": 3072,
+        "budget_mib": 2048,
+        "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU"
+      }
+    },
+    "refine-mirror-a": {
+      "route": "gpu",
+      "case_sha": "67e6aa8316cc06d7be3d1972c6e81ef9e03faf8e4dbd43aa6f5021ed4cf11e53",
+      "source_sha256": "387c8e1b08c686ba9c8efacf29b7d9d630418ac98e532268f340790934cbbfb2",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 96.95298200001707,
+      "cpu_s": 93.265625,
+      "peak_rss_bytes": 1459085312.0,
+      "peak_commit_bytes": 2765340672,
+      "exclusive_wall_s": {
+        "prepare.other": 2.9638997999718413,
+        "prepare.factor": 0.008237300004111603,
+        "prepare.tree_checks": 0.2144663999788463,
+        "prepare.leaves": 0.06596140001784079,
+        "prepare.reference_dof": 0.17070769998827018,
+        "prepare.thermal_assembly": 3.0662016000133008,
+        "prepare.map": 0.15236960002221167,
+        "steady.other": 10.36601690002135,
+        "steady.dc_load": 0.2793687999655958,
+        "steady.boundary": 0.3542500000621658,
+        "steady.copper_k": 1.400023699970916,
+        "steady.resample": 0.2306213999981992,
+        "main.other": 53.268483800202375,
+        "main.assemble": 4.786810999881709,
+        "main.pattern": 11.524842999700923,
+        "main.dc_load": 7.514973200217355,
+        "event.events": 0.35757039999589324,
+        "main.resample": 0.0018220999918412417,
+        "pack.other": 0.02205940001294948,
+        "report.other": 0.0036000999971292913,
+        "report.electrical_report": 0.20069440000224859
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": false
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.887846658775036,
+        "first_exceeded": null,
+        "max_drop_mV": 21.64321289759698,
+        "copper_W": 0.17314570318073996,
+        "kcl_error_A": 2.411448818406825e-11,
+        "projected_W": 0.17314570318073996,
+        "power_error_W": 2.8033131371785203e-15,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.887846658775036,
+        "margin_K": 149.11215334122497,
+        "balance_W": 1.0075273948473296e-14,
+        "max_step_balance_W": 1.0075273948473296e-14
+      },
+      "fields_sha256": "566731c9aa7a7cdd3949310130d2ab0fb0bcd80ed7f7b7a525c3e94cec4a5fd4",
+      "capture_sha256": "dd1b9f8e81951ad47548f46da17345a04907cd955fea54a2c92112e0f9c0ab73",
+      "pattern_reuse": {
+        "active": true,
+        "builds": 1,
+        "updates": 218,
+        "stored_index_bytes": 8750376
+      },
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 1.0075273948473296e-14,
+      "acceleration": {
+        "actual": "gpu",
+        "gpu_calls": 229,
+        "cpu_calls": 0,
+        "gpu_seconds": 46.8636387999868,
+        "main": {
+          "factors": 21,
+          "reuse": 0,
+          "max_l1_W": 2.0555583028481052e-12,
+          "refactors": 20,
+          "max_scaled_residual": 5.6021025486667765e-15,
+          "max_balance_W": 3.6082664809334417e-14,
+          "symmetry_index_bytes": 15254416,
+          "symmetry_hits": 229,
+          "symmetry_seconds": 7.7070000003732275,
+          "analysis_seconds": 4.25,
+          "factor_seconds": 0.40600000001722947,
+          "solve_seconds": 6.570999999879859,
+          "refactor_seconds": 6.6899999999732245,
+          "refinement_attempts": 208,
+          "refinement_corrections": 208,
+          "refinement_accepted": 208,
+          "max_refinement_K": 9.31743883741207e-13
+        },
+        "observed_delta_mib": 1121,
+        "min_free_mib": 5217,
+        "start_free_mib": 6337,
+        "reserve_mib": 3072,
+        "budget_mib": 2048,
+        "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU"
+      }
+    },
+    "new-amgx-a": {
+      "route": "amgx",
+      "case_sha": "8dc6872f0a121cf97ed8153328a25db6411de4ef278876ba3a9fed0917a571f1",
+      "source_sha256": "d96031b5c3a5c40b2438cad9a097302b0508c3d9fc7610a65acc6c674e8a0d30",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 105.63094920001458,
+      "cpu_s": 98.78125,
+      "peak_rss_bytes": 1375555584.0,
+      "peak_commit_bytes": 2220208128,
+      "exclusive_wall_s": {
+        "prepare.other": 2.883614900027169,
+        "prepare.factor": 0.01303209998877719,
+        "prepare.tree_checks": 0.2395085000025574,
+        "prepare.leaves": 0.09093750000465661,
+        "prepare.reference_dof": 0.18288269999902695,
+        "prepare.thermal_assembly": 3.4151916000118945,
+        "prepare.map": 0.14872149997972883,
+        "steady.other": 6.925169399997685,
+        "steady.dc_load": 0.2825944000214804,
+        "steady.boundary": 0.34600390002015047,
+        "steady.copper_k": 1.339969899971038,
+        "steady.resample": 0.21840620000148192,
+        "main.other": 65.18037329986691,
+        "main.assemble": 4.798791500448715,
+        "main.pattern": 11.473236799734877,
+        "main.dc_load": 7.5502658000041265,
+        "event.events": 0.3368357999424916,
+        "main.resample": 0.001734799996484071,
+        "pack.other": 0.02268470000126399,
+        "report.other": 0.0032284000189974904,
+        "report.electrical_report": 0.17776549997506663
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": false
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.887846658774993,
+        "first_exceeded": null,
+        "max_drop_mV": 21.643212897598332,
+        "copper_W": 0.17314570318067532,
+        "kcl_error_A": 2.4145574428757755e-11,
+        "projected_W": 0.1731457031806753,
+        "power_error_W": 2.556288514199423e-14,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.887846658774993,
+        "margin_K": 149.112153341225,
+        "balance_W": 2.3953061756287752e-14,
+        "max_step_balance_W": 2.3953061756287752e-14
+      },
+      "fields_sha256": "1a154a2de3df4ea8a58284fe46e2ba0ba5e9a05b456190184e1c1493803fd9e6",
+      "capture_sha256": "016dc753d9f68b6e66a85e7346959fdf0b0901efebeb2c9db19dbeae890d0166",
+      "pattern_reuse": {
+        "active": true,
+        "builds": 1,
+        "updates": 218,
+        "stored_index_bytes": 8750376
+      },
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 2.3953061756287752e-14,
+      "acceleration": {
+        "actual": "gpu",
+        "gpu_calls": 229,
+        "cpu_calls": 0,
+        "gpu_seconds": 55.475215600134106,
+        "main": {
+          "factors": 229,
+          "reuse": 0,
+          "max_l1_W": 6.295225269840391e-12,
+          "refactors": 228,
+          "max_scaled_residual": 1.6333551875344865e-14,
+          "max_balance_W": 2.5182489804648637e-14,
+          "setups": 1,
+          "resetups": 228,
+          "iterations": 6359,
+          "max_iterations": 114,
+          "refinements": 0,
+          "matrix_upload_seconds": 0.011151299986522645,
+          "replace_seconds": 1.0707906998868566,
+          "setup_seconds": 0.05561179999494925,
+          "resetup_seconds": 2.282456899934914,
+          "vector_upload_seconds": 0.28937469993252307,
+          "solve_seconds": 23.85430509984144,
+          "download_seconds": 0.3889029999845661,
+          "residual_seconds": 2.404018600238487
+        },
+        "amgx_version": "2.5.0",
+        "amgx_mode": "dDDI",
+        "amgx_reuse": "resetup",
+        "observed_delta_mib": 450,
+        "min_free_mib": 5698,
+        "start_free_mib": 6147,
+        "reserve_mib": 3072,
+        "budget_mib": 2048,
+        "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU"
+      }
+    },
+    "amgx-mirror-a": {
+      "route": "amgx",
+      "case_sha": "e528cf2ebbd7fe440804e8436a12b8b1cd82d21f4490b7a0a5c34954c59fc14e",
+      "source_sha256": "3bb1fa142241c008310ce7e2588daa6a718077dc84ea00e0674c045a8e33aac5",
+      "cpu": "Intel(R) Core(TM) Ultra 7 255HX",
+      "platform": "Windows-11-10.0.26300-SP0",
+      "python": "3.12.8",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "wall_s": 100.52345179999247,
+      "cpu_s": 93.4375,
+      "peak_rss_bytes": 1360842752.0,
+      "peak_commit_bytes": 2099769344,
+      "exclusive_wall_s": {
+        "prepare.other": 2.881860699970275,
+        "prepare.factor": 0.010294000006979331,
+        "prepare.tree_checks": 0.20435270000598393,
+        "prepare.leaves": 0.07857859999057837,
+        "prepare.reference_dof": 0.16462850000243634,
+        "prepare.thermal_assembly": 3.1500549000047613,
+        "prepare.map": 0.13982350000878796,
+        "steady.other": 6.7981437000853475,
+        "steady.dc_load": 0.30107029993087053,
+        "steady.boundary": 0.3918888999905903,
+        "steady.copper_k": 1.4594380000198726,
+        "steady.resample": 0.22825819998979568,
+        "main.other": 59.57214829980512,
+        "main.assemble": 4.95100100064883,
+        "main.pattern": 11.884952899708878,
+        "main.dc_load": 7.74977159986156,
+        "event.events": 0.33479339999030344,
+        "main.resample": 0.001755799981765449,
+        "pack.other": 0.02135999998426996,
+        "report.other": 0.004195099987555295,
+        "report.electrical_report": 0.1950817000179086
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": false
+        }
+      ],
+      "metrics": {
+        "resolved": true,
+        "peak_C": 25.887846658774993,
+        "first_exceeded": null,
+        "max_drop_mV": 21.643212897598332,
+        "copper_W": 0.17314570318067532,
+        "kcl_error_A": 2.4145574428757755e-11,
+        "projected_W": 0.1731457031806753,
+        "power_error_W": 2.556288514199423e-14,
+        "thermal_mesh": "quadtree",
+        "sample_s": 5.0,
+        "substeps_accepted": 109,
+        "exceeded": false,
+        "board_peak_C": 25.887846658774993,
+        "margin_K": 149.112153341225,
+        "balance_W": 2.3953061756287752e-14,
+        "max_step_balance_W": 2.3953061756287752e-14
+      },
+      "fields_sha256": "1a154a2de3df4ea8a58284fe46e2ba0ba5e9a05b456190184e1c1493803fd9e6",
+      "capture_sha256": "016dc753d9f68b6e66a85e7346959fdf0b0901efebeb2c9db19dbeae890d0166",
+      "pattern_reuse": {
+        "active": true,
+        "builds": 1,
+        "updates": 218,
+        "stored_index_bytes": 8750376
+      },
+      "steps": 109,
+      "iterations": 218,
+      "max_balance_W": 2.3953061756287752e-14,
+      "acceleration": {
+        "actual": "gpu",
+        "gpu_calls": 229,
+        "cpu_calls": 0,
+        "gpu_seconds": 49.399908100487664,
+        "main": {
+          "factors": 229,
+          "reuse": 0,
+          "max_l1_W": 6.295225269840391e-12,
+          "refactors": 228,
+          "max_scaled_residual": 1.6333551875344865e-14,
+          "max_balance_W": 2.5182489804648637e-14,
+          "setups": 1,
+          "resetups": 228,
+          "iterations": 6359,
+          "max_iterations": 114,
+          "refinements": 0,
+          "matrix_upload_seconds": 0.013637700001709163,
+          "replace_seconds": 1.023667399858823,
+          "setup_seconds": 0.05632799997692928,
+          "resetup_seconds": 2.12961969996104,
+          "vector_upload_seconds": 0.3035451998002827,
+          "solve_seconds": 22.175403300090693,
+          "download_seconds": 0.4162941999384202,
+          "residual_seconds": 2.5360620995343197,
+          "symmetry_index_bytes": 15254416,
+          "symmetry_hits": 229,
+          "symmetry_seconds": 7.782999999995809
+        },
+        "amgx_version": "2.5.0",
+        "amgx_mode": "dDDI",
+        "amgx_reuse": "resetup",
+        "observed_delta_mib": 678,
+        "min_free_mib": 5603,
+        "start_free_mib": 6280,
+        "reserve_mib": 3072,
+        "budget_mib": 2048,
+        "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU"
+      }
+    }
+  },
+  "paired": {
+    "pair-cu-final": {
+      "passed": true,
+      "case_sha": [
+        "ce176ba0e656153626578cfb814651b50a5d9b0961eb967b06451674e90f4252",
+        "67e6aa8316cc06d7be3d1972c6e81ef9e03faf8e4dbd43aa6f5021ed4cf11e53"
+      ],
+      "wall_s": [
+        193.91527890000725,
+        96.95298200001707
+      ],
+      "absolute_delta": {
+        "peak_C": 8.526512829121202e-14,
+        "board_peak_C": 8.526512829121202e-14,
+        "margin_K": 8.526512829121202e-14,
+        "max_drop_mV": 7.851497230149107e-12,
+        "copper_W": 4.96269692007445e-14,
+        "projected_W": 4.96269692007445e-14,
+        "kcl_error_A": 1.7319479184152442e-14,
+        "power_error_W": 4.113376306236205e-14,
+        "balance_W": 3.913536161803677e-15,
+        "max_step_balance_W": 3.913536161803677e-15,
+        "sample_s": 0.0
+      },
+      "max_history_delta": {
+        "time_s": 0.0,
+        "power_W": 1.351696532481128e-13,
+        "drop_mV": 8.448353128187591e-12
+      },
+      "field_differences": {
+        "accepted_0": {
+          "samples": 436,
+          "max_abs": 0.0,
+          "limit": 1e-10
+        },
+        "display_0": {
+          "samples": 20000,
+          "max_abs": 0.0,
+          "limit": 1e-05,
+          "p95_abs": 0.0,
+          "rms": 0.0,
+          "max_index": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        "powered_0": {
+          "samples": 637882,
+          "max_abs": 1.7719159473017498e-13,
+          "limit": 1e-05,
+          "p95_abs": 1.033895191682177e-14,
+          "rms": 8.801861946300198e-15,
+          "max_index": [
+            447070
+          ]
+        },
+        "time_0": {
+          "samples": 109,
+          "max_abs": 0.0,
+          "limit": 1e-10
+        }
+      }
+    },
+    "pair-amgx-final": {
+      "passed": true,
+      "case_sha": [
+        "ce176ba0e656153626578cfb814651b50a5d9b0961eb967b06451674e90f4252",
+        "e528cf2ebbd7fe440804e8436a12b8b1cd82d21f4490b7a0a5c34954c59fc14e"
+      ],
+      "wall_s": [
+        193.91527890000725,
+        100.52345179999247
+      ],
+      "absolute_delta": {
+        "peak_C": 4.263256414560601e-14,
+        "board_peak_C": 4.263256414560601e-14,
+        "margin_K": 5.684341886080802e-14,
+        "max_drop_mV": 6.501466032204917e-12,
+        "copper_W": 1.1426970480954424e-13,
+        "projected_W": 1.1429746038515987e-13,
+        "kcl_error_A": 4.8405723873656825e-14,
+        "power_error_W": 1.837419105754634e-14,
+        "balance_W": 1.7791323969618134e-14,
+        "max_step_balance_W": 1.7791323969618134e-14,
+        "sample_s": 0.0
+      },
+      "max_history_delta": {
+        "time_s": 0.0,
+        "power_W": 1.585953590677036e-13,
+        "drop_mV": 9.912071163853398e-12
+      },
+      "field_differences": {
+        "accepted_0": {
+          "samples": 436,
+          "max_abs": 0.0,
+          "limit": 1e-10
+        },
+        "display_0": {
+          "samples": 20000,
+          "max_abs": 5.684341886080802e-14,
+          "limit": 1e-05,
+          "p95_abs": 0.0,
+          "rms": 4.510659561989674e-16,
+          "max_index": [
+            1,
+            0,
+            3,
+            39,
+            41
+          ]
+        },
+        "powered_0": {
+          "samples": 637882,
+          "max_abs": 1.3933298959045715e-13,
+          "limit": 1e-05,
+          "p95_abs": 8.118505867571457e-15,
+          "rms": 7.120714484489038e-15,
+          "max_index": [
+            447384
+          ]
+        },
+        "time_0": {
+          "samples": 109,
+          "max_abs": 0.0,
+          "limit": 1e-10
+        }
+      }
+    },
+    "base-cpu-gpu": {
+      "passed": true,
+      "case_sha": [
+        "70746c70d55e0789b38eb966daf9ddddd23e750cbb210f63b51bebb1a2bb1d24",
+        "ce176ba0e656153626578cfb814651b50a5d9b0961eb967b06451674e90f4252"
+      ],
+      "wall_s": [
+        261.64224680000916,
+        193.91527890000725
+      ],
+      "absolute_delta": {
+        "peak_C": 1.0658141036401503e-14,
+        "board_peak_C": 1.0658141036401503e-14,
+        "margin_K": 0.0,
+        "max_drop_mV": 2.7888802378583932e-12,
+        "copper_W": 2.275957200481571e-14,
+        "projected_W": 2.275957200481571e-14,
+        "kcl_error_A": 1.509903313490213e-14,
+        "power_error_W": 1.662558979376172e-14,
+        "balance_W": 1.992850329202156e-14,
+        "max_step_balance_W": 1.992850329202156e-14,
+        "sample_s": 0.0
+      },
+      "max_history_delta": {
+        "time_s": 0.0,
+        "power_W": 1.4904744105592727e-13,
+        "drop_mV": 9.315215265814913e-12
+      },
+      "field_differences": {
+        "accepted_0": {
+          "samples": 436,
+          "max_abs": 0.0,
+          "limit": 1e-09
+        },
+        "display_0": {
+          "samples": 20000,
+          "max_abs": 5.820766091346741e-11,
+          "limit": 0.0001,
+          "p95_abs": 0.0,
+          "rms": 4.115903189410664e-13,
+          "max_index": [
+            1,
+            0,
+            3,
+            29,
+            28
+          ]
+        },
+        "powered_0": {
+          "samples": 637882,
+          "max_abs": 1.530719507310957e-12,
+          "limit": 0.0001,
+          "p95_abs": 2.6569024758060777e-14,
+          "rms": 3.3952980916720935e-14,
+          "max_index": [
+            319582
+          ]
+        },
+        "time_0": {
+          "samples": 109,
+          "max_abs": 0.0,
+          "limit": 1e-09
+        }
+      }
+    },
+    "pair-cpu4-b": {
+      "passed": true,
+      "case_sha": [
+        "70746c70d55e0789b38eb966daf9ddddd23e750cbb210f63b51bebb1a2bb1d24",
+        "6665c42ff745840d386161f78c272510803df5ac18790b780577e5aa9bb8186e"
+      ],
+      "wall_s": [
+        261.64224680000916,
+        202.74982100000489
+      ],
+      "absolute_delta": {
+        "peak_C": 0.0,
+        "board_peak_C": 0.0,
+        "margin_K": 0.0,
+        "max_drop_mV": 0.0,
+        "copper_W": 0.0,
+        "projected_W": 0.0,
+        "kcl_error_A": 0.0,
+        "power_error_W": 0.0,
+        "balance_W": 0.0,
+        "max_step_balance_W": 0.0,
+        "sample_s": 0.0
+      },
+      "max_history_delta": {
+        "time_s": 0.0,
+        "power_W": 0.0,
+        "drop_mV": 0.0
+      },
+      "field_differences": {
+        "accepted_0": {
+          "samples": 436,
+          "max_abs": 0.0,
+          "limit": 1e-09
+        },
+        "display_0": {
+          "samples": 20000,
+          "max_abs": 0.0,
+          "limit": 0.0001,
+          "p95_abs": 0.0,
+          "rms": 0.0,
+          "max_index": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        "powered_0": {
+          "samples": 637882,
+          "max_abs": 2.7755575615628914e-17,
+          "limit": 0.0001,
+          "p95_abs": 1.3234889800848443e-23,
+          "rms": 1.8625706835109305e-19,
+          "max_index": [
+            75681
+          ]
+        },
+        "time_0": {
+          "samples": 109,
+          "max_abs": 0.0,
+          "limit": 1e-09
+        }
+      }
+    }
+  },
+  "events": {
+    "event-cu-two": {
+      "status": "passed",
+      "nodes": 101580,
+      "worst": {
+        "K_W_K": 1.3877787807814457e-17,
+        "stage_W_K": 2.7755575615628914e-17,
+        "hanging_W_K": 3.469446951953614e-18,
+        "residual_l1_W": 1.3156473542442656e-12
+      },
+      "counts": {
+        "main": 36,
+        "probe": 16,
+        "changes": 29
+      },
+      "peak_C_delta": 4.618527782440651e-14,
+      "max_drop_mV_delta": 4.412470389070222e-12,
+      "copper_W_delta": 3.241851231905457e-14,
+      "field_delta_K": 3.637978807091713e-12,
+      "accepted_delta_K": 5.357519983206771e-13,
+      "crossing_delta_s": 3.7339922820400773e-16,
+      "balance_W": 4.996003610813204e-16,
+      "cpu_calls": 16,
+      "gpu_calls": 59
+    },
+    "event-amgx-two": {
+      "status": "passed",
+      "nodes": 101580,
+      "worst": {
+        "K_W_K": 1.3877787807814457e-17,
+        "stage_W_K": 2.7755575615628914e-17,
+        "hanging_W_K": 3.469446951953614e-18,
+        "residual_l1_W": 1.3156445434058372e-12
+      },
+      "counts": {
+        "main": 36,
+        "probe": 16,
+        "changes": 29
+      },
+      "peak_C_delta": 1.4210854715202004e-13,
+      "max_drop_mV_delta": 9.023892744153272e-12,
+      "copper_W_delta": 9.43689570931383e-16,
+      "field_delta_K": 1.1641532182693481e-10,
+      "accepted_delta_K": 5.259959134917835e-13,
+      "crossing_delta_s": 7.689161807267197e-16,
+      "balance_W": 1.8540724511240114e-14,
+      "cpu_calls": 16,
+      "gpu_calls": 59
+    },
+    "event-cu-ext": {
+      "status": "passed",
+      "nodes": 109662,
+      "field_delta_K": 1.6940658945086007e-21,
+      "balance_W": 1.0824674490095276e-15,
+      "peak_delta_K": 0.0,
+      "drop_delta_mV": 2.1262991367621e-12,
+      "copper_delta_W": 8.507083926190262e-15,
+      "cpu_calls": 16,
+      "gpu_calls": 28,
+      "first_exceeded_s": 0.004666248554362992,
+      "reference_s": 0.004666248554362992
+    },
+    "event-amgx-ext": {
+      "status": "passed",
+      "nodes": 109662,
+      "field_delta_K": 2.9103830456733704e-11,
+      "balance_W": 2.525757381022231e-15,
+      "peak_delta_K": 0.0,
+      "drop_delta_mV": 6.425082688110706e-12,
+      "copper_delta_W": 2.569819357312042e-14,
+      "cpu_calls": 16,
+      "gpu_calls": 28,
+      "first_exceeded_s": 0.004666248554362992,
+      "reference_s": 0.004666248554362992
+    }
+  },
+  "packaged": {
+    "wall_api_s": 94.4266630000202,
+    "metrics": {
+      "resolved": true,
+      "peak_C": 25.887846658775132,
+      "max_drop_mV": 21.64321289760205,
+      "copper_W": 0.17314570318082545,
+      "projected_W": 0.17314570318082542,
+      "first_exceeded": null,
+      "substeps_accepted": 109
+    },
+    "history_max_delta": [
+      0.0,
+      1.789401959939596e-13,
+      1.1183942660863977e-11
+    ],
+    "balance_W": 1.0547118733938987e-14,
+    "nodes": 637882,
+    "pattern": {
+      "active": true,
+      "builds": 1,
+      "updates": 218,
+      "stored_index_bytes": 8750376
+    },
+    "actual": "gpu",
+    "gpu_calls": 229,
+    "cpu_calls": 0,
+    "gpu_seconds": 44.80443070025649,
+    "main": {
+      "factors": 21,
+      "reuse": 0,
+      "max_l1_W": 2.0579111288157404e-12,
+      "refactors": 20,
+      "max_scaled_residual": 5.602521190685286e-15,
+      "max_balance_W": 3.509767711918346e-14,
+      "symmetry_index_bytes": 15254416,
+      "symmetry_hits": 229,
+      "symmetry_seconds": 7.619000000035157,
+      "analysis_seconds": 4.187000000005355,
+      "factor_seconds": 0.32800000000861473,
+      "solve_seconds": 5.8689999998605344,
+      "refactor_seconds": 5.954999999987194,
+      "refinement_attempts": 208,
+      "refinement_corrections": 208,
+      "refinement_accepted": 208,
+      "max_refinement_K": 9.313417473275448e-13
+    },
+    "observed_delta_mib": 1679
+  }
+}

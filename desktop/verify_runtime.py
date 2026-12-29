@@ -97,7 +97,7 @@ def _verify_worker_hardware():
     events = []
     with progress.progress_scope(events.append, min_interval_s=0.0), progress.task_scope('et_transient'):
         progress.enter_phase('transient')
-        progress.emit_now(gpu_pci_bus_id=bus, gpu_device_name='Card B', actual_backend='gpu')
+        progress.emit_now(gpu_pci_bus_id=bus, gpu_device_name='Card B', gpu_solver='amgx', actual_backend='gpu')
         progress.emit_now(adaptive_solver='cg+amgcl', native_threads=4, actual_backend='mixed')
     active = app._new_active_progress('test', 'run', 'CPU')
     for event in events:
@@ -106,6 +106,7 @@ def _verify_worker_hardware():
     for output in (app._serialize_active_progress(active, time.monotonic()),
                    app._finalize_progress(active, 'done', None, None)):
         assert output['gpu_pci_bus_id'] == bus and output['gpu_device_name'] == 'Card B'
+        assert output['gpu_solver'] == 'amgx'
         assert output['native_threads'] == 4
 
     nv = Mock()

@@ -255,6 +255,7 @@ class Profile:
         watch(ExceedanceTracker, 'on_accept', 'events', 'event')
         watch(PicardStepper, 'probe_step', 'step', 'probe')
         watch(PicardStepper, '_assemble', 'assemble')
+        watch(PicardStepper, '_pattern_system', 'pattern')
         watch(boundaries.Boundary, 'system', 'boundary')
         watch(materials.CopperLaw, 'update', 'copper_k')
         watch(boundaries.FrozenFactor, 'solve', 'linear')
@@ -308,7 +309,7 @@ class Profile:
         return result
 
 
-def measure(data, native_dir=None, threads=8, *, fields_path):
+def measure(data, native_dir=None, threads=8, *, fields_path, diagnostics=False):
     profile = Profile()
     with ExitStack() as stack:
         native = bind_native(stack, native_dir, threads)
@@ -329,7 +330,8 @@ def measure(data, native_dir=None, threads=8, *, fields_path):
     with fields_path.open('xb') as out:
         np.savez(out, **profile.fields)
     auto = t.get('auto_time_step', {})
-    return dict(wall_s=wall, cpu_s=cpu, mean_active_cores=cpu/wall,
+    detail = dict(transient=t, history=e.get('history')) if diagnostics else {}
+    return dict(**detail, wall_s=wall, cpu_s=cpu, mean_active_cores=cpu/wall,
                 peak_rss_bytes=rss, peak_commit_bytes=committed,
                 exclusive_wall_s=dict(profile.wall), exclusive_cpu_s=dict(profile.cpu),
                 calls=dict(profile.calls), rejected_attempts=profile.rejected,
@@ -505,6 +507,13 @@ def compare(before, after, before_path, after_path):
     if issues:
         return report
 
+    return compare_results(before, after, before_path, after_path, report, missing_evidence)
+
+
+def compare_results(before, after, before_path, after_path, report, missing_evidence):
+    """Compare physical outputs only after the caller has checked run identity."""
+    issues = report['issues']
+    a, b = before['metrics'], after['metrics']
     report.update(absolute_delta={}, metric_limits=METRIC_LIMITS)
     if a['substeps_accepted'] != b['substeps_accepted']:
         issues.append('Different accepted substep counts')

@@ -8,7 +8,10 @@ from pcbthermal import memory
 
 
 def _session(stats):
-    from .cudss_backend import Session
+    if stats.get('gpu_solver') == 'amgx':
+        from .amgx_backend import Session
+    else:
+        from .cudss_backend import Session
     return Session(stats)
 
 
@@ -25,13 +28,13 @@ def _verify_extended(matrix, rhs, result, main):
     # In particular, neither an old factor nor its upper triangle is a reference.
     if (not isinstance(result, np.ndarray) or result.shape != rhs.shape
             or result.dtype != np.float64 or not np.isfinite(result).all()):
-        raise RuntimeError('invalid extended cuDSS result')
+        raise RuntimeError('invalid extended GPU result')
     residual = matrix @ result - rhs
     error = float(np.linalg.norm(residual, 1))
     balance = abs(float(residual.sum()))
     scaled = float(np.linalg.norm(residual) / (1. + np.linalg.norm(rhs)))
     if not (error < 1e-10 and balance < 1e-10 and scaled < 1e-10):
-        raise RuntimeError('extended cuDSS residual rejected')
+        raise RuntimeError('extended GPU residual rejected')
     main['max_l1_W'] = max(main['max_l1_W'], error)
     main['max_balance_W'] = max(main['max_balance_W'], balance)
     main['max_scaled_residual'] = max(main['max_scaled_residual'], scaled)
@@ -39,7 +42,8 @@ def _verify_extended(matrix, rhs, result, main):
 
 class TransientBackend:
     def __init__(self, data, eligible, *, quadtree=False):
-        requested = (data.get('electrical') or {}).get('transient_backend', 'cpu')
+        cfg = data.get('electrical') or {}
+        requested = cfg.get('transient_backend', 'cpu')
         self.quadtree = bool(quadtree)
         self.stats = dict(requested=requested, actual='cpu', gpu_calls=0, cpu_calls=0,
                           cpu_probe_hits=0, cpu_probe_factors=0, gpu_seconds=0.,
@@ -57,6 +61,23 @@ class TransientBackend:
                               variable_copper=bool(copper.get('enabled')))
             self.stats['main'].update(refactors=0, max_scaled_residual=0., max_balance_W=0.)
         self.enabled = requested in ('auto', 'gpu')
+        # Neither experiment can promote a CPU / auto request or override the
+        # existing desktop, board, numeric, memory or device admission checks.
+        amgx = cfg.get('quadtree_amgx') is True
+        refine = cfg.get('cudss_refine_reuse') is True
+        if self.enabled and (amgx or refine):
+            if not self.extended or (amgx and refine):
+                self.disable('invalid_experimental_gpu_route')
+            elif amgx:
+                mode = cfg.get('amgx_reuse', 'resetup')
+                if mode not in ('resetup', 'rebuild'):
+                    self.disable('invalid_amgx_reuse')
+                else:
+                    self.stats.update(gpu_solver='amgx', amgx_reuse=mode)
+            elif copper.get('enabled'):
+                self.stats['cudss_refine_reuse'] = True
+        if self.enabled and self.extended and cfg.get('cache_gpu_symmetry') is True:
+            self.stats['cache_gpu_symmetry'] = True
         if self.enabled and self.quadtree:
             if not eligible:
                 self.disable('quadtree_ineligible')
@@ -110,7 +131,7 @@ class TransientBackend:
             except Exception:
                 pass
 
-    def try_gpu(self, matrix, rhs, border, probe):
+    def try_gpu(self, matrix, rhs, border, probe, *, stage=None):
         s = self.stats
         if self.quadtree:
             # An adaptive probe must stay on the authoritative CPU factor and
@@ -142,7 +163,12 @@ class TransientBackend:
                         # may still be resident during numerical refactorization.
                         required += memory.process_rss_bytes()
                         s['host_required_bytes'] = max(s.get('host_required_bytes', 0), int(required))
-                    ok_host = memory.check_desktop_budget('quadtree_gpu_host', required)[0]
+                    ok_host, snapshot = memory.check_desktop_budget('quadtree_gpu_host', required)
+                    if not ok_host:
+                        # Keep the rejected step, not a maximum from a different
+                        # Picard iteration or a new reading after freeing cuDSS.
+                        s['host_rejection'] = dict(snapshot, required_bytes=int(required),
+                                                   accepted_gpu_calls=s['gpu_calls'])
                     reason = 'quadtree_host_budget'
                 except Exception as exc:
                     ok_host = False
@@ -154,7 +180,11 @@ class TransientBackend:
                 try:
                     if self.session is None:
                         self.session = _session(s)
-                    result = self.session.solve(matrix, np.ascontiguousarray(rhs), False)
+                    b = np.ascontiguousarray(rhs)
+                    if stage is not None and s.get('cudss_refine_reuse'):
+                        result = self.session.solve(matrix, b, False, stage=stage)
+                    else:
+                        result = self.session.solve(matrix, b, False)
                     if self.extended:
                         _verify_extended(matrix, rhs, result, s['main'])
                     if result is not None:
@@ -163,7 +193,12 @@ class TransientBackend:
                         try:
                             import progress
                             if progress.is_active():
-                                progress.emit_now(adaptive_solver='gpu', actual_backend=s['actual'], fallback_reason=None)
+                                hardware = {}
+                                if s.get('gpu_solver') == 'amgx':
+                                    hardware = dict(gpu_solver='amgx', gpu_pci_bus_id=s['device_pci_bus_id'],
+                                                    gpu_device_name=s['device_name'])
+                                progress.emit_now(adaptive_solver='gpu', actual_backend=s['actual'],
+                                                  fallback_reason=None, **hardware)
                         except Exception:
                             pass
                         return result

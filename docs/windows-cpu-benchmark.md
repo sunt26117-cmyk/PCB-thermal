@@ -4,6 +4,8 @@
 
 ## 快速运行
 
+在仓库根目录一次完成 CPU 分档、GPU 回退检查和可选的 cuDSS 真机验证，见 [Windows 实机联测与结果](windows-hardware.md)。以下命令单独测 CPU。
+
 双击 `benchmark_cpu.bat`。它优先用同目录的 `.venv`，在控制台输出简表，在脚本目录创建 `cpu-benchmark-*.json`。下列命令用 PowerShell 运行，输出路径须为新文件。
 
 ```powershell
@@ -31,7 +33,10 @@ $env:PCB_THERMAL_AMGCL_ROOT = (Resolve-Path .\amgcl).Path
 
 ```powershell
 .\benchmark_cpu.bat --pulse --repeats 3 --report bldc.json
+.\benchmark_cpu.bat --pulse --load-focus --repeats 3 --report bldc-focus.json
 ```
+
+第二行要求工况分区实际启用，用于复现 [637,882 行脉冲](desktop-pulse-v24.md)。原有第一行的输入保持不变。`--load-focus` 仅与 `--pulse` 或 `--board` 合用，归档请求保留原网格选项。脉冲样本保留 `exclusive_wall_s`、`exclusive_cpu_s`、`calls` 和 `refinement`。每档的 `max_peak_rss_bytes` 取各轮进程峰值的最大值。
 
 在平铺源码套件中，用 `--board` 指向仓库 `fixtures/gerber` 下的验收板压缩包。脚本按 `verify_v24_accuracy.BOARD_SHA` 核对哈希，简化展示样例不能通过此检查。也可使用 `--request` 回放阶段归档的 CPU 智能电热单脉冲。以下命令各自独立，先替换本机路径。
 

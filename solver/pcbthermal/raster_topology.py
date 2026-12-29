@@ -181,7 +181,7 @@ class RasterTopology:
     # ------------------------------------------------------------------
     # Gray / sub-pixel adjudication
     # ------------------------------------------------------------------
-    def _apply_bridge_rules(self, artwork, rings_mm):
+    def _apply_bridge_rules(self, artwork, rings_mm, *, sampled=None):
         struct4 = ndimage.generate_binary_structure(2, 1)
         gerber_layers = artwork.get('gerber_layers')
         board_box = artwork.get('board_box_mm')
@@ -190,6 +190,10 @@ class RasterTopology:
         npth = artwork.get('non_plated', ())
         for k in range(self.layers):
             raw = self.raw[k]
+            if sampled is not None:
+                # Replicated grey coverage carries capacity but is not new
+                # sub-pixel evidence. Use the adjudicated coarse classification.
+                raw = np.where(sampled, raw, self.foil[k].astype(np.uint8)*255)
             if self.has_vector:
                 self._mark_subresolution_regions(k, gerber_layers[k])
             # Copper-classified gray only: values below 128 do not conduct, but
@@ -448,7 +452,7 @@ class RasterTopology:
         source = copper.CopperSource.of(problem)
         return cls(problem, artwork=artwork) if source is not None else None
 
-    def __init__(self, problem, artwork=None):
+    def __init__(self, problem, artwork=None, *, inherited=None):
         artwork = artwork or {}
         source = copper.CopperSource.of(problem)
         if source is None:
@@ -494,7 +498,27 @@ class RasterTopology:
         self.source_layers = tuple(source.layers)
         if rings_mm:
             self._sever_ring_edges(self.foil, rings_mm)
-        self._apply_bridge_rules(artwork, rings_mm)
+        if inherited is None:
+            self._apply_bridge_rules(artwork, rings_mm)
+        else:
+            # Preserve the original edge cuts even at the fine/coarse seam.
+            parent, sampled = inherited
+            scale = round(parent.pitch / self.pitch)
+            if (scale not in (2, 4) or sampled.shape != (self.ny, self.nx) or
+                    (self.ny, self.nx) != (scale*parent.ny, scale*parent.nx)):
+                raise ValueError('Incompatible patch registration')
+            for k in self.source_layers:
+                for dst, src in ((self.blocked_x, parent.blocked_x),
+                                 (self.cut_blocked_x, parent.cut_blocked_x)):
+                    dst[k, :, scale-1::scale] = src[k].repeat(scale, axis=0)
+                for dst, src in ((self.blocked_y, parent.blocked_y),
+                                 (self.cut_blocked_y, parent.cut_blocked_y)):
+                    dst[k, scale-1::scale] = src[k].repeat(scale, axis=1)
+                for dst, src in ((self.cut_pixels, parent.cut_pixels),
+                                 (self.unresolved_mask, parent.unresolved_mask)):
+                    dst[k] = src[k].repeat(scale, axis=0).repeat(scale, axis=1)
+                self.foil[k] &= ~self.cut_pixels[k]
+            self._apply_bridge_rules(artwork, rings_mm, sampled=sampled)
         self.labels = self._labels_from_foil(self.foil)
         self.has_vector = bool(artwork.get('gerber_layers') and artwork.get('board_box_mm') is not None and
                                len(artwork.get('gerber_layers')) == board.layers)

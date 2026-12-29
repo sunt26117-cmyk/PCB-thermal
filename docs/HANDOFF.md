@@ -1,10 +1,14 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)，上次通过 Windows 专项的源码为 [ce3a437](https://github.com/sunt26117-cmyk/PCB-thermal/commit/ce3a437905563991779b8a95e665bc37a7b01007)。本次交接只增补文档和已有测试数据。取最新版源码直接开发，无需还原云端临时目录或套用旧补丁。
+**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。本轮基于 49ffa34，包含桌面交互、四叉树局部重采样、GPU 与 CPU 热矩阵复用和验证脚本。[Windows K 版说明](win64k-pulse.md)列出操作、实测和复现命令。
 
 **优先任务**　先解决 V24 的规则参考网格收敛和六颗 MOS 附近的局部误差，再验收 150 °C 板温下的载流反推。**整板 V24 尚未通过，35.16 A 只能作为历史试算值。** 真机性能与模型精度分别验收。
 
-**本轮范围**　Windows x64 桌面源码优先。暂缓打包与上传 EXE，保留旧套件和冻结的浏览器产物。请勿依赖 `public/BLDC_PCB_Thermal_Windows_EXE_Kit.zip` 还原最新源码。旧版 [Light J 记录](HANDOFF-2026-12-29.md) 仅供追溯。
+**本轮范围**　Windows x64 本地完整版已构建，内置 MKL、AMGCL、cuDSS 和 CAD。可选 AMGX 运行库单独构建。EXE、构建缓存和大型场数据留在本机。请勿依赖旧版 `public/BLDC_PCB_Thermal_Windows_EXE_Kit.zip` 还原最新源码。旧版 [Light J 记录](HANDOFF-2026-12-29.md) 仅供追溯。
+
+**本轮结果**　[局部重采样与载流预检](v24-source-patch.md)完成六窗独立对照，真板 150 °C 载流仍受正式参考网格内存预算限制。另见[焊盘位置复核](v24-pad-audit.md)和[本机多核、显存与主存回退记录](windows-hardware.md)。扩展 GPU 完成 637,882 节点重建脉冲同机逐点配对，详见[对照数据](handoff/desktop/pulse-reuse-win64.json)。下文为先前基线。
+
+[单机 GPU 方案评审](gpu-solver-review.md)记录了选型依据。AMGX 已完成单卡 FP64 实验，混合精度与无矩阵求解尚未启用。
 
 ## 1. 在本地开始
 
@@ -95,7 +99,7 @@ node --import tsx --test --test-isolation=none $tests
 - [ ] Windows 10/11 x64 上做 4/8/16 核分档，记录实际后端、使用核数、内存、耗时中位数和相同输入的温差。10 万节点测试与大板端到端测试分列。按 [CPU 基准说明](windows-cpu-benchmark.md) 运行。
 - [ ] 对照 [8 A、5 s 脉冲](desktop-pulse-v24.md)。仓库重建案例约 63.8 万行，原约 65.6 万节点慢算例未保存完整输入。取得原请求后用 `--request` 复测。分段记录建网、装配、预条件、求解、结果输出及峰值 RSS。
 - [ ] 配有 NVIDIA 的 Windows 机器按 [cuDSS 说明](gpu-extended.md) 做真机对照，比较场、峰温、压降、功耗、越限和显存。无 GPU、驱动缺失、显存不足时另测 CPU 回退。GPU 任务发生回退时仅报告回退结果。
-- [ ] 以后获准打包时，再测完整版 EXE 在干净系统中的 WebView2、STEP、DLL 加载和历史“序数 380”启动问题。源码与 Edge 测试不能代替成品验收。
+- [ ] K 版已在本机完成成品启动和求解。仍需在干净系统核验 WebView2、STEP、DLL 加载和历史“序数 380”启动问题。
 
 ### P1　信号、标定和发布
 

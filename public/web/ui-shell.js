@@ -1,7 +1,7 @@
 // Workstation UI Shell: theme switch, 5-step left rail, popovers, unified solve mode,
 // resizable results dock, contextual 2D micro-editor, Gerber 3-step guide, and shortcuts.
 
-import { pruneOrphanedSourceBindings } from './physics-utils.js';
+import { setupCanvasContext } from './canvas-context.js';
 
 const THEME_KEY = 'pcb_thermal_theme';
 const STAGE_BG_KEY = 'pcb_thermal_stage_bg';
@@ -119,7 +119,7 @@ export function initUiShell(ctx) {
     const btn = el('btnThemeToggle');
     if (btn) {
       btn.setAttribute('aria-pressed', next === 'light' ? 'true' : 'false');
-      btn.title = next === 'dark' ? '切换浅色精密主题' : '切换深色炭灰主题';
+      btn.title = next === 'dark' ? '切换浅色银白主题' : '切换深色石墨主题';
       const sun = btn.querySelector('.icon-sun');
       const moon = btn.querySelector('.icon-moon');
       if (sun && moon) {
@@ -282,6 +282,8 @@ export function initUiShell(ctx) {
     activeRail = key;
     if (expandIfCollapsed && leftShell?.classList.contains('collapsed')) {
       leftShell.classList.remove('collapsed');
+      btnCollapseLeft?.setAttribute('aria-expanded', 'true');
+      if (btnCollapseLeft) btnCollapseLeft.title = '折叠参数栏 ([)';
       setTimeout(resizeViewports, 0);
     }
     if (showAllGroups && leftTree) {
@@ -361,19 +363,22 @@ export function initUiShell(ctx) {
       ampacity: '反推最大载流',
     };
     if (!store.state.busy) {
-      runBtn.textContent = labels[solveMode] || '开始仿真';
+      el('runSolveLabel').textContent = labels[solveMode] || '开始仿真';
     }
+    runBtn.closest('header').dataset.domain = solveMode === 'thermal' ? 'thermal' : 'electrical';
     runBtn.classList.toggle('mode-elec', solveMode !== 'thermal');
     modeBtns.forEach((b) => {
       const on = b.dataset.solveMode === solveMode;
       b.classList.toggle('active', on);
       b.setAttribute('aria-selected', String(on));
+      b.tabIndex = on ? 0 : -1;
     });
   };
   _refreshRunButtonLabelFn = updateRunButtonLabel;
 
   const setSolveMode = (mode) => {
-    solveMode = ['thermal', 'coupled', 'ampacity'].includes(mode) ? mode : 'thermal';
+    if (store.state.busy) return;
+    solveMode = ['thermal', 'dc', 'coupled', 'ampacity'].includes(mode) ? mode : 'thermal';
     const elCfg = ensureElectrical();
     if (solveMode === 'thermal') {
       if (elCfg.enabled) {
@@ -389,11 +394,20 @@ export function initUiShell(ctx) {
         syncFormFromState();
       }
     }
+    if (solveMode !== 'thermal') setActiveRail('electrical');
     updateRunButtonLabel();
   };
 
-  modeBtns.forEach((btn) => {
+  modeBtns.forEach((btn, index) => {
     btn.addEventListener('click', () => setSolveMode(btn.dataset.solveMode));
+    btn.addEventListener('keydown', e => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) || store.state.busy) return;
+      const n = modeBtns.length;
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? n-1 : (index+n+(e.key === 'ArrowLeft' ? -1 : 1))%n;
+      e.preventDefault();
+      setSolveMode(modeBtns[next].dataset.solveMode);
+      modeBtns[next].focus();
+    });
   });
 
   const executeActiveSolve = () => {
@@ -510,6 +524,9 @@ export function initUiShell(ctx) {
       }
     });
   });
+  document.querySelectorAll('[data-kpi-tab]').forEach(button => {
+    button.onclick = () => document.querySelector(`[data-rtab="${button.dataset.kpiTab}"]`)?.click();
+  });
 
   if (hHandle && resultsDock) {
     let dragging = false;
@@ -546,146 +563,7 @@ export function initUiShell(ctx) {
   }
 
   // -----------------------------------------------------------------
-  // 6. Contextual 2D Selection Micro-Editor (#ctxEditBar)
-  // -----------------------------------------------------------------
-  const ctxBar = el('ctxEditBar');
-  const ctxTag = el('ctxEditTag');
-  const ctxName = el('ctxEditName');
-  const ctxValWrap = el('ctxEditValWrap');
-  const ctxValLabel = el('ctxEditValLabel');
-  const ctxVal = el('ctxEditVal');
-  const ctxLayer = el('ctxEditLayer');
-  const ctxDel = el('ctxEditDel');
-
-  let activeCtxHit = null;
-
-  const syncContextBar = () => {
-    if (!ctxBar) return;
-    const hit = store.state.view.selectedItem;
-    const p = store.state.project;
-    if (!hit || !['source', 'probe', 'pad'].includes(hit.kind)) {
-      ctxBar.hidden = true;
-      activeCtxHit = null;
-      return;
-    }
-    const list = hit.kind === 'source' ? p.sources : hit.kind === 'probe' ? p.probes : p.pads;
-    const row = list?.[hit.index];
-    if (!row) {
-      ctxBar.hidden = true;
-      activeCtxHit = null;
-      return;
-    }
-    activeCtxHit = { kind: hit.kind, index: hit.index };
-    ctxBar.hidden = false;
-
-    const kindLabel = hit.kind === 'source' ? '热源' : hit.kind === 'probe' ? '测点' : '导热垫';
-    if (ctxTag) ctxTag.textContent = kindLabel;
-
-    if (ctxLayer) {
-      const layerChoices = hit.kind === 'pad' ? [1, p.layers] : Array.from({ length: p.layers }, (_, i) => i + 1);
-      const uniqueChoices = [...new Set(layerChoices)];
-      const curL = hit.kind === 'pad' ? Number(row[0]) : Number(row[1]);
-      ctxLayer.innerHTML = uniqueChoices.map((l) => `<option value="${l}">L${l}</option>`).join('');
-      ctxLayer.value = String(curL);
-      ctxLayer.disabled = hit.kind === 'source' && Object.hasOwn(p.sourcePads || {}, row[0]);
-    }
-
-    if (ctxName) {
-      ctxName.style.display = hit.kind === 'pad' ? 'none' : 'inline-block';
-      if (hit.kind !== 'pad') ctxName.value = String(row[0] ?? '');
-    }
-
-    if (ctxValWrap && ctxVal && ctxValLabel) {
-      if (hit.kind === 'source') {
-        ctxValWrap.style.display = 'inline-flex';
-        ctxValLabel.textContent = 'W';
-        ctxVal.step = '0.5';
-        ctxVal.value = String(Number(row[6] ?? 0));
-      } else if (hit.kind === 'pad') {
-        ctxValWrap.style.display = 'inline-flex';
-        ctxValLabel.textContent = 'h';
-        ctxVal.step = '50';
-        ctxVal.value = String(Number(row[5] ?? 800));
-      } else {
-        ctxValWrap.style.display = 'none';
-      }
-    }
-  };
-
-  if (ctxName) {
-    ctxName.onchange = () => {
-      if (!activeCtxHit || activeCtxHit.kind === 'pad') return;
-      const list = activeCtxHit.kind === 'source' ? store.state.project.sources : store.state.project.probes;
-      const row = list?.[activeCtxHit.index];
-      const next = ctxName.value.trim();
-      if (!row || !next || list.some(r=>r !== row && r[0] === next)) {
-        ctxName.value = row?.[0] || '';
-        showToast('请使用唯一的名称');
-        return;
-      }
-      const old = row[0];
-      store.pushUndo();
-      row[0] = next;
-      if (activeCtxHit.kind === 'source') pruneOrphanedSourceBindings(store.state.project, { [old]: next });
-      store.markProjectDirty();
-      syncFormFromState();
-      renderAllViews();
-    };
-  }
-  if (ctxVal) {
-    ctxVal.onchange = () => {
-      if (!activeCtxHit) return;
-      const num = Number(ctxVal.value);
-      if (!Number.isFinite(num) || num < 0) return;
-      const p = store.state.project;
-      store.pushUndo();
-      if (activeCtxHit.kind === 'source' && p.sources[activeCtxHit.index]) {
-        p.sources[activeCtxHit.index][6] = num;
-      } else if (activeCtxHit.kind === 'pad' && p.pads[activeCtxHit.index]) {
-        p.pads[activeCtxHit.index][5] = Math.max(1, num);
-      }
-      store.markProjectDirty();
-      syncFormFromState();
-      renderAllViews();
-    };
-  }
-  if (ctxLayer) {
-    ctxLayer.onchange = () => {
-      if (!activeCtxHit || ctxLayer.disabled) return;
-      const l = Number(ctxLayer.value);
-      if (!Number.isFinite(l)) return;
-      const p = store.state.project;
-      store.pushUndo();
-      if (activeCtxHit.kind === 'pad' && p.pads[activeCtxHit.index]) {
-        p.pads[activeCtxHit.index][0] = l === 1 ? 1 : p.layers;
-      } else if (activeCtxHit.kind === 'source' && p.sources[activeCtxHit.index]) {
-        p.sources[activeCtxHit.index][1] = l;
-      } else if (activeCtxHit.kind === 'probe' && p.probes[activeCtxHit.index]) {
-        p.probes[activeCtxHit.index][1] = l;
-      }
-      store.markProjectDirty();
-      syncFormFromState();
-      renderAllViews();
-    };
-  }
-  if (ctxDel) {
-    ctxDel.onclick = () => {
-      if (!activeCtxHit) return;
-      const p = store.state.project;
-      store.pushUndo();
-      if (activeCtxHit.kind === 'source') {
-        p.sources.splice(activeCtxHit.index, 1);
-        pruneOrphanedSourceBindings(p);
-      }
-      else if (activeCtxHit.kind === 'probe') p.probes.splice(activeCtxHit.index, 1);
-      else if (activeCtxHit.kind === 'pad') p.pads.splice(activeCtxHit.index, 1);
-      store.updateView({ selectedItem: null });
-      store.markProjectDirty();
-      syncFormFromState();
-      renderAllViews();
-      syncContextBar();
-    };
-  }
+  const syncContextBar = setupCanvasContext(ctx);
 
   // -----------------------------------------------------------------
   // 7. Gerber 3-Step Onboarding Mini-Checklist & Dynamic Rail Badges
@@ -734,6 +612,7 @@ export function initUiShell(ctx) {
     source: '框选热源中 · 拖拽绘制（Shift 连续绘制 · Esc 退出）',
     probe: '框选测点中 · 拖拽绘制（Shift 连续绘制 · Esc 退出）',
     pad: '框选导热垫中 · 拖拽绘制（Esc 退出）',
+    heatsink: '拖动框选散热片接触区 · Esc 返回参数',
     inspect: '测温 · 吸附结果过孔，Shift 点击普通点，Esc 退出',
     el_pick: '选网预览中 · 点击铜皮或过孔高亮网络（Esc 退出）',
     el_in: '框选入口 IN 接触区（或点选过孔 · Esc 退出）',
@@ -782,13 +661,14 @@ export function initUiShell(ctx) {
   };
 
   document.addEventListener('keydown', (e) => {
-    if (document.querySelector('dialog[open]')) return;
+    if (e.defaultPrevented || document.querySelector('dialog[open]')) return;
     const tag = (e.target?.tagName || '').toLowerCase();
     const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable;
 
     if (e.key === 'Escape') {
       closeAllPopovers();
       if (!isTyping) {
+        if (getEditor2d()?.cancelDrag()) return;
         if (store.state.view.selectedItem) {
           store.updateView({ selectedItem: null });
           renderAllViews?.();
@@ -800,7 +680,7 @@ export function initUiShell(ctx) {
 
     if ((e.key === 'Delete' || e.key === 'Backspace') && !isTyping) {
       const sel = store.state.view.selectedItem;
-      if (sel && ['source', 'probe', 'pad'].includes(sel.kind)) {
+      if (sel && store.state.view.viewportTab === '2d' && !el('ctxEditBar').hidden) {
         e.preventDefault();
         el('ctxEditDel')?.click();
         return;
@@ -822,12 +702,12 @@ export function initUiShell(ctx) {
     }
     if (isTyping) return;
 
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+    if (!e.altKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
       e.preventDefault();
       el('btnUndo')?.click();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+    if (!e.altKey && (e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
       e.preventDefault();
       el('btnRedo')?.click();
       return;
@@ -840,6 +720,12 @@ export function initUiShell(ctx) {
     }
     if (e.ctrlKey || e.metaKey) return;
 
+    const nudge = {ArrowLeft:[-1,0], ArrowRight:[1,0], ArrowDown:[0,-1], ArrowUp:[0,1]}[e.key];
+    if (nudge && store.state.view.viewportTab === '2d') {
+      const step = e.shiftKey ? .1 : .5;
+      if (getEditor2d()?.nudge(nudge[0]*step, nudge[1]*step)) e.preventDefault();
+      return;
+    }
     const k = e.key.toLowerCase();
     if (k === 'v') clickTool('select');
     else if (k === 'h') clickTool('source');
@@ -854,7 +740,8 @@ export function initUiShell(ctx) {
       setDockState(next);
     } else if (k === ' ') {
       const bar = el('timelineBar');
-      if (bar && bar.style.display !== 'none') {
+      const in2D = store.state.view.viewportTab === '2d';
+      if ((!in2D || e.shiftKey) && !e.repeat && bar && bar.style.display !== 'none') {
         e.preventDefault();
         el('btnFramePlay')?.click();
       }

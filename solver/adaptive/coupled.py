@@ -109,6 +109,12 @@ class CoupledNetwork(Network):
         # thermal_ports.extend starts every trial by calling net.K.tocsc().
         # Own exactly that representation, after retiring the assembly arrays.
         self.K = self.K.tocsc()
+        # Only the new private thermal copy is retired. The original DC
+        # topology remains owned by the circuit through all Picard trials.
+        if hasattr(self.mesh, 'patch_status'):
+            self.mesh.patch_status['topology_signature'] = self.mesh.raster_topology.signature
+            self.mesh.raster_topology = None
+            self.mesh.contact_parent = None
         return True
 
     def _retain_mapped_faces(self):
@@ -202,7 +208,7 @@ def _ports(net, d, info):
     return unit, probes.tocsr()
 
 
-def _hotspots(circuit, ambient, fine, power=None):
+def _hotspots(circuit, ambient, fine, power=None, patch_hot=None):
     """Unit current preserves relative Joule density across the entire network."""
     if hasattr(circuit, 'members'):
         groups = [_hotspots(c, ambient, fine, power) for c in circuit.members]
@@ -217,8 +223,20 @@ def _hotspots(circuit, ambient, fine, power=None):
     hot = density >= threshold
     if not hot.any():
         return ()
-    _, low, high = _squares(circuit)
+    layers, low, high = _squares(circuit)
     centers = .5*(low[hot]+high[hot])
+    if patch_hot is not None and density.max() > 0.:
+        # Group adjoining bottlenecks on each actual foil layer. These
+        # rectangles are mesh seeds only and never enter the source vector.
+        ids = np.flatnonzero(hot)
+        bins = np.column_stack((layers[ids], np.floor(centers/(4*fine)))).astype(np.int64)
+        groups, inverse = np.unique(bins, axis=0, return_inverse=True)
+        lo = np.full((len(groups), 2), np.inf)
+        hi = np.zeros_like(lo)
+        np.minimum.at(lo, inverse.ravel(), low[ids])
+        np.maximum.at(hi, inverse.ravel(), high[ids])
+        for (k, _, _), xy, wh in zip(groups, (lo+hi)/2, np.maximum(hi-lo, fine)):
+            patch_hot.append(('Joule', int(k)+1, *xy, *wh, 1.))
     _, keep = np.unique(np.floor(centers/fine), axis=0, return_index=True)
     return centers[keep]*1e-3
 
@@ -387,8 +405,12 @@ def prepare(problem, d, circuit, info, artwork):
 
     stage(None, '定位电流热点')
     power = [] if cfg.get('load_focus') is True else None
-    seeds = (_hotspots(circuit, board.ambient, fine, power) if power is not None
-             else _hotspots(circuit, board.ambient, fine))
+    patch_hot = []
+    if cfg.get('source_patch_detail') is True and not hasattr(circuit, 'members'):
+        seeds = _hotspots(circuit, board.ambient, fine, power, patch_hot)
+    else:
+        seeds = (_hotspots(circuit, board.ambient, fine, power) if power is not None
+                 else _hotspots(circuit, board.ambient, fine))
     meta.update(hotspot_seeds=len(seeds), refine_radius_mm=radius)
     if (d.get('electrical') or {}).get('save_stage_data') is True:
         from stage_archive import current as active_archive
@@ -427,6 +449,23 @@ def prepare(problem, d, circuit, info, artwork):
                  artwork=artwork, raster_topology=shared_topology, via_targets=via_targets,
                  max_extra_level=max_extra, allow_coarse_raster=bool(copper.resolve(None, problem)),
                  load_focus=focus, raster_kernels=kernels, **detail)
+    if cfg.get('source_patch_detail') is True:
+        from .source_patch import upgrade, PatchUnavailable
+        status = meta['source_patch_detail'] = dict(active=False)
+
+        def patch_budget(extra):
+            return int((limit-overhead-extra-memory.baseline_bytes()-path_count*per_node)
+                       / (per_node*layers+1024))
+
+        try:
+            problem, mesh, extra = upgrade(problem, d, mesh, circuit, artwork, patch_budget, status, patch_hot)
+            overhead += extra
+        except (ValueError, MemoryError) as exc:
+            if not isinstance(exc, (PatchUnavailable, MemoryError)) and '内存预算' not in str(exc):
+                raise
+            reason = str(exc) or '局部细化可用内存不足'
+            status.update(active=False, reason=reason)
+            info.setdefault('notes', []).append('热源局部重采样未启用，沿用原网格。'+reason)
     if detail:
         meta['source_edge_detail'] = mesh.source_edge_detail
     stage('tree', '统计整板参考自由度')
@@ -460,10 +499,14 @@ def prepare(problem, d, circuit, info, artwork):
     # Guard 2: pre-full-fine fallback memory check + calibrated 0.85 / 0.70 threshold.
     ok_full, info_full = memory.check_desktop_budget('pre_full_fine', baseline)
     budget_checks.append(info_full)
-    if (ok_full and ref_dof['nx']*ref_dof['ny']*board.layers < 650000 and
+    # A locally resampled thermal mosaic has no equivalent regular raster.
+    # Its original, coarser reference is useful for cost reporting only.
+    # Retain all admission, assembly and factorisation memory checks.
+    if (ok_full and not hasattr(mesh, 'patch_scale')
+            and ref_dof['nx']*ref_dof['ny']*board.layers < 650000 and
             (ratio >= .85 or (coverage >= .70 and ratio >= .70 and direct >= baseline))):
         meta.update(reason='dense_refinement', budget_checks=budget_checks)
-        for feature in ('load_focus', 'source_edge_detail'):
+        for feature in ('load_focus', 'source_edge_detail', 'source_patch_detail'):
             if meta.get(feature, {}).get('active'):
                 meta[feature].update(active=False, reason='加密区域过密，已回退至整板细网格')
         return None, meta

@@ -14,17 +14,20 @@ import { nearbyVias } from './via-inspector.js';
 import { drawThermalMesh } from './thermal-mesh.js';
 import { activeNetwork, refinementRegion, sampleElectricalAtMM } from './electrical-utils.js';
 
+import { cursors, gridValue, handles, hitMarker, labelBox, markerRect, moveRect, resizeRect } from './canvas-geometry.js';
+
 export class PCBEditor2D {
   constructor(
     canvas,
-    { onSelect, onSelectComponent, onAddRect, onMoveRect, onPickTemp, onViaPick, onHover, onElectricalAction }
+    { onSelect, onSelectComponent, onAddRect, onTransformRect, onContextMenu, onPickTemp, onViaPick, onHover, onElectricalAction }
   ) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onSelect = onSelect;
     this.onSelectComponent = onSelectComponent;
     this.onAddRect = onAddRect;
-    this.onMoveRect = onMoveRect;
+    this.onTransformRect = onTransformRect;
+    this.onContextMenu = onContextMenu;
     this.onPickTemp = onPickTemp;
     this.onViaPick = onViaPick;
     this.onHover = onHover;
@@ -74,33 +77,114 @@ export class PCBEditor2D {
 
   _hitTest(xMm, yMm) {
     const st = this.stateRef;
-    if (!st) return null;
-    const p = st.project;
-    const layer = (st.view.activeLayer ?? 0) + 1;
+    if (!st || st.meshInspecting) return null;
+    return hitMarker(st, xMm, yMm, this.lastTransform.scale);
+  }
 
-    // Check probes first (smaller targets), then sources, then pads
-    for (let i = p.probes.length - 1; i >= 0; i--) {
-      const [, l, x, y, a, c] = p.probes[i];
-      if (l !== layer) continue;
-      if (Math.abs(xMm - x) <= Math.max(a / 2, 1.8) && Math.abs(yMm - y) <= Math.max(c / 2, 1.8)) {
-        return { kind: 'probe', index: i };
-      }
+  _selectedRect() {
+    const st = this.stateRef;
+    if (!st || st.meshInspecting || st.view.tool2d !== 'select') return null;
+    const r = markerRect(st, st.view.selectedItem);
+    return r && r.layer === st.view.activeLayer+1 ? r : null;
+  }
+
+  _handleAt(x, y) {
+    const { scale } = this.lastTransform;
+    return handles(this._selectedRect(), scale).find(h =>
+      Math.max(Math.abs(h.x-x), Math.abs(h.y-y))*scale <= 5.5)?.dir;
+  }
+
+  _snap(e) {
+    return e.altKey ? 0 : Number(this.stateRef.view.snap2d) || 0;
+  }
+
+  _commit(hit, original, rect) {
+    if (!rect || original.locked || this.stateRef.meshInspecting) return;
+    if (['x', 'y', 'a', 'c'].some(k => Math.abs(rect[k]-original[k]) > 1e-8)) {
+      this.onTransformRect?.(hit, rect, true, true);
     }
-    for (let i = p.sources.length - 1; i >= 0; i--) {
-      const [, l, x, y, a, c] = p.sources[i];
-      if (l !== layer) continue;
-      if (Math.abs(xMm - x) <= a / 2 && Math.abs(yMm - y) <= c / 2) {
-        return { kind: 'source', index: i };
+  }
+
+  nudge(dxMm, dyMm) {
+    const original = this._selectedRect();
+    if (!original || original.locked || this.dragState || this.spaceHeld) return false;
+    const { w, h } = this.lastTransform;
+    this._commit(this.stateRef.view.selectedItem, original,
+      moveRect(original, original.x+dxMm, original.y+dyMm, w, h));
+    this.render();
+    return true;
+  }
+
+  cancelDrag() {
+    const ds = this.dragState;
+    if (!ds) return false;
+    this.dragState = null;
+    if (this.canvas.hasPointerCapture(ds.pointerId)) this.canvas.releasePointerCapture(ds.pointerId);
+    this._updateCursor();
+    this.render();
+    return true;
+  }
+
+  _preview(ds, x, y, e) {
+    const { w, h } = this.lastTransform;
+    const snap = this._snap(e);
+    if (ds.type === 'draw') {
+      ds.x0 = Math.min(w, Math.max(0, gridValue(ds.originX, snap)));
+      ds.y0 = Math.min(h, Math.max(0, gridValue(ds.originY, snap)));
+      ds.x1 = Math.min(w, Math.max(0, gridValue(x, snap)));
+      ds.y1 = Math.min(h, Math.max(0, gridValue(y, snap)));
+      ds.preview = { x: (ds.x0+ds.x1)/2, y: (ds.y0+ds.y1)/2,
+        a: Math.abs(ds.x1-ds.x0), c: Math.abs(ds.y1-ds.y0) };
+    } else {
+      const dx = x-ds.originX, dy = y-ds.originY;
+      if (Math.hypot(dx,dy)*this.lastTransform.scale < 3) {
+        ds.preview = null;
+        return;
       }
+      const r = ds.original;
+      ds.preview = ds.handle ? resizeRect(r, ds.handle, dx, dy, w, h, snap)
+        : moveRect(r, r.x+dx, r.y+dy, w, h, snap);
     }
-    for (let i = p.pads.length - 1; i >= 0; i--) {
-      const [l, x, y, a, c] = p.pads[i];
-      if (l !== layer) continue;
-      if (Math.abs(xMm - x) <= a / 2 && Math.abs(yMm - y) <= c / 2) {
-        return { kind: 'pad', index: i };
+    ds.pointer = this.pcbToScreen(x, y);
+  }
+
+  _validDrag(ds) {
+    const { view, projectRevision, meshInspecting } = this.stateRef;
+    if (view.viewportTab && view.viewportTab !== '2d') return false;
+    if (ds.type === 'pan') return true;
+    if (meshInspecting || ds.tool !== view.tool2d || ds.layer !== view.activeLayer ||
+        ds.revision !== projectRevision || ds.network !== view.networkIndex) return false;
+    return ds.type !== 'transform' || (view.selectedItem?.kind === ds.hit.kind &&
+      view.selectedItem?.index === ds.hit.index);
+  }
+
+  _finishDraw(ds, e) {
+    const { w, h, scale } = this.lastTransform;
+    // Quantize edges first so centering an odd width never shifts the box off the board.
+    const region = refinementRegion(ds.x0, ds.y0, ds.x1, ds.y1, w, h);
+    const [x, y, a, c] = region || [0, 0, 0, 0];
+    const size = Math.min(a, c);
+    const common = { layer: this.stateRef.view.activeLayer+1, shiftKey: Boolean(e.shiftKey) };
+    if (ds.kind === 'el_region') {
+      if (size*scale >= 3) this.onElectricalAction?.(ds.kind, { region_mm: region });
+    } else if (ds.kind === 'el_in' || ds.kind === 'el_out' || ds.kind === 'el_rect') {
+      if (size >= .4) {
+        this.onElectricalAction?.(ds.kind, {
+          ...common, ...(ds.kind === 'el_rect' ? {} : { mode: 'rect' }),
+          x_mm: x, y_mm: y, w_mm: a, h_mm: c,
+        });
+      } else if (ds.kind !== 'el_rect') {
+        const radius = Math.max(.8, 12/Math.max(scale, 1));
+        const via = !e.altKey && this._findNearestVia(ds.originX, ds.originY, radius);
+        this.onElectricalAction?.(ds.kind, {
+          ...common, ...(via ? { mode: 'via', via_index: via.via_index } : { mode: 'point' }),
+          x_mm: Math.min(w, gridValue(via ? via.x_mm : ds.x0, .01)),
+          y_mm: Math.min(h, gridValue(via ? via.y_mm : ds.y0, .01)),
+        });
       }
+    } else if (size >= .6) {
+      this.onAddRect?.(ds.kind, { ...common, x, y, a, c });
     }
-    return null;
   }
 
   _hitTestComponent(xMm, yMm) {
@@ -133,7 +217,11 @@ export class PCBEditor2D {
     }
   }
 
-  _updateCursor() {
+  _updateCursor(x, y) {
+    if (this.dragState?.type === 'transform') {
+      this.canvas.style.cursor = cursors[this.dragState.handle] || 'move';
+      return;
+    }
     if (this.dragState && (this.dragState.type === 'pan' || (this.dragState.type === 'pan-or-click' && this.dragState.panned))) {
       this.canvas.style.cursor = 'grabbing';
       return;
@@ -143,7 +231,15 @@ export class PCBEditor2D {
       return;
     }
     const tool = this.stateRef?.view?.tool2d || 'select';
+    if (tool === 'select' && x != null && !this.stateRef.meshInspecting) {
+      const handle = this._handleAt(x, y);
+      const hit = !handle && this._hitTest(x, y);
+      this.canvas.style.cursor = handle ? cursors[handle] :
+        hit ? (markerRect(this.stateRef, hit).locked ? 'pointer' : 'move') : 'default';
+      return;
+    }
     if (
+      tool === 'heatsink' ||
       tool === 'source' ||
       tool === 'probe' ||
       tool === 'pad' ||
@@ -259,23 +355,82 @@ export class PCBEditor2D {
     this.pulseAnimId = requestAnimationFrame(step);
   }
 
-  _drawPillLabel(ctx, text, x, y, { bg = 'rgba(15, 23, 42, 0.84)', fg = '#f8fafc', border = null, font = '600 10.5px "JetBrains Mono", "Consolas", monospace' } = {}) {
+  _drawPillLabel(ctx, text, x, y, options = {}) {
+    const { cssW, cssH } = this.lastTransform;
+    if (this.stateRef.view.showMarkerLabels === false || x < -100 || x > cssW+20 || y < -20 || y > cssH+20) return;
+    this.labels.push([ctx, text, x, y, options]);
+  }
+
+  _paintPill(ctx, text, x, y, { bg = 'rgba(15, 23, 42, 0.84)', fg = '#f8fafc', border = null, font = '600 10.5px "JetBrains Mono", "Consolas", monospace' } = {}) {
     ctx.save();
     ctx.font = font;
     const padX = 4;
     const h = 15;
     const tw = ctx.measureText(text).width;
-    const bx = x;
-    const by = y - h + 3;
-    ctx.fillStyle = bg;
-    ctx.fillRect(bx, by, tw + padX * 2, h);
-    if (border) {
-      ctx.strokeStyle = border;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(bx, by, tw + padX * 2, h);
+    const { cssW, cssH } = this.lastTransform;
+    const b = labelBox(this.labelBoxes, x, y-h+3, tw+padX*2, h, cssW, cssH);
+    if (b) {
+      ctx.beginPath();
+      ctx.roundRect(b.x, b.y, b.width, h, 5);
+      ctx.fillStyle = bg;
+      ctx.fill();
+      if (border) {
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = fg;
+      ctx.fillText(text, b.x+padX, b.y+h/2, b.width-padX*2);
     }
-    ctx.fillStyle = fg;
-    ctx.fillText(text, bx + padX, y);
+    ctx.restore();
+  }
+
+  _drawSelection(ctx, r, scale) {
+    if (!r) return;
+    const [cx, cy] = this.pcbToScreen(r.x, r.y);
+    const width = Math.max(12, r.a*scale), height = Math.max(12, r.c*scale);
+    ctx.save();
+    ctx.strokeStyle = '#172036';
+    ctx.lineWidth = 3.5;
+    ctx.strokeRect(cx-width/2, cy-height/2, width, height);
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(cx-width/2, cy-height/2, width, height);
+    ctx.strokeStyle = '#172036';
+    ctx.fillStyle = '#fde047';
+    ctx.lineWidth = 1.3;
+    for (const pos of handles(r, scale)) {
+      const [hx, hy] = this.pcbToScreen(pos.x, pos.y);
+      ctx.fillRect(hx-3.5, hy-3.5, 7, 7);
+      ctx.strokeRect(hx-3.5, hy-3.5, 7, 7);
+    }
+    ctx.restore();
+  }
+
+  _drawDimensions(ctx, ds) {
+    const { x, y, a, c } = ds.preview;
+    const [px, py] = ds.pointer;
+    const { cssW, cssH } = this.lastTransform;
+    const text = 'X ' + x.toFixed(2) + '  Y ' + y.toFixed(2) +
+      '   |   ' + a.toFixed(2) + ' × ' + c.toFixed(2) + ' mm';
+    ctx.save();
+    ctx.font = '600 11px "JetBrains Mono", Consolas, monospace';
+    const width = Math.min(cssW-12, ctx.measureText(text).width+18);
+    const left = Math.max(6, Math.min(cssW-width-6, px+18+width < cssW ? px+14 : px-width-14));
+    const top = Math.max(6, Math.min(cssH-32, py > 50 ? py-38 : py+16));
+    ctx.beginPath();
+    ctx.roundRect(left, top, width, 25, 6);
+    ctx.fillStyle = 'rgba(12, 23, 38, .94)';
+    ctx.fill();
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, left+9, top+13, width-18);
     ctx.restore();
   }
 
@@ -287,10 +442,12 @@ export class PCBEditor2D {
 
     // Spacebar temporary pan mode (standard CAD convention)
     window.addEventListener('keydown', (e) => {
-      if (e.code !== 'Space') return;
+      if (e.defaultPrevented || e.code !== 'Space' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (['INPUT','TEXTAREA','SELECT','BUTTON'].includes(tag) ||
+          document.activeElement?.isContentEditable || document.querySelector('dialog[open]')) return;
       if (this.stateRef?.view?.viewportTab === '2d') {
+        e.preventDefault();
         this.spaceHeld = true;
         this._updateCursor();
       }
@@ -302,19 +459,27 @@ export class PCBEditor2D {
       }
     });
 
+    window.addEventListener('blur', () => {
+      this.spaceHeld = false;
+      this.cancelDrag();
+      this._updateCursor();
+    });
+
     this.canvas.addEventListener('pointerdown', (e) => {
-      if (!this.stateRef) return;
+      if (!this.stateRef || this.dragState) return;
       this._cancelFocusAnim();
       const [xMm, yMm] = this.screenToPCB(e.clientX, e.clientY);
       const tool = this.stateRef.view.tool2d;
 
-      // Right-click, middle-click, Alt+left, or Space+left always pans from any tool
-      if (e.button === 2 || e.button === 1 || (e.button === 0 && (e.altKey || this.spaceHeld || this.stateRef.meshInspecting))) {
+      // Right-click stays a potential menu until the pan threshold is crossed.
+      if (e.button === 2 || e.button === 1 || (e.button === 0 && (this.spaceHeld || this.stateRef.meshInspecting))) {
         e.preventDefault();
         this.dragState = {
-          type: 'pan',
+          type: 'pan', pointerId: e.pointerId,
+          context: e.button === 2 && !this.stateRef.meshInspecting && !this.spaceHeld,
           startClient: [e.clientX, e.clientY],
           startPan: [...(this.stateRef.view.pan2d || [0, 0])],
+          panned: false, xMm, yMm,
         };
         this.canvas.setPointerCapture(e.pointerId);
         this._updateCursor();
@@ -322,6 +487,11 @@ export class PCBEditor2D {
       }
 
       if (e.button !== 0) return;
+      const start = {
+        pointerId: e.pointerId, originX: xMm, originY: yMm, tool,
+        layer: this.stateRef.view.activeLayer, revision: this.stateRef.projectRevision,
+        network: this.stateRef.view.networkIndex,
+      };
 
       if (tool === 'inspect') {
         if (!e.shiftKey && this.onViaPick) {
@@ -340,7 +510,7 @@ export class PCBEditor2D {
         const h = this.stateRef.board?.h || this.stateRef.project.h;
         if (xMm >= 0 && xMm <= w && yMm >= 0 && yMm <= h && this.onElectricalAction) {
           const snapRadius = Math.max(0.8, 10 / Math.max(this.lastTransform.scale, 1));
-          const snapped = this._findNearestVia(xMm, yMm, snapRadius);
+          const snapped = !e.altKey && this._findNearestVia(xMm, yMm, snapRadius);
           this.onElectricalAction('el_pick', {
             layer: this.stateRef.view.activeLayer + 1,
             x_mm: Math.round((snapped ? snapped.x_mm : xMm) * 100) / 100,
@@ -352,6 +522,7 @@ export class PCBEditor2D {
       }
 
       if (
+        tool === 'heatsink' ||
         tool === 'source' ||
         tool === 'probe' ||
         tool === 'pad' ||
@@ -360,29 +531,25 @@ export class PCBEditor2D {
         tool === 'el_region' ||
         tool === 'el_rect'
       ) {
-        this.dragState = { type: 'draw', kind: tool, x0: xMm, y0: yMm, x1: xMm, y1: yMm };
+        this.dragState = { ...start, type: 'draw', kind: tool };
+        this._preview(this.dragState, xMm, yMm, e);
         this.canvas.setPointerCapture(e.pointerId);
         return;
       }
 
-      // Select / move mode: hit existing source/probe/pad first
-      const hit = this._hitTest(xMm, yMm);
+      const handle = this._handleAt(xMm, yMm);
+      const hit = handle ? this.stateRef.view.selectedItem : this._hitTest(xMm, yMm);
       if (hit) {
-        if (this.onSelect) this.onSelect(hit);
-        const arr =
-          hit.kind === 'source'
-            ? this.stateRef.project.sources[hit.index]
-            : hit.kind === 'probe'
-              ? this.stateRef.project.probes[hit.index]
-              : this.stateRef.project.pads[hit.index];
-        const cx = hit.kind === 'pad' ? arr[1] : arr[2];
-        const cy = hit.kind === 'pad' ? arr[2] : arr[3];
-        this.dragState = { type: 'move', hit, offsetX: xMm - cx, offsetY: yMm - cy, moved: false };
+        const original = markerRect(this.stateRef, hit);
+        this.onSelect?.(hit);
+        if (!original || original.locked) return;
+        this.dragState = { ...start, type: 'transform', hit, original, handle };
         this.canvas.setPointerCapture(e.pointerId);
+        this._updateCursor();
       } else {
         // Left-drag on empty space smoothly pans; short click selects component or picks temperature
         this.dragState = {
-          type: 'pan-or-click',
+          ...start, type: 'pan-or-click',
           startClient: [e.clientX, e.clientY],
           startPan: [...(this.stateRef.view.pan2d || [0, 0])],
           panned: false,
@@ -398,57 +565,28 @@ export class PCBEditor2D {
       if (this.stateRef.meshInspecting && this.dragState?.type !== 'pan') return;
       const [xMm, yMm] = this.screenToPCB(e.clientX, e.clientY);
 
-      if (this.dragState) {
-        if (this.dragState.type === 'pan') {
-          const dx = e.clientX - this.dragState.startClient[0];
-          const dy = e.clientY - this.dragState.startClient[1];
-          this.stateRef.view.pan2d = [
-            this.dragState.startPan[0] + dx,
-            this.dragState.startPan[1] + dy,
-          ];
-          this.render();
-          return;
-        }
-        if (this.dragState.type === 'pan-or-click') {
-          const dx = e.clientX - this.dragState.startClient[0];
-          const dy = e.clientY - this.dragState.startClient[1];
-          if (!this.dragState.panned && Math.hypot(dx, dy) > 4) {
-            this.dragState.panned = true;
+      const ds = this.dragState;
+      if (ds) {
+        if (e.pointerId !== ds.pointerId) return;
+        if (ds.type === 'pan' || ds.type === 'pan-or-click') {
+          const dx = e.clientX - ds.startClient[0];
+          const dy = e.clientY - ds.startClient[1];
+          if (!ds.panned && Math.hypot(dx, dy) > 4) {
+            ds.panned = true;
             this._updateCursor();
           }
-          if (this.dragState.panned) {
-            this.stateRef.view.pan2d = [
-              this.dragState.startPan[0] + dx,
-              this.dragState.startPan[1] + dy,
-            ];
+          if (ds.panned) {
+            this.stateRef.view.pan2d = [ds.startPan[0]+dx, ds.startPan[1]+dy];
             this.render();
           }
           return;
         }
-        if (this.dragState.type === 'draw') {
-          this.dragState.x1 = xMm;
-          this.dragState.y1 = yMm;
-          this.render();
-          return;
-        }
-        if (this.dragState.type === 'move') {
-          const firstMove = !this.dragState.moved;
-          this.dragState.moved = true;
-          if (this.onMoveRect) {
-            this.onMoveRect(
-              this.dragState.hit,
-              xMm - this.dragState.offsetX,
-              yMm - this.dragState.offsetY,
-              false,
-              firstMove
-            );
-          }
-          this.render();
-          return;
-        }
+        this._preview(ds, xMm, yMm, e);
+        this.render();
+        return;
       }
 
-      this._updateCursor();
+      this._updateCursor(xMm, yMm);
 
       if (this.onHover) {
         const w = this.stateRef.board?.w || this.stateRef.project.w;
@@ -502,21 +640,31 @@ export class PCBEditor2D {
       }
     });
 
-    this.canvas.addEventListener('pointercancel', () => {
-      if (this.dragState?.kind === 'el_region') {
-        this.dragState = null;
-        this.render();
-      }
-    });
+    for (const event of ['pointercancel', 'lostpointercapture']) {
+      this.canvas.addEventListener(event, e => {
+        if (e.pointerId === this.dragState?.pointerId) this.cancelDrag();
+      });
+    }
     this.canvas.addEventListener('pointerup', (e) => {
-      if (!this.dragState) return;
       const ds = this.dragState;
+      if (!ds || ds.pointerId !== e.pointerId) return;
+      if (!this._validDrag(ds)) {
+        this.cancelDrag();
+        return;
+      }
       this.dragState = null;
-      this._updateCursor();
-      try {
-        this.canvas.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
+      const [endX, endY] = this.screenToPCB(e.clientX, e.clientY);
+      if (ds.type === 'draw' || ds.type === 'transform') this._preview(ds, endX, endY, e);
+      this._updateCursor(endX, endY);
+      if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+      if (ds.context && !ds.panned && !this.stateRef.meshInspecting &&
+          Math.hypot(e.clientX-ds.startClient[0], e.clientY-ds.startClient[1]) <= 4) {
+        const hit = this._hitTest(ds.xMm, ds.yMm);
+        if (hit) {
+          this.onSelect?.(hit);
+          this.onContextMenu?.(hit, { clientX: e.clientX, clientY: e.clientY });
+        }
+        return;
       }
       if (ds.type === 'pan-or-click' && !ds.panned) {
         const comp = this._hitTestComponent(ds.xMm, ds.yMm);
@@ -529,80 +677,11 @@ export class PCBEditor2D {
           }
         }
       } else if (ds.type === 'draw') {
-        const w = this.stateRef.board?.w || this.stateRef.project.w;
-        const h = this.stateRef.board?.h || this.stateRef.project.h;
-        const x0 = Math.max(0, Math.min(w, ds.x0));
-        const y0 = Math.max(0, Math.min(h, ds.y0));
-        const x1 = Math.max(0, Math.min(w, ds.x1));
-        const y1 = Math.max(0, Math.min(h, ds.y1));
-        const rw = Math.abs(x1 - x0);
-        const rh = Math.abs(y1 - y0);
-        if (ds.kind === 'el_region') {
-          const [endX, endY] = this.screenToPCB(e.clientX, e.clientY);
-          const region = refinementRegion(x0, y0, endX, endY, w, h);
-          if (region && this.stateRef.view.tool2d === ds.kind && Math.min(region[2], region[3]) * this.lastTransform.scale >= 3) {
-            this.onElectricalAction?.(ds.kind, { region_mm: region });
-          }
-        } else if (ds.kind === 'el_in' || ds.kind === 'el_out') {
-          if (this.onElectricalAction) {
-            if (rw >= 0.4 && rh >= 0.4) {
-              this.onElectricalAction(ds.kind, {
-                mode: 'rect',
-                layer: this.stateRef.view.activeLayer + 1,
-                x_mm: Math.round(((x0 + x1) / 2) * 100) / 100,
-                y_mm: Math.round(((y0 + y1) / 2) * 100) / 100,
-                w_mm: Math.round(rw * 100) / 100,
-                h_mm: Math.round(rh * 100) / 100,
-                shiftKey: Boolean(e.shiftKey),
-              });
-            } else {
-              const snapRadius = Math.max(0.8, 12 / Math.max(this.lastTransform.scale, 1));
-              const snapped = this._findNearestVia(x0, y0, snapRadius);
-              if (snapped) {
-                this.onElectricalAction(ds.kind, {
-                  mode: 'via',
-                  layer: this.stateRef.view.activeLayer + 1,
-                  x_mm: Math.round(snapped.x_mm * 100) / 100,
-                  y_mm: Math.round(snapped.y_mm * 100) / 100,
-                  via_index: snapped.via_index,
-                  shiftKey: Boolean(e.shiftKey),
-                });
-              } else {
-                this.onElectricalAction(ds.kind, {
-                  mode: 'point',
-                  layer: this.stateRef.view.activeLayer + 1,
-                  x_mm: Math.round(x0 * 100) / 100,
-                  y_mm: Math.round(y0 * 100) / 100,
-                  shiftKey: Boolean(e.shiftKey),
-                });
-              }
-            }
-          }
-        } else if (ds.kind === 'el_rect') {
-          if (rw >= 0.4 && rh >= 0.4 && this.onElectricalAction) {
-            this.onElectricalAction('el_rect', {
-              layer: this.stateRef.view.activeLayer + 1,
-              x_mm: Math.round(((x0 + x1) / 2) * 100) / 100,
-              y_mm: Math.round(((y0 + y1) / 2) * 100) / 100,
-              w_mm: Math.round(rw * 100) / 100,
-              h_mm: Math.round(rh * 100) / 100,
-              shiftKey: Boolean(e.shiftKey),
-            });
-          }
-        } else if (rw >= 0.6 && rh >= 0.6 && this.onAddRect) {
-          this.onAddRect(ds.kind, {
-            layer: this.stateRef.view.activeLayer + 1,
-            x: Math.round(((x0 + x1) / 2) * 100) / 100,
-            y: Math.round(((y0 + y1) / 2) * 100) / 100,
-            a: Math.round(rw * 100) / 100,
-            c: Math.round(rh * 100) / 100,
-            shiftKey: Boolean(e.shiftKey),
-          });
-        }
+        this._finishDraw(ds, e);
         this.render();
-      } else if (ds.type === 'move' && ds.moved && this.onMoveRect) {
-        const [xMm, yMm] = this.screenToPCB(e.clientX, e.clientY);
-        this.onMoveRect(ds.hit, xMm - ds.offsetX, yMm - ds.offsetY, true);
+      } else if (ds.type === 'transform') {
+        this._commit(ds.hit, ds.original, ds.preview);
+        this.render();
       }
     });
 
@@ -612,6 +691,7 @@ export class PCBEditor2D {
       (e) => {
         if (!this.stateRef) return;
         e.preventDefault();
+        if (this.dragState) return;
         this._cancelFocusAnim();
         const rect = this.canvas.getBoundingClientRect();
         const cursorX = e.clientX - rect.left;
@@ -680,14 +760,18 @@ export class PCBEditor2D {
 
   render(state) {
     if (state) this.stateRef = state;
-    if (this.dragState?.kind === 'el_region' && this.stateRef?.view.tool2d !== 'el_region') this.dragState = null;
+    const ds = this.dragState;
+    if (ds && !this._validDrag(ds)) {
+      this.dragState = null;
+      if (this.canvas.hasPointerCapture(ds.pointerId)) this.canvas.releasePointerCapture(ds.pointerId);
+      this._updateCursor();
+    }
     // A live mesh belongs to the current board. Never blend in the previous
     // run's temperatures, current maps, diagnostics or pending edit handles.
     const st = this.stateRef?.meshInspecting
       ? { ...this.stateRef, result: {}, electricalRuntime: { stale: true },
           view: { ...this.stateRef.view, tool2d: 'select', selectedItem: null, showThermalOverlay: false } }
       : this.stateRef;
-    if (st?.meshInspecting && this.dragState?.type !== 'pan') this.dragState = null;
     if (!st) return;
 
     const parent = this.canvas.parentElement;
@@ -702,12 +786,13 @@ export class PCBEditor2D {
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const rootStyle = getComputedStyle(document.documentElement);
-    const stageBg =
-      rootStyle.getPropertyValue('--stage-bg').trim() ||
-      rootStyle.getPropertyValue('--bg-stage').trim() ||
-      '#232427';
     const stageKey = document.documentElement.dataset.stageBg || 'slate';
-    const isLightBg = stageKey === 'midgray' || stageKey === 'light';
+    const isLightBg = stageKey === 'midgray' || stageKey === 'light' ||
+      (stageKey === 'slate' && document.documentElement.dataset.theme === 'light');
+    const stageBg = rootStyle.getPropertyValue('--stage-bg').trim() ||
+      rootStyle.getPropertyValue('--bg-stage').trim() || (isLightBg ? '#dfe4ec' : '#14171c');
+    this.labels = [];
+    this.labelBoxes = [];
     ctx.fillStyle = stageBg;
     ctx.fillRect(0, 0, cssW, cssH);
 
@@ -1129,6 +1214,24 @@ export class PCBEditor2D {
       }
     }
 
+    // Render an uncommitted transform in place, without mutating project or history.
+    const preview = (kind, index) => {
+      const drag = this.dragState;
+      return drag?.type === 'transform' && drag.hit.kind === kind && drag.hit.index === index
+        ? drag.preview : null;
+    };
+    const editedMarker = (kind, idx, row, start) => {
+      const r = preview(kind, idx);
+      return r ? [...row.slice(0, start), r.x, r.y, r.a, r.c, ...row.slice(start+4)] : row;
+    };
+    const editedElectrical = (kind, idx, row) => {
+      const r = preview(kind, idx);
+      return r ? { ...row, x_mm: r.x, y_mm: r.y, w_mm: r.a, h_mm: r.c } : row;
+    };
+    const markerColors = {
+      bg: isLightBg ? 'rgba(255,255,255,.95)' : 'rgba(15,23,42,.92)',
+      fg: isLightBg ? '#142034' : '#f8fafc',
+    };
     // 5. TIM Pads & Heatsink Block Pads
     const drawPadBox = (l, x, y, a, c, label, isSelected, isBlock) => {
       if (l !== activeL1) return;
@@ -1140,19 +1243,22 @@ export class PCBEditor2D {
       ctx.fillRect(sx, sy, a * scale, c * scale);
       ctx.strokeRect(sx, sy, a * scale, c * scale);
       ctx.setLineDash([]);
-      ctx.fillStyle = '#fdf2f8';
-      ctx.font = '10px "IBM Plex Mono", monospace';
-      ctx.fillText(label, sx + 3, sy + 11);
+      this._drawPillLabel(ctx, label, sx+2, sy-5, {
+        ...markerColors, border: isBlock ? '#94a3b8' : '#ec4899',
+      });
     };
 
-    (st.project.pads || []).forEach((pad, idx) => {
+    (st.project.pads || []).forEach((item, idx) => {
+      const pad = editedMarker('pad', idx, item, 1);
       const sel = st.view.selectedItem?.kind === 'pad' && st.view.selectedItem?.index === idx;
-      drawPadBox(pad[0], pad[1], pad[2], pad[3], pad[4], `TIM${idx + 1}`, sel, false);
+      drawPadBox(pad[0], pad[1], pad[2], pad[3], pad[4], `TIM${idx+1}`, sel, false);
     });
 
-    (st.project.heatsinkBlocks || []).forEach((blk) => {
-      (blk.pads || []).forEach((pad) => {
-        drawPadBox(pad[0], pad[1], pad[2], pad[3], pad[4], blk.name || 'HS', false, true);
+    (st.project.heatsinkBlocks || []).forEach((blk, idx) => {
+      const sel = st.view.selectedItem?.kind === 'heatsink' && st.view.selectedItem?.index === idx;
+      (blk.pads || []).forEach(item => {
+        const pad = editedMarker('heatsink', idx, item, 1);
+        drawPadBox(pad[0], pad[1], pad[2], pad[3], pad[4], blk.name || 'HS', sel, true);
       });
     });
 
@@ -1162,7 +1268,7 @@ export class PCBEditor2D {
     const pulseWave = isPulsing ? 0.5 + 0.5 * Math.sin(((this.highlightPulseUntil - nowMs) / 140) * Math.PI) : 0;
 
     (st.project.sources || []).forEach((row, idx) => {
-      const [name, l, x, y, a, c, pw] = row;
+      const [name, l, x, y, a, c, pw] = editedMarker('source', idx, row, 2);
       const isHere = l === activeL1;
       const sel = st.view.selectedItem?.kind === 'source' && st.view.selectedItem?.index === idx;
       const [sx, sy] = this.pcbToScreen(x - a / 2, y + c / 2);
@@ -1202,7 +1308,7 @@ export class PCBEditor2D {
 
     // 7. Probes
     (st.project.probes || []).forEach((row, idx) => {
-      const [name, l, x, y, a, c] = row;
+      const [name, l, x, y, a, c] = editedMarker('probe', idx, row, 2);
       if (l !== activeL1) return;
       const sel = st.view.selectedItem?.kind === 'probe' && st.view.selectedItem?.index === idx;
       const [sx, sy] = this.pcbToScreen(x, y);
@@ -1237,7 +1343,8 @@ export class PCBEditor2D {
     const elCfg = st.project.electrical;
     if (elCfg) {
       if (!(st.project.files && st.project.files.length > 0)) {
-        (elCfg.rects || []).forEach((r, idx) => {
+        (elCfg.rects || []).forEach((item, idx) => {
+          const r = editedElectrical('el_rect', idx, item);
           const isHere = r.layer === activeL1;
           const [sx, sy] = this.pcbToScreen(r.x_mm - r.w_mm / 2, r.y_mm + r.h_mm / 2);
           ctx.fillStyle = isHere ? 'rgba(217, 119, 6, 0.30)' : 'rgba(217, 119, 6, 0.08)';
@@ -1248,9 +1355,7 @@ export class PCBEditor2D {
           ctx.strokeRect(sx, sy, r.w_mm * scale, r.h_mm * scale);
           ctx.setLineDash([]);
           if (isHere) {
-            ctx.fillStyle = '#fde68a';
-            ctx.font = '10px "IBM Plex Mono", monospace';
-            ctx.fillText(`Cu${idx + 1}`, sx + 3, sy + 11);
+            this._drawPillLabel(ctx, `Cu${idx+1}`, sx+2, sy-5, { ...markerColors, border: '#f59e0b' });
           }
         });
         (elCfg.via_arrays || []).forEach((va) => {
@@ -1276,12 +1381,13 @@ export class PCBEditor2D {
         });
       }
 
-      (activeNetwork(elCfg, st.view.networkIndex).ports || []).forEach((port) => {
+      (activeNetwork(elCfg, st.view.networkIndex).ports || []).forEach((item, idx) => {
+        const port = editedElectrical('el_port', idx, item);
         const isIn = port.role === 'in';
         const isHere = port.layer === activeL1 || port.via_index != null;
         const fillCol = isIn ? 'rgba(16, 185, 129, 0.30)' : 'rgba(56, 189, 248, 0.30)';
         const strokeCol = isIn ? '#10b981' : '#38bdf8';
-        const textCol = isIn ? '#a7f3d0' : '#bae6fd';
+        const portColors = { ...markerColors, border: strokeCol };
         if (port.via_index != null) {
           const viaPt = vias[port.via_index];
           const vx = viaPt ? viaPt[0] : port.x_mm;
@@ -1294,9 +1400,7 @@ export class PCBEditor2D {
           ctx.arc(sx, sy, Math.max(6, 0.6 * scale), 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
-          ctx.fillStyle = textCol;
-          ctx.font = '700 10.5px "JetBrains Mono", "Consolas", monospace';
-          ctx.fillText(`${port.name}(V${port.via_index})`, sx + 8, sy - 4);
+          this._drawPillLabel(ctx, `${port.name}(V${port.via_index})`, sx+8, sy-4, portColors);
         } else if (port.w_mm > 0 && port.h_mm > 0) {
           const [sx, sy] = this.pcbToScreen(port.x_mm - port.w_mm / 2, port.y_mm + port.h_mm / 2);
           ctx.fillStyle = isHere ? fillCol : 'rgba(148, 163, 184, 0.08)';
@@ -1305,11 +1409,7 @@ export class PCBEditor2D {
           ctx.fillRect(sx, sy, port.w_mm * scale, port.h_mm * scale);
           ctx.strokeRect(sx, sy, port.w_mm * scale, port.h_mm * scale);
           if (isHere) {
-            this._drawPillLabel(ctx, port.name, sx + 2, sy - 5, {
-              bg: 'rgba(15, 23, 42, 0.86)',
-              fg: textCol,
-              border: strokeCol,
-            });
+            this._drawPillLabel(ctx, port.name, sx+2, sy-5, portColors);
           }
         } else if (isHere) {
           const [sx, sy] = this.pcbToScreen(port.x_mm, port.y_mm);
@@ -1320,9 +1420,7 @@ export class PCBEditor2D {
           ctx.arc(sx, sy, 7, 0, Math.PI * 2);
           ctx.stroke();
           ctx.setLineDash([]);
-          ctx.fillStyle = '#fde68a';
-          ctx.font = '700 10.5px "IBM Plex Mono", monospace';
-          ctx.fillText(`${port.name}(点预览)`, sx + 9, sy + 3);
+          this._drawPillLabel(ctx, `${port.name}(点预览)`, sx+9, sy+3, portColors);
         }
       });
 
@@ -1528,7 +1626,7 @@ export class PCBEditor2D {
     const regionConfig = st.project.electrical;
     if (regionConfig?.enabled && regionConfig.thermal_mode === 'region' && regionConfig.action !== 'dc' &&
         this.dragState?.kind !== 'el_region') {
-      const [cx, cy, rw, rh] = regionConfig.region_mm || [];
+      const [cx, cy, rw, rh] = editedMarker('el_region', 0, regionConfig.region_mm || [], 0);
       if ([cx, cy, rw, rh].every(Number.isFinite) && rw > 0 && rh > 0 && cx >= rw/2 && cy >= rh/2 &&
           cx + rw/2 <= w + 1e-9 && cy + rh/2 <= h + 1e-9) {
         const [left, top] = this.pcbToScreen(cx - rw/2, cy + rh/2);
@@ -1543,18 +1641,19 @@ export class PCBEditor2D {
         ctx.strokeStyle = '#e4b4ff';
         ctx.strokeRect(left, top, rw * scale, rh * scale);
         const label = `加密区  ${+rw.toFixed(3)} × ${+rh.toFixed(3)} mm`;
-        ctx.font = '600 12px "Microsoft YaHei", sans-serif';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        const tw = ctx.measureText(label).width + 12;
-        const tx = Math.min(left, cssW - tw), ty = top < 22 ? top : top - 21;
-        ctx.fillStyle = '#392452';
-        ctx.fillRect(tx, ty, tw, 21);
-        ctx.fillStyle = '#f4eaff';
-        ctx.fillText(label, tx + 6, ty + 10);
+        this._drawPillLabel(ctx, label, left, top-5, { ...markerColors, border: '#a78bfa' });
         ctx.restore();
       }
     }
+
+    const editing = this.dragState?.type === 'transform' && this.dragState.preview;
+    const selected = editing || this._selectedRect();
+    for (const pos of handles(selected, scale)) {
+      const [x, y] = this.pcbToScreen(pos.x, pos.y);
+      this.labelBoxes.push({ x: x-4, y: y-4, width: 8, height: 8 });
+    }
+    for (const args of this.labels) this._paintPill(...args);
+    this._drawSelection(ctx, selected, scale);
 
     // 9. Active draw rubber-band box
     if (this.dragState && this.dragState.type === 'draw') {
@@ -1569,16 +1668,7 @@ export class PCBEditor2D {
       ctx.setLineDash([]);
     }
 
-    // Ruler / dimensions caption (shifted left of clickable zoom pill)
-    ctx.fillStyle = isLightBg ? '#334155' : '#c4c7ce';
-    ctx.font = '600 11px "JetBrains Mono", "Consolas", monospace';
-    ctx.textAlign = 'right';
-    ctx.fillText(
-      `L${activeL1}/${totalLayers} · ${w.toFixed(1)} × ${h.toFixed(1)} mm`,
-      cssW - 68,
-      cssH - 13
-    );
-    ctx.textAlign = 'left';
+    if (this.dragState?.preview) this._drawDimensions(ctx, this.dragState);
     const zoomBtn = typeof document !== 'undefined' ? document.getElementById('btnZoomBadge2D') : null;
     if (zoomBtn) {
       zoomBtn.textContent = `${(st.view.zoom2d || 1).toFixed(2)}×`;

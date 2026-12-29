@@ -467,7 +467,7 @@ export function renderCouplingMatrix(container, resultData, project) {
   if (!container) return;
   if (!resultData || !resultData.steady) {
     container.innerHTML =
-      '<p style="color:#94a3b8;font-size:13px;">完成仿真后此处展示热源-测点稳态热阻 / 温升耦合矩阵（在「单器件 1 W 矩阵」模式下为标准 K/W 热耦合矩阵）。</p>';
+      '<p class="matrix-note">完成仿真后此处展示热源与测点的热耦合矩阵。</p>';
     return;
   }
 
@@ -478,7 +478,7 @@ export function renderCouplingMatrix(container, resultData, project) {
   const cols = (project.probes || []).map((p) => p[0]);
   if (!cols.length) {
     container.innerHTML =
-      '<p style="color:#94a3b8;font-size:13px;">当前未配置测温点，热耦合矩阵需至少 1 个测温点；全板温度场请在 2D / 3D 视图查看。</p>';
+      '<p class="matrix-note">请添加测温点以查看热耦合矩阵。</p>';
     return;
   }
   const mat = resultData.steady;
@@ -489,7 +489,7 @@ export function renderCouplingMatrix(container, resultData, project) {
   }
 
   const header = `<tr><th>激励热源 \\ 测点 (${isUnit ? 'K/W' : 'ΔT K'})</th>${cols
-    .map((c) => `<th>${c}</th>`)
+    .map((c) => `<th>${escapeSvgText(c)}</th>`)
     .join('')}</tr>`;
 
   const body = mat
@@ -497,21 +497,21 @@ export function renderCouplingMatrix(container, resultData, project) {
       const cells = r
         .map((v) => {
           const alpha = Math.min(0.68, Math.max(0.05, (v / maxVal) * 0.68));
-          return `<td style="background:rgba(13, 148, 136, ${alpha.toFixed(2)});color:#f8fafc;">${Number(
+          return `<td style="--matrix-cell-opacity:${alpha.toFixed(2)}">${Number(
             v
           ).toFixed(2)}</td>`;
         })
         .join('');
-      return `<tr><th style="text-align:left;">${rows[ri] || `Case ${ri + 1}`}</th>${cells}</tr>`;
+      return `<tr><th scope="row">${escapeSvgText(rows[ri] || `工况 ${ri + 1}`)}</th>${cells}</tr>`;
     })
     .join('');
 
   container.innerHTML = `
-    <div style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-      <strong style="font-size:13px;color:#f1f5f9;">${
+    <div class="matrix-caption">
+      <strong>${
         isUnit ? '三相桥多热源稳态热耦合阻抗矩阵 Z_ij (K/W)' : '当前负载工况各测点稳态温升 ΔT (K)'
       }</strong>
-      <span style="font-size:11.5px;color:#94a3b8;">${
+      <span>${
         isUnit
           ? '主对角线为自热阻，非对角线为相邻 MOS / 分流电阻间的热耦合强度'
           : '如需查看每个器件 1 W 独立耦合阻抗，请在「求解设置」切换为单器件 1 W 矩阵模式'

@@ -1,0 +1,189 @@
+{
+  "base_revision": "49ffa34",
+  "case": "benchmark_bldc_pulse.reconstructed + load_focus, Windows x64, native GPU, single BLAS thread",
+  "notes": "Independent timings. No paired CPU field retained. Rejection occurred before adding per-rejection host snapshots.",
+  "cpu_attempt": {
+    "status": "incomplete",
+    "reason": "Main transient CPU fallback observed during GPU run, interrupted before final report",
+    "guard_reason": null,
+    "cpu_reference_wall_s": 410.7009495999955,
+    "cpu_reference_cpu_s": 393.0625,
+    "gpu_requested": true,
+    "observed_cpu_main_start_s": 0.0228310502283105,
+    "peak_rss_at_stop_bytes": 1618591744
+  },
+  "earlier_gpu_attempt": {
+    "status": "fallback",
+    "stopped_before_cpu_retry": true,
+    "acceleration": {
+      "requested": "gpu",
+      "actual": "mixed",
+      "gpu_calls": 84,
+      "cpu_calls": 1,
+      "cpu_probe_hits": 0,
+      "cpu_probe_factors": 0,
+      "gpu_seconds": 44.019795300177066,
+      "main": {
+        "factors": 84,
+        "reuse": 0,
+        "max_l1_W": 2.0558565238829214e-12,
+        "refactors": 83,
+        "max_scaled_residual": 5.597521690741962e-15,
+        "max_balance_W": 2.3405779538203364e-14
+      },
+      "probe": {
+        "factors": 0,
+        "reuse": 0,
+        "max_l1_W": 0.0
+      },
+      "experimental_extended": true,
+      "max_nodes": 700000,
+      "variable_copper": true,
+      "host_required_bytes": 2753152768,
+      "visible_devices": 1,
+      "device_candidates": [
+        {
+          "device_index": 0,
+          "device_pci_bus_id": "0000:01:00.0",
+          "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+          "total_mib": 8151,
+          "start_free_mib": 6098,
+          "reserve_mib": 3072,
+          "budget_mib": 2048
+        }
+      ],
+      "device_selection": "auto",
+      "device_index": 0,
+      "device_pci_bus_id": "0000:01:00.0",
+      "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+      "total_mib": 8151,
+      "start_free_mib": 6098,
+      "reserve_mib": 3072,
+      "budget_mib": 2048,
+      "device_reason": "highest guarded budget, then free and total memory",
+      "fallback": "quadtree_host_budget",
+      "min_free_mib": 4966,
+      "observed_delta_mib": 1132
+    }
+  },
+  "completed_diagnostic": {
+    "status": "diagnostic_only",
+    "paired": false,
+    "path": "native",
+    "nodes": 637882,
+    "measurements": {
+      "wall_s": 198.61404049998964,
+      "cpu_s": 190.796875,
+      "exclusive_wall_s": {
+        "prepare.other": 2.961933799961116,
+        "prepare.factor": 0.011402600008295849,
+        "prepare.tree_checks": 0.20917590000317432,
+        "prepare.leaves": 0.0722578999993857,
+        "prepare.reference_dof": 0.17395770002622157,
+        "prepare.thermal_assembly": 3.189168199984124,
+        "prepare.map": 0.16197570000076666,
+        "steady.other": 10.675939999928232,
+        "steady.dc_load": 0.2900239000155125,
+        "steady.boundary": 0.3798003999982029,
+        "steady.copper_k": 1.6007241000479553,
+        "steady.resample": 0.286133300018264,
+        "main.other": 127.06130740005756,
+        "main.assemble": 5.002551400160883,
+        "main.boundary": 8.058471699681832,
+        "main.copper_k": 29.95028960003401,
+        "main.dc_load": 7.969603300123708,
+        "event.events": 0.34867889995803125,
+        "main.resample": 0.0024910999927669764,
+        "pack.other": 0.02887509998981841,
+        "report.other": 0.004087199980858713,
+        "report.electrical_report": 0.17519130001892336
+      },
+      "meshes": [
+        {
+          "leaves": 91126,
+          "faces": 193714,
+          "nodes": 637882,
+          "nnz": 4451486,
+          "topology_sha256": "e0e1b694b0f32c44f3da76fa828cb8b6e8d78784e00a8170325c539d5cdd278e",
+          "solver": "cg",
+          "extra_level": 2,
+          "copper_scale": false
+        }
+      ],
+      "process_peak_rss_bytes": 1515778048.0
+    },
+    "acceleration": {
+      "requested": "gpu",
+      "actual": "gpu",
+      "gpu_calls": 229,
+      "cpu_calls": 0,
+      "cpu_probe_hits": 0,
+      "cpu_probe_factors": 0,
+      "gpu_seconds": 111.45919730004971,
+      "main": {
+        "factors": 229,
+        "reuse": 0,
+        "max_l1_W": 2.0587292312493823e-12,
+        "refactors": 228,
+        "max_scaled_residual": 5.601545498905515e-15,
+        "max_balance_W": 2.318234975495663e-14
+      },
+      "probe": {
+        "factors": 0,
+        "reuse": 0,
+        "max_l1_W": 0.0
+      },
+      "experimental_extended": true,
+      "max_nodes": 700000,
+      "variable_copper": true,
+      "host_required_bytes": 2752435968,
+      "visible_devices": 1,
+      "device_candidates": [
+        {
+          "device_index": 0,
+          "device_pci_bus_id": "0000:01:00.0",
+          "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+          "total_mib": 8151,
+          "start_free_mib": 6527,
+          "reserve_mib": 3072,
+          "budget_mib": 2048
+        }
+      ],
+      "device_selection": "auto",
+      "device_index": 0,
+      "device_pci_bus_id": "0000:01:00.0",
+      "device_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+      "total_mib": 8151,
+      "start_free_mib": 6527,
+      "reserve_mib": 3072,
+      "budget_mib": 2048,
+      "device_reason": "highest guarded budget, then free and total memory",
+      "host_rss_samples": {
+        "initial": {
+          "call": 1,
+          "before_bytes": 526921728,
+          "after_bytes": 1168191488,
+          "delta_bytes": 641269760
+        },
+        "subsequent": {
+          "call": 12,
+          "before_bytes": 1383813120,
+          "after_bytes": 1388920832,
+          "delta_bytes": 5107712
+        }
+      },
+      "min_free_mib": 5213,
+      "observed_delta_mib": 1314
+    },
+    "balance_W": 5.800915303666443e-15,
+    "electrical": {
+      "peak_C": 25.887846658774972,
+      "max_drop_mV": 21.64321289760084,
+      "copper_W": 0.1731457031808033,
+      "projected_W": 0.1731457031808033,
+      "exceeded": false,
+      "first_exceeded": null,
+      "substeps_accepted": 109
+    }
+  }
+}

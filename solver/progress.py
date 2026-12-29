@@ -93,6 +93,7 @@ _ALLOWED_FIELDS = frozenset({
     'native_threads',
     'gpu_pci_bus_id',
     'gpu_device_name',
+    'gpu_solver',
     'requested_backend',
     'actual_backend',
     'fallback_reason',
@@ -232,7 +233,8 @@ class _Scope:
         st = self.state
         # The desktop caches the plan at task entry. Avoid repeating it in
         # detailed events so a translated diagnostic fits the 1 KiB envelope.
-        hardware = {k: st[k] for k in ('native_threads', 'gpu_pci_bus_id', 'gpu_device_name') if k in st}
+        hardware = {k: st[k] for k in ('native_threads', 'gpu_pci_bus_id', 'gpu_device_name', 'gpu_solver')
+                    if k in st}
         send_plan = self.phase_idx <= 1 or not (
             st.get('adaptive_solver') or st.get('message') or self.sub_state_stack or hardware)
         return {

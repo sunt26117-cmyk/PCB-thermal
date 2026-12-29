@@ -22,6 +22,7 @@ export function createDefaultElectrical() {
     auto_time_step: false,
     fast_pulse_cpu: false,
     variable_copper_amg: false,
+    reuse_thermal_pattern: false,
     bordered_amg_cpu: false,
     krylov_history: false,
     fast_pulse_reference: false,
@@ -205,6 +206,7 @@ export function normalizeElectrical(raw) {
     auto_time_step: raw.auto_time_step === true,
     fast_pulse_cpu: raw.fast_pulse_cpu === true,
     variable_copper_amg: raw.variable_copper_amg === true,
+    reuse_thermal_pattern: raw.reuse_thermal_pattern === true,
     bordered_amg_cpu: raw.bordered_amg_cpu === true,
     krylov_history: raw.krylov_history === true,
     fast_pulse_reference: raw.fast_pulse_reference === true,
@@ -219,6 +221,7 @@ export function normalizeElectrical(raw) {
       enabled: Boolean(raw.adaptive_mesh?.enabled),
       ...(raw.adaptive_mesh?.load_focus === true && { load_focus: true }),
       ...(raw.adaptive_mesh?.source_edge_detail === true && { source_edge_detail: true }),
+      ...(raw.adaptive_mesh?.source_patch_detail === true && { source_patch_detail: true }),
       ...(['auto','cg','direct'].includes(raw.adaptive_mesh?.solver) && {solver:raw.adaptive_mesh.solver}),
       ...(Number.isInteger(raw.adaptive_mesh?.max_extra_level) &&
          {max_extra_level: Math.max(0, Math.min(2, raw.adaptive_mesh.max_extra_level))}),
@@ -270,6 +273,7 @@ export function serializeElectricalConfig(raw) {
     ...(norm.auto_time_step && { auto_time_step: true }),
     ...(norm.fast_pulse_cpu && { fast_pulse_cpu: true }),
     ...(norm.variable_copper_amg && { variable_copper_amg: true }),
+    ...(norm.reuse_thermal_pattern && { reuse_thermal_pattern: true }),
     ...(norm.bordered_amg_cpu && { bordered_amg_cpu: true }),
     ...(norm.krylov_history && { krylov_history: true }),
     ...(norm.fast_pulse_reference && { fast_pulse_reference: true }),
@@ -439,15 +443,27 @@ export function fixedTreeCoefficients(project) {
 
 // Mirrors engine.solve_prepared before the native size, budget, and residual
 // checks. This is eligibility only. A separate explicit opt-in is required.
-export function variableCopperCandidate(project) {
+function bareCopperPulse(project) {
   const el = project.electrical;
   const nl = project.nonlinear;
   return project.runMode === 'pulse' && el?.enabled === true && el.action === 'coupled'
-    && el.thermal_mode === 'smart' && el.transient_backend === 'cpu' && el.fast_pulse_cpu === true
-    && !el.quadtree_gpu && !el.auto_time_step && !el.additional_networks?.length
+    && el.thermal_mode === 'smart' && !el.auto_time_step && !el.additional_networks?.length
     && nl?.enabled === true && nl.copperK?.enabled === true && Number(nl.copperK.level ?? 1) === 1
     && !treeFilmChanges(nl) && (project.environment?.mode ?? 'bare') === 'bare'
     && !project.ecu?.enabled && !project.heatsinkBlocks?.length && !project.sources?.length;
+}
+
+export function variableCopperCandidate(project) {
+  const el = project.electrical;
+  return bareCopperPulse(project) && el.transient_backend === 'cpu'
+    && el.fast_pulse_cpu === true && !el.quadtree_gpu;
+}
+
+export function pulseReuseCandidate(project) {
+  const el = project.electrical;
+  if (!globalThis.window?.__NATIVE_DESKTOP__ || !bareCopperPulse(project)) return false;
+  if (el.transient_backend === 'cpu') return variableCopperCandidate(project) && el.variable_copper_amg === true;
+  return el.transient_backend === 'gpu' && el.quadtree_gpu === true && el.quadtree_gpu_extended === true;
 }
 
 // The solver verifies the assembled matrix and memory budget independently.
@@ -492,13 +508,43 @@ export function renderStageArchive(target, archive) {
   ].filter(Boolean).join('\n');
 }
 
+export function sourcePatchCandidate(project, action = project.electrical?.action) {
+  const el = project.electrical;
+  return Boolean(globalThis.window?.__NATIVE_DESKTOP__ && el?.enabled === true
+    && ['coupled', 'ampacity'].includes(action) && el.thermal_mode === 'smart'
+    && project.runMode === 'steady' && Array.isArray(project.files) && project.files.length
+    && (project.environment?.mode ?? 'bare') === 'bare' && !project.ecu?.enabled
+    && !project.heatsinkBlocks?.length && !el.additional_networks?.length);
+}
+
+export function sourcePatchResultLabel(status) {
+  if (!status || typeof status !== 'object') return '';
+  const reason = typeof status.reason === 'string' ? status.reason.trim() : '';
+  const positive = value => Number.isFinite(value) && value > 0;
+  const pitch = positive(status.native_mm) ? `${+(status.native_mm * 1000).toFixed(3)} μm` : '';
+  const scale = positive(status.scale) ? `${status.scale}×` : '';
+  const resolution = pitch && scale ? `${pitch}（${scale}）` : pitch || scale;
+  const details = [
+    resolution,
+    positive(status.sampled_mm2) && `${+status.sampled_mm2.toFixed(3)} mm²`,
+    positive(status.leaves) && `${status.leaves.toLocaleString('zh-CN')} 个叶元`,
+    positive(status.halo) && `${status.halo} 圈缓冲`,
+  ].filter(Boolean);
+  if (status.active === true) return ['已启用', ...details, reason].filter(Boolean).join(' · ');
+  return [reason ? '已回退' : '沿用原网格', reason, details.length && `候选网格 ${details.join(' · ')}`]
+    .filter(Boolean).join(' · ');
+}
+
 // Called for the submitted solve only. Probes and geometry previews never wait.
 export function configureMeshReview(project, electrical, native, saveStageData = false) {
   if (!native || electrical?.action !== 'coupled' || !['steady', 'pulse'].includes(project.runMode)
       || !['smart', 'region'].includes(electrical.thermal_mode)) return false;
   if (project.electrical.pause_after_mesh === true) electrical.pause_after_mesh = true;
   // Never read the archive opt-in from imported or recovered project data.
-  if (saveStageData === true) electrical.save_stage_data = true;
+  if (saveStageData === true) {
+    electrical.save_stage_data = true;
+    if (electrical.adaptive_mesh?.source_patch_detail) delete electrical.adaptive_mesh.source_patch_detail;
+  }
   return true;
 }
 
@@ -559,6 +605,13 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
           if (el.cpu_chebyshev) out.cpu_chebyshev = true;
         }
       }
+      if (el.reuse_thermal_pattern && pulseReuseCandidate(project)) {
+        out.reuse_thermal_pattern = true;
+        if (out.quadtree_gpu_extended) {
+          out.cudss_refine_reuse = true;
+          out.cache_gpu_symmetry = true;
+        }
+      }
     }
     if (mode !== 'legacy') out.thermal_mode = mode;
     if (mode === 'smart' || mode === 'region' || (mode === 'legacy' && el.adaptive_mesh.enabled)) {
@@ -569,6 +622,7 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
         delete out.adaptive_mesh.load_focus;
       if (!globalThis.window?.__NATIVE_DESKTOP__ || !hasGerber || mode === 'legacy')
         delete out.adaptive_mesh.source_edge_detail;
+      if (!sourcePatchCandidate(project, action)) delete out.adaptive_mesh.source_patch_detail;
       // Native acceleration is available only along the iterative path.
       // Never change the ordinary auto/direct policy for other requests.
       if (out.fast_pulse_cpu || out.quadtree_gpu) out.adaptive_mesh.solver = 'cg';

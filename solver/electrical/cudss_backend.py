@@ -256,6 +256,59 @@ class Monitor:
             self.stats['cleanup_error'] = 'NVML monitor shutdown timed out'
 
 
+class SymmetryIndex:
+    """Optional lookup for an already validated, fixed, canonical CSR graph.
+
+    The caller still compares the full sparsity pattern to a private snapshot
+    before every use. Only exact numerical equality can skip the subtraction.
+    """
+    def __init__(self, stats):
+        self.enabled = stats.get('cache_gpu_symmetry') is True
+        self.pairs = None
+
+    @staticmethod
+    def _build(m):
+        from pcbthermal import memory
+        n = m.shape[0]
+        # Budget the transient transpose, row map and gathered values on top
+        # of the usual extended-solve host reserve. Failing this optional
+        # check leaves the original sparse symmetry check in place.
+        required = memory.process_rss_bytes() + 512*MIB + 208*(m.nnz + n)
+        if not memory.check_desktop_budget('gpu_symmetry_index', required)[0]:
+            return None
+        if not (sp.isspmatrix_csr(m) and m.has_canonical_format and m.nnz <= np.iinfo(np.int32).max):
+            return None
+        labels = sp.csr_matrix((np.arange(m.nnz, dtype=np.int32), m.indices, m.indptr),
+                               shape=m.shape, copy=False)
+        transposed = labels.T.tocsr()
+        if not (np.array_equal(m.indptr, transposed.indptr) and np.array_equal(m.indices, transposed.indices)):
+            return None
+        upper = np.flatnonzero(m.indices > np.repeat(np.arange(n, dtype=np.int32), np.diff(m.indptr)))
+        return upper.astype(np.int32), transposed.data[upper]
+
+    def check(self, m, stats):
+        start = monotonic()
+        equal = False
+        if self.enabled:
+            try:
+                if self.pairs is None:
+                    self.pairs = self._build(m)
+                    if self.pairs is None:
+                        self.enabled = False
+                    else:
+                        stats['symmetry_index_bytes'] = sum(x.nbytes for x in self.pairs)
+                if self.pairs is not None:
+                    forward, reverse = self.pairs
+                    equal = np.array_equal(m.data[forward], m.data[reverse])
+                    if equal:
+                        stats['symmetry_hits'] = stats.get('symmetry_hits', 0) + 1
+            except MemoryError:
+                self.enabled = False
+                self.pairs = None
+        check((equal or abs(m - m.T).max() < 1e-13) and m.diagonal().min() > 0, 'non-SPD candidate')
+        stats['symmetry_seconds'] = stats.get('symmetry_seconds', 0.) + (monotonic() - start)
+
+
 class Slot:
     """One immutable host snapshot and one numeric factor for a fixed pattern."""
     def __init__(self, owner):
@@ -264,6 +317,8 @@ class Slot:
         self.guard = owner.monitor.guard
         self.stack = ExitStack()
         self.prev = None
+        self.factor_stage = None
+        self.symmetry = SymmetryIndex(owner.stats)
         self.extended = owner.stats.get('experimental_extended') is True
         self.upper_mask = None
         self.h, self.cfg, self.data, self.a, self.x, self.b = (P() for _ in range(6))
@@ -286,12 +341,17 @@ class Slot:
         return size.value
 
     def phase(self, phase):
+        start = monotonic()
         call(self.ds.cudssExecute, self.h, phase, self.cfg, self.data, self.a, self.x, self.b)
         call(self.cu.cudaDeviceSynchronize)
         self.guard()
         if phase != 3:
             info = I()
             check(self.get(0, info) >= 4 and info.value == 0, 'cuDSS numerical failure')
+        if self.extended:
+            main = self.owner.stats['main']
+            key = {3: 'analysis', 4: 'factor', 8: 'refactor', 1008: 'solve'}[phase] + '_seconds'
+            main[key] = main.get(key, 0.) + monotonic() - start
 
     def setup(self, upper):
         n = upper.shape[0]
@@ -318,13 +378,78 @@ class Slot:
         check(self.get(12, estimates) >= 16 and min(estimates[:2]) > 0, 'no cuDSS memory estimate')
         self.guard(max(estimates[:2]) + 320*MIB)
 
-    def solve(self, matrix, rhs, stats):
+    def _factored_solve(self, b):
+        y = np.empty_like(b)
+        self.copy(self.pb, b)
+        self.phase(1008)  # all solve phases, including the device and VRAM checks
+        call(self.cu.cudaMemcpy, P(y.ctypes.data), self.px, Z(y.nbytes), 2)
+        return y
+
+    @staticmethod
+    def _dominance_floor(m, floor):
+        # A strict row-dominance bound also covers non-Laplacian perturbations.
+        # Positive diagonals have already been checked, so all rows are nonempty.
+        # Subtract a conservative FP64 row summation / cancellation allowance.
+        mass = np.add.reduceat(np.abs(m.data), m.indptr[:-1])
+        degree = int(np.diff(m.indptr).max())
+        margin = 2. * m.diagonal() - mass
+        margin -= (degree + 4) * np.finfo(np.float64).eps * mass
+        return min(float(margin.min()), floor)
+
+    def _refine(self, m, b, floor, stats):
+        """Use the retained factor as an inverse for up to two error equations.
+
+        The original factor and its host snapshot must remain paired. Never
+        install the new operator on the GPU until a real refactor is needed.
+        """
+        stats['refinement_attempts'] = stats.get('refinement_attempts', 0) + 1
+        floor = self._dominance_floor(m, floor)
+        if not floor > 0:
+            stats['refinement_rejected'] = stats.get('refinement_rejected', 0) + 1
+            return None
+        y = self._factored_solve(b)
+        previous = np.inf
+        for iteration in range(3):
+            if not np.isfinite(y).all():
+                break
+            r = b - m @ y
+            error = float(np.linalg.norm(r, 1))
+            if not error < previous:
+                break
+            # C/dt + w*K is a grounded graph Laplacian plus positive mass.
+            # Use a separate temperature-increment check in addition to the
+            # full caller-side FP64 checks on residual and energy balance.
+            if error < 1.e-12:
+                estimate = float(np.max(np.abs(r))) / floor
+                if estimate < 1.e-9:
+                    stats['refinement_accepted'] = stats.get('refinement_accepted', 0) + 1
+                    stats['max_refinement_K'] = max(stats.get('max_refinement_K', 0.), estimate)
+                    stats['max_l1_W'] = max(stats['max_l1_W'], error)
+                    return y
+            if iteration == 2:
+                break
+            previous = error
+            stats['refinement_corrections'] = stats.get('refinement_corrections', 0) + 1
+            y += self._factored_solve(r)
+        # A poor inverse only costs an attempt. Re-factor this very matrix,
+        # then solve the original right-hand side, not the last residual.
+        stats['refinement_rejected'] = stats.get('refinement_rejected', 0) + 1
+        return None
+
+    def solve(self, matrix, rhs, stats, *, stage=None):
         self.owner.check_device()
         self.guard(64*MIB)
-        # Keep a private snapshot even when the caller updates CSR data in place.
-        m = matrix.tocsr(copy=True) if self.extended else matrix.tocsc(copy=True)
-        m.sum_duplicates()
-        m.sort_indices()
+        if not (self.extended and self.owner.stats.get('cudss_refine_reuse') is True):
+            stage = None
+        # Borrow the live operator only for the duration of this call. A factor
+        # always owns its own independent copy, even for mutable caller CSR.
+        borrowed = stage is not None and sp.isspmatrix_csr(matrix) and matrix.has_canonical_format
+        if borrowed:
+            m = matrix
+        else:
+            m = matrix.tocsr(copy=True) if self.extended else matrix.tocsc(copy=True)
+            m.sum_duplicates()
+            m.sort_indices()
         b = np.ascontiguousarray(rhs)
         n = m.shape[0]
         check(m.shape == (n, n) and b.shape == (n,) and m.dtype == b.dtype == np.float64
@@ -334,7 +459,15 @@ class Slot:
             check(m.shape == self.prev.shape and np.array_equal(m.indptr, self.prev.indptr)
                   and np.array_equal(m.indices, self.prev.indices), 'matrix pattern changed')
         if first or not np.array_equal(m.data, self.prev.data):
-            check(abs(m-m.T).max() < 1e-13 and m.diagonal().min() > 0, 'non-SPD candidate')
+            if self.extended:
+                self.symmetry.check(m, stats)
+            else:
+                check(abs(m-m.T).max() < 1e-13 and m.diagonal().min() > 0, 'non-SPD candidate')
+            if (not first and stage is not None and stage == self.factor_stage
+                    and stage[-1] > 0 and np.isfinite(stage).all()):
+                y = self._refine(m, b, stage[-1], stats)
+                if y is not None:
+                    return y
             if self.upper_mask is not None:
                 # Canonical CSR and the full pattern comparison above guarantee
                 # identical row/column ordering. Gather fresh values for K(T).
@@ -352,16 +485,14 @@ class Slot:
                     self.copy(self.values, u.data)
             self.guard(128*MIB)
             self.phase(4 if first else 8)
-            self.prev = m
+            self.prev = m.copy() if borrowed else m
+            self.factor_stage = stage
             stats['factors'] += 1
             if not first and self.extended:
                 stats['refactors'] += 1
         else:
             stats['reuse'] += 1
-        y = np.empty_like(b)
-        self.copy(self.pb, b)
-        self.phase(1008)  # all solve phases
-        call(self.cu.cudaMemcpy, P(y.ctypes.data), self.px, Z(y.nbytes), 2)
+        y = self._factored_solve(b)
         err = float(np.linalg.norm(matrix @ y - b, 1))
         check(np.isfinite(y).all() and err < 1e-10, 'cuDSS residual rejected')
         stats['max_l1_W'] = max(stats['max_l1_W'], err)
@@ -370,6 +501,7 @@ class Slot:
     def close(self):
         self.prev = None
         self.upper_mask = None
+        self.symmetry.pairs = None
         self.stack.close()
 
 
@@ -416,14 +548,15 @@ class Session:
         check(active.value == self.index and _cuda_bus(self.cu, active.value) == self.bus,
               'CUDA selected a different device')
 
-    def solve(self, matrix, rhs, probe):
+    def solve(self, matrix, rhs, probe, *, stage=None):
         if probe and self.skip_probe:
             self.monitor.guard()
             return None
         if probe not in self.slots:
             self.slots[probe] = Slot(self)
         try:
-            return self.slots[probe].solve(matrix, rhs, self.stats['probe' if probe else 'main'])
+            return self.slots[probe].solve(matrix, rhs, self.stats['probe' if probe else 'main'],
+                                           stage=None if probe else stage)
         except NoRoom:
             if not probe:
                 raise

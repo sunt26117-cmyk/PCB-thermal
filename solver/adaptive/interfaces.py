@@ -61,13 +61,64 @@ class _FootprintGrid:
         return self.sheet[key[0], cell]
 
 
+def _touches_patch(fine, via, pitch, scale):
+    """Cover the barrel footprint and the longest actual rim ray on either raster."""
+    ray = max(viawell.rim_sampling(p)[1]*p for p in (pitch*1e-3, pitch*1e-3/scale))
+    diameter = via.diameter*1000
+    reach = max(diameter+2*pitch, diameter/2+ray*1000)
+    centre = np.array([via.x, via.y])*1000
+    lo = np.maximum(np.floor((centre-reach)/pitch).astype(int), 0)
+    hi = np.floor((centre+reach)/pitch).astype(int)+1
+    return fine[lo[1]:hi[1], lo[0]:hi[0]].any()
+
+
+def _patch_wells(problem, mesh, grid, records):
+    """Assemble each barrel once, at its local resolution.
+
+    A barrel touching a finer leaf or the artwork seam uses the fine lattice
+    for the entire well. Carry the original via indices into the diagnostics.
+    """
+    from copy import copy
+    scale = mesh.patch_scale
+    fine = mesh.source_edge_mask.copy()
+    x, y = (mesh.origin[mesh.size < scale] // scale).T
+    fine[y, x] = True
+    parent_grid = copy(grid)
+    parent_grid.shape = fine.shape
+    parent_grid.leaf = lambda row, col: grid.leaf(row*scale, col*scale)
+    coarse, local = [], []
+    p = mesh.contact_parent.pitch
+    for i, via in enumerate(problem.vias):
+        (local if _touches_patch(fine, via, p, scale) else coarse).append(i)
+    mesh.patch_status.update(fine_vias=len(local), exterior_vias=len(coarse))
+    for group, view, step in ((coarse, parent_grid, scale), (local, grid, 1)):
+        if not group:
+            continue
+        sub = copy(problem)
+        sub.vias = [problem.vias[i] for i in group]
+        if step > 1:
+            sub.imported = mesh.contact_parent.problem.imported
+        part = {} if records is not None else None
+        blocks, _ = viawell.build(sub, problem.board.gap_thicknesses(), view, view,
+                                  *(mesh.pitch*step), *view.shape[::-1], 0.,
+                                  point_map=False, records=part)
+        if part is not None:
+            for key, ((rows, cols, weights), gap, well, shares) in part.items():
+                records[group[key]] = ((rows*step, cols*step, weights), gap, well, shares)
+        for rows, cols, weights, matrix in blocks:
+            yield rows*step, cols*step, weights, matrix
+
+
 def _via_links(problem, mesh, sheet, records=None):
     start, end, conductance = [], [], []
     board = problem.board
     if board.layers > 1 and problem.vias:
         grid = _FootprintGrid(mesh, sheet)
-        blocks, _ = viawell.build(problem, board.gap_thicknesses(), grid, grid,
-                                  *mesh.pitch, *mesh.shape[::-1], 0., point_map=False, records=records)
+        if hasattr(mesh, 'patch_scale'):
+            blocks = list(_patch_wells(problem, mesh, grid, records))
+        else:
+            blocks, _ = viawell.build(problem, board.gap_thicknesses(), grid, grid,
+                                      *mesh.pitch, *mesh.shape[::-1], 0., point_map=False, records=records)
         n = len(mesh.size)
         if records is not None:
             for key, ((rows, cols, weights), gap, well, shares) in records.items():
@@ -362,6 +413,32 @@ def apply_exact_width(mesh, exact_entries, foil, foil_copper, thickness, k, copp
             foil_copper[layer, ids] = np.where(w_cu > 0.0, g_cu, 0.0)
 
 
+def _contact_views(mesh):
+    """Partition contact corrections by native artwork, keeping face IDs."""
+    if not hasattr(mesh, 'contact_parent'):
+        yield mesh
+        return
+    from copy import copy
+    from scipy.ndimage import binary_dilation
+    scale = mesh.patch_scale
+    x, y = (mesh.origin // scale).T
+    exterior = (mesh.size >= scale) & ~mesh.source_edge_mask[y, x]
+    parent = copy(mesh)
+    parent.raster_topology = mesh.contact_parent
+    parent.origin = mesh.origin // scale
+    parent.pitch = mesh.pitch*scale
+    parent.size = np.where(exterior, mesh.size//scale, 0)
+    parent.patch_scale = 4
+    parent.source_edge_mask = mesh.parent_edge_mask
+    if parent.source_edge_mask is not None:
+        parent.corner_exclude = binary_dilation(mesh.source_edge_mask, np.ones((3, 3), bool))[y, x]
+    yield parent
+    fine = copy(mesh)
+    # Fine view also owns transitions across the resolution seam.
+    fine.contact_exterior = exterior
+    yield fine
+
+
 def _raster_contacts(mesh, substrate, thickness, resin):
     """Resolve single Cu/resin transitions on equal, raster-aligned cells.
 
@@ -381,6 +458,8 @@ def _raster_contacts(mesh, substrate, thickness, resin):
     if mesh.cover is not None:
         aligned &= mesh.cover == 1.
     allowed = (mesh.size[i] == mesh.size[j]) & aligned[i] & aligned[j]
+    if hasattr(mesh, 'contact_exterior'):
+        allowed &= ~(mesh.contact_exterior[i] & mesh.contact_exterior[j])
     if mesh.face_aperture is not None:
         allowed &= mesh.face_aperture == 1.
     xy = np.rint(xy).astype(np.intp)
@@ -472,8 +551,11 @@ def _gray_corners(mesh, substrate, thickness, resin):
     n = len(native)
     counts = np.bincount(i[faces], minlength=n) + np.bincount(j[faces], minlength=n)
     x, y = mesh.origin.T
+    scale = getattr(mesh, 'patch_scale', 4)
     centres = np.flatnonzero((counts == 4) & (x > 0) & (y > 0) &
-                             (x < rt.nx-1) & (y < rt.ny-1) & selected[y//4, x//4])
+                             (x < rt.nx-1) & (y < rt.ny-1) & selected[y//scale, x//scale])
+    if hasattr(mesh, 'corner_exclude'):
+        centres = centres[~mesh.corner_exclude[centres]]
     if not len(centres):
         return
     for k in rt.source_layers:
@@ -684,9 +766,11 @@ def interfaces(problem, mesh, metal_area=None):
             substrate = np.vstack((substrate, extra*width/(di+dj)))
             foil = np.pad(foil, ((0, len(th)), (0, 0)))
             foil_copper = np.pad(foil_copper, ((0, len(th)), (0, 0)))
-    contacts = tuple(_raster_contacts(mesh, substrate, thickness, k)) if has_raster else ()
+    views = tuple(_contact_views(mesh))
+    contacts = tuple(item for view in views for item in
+                     _raster_contacts(view, substrate, thickness, k)) if has_raster else ()
     add_contact_conductance(foil, contacts, thickness, k, cu_k_full)
-    corners = tuple(_gray_corners(mesh, substrate, thickness, k))
+    corners = tuple(item for view in views for item in _gray_corners(view, substrate, thickness, k))
     add_corner_conductance(foil, corners, thickness, k, cu_k_full)
     if getattr(mesh, 'source_edge_detail', None) is not None:
         stats = mesh.source_edge_detail
