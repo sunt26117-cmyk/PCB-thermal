@@ -3,6 +3,11 @@ name: Windows V24 registered heater contacts
 # Public Gerber and integer geometry only. No thermal solution or interval is imported.
 on:
   workflow_dispatch:
+    inputs:
+      refine:
+        description: Replay the pinned R5 fields and refine up to twice using all three loads
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +24,7 @@ env:
 
 jobs:
   measure:
+    if: inputs.refine != true
     runs-on: windows-2022
     timeout-minutes: 245
     strategy:
@@ -99,3 +105,61 @@ jobs:
           d = json.loads(Path('comparison.json').read_bytes())
           assert d['current_within_gate'], 'Independent intervals disagree by more than 2 percent'
           assert d['thermal_within_gates'], 'At least one registered field misses a thermal gate'
+
+  refine:
+    if: inputs.refine == true
+    permissions:
+      contents: read
+      actions: read
+    runs-on: windows-2022
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 503709801d18dd2fd399bc7c6ce339c2a9175349
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt
+      - run: python -B scripts/refine-v24-registered.py --source pinned --self-test
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52600209776
+          pattern: registered-*
+          path: prior
+      - name: Refine with the union of all 0, 10 and 35 A discrepancies
+        run: python -B scripts/refine-v24-registered.py --source pinned --prior prior --out replay --round 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: replay-reports
+          path: |
+            replay/**/*.json
+            replay/**/SHA256SUMS.txt
+            replay/**/geometry.npz
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: replay-fields
+          path: replay/**/fields.npz
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Check the final fixed-current sensitivity
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          d = json.loads(Path('replay/comparison.json').read_bytes())
+          assert not d['formal_pass'] and not d['ampacity_verified']
+          for r in d['comparisons']:
+              print(r['current_A'], r['nested']['maximum_K'], r['within_thresholds'])
+          assert d['thermal_within_gates'], 'Multiload field sensitivity still exceeds the gates'
