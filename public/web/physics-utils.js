@@ -332,23 +332,26 @@ export function computeHeatsinkEquivalent({
  *  - Measured points format: Ref,Temperature_C,Power_W (OLS linear fit per Ref)
  */
 export function parsePowerCsv(text) {
-  const cleaned = String(text || '')
-    .replace(/^\uFEFF/, '')
-    .trim();
-  if (!cleaned) return { format: 'empty', models: {}, warnings: ['CSV 内容为空'] };
+  const cleaned = String(text || '').replace(/^\uFEFF/, '');
+  if (!cleaned.trim()) return { format: 'empty', models: {}, warnings: ['CSV 内容为空'] };
 
   const lines = cleaned
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('#'));
+    .filter((l) => l.trim() && !l.trimStart().startsWith('#'));
   if (lines.length < 2) {
     return { format: 'invalid', models: {}, warnings: ['CSV 至少需要表头与一行数据'] };
   }
 
-  const splitRow = (line) => line.split(/[,\t;]+/).map((s) => s.trim());
+  // Keep empty fields, including leading and trailing tabs. Collapsing
+  // delimiters turns an absolute W/K slope into a relative coefficient.
+  const splitRow = (line) => line.split(/[,\t;]/).map((s) => s.trim());
   const headers = splitRow(lines[0]).map((h) => h.toLowerCase());
 
-  const findCol = (aliases) => headers.findIndex((h) => aliases.some((a) => h === a || h.includes(a)));
+  const findCol = (aliases) => {
+    const exact = headers.findIndex(h => aliases.includes(h));
+    if (exact >= 0) return exact;
+    return headers.findIndex(h => aliases.some(a => h.startsWith(a)) && !/^tempnode/.test(h));
+  };
 
   const refIdx = findCol(['ref', 'name', '器件', '热源', 'designator']);
   const tempIdx = findCol(['temperature_c', 'temp_c', 'temp', '温度']);
@@ -361,51 +364,48 @@ export function parsePowerCsv(text) {
 
   const warnings = [];
   const models = {};
+  const readNode = (value) => {
+    if (!value || /^(junction|tj|结温|芯片结温)$/i.test(value)) return 'Junction';
+    if (/^(pad|焊盘|焊盘温度)$/i.test(value)) return 'Pad';
+    return null;
+  };
 
   // Format A: Parameter table
   if (refIdx >= 0 && p0Idx >= 0 && (alphaIdx >= 0 || slopeIdx >= 0)) {
     for (let i = 1; i < lines.length; i++) {
       const cols = splitRow(lines[i]);
       const ref = cols[refIdx];
-      if (!ref) continue;
       const p0 = Number(cols[p0Idx]);
-      const tRef = trefIdx >= 0 && cols[trefIdx] !== '' ? Number(cols[trefIdx]) : 25.0;
-      const rawNode = nodeIdx >= 0 ? (cols[nodeIdx] || 'Junction') : 'Junction';
-      const tempNode = /pad|焊盘/i.test(rawNode)
-        ? 'Pad'
-        : /body|壳/i.test(rawNode)
-          ? 'Body'
-          : 'Junction';
-
-      if (!Number.isFinite(p0) || !Number.isFinite(tRef)) {
+      const tRef = cols[trefIdx] ? Number(cols[trefIdx]) : 25.0;
+      const tempNode = readNode(cols[nodeIdx]);
+      if (!tempNode) {
+        warnings.push(`第 ${i + 1} 行 (${ref}) 反馈节点仅支持 Pad 或 Junction，已跳过`);
+        continue;
+      }
+      if (!ref || !cols[p0Idx] || !Number.isFinite(p0) || p0 < 0 || !Number.isFinite(tRef)) {
         warnings.push(`第 ${i + 1} 行 (${ref}) 数值无效已跳过`);
         continue;
       }
-
-      if (slopeIdx >= 0 && cols[slopeIdx] !== '' && Number.isFinite(Number(cols[slopeIdx]))) {
+      if (!!cols[alphaIdx] === !!cols[slopeIdx] || !Number.isFinite(Number(cols[alphaIdx] || cols[slopeIdx]))) {
+        warnings.push(`第 ${i + 1} 行 (${ref}) 请填写且只填写 α 或 β 中的一项有效数值，已跳过`);
+        continue;
+      }
+      if (cols[slopeIdx]) {
         const beta = Number(cols[slopeIdx]);
         models[ref] = {
           enabled: true,
           kind: 'beta',
-          p0: round4(p0),
-          tRef: round2(tRef),
-          beta: round5(beta),
-          alpha: p0 > 1e-6 ? round5(beta / p0) : 0,
+          p0, tRef, beta,
+          alpha: p0 > 0 ? beta / p0 : 0,
           tempNode,
         };
       } else {
         const alpha = Number(cols[alphaIdx]);
-        if (!Number.isFinite(alpha)) {
-          warnings.push(`第 ${i + 1} 行 (${ref}) Alpha 无效已跳过`);
-          continue;
-        }
         models[ref] = {
           enabled: true,
           kind: 'alpha',
-          p0: round4(p0),
-          tRef: round2(tRef),
-          alpha: round5(alpha),
-          beta: round5(p0 * alpha),
+          p0, tRef, alpha,
+          beta: p0 * alpha,
           tempNode,
         };
       }
@@ -421,15 +421,20 @@ export function parsePowerCsv(text) {
       const ref = cols[refIdx];
       const T = Number(cols[tempIdx]);
       const P = Number(cols[powerIdx]);
-      if (!ref || !Number.isFinite(T) || !Number.isFinite(P)) {
+      if (!ref || !cols[tempIdx] || !cols[powerIdx] || !Number.isFinite(T) || !Number.isFinite(P) || P < 0) {
         warnings.push(`第 ${i + 1} 行数据格式无效已跳过`);
         continue;
       }
       if (!groups.has(ref)) groups.set(ref, []);
-      groups.get(ref).push([T, P]);
+      groups.get(ref).push([T, P, readNode(cols[nodeIdx])]);
     }
 
     for (const [ref, pts] of groups.entries()) {
+      const tempNode = pts[0][2];
+      if (!tempNode || pts.some(p => p[2] !== tempNode)) {
+        warnings.push(`${ref} 的实测点须统一使用 Pad 或 Junction，已跳过`);
+        continue;
+      }
       if (pts.length < 2) {
         warnings.push(`${ref} 仅有 ${pts.length} 个实测点，至少需要 2 个点才能拟合线性斜率`);
         continue;
@@ -473,11 +478,11 @@ export function parsePowerCsv(text) {
       models[ref] = {
         enabled: true,
         kind: 'beta',
-        p0: round4(p0),
+        p0,
         tRef,
-        beta: round5(beta),
-        alpha: Math.abs(p0) > 1e-6 ? round5(beta / p0) : 0,
-        tempNode: 'Junction',
+        beta,
+        alpha: p0 > 0 ? beta / p0 : 0,
+        tempNode,
         r2: round5(r2),
         maxResidual: round4(maxRes),
         validMinC: round2(minT),
@@ -495,20 +500,59 @@ export function parsePowerCsv(text) {
   };
 }
 
-/**
- * Parse piecewise Rds(on) normalized Kr(Tj) table lines like "25,1.0\n100,1.45\n150,1.85"
- */
+// The helper writes a single operating point. Never overwrite fitted
+// measurements or decompose a MOS loss into a shunt resistance.
+export function shuntPowerInput(amps, milliohms, model) {
+  const watts = amps * amps * milliohms * 1e-3;
+  if (!Number.isFinite(amps) || !Number.isFinite(milliohms) || !Number.isFinite(watts) ||
+      amps < 0 || milliohms <= 0)
+    throw new Error('请填写非负的有效电流和大于零的阻值');
+  if (!model || model.enabled === false) return { watts };
+  if (model.pointsCount || model.r2 != null || !['alpha', 'beta'].includes(model.kind ?? 'alpha'))
+    throw new Error('该热源使用拟合或分项功耗。请先在功耗温漂面板调整模型，或选择其他热源。');
+  const next = { ...model, p0: watts };
+  if (model.kind === 'beta') next.alpha = watts > 0 ? (model.beta ?? 0) / watts : 0;
+  else next.beta = watts * (model.alpha ?? 0);
+  return { watts, model: next };
+}
+
+// A measured combined h already includes radiation. Natural convection
+// replaces the measured h, so the independent radiation switch is available.
+export function thermalInputs(project) {
+  const nl = project.nonlinear || {};
+  const manual = nl.convectionInputMode === 'conv_only';
+  const radiation = manual && Boolean(nl.radiation?.enabled);
+  return {
+    rhoCu: project.rhoCu ?? 8960,
+    cpCu: project.cpCu ?? 385,
+    nonlinear: {
+      ...nl,
+      convectionInputMode: nl.autoNaturalConv || manual ? 'conv_only' : 'combined',
+      // A saved, disabled checkbox from an older combined-h project must
+      // never enable a new heat path merely by reloading the project.
+      radiation: { ...nl.radiation, enabled: nl.autoNaturalConv ? (nl.autoRadiation ?? radiation) : radiation },
+    },
+  };
+}
+
+export function rdsTableText(model) {
+  return (model?.krTable ?? []).map(([t, k]) => `${t}, ${k}`).join('\n');
+}
+
+/** Reject partial tables rather than silently substituting the default slope. */
 export function parseRdsOnTable(text) {
   const pts = [];
   for (const raw of String(text || '').split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
-    const parts = line.split(/[,\t;\s]+/).map(Number);
-    if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > 0) {
-      pts.push([parts[0], parts[1]]);
-    }
+    const parts = line.split(/\s*[,;，]\s*|\s+/);
+    if (parts.length !== 2 || !parts.every(s => s && Number.isFinite(Number(s))) || Number(parts[1]) <= 0)
+      throw Error('倍率表每行需填写一个温度和一个正倍率');
+    pts.push(parts.map(Number));
   }
   pts.sort((a, b) => a[0] - b[0]);
+  if (pts.length === 1 || pts.some(([t], i) => i > 0 && t === pts[i-1][0]))
+    throw Error('倍率表至少需要两个不同温度，不能重复填写同一温度');
   return pts;
 }
 
@@ -1670,17 +1714,22 @@ export function buildSourceAuditRows(sources, ports) {
         available: false,
       };
     }
+    const warnings = Array.isArray(pt.warnings) ? [...pt.warnings] : [];
+    const rawPct = pt.raw != null ? round2(Number(pt.raw) * 100) : null;
+    if (!pt.copperOnly && !pt.pad_shares?.length && rawPct != null && rawPct >= 0 && rawPct < 100) {
+      warnings.push(`几何面约 ${round2(100 - rawPct)}% 未覆铜，请核对实际导热焊盘`);
+    }
     return {
       name,
       layer: Number(pt.layer ?? layer),
       powerW: Number(pt.power_W ?? powerW ?? 0),
       areaMm2: round2(Number(pt.area_mm2 ?? Number(a || 0) * Number(c || 0))),
       fillPct: pt.fill != null ? round2(Number(pt.fill) * 100) : null,
-      rawPct: pt.raw != null ? round2(Number(pt.raw) * 100) : null,
+      rawPct,
       cells: pt.cells != null ? round2(Number(pt.cells)) : null,
       copperOnly: Boolean(pt.copperOnly),
       viaCount: pt.via_count != null ? Number(pt.via_count) : null,
-      warnings: Array.isArray(pt.warnings) ? pt.warnings : [],
+      warnings,
       available: true,
     };
   });

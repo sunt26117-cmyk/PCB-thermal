@@ -33,7 +33,7 @@ function project(thermal_mode = 'smart') {
   };
 }
 
-test('load focus requires explicit opt-in on a smart non-GPU coupled pulse', () => {
+test('load focus is opt-in and steady runs require a desktop Gerber smart coupled solve', () => {
   const p = project();
   const el = p.electrical;
   Object.assign(el, { action:'coupled', ports:[
@@ -49,6 +49,20 @@ test('load focus requires explicit opt-in on a smart non-GPU coupled pulse', () 
   el.transient_backend = 'cpu';
   p.runMode = 'steady';
   assert.equal(flag(), undefined);
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __NATIVE_DESKTOP__:true } });
+    const board = { ...p, files:[{}] };
+    assert.equal(buildElectricalPayload(board).adaptive_mesh.load_focus, true);
+    assert.equal(buildElectricalPayload(board, 'ampacity').adaptive_mesh.load_focus, undefined);
+    assert.equal(buildElectricalPayload(p).adaptive_mesh.load_focus, undefined);
+    el.transient_backend = 'gpu'; // persisted pulse setting cannot disable a steady solve
+    assert.equal(buildElectricalPayload(board).adaptive_mesh.load_focus, true);
+    el.transient_backend = 'cpu';
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
   p.runMode = 'pulse';
   assert.equal(flag(), true);
 });

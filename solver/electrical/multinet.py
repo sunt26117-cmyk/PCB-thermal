@@ -43,7 +43,9 @@ def build_circuit(topo, cfg):
             mask, _, _ = topo.select(ports)
         except ValueError as exc:
             raise ValueError(f'{name} · {exc}') from exc
-        required += int(mask.sum()) * 2400 + int(mask.size) * 24
+        wall_nodes = sum(len(c.xy)*mask.shape[0] for c in getattr(topo, 'slot_contacts', ())
+                         if c.selected(mask))
+        required += (int(mask.sum()) + wall_nodes) * 2400 + int(mask.size) * 24
         del mask
     ok, _ = memory.check_desktop_budget('pre_circuit', required)
     require(ok and required < memory.limit_bytes(), '电路网络组装超出桌面内存预算')
@@ -146,7 +148,7 @@ class NetworkGroup:
         return max(c.probe_drop(a, state, ambient) for c, a in zip(self.members, self._currents(current)))
 
     def report(self, current, temperatures, maps, thermal_ctx=None):
-        networks, vias = [], []
+        networks, vias, slots = [], [], []
         if maps:
             # Each sparse field is packed in the C-order of its own mask.
             union_ids = np.flatnonzero(self.mask)
@@ -161,6 +163,8 @@ class NetworkGroup:
                 result['sample_s'] = thermal_ctx['sample_s']
             for row in result.pop('vias'):
                 vias.append(dict(row, network_name=name))
+            for row in result.pop('plated_slots', ()):
+                slots.append(dict(row, network_name=name))
             result.pop('via_top10')
             if maps:
                 indices = np.searchsorted(union_ids, np.flatnonzero(c.mask))
@@ -175,6 +179,8 @@ class NetworkGroup:
                    max_drop_mV=max(r['max_drop_mV'] for r in networks),
                    kcl_error_A=max(r['kcl_error_A'] for r in networks),
                    topology_warnings=self.topology_warnings)
+        if slots:
+            out['plated_slots'] = slots
         for key in ('copper_W', 'power_error_W', 'nodes', 'branches', 'projected_W'):
             if key in networks[0]:
                 out[key] = sum(r[key] for r in networks)

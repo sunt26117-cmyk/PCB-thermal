@@ -313,7 +313,7 @@ def steady_case(path, focus):
             return d
 
         def before_mesh(self, d, circuit):
-            self.d = d
+            require(d['runMode'] == 'steady', 'Expected a production steady mesh')
 
         def prepared(self, ctx, circuit):
             mesh = ctx['net'].mesh
@@ -321,9 +321,6 @@ def steady_case(path, focus):
                 np.testing.assert_array_equal(getattr(mesh, key), getattr(grid, key))
             state = ctx['info']['adaptive_mesh'].get('load_focus') or {}
             require(state.get('active', False) is focus, 'Unexpected mesh fallback')
-            # Production selects load focus only for pulses. Change the time
-            # mode in this private offline run AFTER verifying the exact mesh.
-            self.d['runMode'] = 'steady'
 
         def trial(self, ctx, load, result, summary):
             require(summary['resolved'] and result['balance'] < 1e-6, 'Unresolved steady case')
@@ -339,6 +336,7 @@ def steady_case(path, focus):
 
     monitor = Monitor()
     d = project_input('mos', focus)
+    d['runMode'] = 'steady'
     require(d['cu'] == [35]*4 and d['ambient'] == 25., 'Unexpected layer weights or ambient')
     d['fields'] = False
     d['nonlinear'].update(tolT=1e-6, tolP=1e-8, maxIter=100, relax=.8)

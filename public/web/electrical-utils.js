@@ -563,8 +563,9 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
     if (mode !== 'legacy') out.thermal_mode = mode;
     if (mode === 'smart' || mode === 'region' || (mode === 'legacy' && el.adaptive_mesh.enabled)) {
       out.adaptive_mesh = { ...el.adaptive_mesh, enabled: true };
-      if (mode !== 'smart' || action !== 'coupled' || project.runMode !== 'pulse'
-          || (el.transient_backend === 'gpu' && !out.quadtree_gpu_extended))
+      const steadyFocus = project.runMode === 'steady' && hasGerber && globalThis.window?.__NATIVE_DESKTOP__;
+      if (mode !== 'smart' || action !== 'coupled' || (!steadyFocus &&
+          (project.runMode !== 'pulse' || (el.transient_backend === 'gpu' && !out.quadtree_gpu_extended))))
         delete out.adaptive_mesh.load_focus;
       if (!globalThis.window?.__NATIVE_DESKTOP__ || !hasGerber || mode === 'legacy')
         delete out.adaptive_mesh.source_edge_detail;

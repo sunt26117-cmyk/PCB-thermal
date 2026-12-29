@@ -128,6 +128,9 @@ def mapping(circuit, net):
             if cell is None:
                 raise ValueError('过孔中心未落入有效细网格')
             pieces.append((np.arange(len(ids))*n+cell, ids, np.ones(len(ids))))
+    if getattr(circuit, 'slot_walls', ()):
+        from electrical.slots import projection
+        pieces.extend(projection(circuit.slot_walls, net))
     if not pieces:
         raise ValueError('电网络未与有效热网格相交')
     rows, cols, weights = (np.concatenate(v) for v in zip(*pieces))

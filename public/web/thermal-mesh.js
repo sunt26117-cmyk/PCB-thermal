@@ -1,5 +1,5 @@
 // Exact shared XY leaf boundaries, independent of temperature rasters and layer selection.
-const MAX_LEAVES = 350000;
+const MAX_LEAVES = 1_000_000;
 const BASE = 65536;
 const decoded = new WeakMap();
 
@@ -44,13 +44,44 @@ function unpack(data, count, dx, dy, nx, ny) {
 
 // Full-board fallback supplies actual cell counts, not quadtree leaves.
 // Build one segment per grid line without expanding nx*ny dummy cells.
-export function preparedMeshOverlay(payload) {
+export function preparedMeshOverlay(payload, previous = null) {
   if (payload?.mesh === 'quadtree') return payload.overlay ?? null;
   if (!['board', 'full_fine'].includes(payload?.mesh) || !Array.isArray(payload.grid_shape)
       || payload.grid_shape.length !== 2) return null;
   const [nx, ny] = payload.grid_shape;
-  if (![nx, ny].every(n => Number.isInteger(n) && n > 0 && n < BASE) || nx * ny > MAX_LEAVES) return null;
+  // A regular grid allocates nx + ny lines, not one record per cell.
+  if (![nx, ny].every(n => Number.isInteger(n) && n > 0 && n < BASE)) return null;
+  if (previous?.encoding === 'regular_xy' && previous.nx === nx && previous.ny === ny) return previous;
   return { encoding: 'regular_xy', nx, ny, count: nx * ny };
+}
+
+// Only use geometry belonging to the current calculation. In particular the
+// output raster of a quadtree solve cannot stand in for its actual XY leaves.
+export function selectThermalMesh(state, probe) {
+  const { result, project, electricalRuntime: rt, board, thermalMeshOverlay: previous } = state;
+  const data = result.stale ? null : result.data;
+  if (!project.electrical?.enabled) {
+    const grid = data || (board?.grid_cell_mm === project.cell ? board : null);
+    const raw = preparedMeshOverlay({ mesh: 'board', grid_shape: [grid?.nx, grid?.ny] }, previous);
+    return { raw, label: data ? '正式求解 · 整板基础网格' : '整板基础网格预览',
+      reason: '当前没有可用的整板网格，请检查板框与网格设置并刷新预览。' };
+  }
+  if (project.electrical.action === 'dc') {
+    return { raw: null, reason: '冷态直流只计算电网络。请切换到电热耦合或载流反推后查看热网格。' };
+  }
+  const coupled = rt.action === 'coupled' && !result.stale;
+  const solved = !rt.stale && (coupled || rt.action === 'ampacity') ? rt.data : null;
+  const source = solved ? {
+    mesh: solved.thermal_mesh, overlay: solved.adaptive_mesh?.overlay,
+    // Older coupled results already include the actual regular dimensions.
+    grid_shape: solved.grid_shape ?? (coupled ? [data?.nx, data?.ny] : null),
+  } : probe;
+  const raw = preparedMeshOverlay(source, previous);
+  const label = solved ? '正式求解' : '电热初算';
+  const reason = !source ? '' : source.mesh === 'quadtree'
+    ? '未收到四叉树网格线，可能超出显示或内存上限。请增大网格步长后重新初算。'
+    : '未收到规则网格尺寸，请重新初算或运行仿真。';
+  return { raw, label, reason };
 }
 
 function regularLines(count, length) {
@@ -63,7 +94,7 @@ export function decodeThermalMesh(overlay, w, h) {
   if (overlay?.encoding === 'regular_xy') {
     const { nx, ny, count } = overlay;
     if (![nx, ny].every(n => Number.isInteger(n) && n > 0 && n < BASE)
-        || count !== nx * ny || count > MAX_LEAVES || ![w, h].every(x => Number.isFinite(x) && x > 0)) return null;
+        || count !== nx * ny || ![w, h].every(x => Number.isFinite(x) && x > 0)) return null;
     const prior = decoded.get(overlay);
     if (prior && prior.nx === nx && prior.ny === ny && prior.w === w && prior.h === h) return prior.mesh;
     const mesh = { count, pitch_mm: [w / nx, h / ny], vertical: regularLines(nx, ny), horizontal: regularLines(ny, nx) };

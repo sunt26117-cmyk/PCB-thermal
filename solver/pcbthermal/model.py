@@ -231,6 +231,9 @@ class Board:
     # Runtime-only integration geometry. A window may intersect a nonconvex
     # parent in several pieces, so keep the uncut translated rings.
     mesh_rings: tuple = field(default=(), compare=False, repr=False)
+    # Each liner corresponds to an existing slot void. Rebuilt from the
+    # original drill files on project import, independent of round vias.
+    plated_slots: tuple = field(default=(), compare=False, repr=False)
 
     def rings(self):
         """Return tuple of (outer, *holes) in metres when non-rectangular or perforated, else ()."""

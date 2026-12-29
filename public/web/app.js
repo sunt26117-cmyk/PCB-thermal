@@ -1,11 +1,11 @@
 // BLDC PCB Thermal CAE v1.0.0 — Main Workbench Controller
 // Connects StateStore, Pyodide FVM Worker (/bridge.js), 2D Editor, Three.js 3D Viewer, and Charts.
 
-import { drawViaHistory, filterVias, parseViaHistoryIndices, pickViaChartStep, sectionHTML,
+import { drawViaHistory, filterVias, importedViaSummary, parseViaHistoryIndices, pickViaChartStep, platedSlotTable, sectionHTML,
   viaHistory, viaHistoryMoment, viaPeaks } from './via-inspector.js';
 import { editPadGroup, validatePackagePaths } from './source-pads.js';
 import { StateStore } from './state.js';
-import { createMeshReview, decodeThermalMesh, preparedMeshOverlay } from './thermal-mesh.js';
+import { createMeshReview, decodeThermalMesh, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 import './electrical-panel.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, fmtResidualW,
   actualTransientBackend, desktopHardwareLabel, formatSolverProbe, isSolverProbe, recommendSolver, selectTransientBackend,
@@ -46,7 +46,10 @@ import {
   getPackageName,
   normalizeCauerPackage,
   parsePowerCsv,
+  shuntPowerInput,
   parseRdsOnTable,
+  rdsTableText,
+  thermalInputs,
   pruneOrphanedSourceBindings,
   rebalanceGaps,
   recommendMeshForBoard,
@@ -125,6 +128,7 @@ let desktopPollBound = false;
 let recoveryTimer = 0;
 let playTimer = 0;
 let solverRecommendation = null;
+let meshPreview = null;
 // Explicit one-run consent for writing local input and board data.
 let stageArchiveOption;
 let solverProbePending = false;
@@ -1075,7 +1079,7 @@ function buildSolverPayload(overrides = {}, preview = false) {
     ...(preview && p.ecu?.enabled ? { environment: { mode: 'bare' } } : ecuBoundary(p, envPayload)),
     multistage: p.multistage,
     periodic: p.periodic,
-    nonlinear: p.nonlinear,
+    ...thermalInputs(p),
     submodel: {
       enabled: !p.ecu?.enabled && !explicitMesh && Boolean(p.submodel?.enabled),
       window_strategy: ['adaptive', 'fixed', 'full_board'].includes(p.submodel?.window_strategy)
@@ -1452,6 +1456,7 @@ function coupledElectricalPayload(project) {
     if (!(radius > 0 && radius <= 5)) throw Error('细化半径须大于 0 且不超过 5 mm');
     payload.adaptive_mesh.via_refine_indices = [...ids];
     payload.adaptive_mesh.via_refine_radius_mm = radius;
+    delete payload.adaptive_mesh.load_focus;
   }
   return payload;
 }
@@ -1555,8 +1560,6 @@ async function runSimulation() {
     if (ecu) modelInputs.ecu = ecuSummary(ecu);
     const artifacts = { copper: files.map((file) => file.name), outline: edge?.name, drill: drill?.name };
     store.setResult(res, fieldData, summary, structuredClone({ ...modelInputs, artifacts }));
-    if (reviewMesh && workProgress.liveOverlay && workProgress.meshVersion?.payload?.mesh === res.electrical?.thermal_mesh
-        && res.electrical?.thermal_mesh !== 'quadtree') store.state.result.regularGrid = workProgress.liveOverlay;
     if (res.electrical) {
       const elWithNotes = Array.isArray(res.notes) && res.notes.length && !res.electrical.notes
         ? { ...res.electrical, notes: res.notes }
@@ -1831,6 +1834,14 @@ function syncSnapshotControls() {
   }
 }
 
+function syncViaDiameters({ project, board }) {
+  const summary = importedViaSummary(project, board);
+  $('manualViaField').style.display = summary ? 'none' : '';
+  $('importedViaField').style.display = summary ? '' : 'none';
+  $('importedViaCount').textContent = summary?.label ?? '';
+  $('viaDiameterNote').textContent = summary?.note ?? '默认孔径仅用于新建的手动过孔阵列。';
+}
+
 function syncFormFromState() {
   const p = store.state.project;
 
@@ -1847,7 +1858,9 @@ function syncFormFromState() {
   $('inKZ').value = p.kZ;
   $('inRho').value = p.rho;
   $('inCp').value = p.cp;
-  $('inRhoCu').value = p.rhoCu;
+  const thermal = thermalInputs(p);
+  $('inRhoCu').value = thermal.rhoCu;
+  $('inCpCu').value = thermal.cpCu;
 
   // Nonlinear settings
   const nl = p.nonlinear;
@@ -1858,10 +1871,13 @@ function syncFormFromState() {
   $('inKRef').value = nl.copperK?.kRef ?? 398;
   $('inAK').value = nl.copperK?.aK ?? -0.13;
   $('selKLevel').value = String(nl.copperK?.level ?? 1);
-  $('selConvInputMode').value = nl.convectionInputMode || 'combined';
+  $('selConvInputMode').value = thermal.nonlinear.convectionInputMode;
+  $('selConvInputMode').disabled = Boolean(nl.autoNaturalConv);
+  $('naturalOrientation').hidden = !nl.autoNaturalConv;
+  $('selNatOrientation').value = nl.orientation || 'horizontal';
   $('inEmissivity').value = nl.radiation?.emissivity ?? 0.9;
-  $('chkRadiation').checked = Boolean(nl.radiation?.enabled);
-  $('chkRadiation').disabled = (nl.convectionInputMode || 'combined') === 'combined';
+  $('chkRadiation').checked = thermal.nonlinear.radiation.enabled;
+  $('chkRadiation').disabled = thermal.nonlinear.convectionInputMode === 'combined';
   $('chkAutoNatConv').checked = Boolean(nl.autoNaturalConv);
   $('chkTimOcc').checked = nl.deductTimOcclusion !== false;
   $('inTolT').value = nl.tolT ?? 0.02;
@@ -2107,7 +2123,7 @@ function startMeshReview(wp, project, electrical) {
       Number.isInteger(payload?.nodes) && `${payload.nodes.toLocaleString()} 个热节点`,
       version.reading ? '正在读取网格…' : mesh
         ? `${mesh.count.toLocaleString()} 个平面格 · 滚轮缩放，拖动平移`
-        : '预览不可用或超过显示上限（35 万个平面格）',
+        : payload?.reason || '网格预览暂不可用，请检查网格规模与可用内存。',
       version.paused ? '检查后可继续或停止' : mesh ? '在 2D 勾选「显示求解网格」查看' : '',
     ].filter(Boolean).join(' · ');
     const button = $('continueThermalSolve');
@@ -2148,25 +2164,32 @@ function endMeshReview(wp) {
 }
 
 function syncThermalMesh(st) {
-  const rt = st.electricalRuntime;
   const live = workProgress?.meshReview ? workProgress : null;
-  const solved = !rt.stale && !st.result.stale && rt.action === 'coupled';
-  const preview = solverRecommendation?.project === st.project && solverRecommendation.key === solverProbeInputKey()
-    ? solverRecommendation.probe : null;
-  const raw = live ? (!live.cancelled && live.revision === st.projectRevision ? live.liveOverlay : null)
-    : solved ? (rt.data?.thermal_mesh === 'quadtree' ? rt.data.adaptive_mesh?.overlay : st.result.regularGrid)
-    : preview?.overlay;
+  const key = solverProbeInputKey();
+  if (meshPreview && (meshPreview.project !== st.project || meshPreview.key !== key)) meshPreview = null;
+  const preview = meshPreview?.probe ?? (solverRecommendation?.project === st.project && solverRecommendation.key === key
+    ? solverRecommendation.probe : null);
+  const { raw, label, reason } = live ? {
+    raw: !live.cancelled && live.revision === st.projectRevision ? live.liveOverlay : null,
+    label: '本次求解',
+    reason: live.cancelled ? '本次求解已取消。' : live.meshVersion?.payload?.reason ||
+      (live.meshVersion && !live.meshVersion.reading ? '本次网格预览不可用。' : '正在生成本次求解网格，请稍候。'),
+  } : selectThermalMesh(st, preview);
   const mesh = raw && decodeThermalMesh(raw, st.board?.w ?? st.project.w, st.board?.h ?? st.project.h) ? raw : null;
   const toggle = $('chkThermalMesh');
   const changed = st.thermalMeshOverlay !== mesh;
   st.thermalMeshOverlay = mesh;
   if (!mesh) st.showThermalMesh = false;
   else if (live && changed) st.showThermalMesh = live.showMesh;
-  toggle.disabled = !mesh;
+  // An unavailable overlay still needs a clickable, keyboard-accessible explanation.
+  toggle.disabled = false;
   toggle.checked = st.showThermalMesh;
+  const availability = solverProbeAvailability(st.project, window.__NATIVE_DESKTOP__);
+  toggle.dataset.generate = String(!live && !st.busy && !raw && !reason && !availability);
+  const hint = raw ? '网格数据与当前板框不匹配，请重新计算。' : reason ||
+    (st.busy ? '正在计算，请稍候。' : availability || '点击生成本次电热网格预览，保留当前求解设置。');
   $('thermalMeshToggle').title = mesh
-    ? (live ? '本次求解' : solved ? '正式求解' : '初算预览') + ' · ' + mesh.count.toLocaleString() + ' 个平面格，放大查看边界'
-    : '电热四叉树初算或求解后可用，超过 35 万个平面叶格或内存不足时跳过显示';
+    ? label + ' · ' + mesh.count.toLocaleString() + ' 个平面格，放大查看边界' : hint;
   return changed;
 }
 
@@ -2261,7 +2284,7 @@ function applySolverRecommendation(suggestion) {
   suggestion.key = solverProbeInputKey();
 }
 
-async function probeSolverRecommendation() {
+async function probeSolverRecommendation({ meshOnly = false } = {}) {
   const project = store.state.project;
   if (store.state.busy || solverProbeAvailability(project, window.__NATIVE_DESKTOP__)) return;
   const jobId = newJobId();
@@ -2269,7 +2292,7 @@ async function probeSolverRecommendation() {
   solverProbePending = true;
   solverProbeError = null;
   try {
-    setBusy(true, '电热工况初算', jobId);
+    setBusy(true, meshOnly ? '正在生成电热网格预览' : '电热工况初算', jobId);
     await waitForEngineReady();
     if (workProgress?.cancelled || key !== solverProbeInputKey()) return;
     const action = project.electrical.action;
@@ -2282,6 +2305,12 @@ async function probeSolverRecommendation() {
     const probe = await apiJson('/recommend', payload, { jobId });
     if (workProgress?.cancelled || key !== solverProbeInputKey()) return;
     if (!isSolverProbe(probe)) throw Error('桌面引擎未返回有效的初算数据');
+    if (meshOnly) {
+      // The display control must never apply solver recommendations or launch a solve.
+      meshPreview = { key, project, probe };
+      return;
+    }
+    meshPreview = null;
     const previous = solverRecommendation;
     solverRecommendation = { key, project, probe, plan: recommendSolver(project, probe, window.__SOLVER_CAPS__) };
     if (canRestoreSolverRecommendation(previous, project)) {
@@ -2301,6 +2330,15 @@ async function probeSolverRecommendation() {
     setBusy(false);
     syncElectricalForm();
     syncThermalMesh(store.state);
+    if (meshOnly) {
+      const current = key === solverProbeInputKey() && project === store.state.project;
+      const message = !current ? '计算输入已更改，请重新生成网格。' : solverProbeError?.message;
+      if (!message && store.state.thermalMeshOverlay) {
+        store.state.showThermalMesh = true;
+        $('chkThermalMesh').checked = true;
+      }
+      showToast(message || $('thermalMeshToggle').title, 4800);
+    }
     editor2d.render(store.state);
   }
 }
@@ -2335,6 +2373,10 @@ function syncElectricalForm() {
   $('selElEventMode').value = el.event_mode || 'engineering';
   $('inElRiseLimit').value = el.rise_limit_K != null ? el.rise_limit_K : '';
   $('inElDropLimit').value = el.drop_limit_mV != null ? el.drop_limit_mV : '';
+  const globalLimit = Number(p.nonlinear?.tLimitC ?? 175);
+  const effectiveLimit = el.rise_limit_K > 0 ? Math.min(globalLimit, Number(p.ambient) + Number(el.rise_limit_K)) : globalLimit;
+  $('elLimitInfo').textContent = `电热与载流评估使用温限 ${Number(effectiveLimit.toFixed(3))} °C。`
+    + (p.sources?.length ? '反推电流时仅铜耗直接随电流更新。请按工况核对器件功耗和温漂。' : '');
   $('inElSearchMax').value = el.search?.max_A ?? 80;
   $('inElSearchTol').value = el.search?.tolerance_A ?? 0.2;
   $('inElSearchTrials').value = el.search?.max_trials ?? 16;
@@ -2372,15 +2414,25 @@ function syncElectricalForm() {
   const adaptive = mode === 'smart' || mode === 'region' || (mode === 'legacy' && el.adaptive_mesh?.enabled);
   const forceCg = Boolean(window.__NATIVE_DESKTOP__ && smartPulse && ($('elFastPulseCpu').checked || $('elTreeGpu').checked));
   $('elAdaptiveSolverPanel').style.display = adaptive ? 'flex' : 'none';
-  $('elLoadFocusPanel').hidden = !smartPulse;
+  if (viaHistoryProject !== p) {
+    viaHistoryProject = p;
+    $('viaHistoryIds').value = '';
+    $('elRefineVias').checked = false;
+    $('elRefineRadius').disabled = true;
+    $('elRefineRadius').value = '1';
+  }
+  const steadyFocus = window.__NATIVE_DESKTOP__ && p.files?.length && mode === 'smart'
+    && p.runMode === 'steady' && $('selElAction').value === 'coupled';
+  $('elLoadFocusPanel').hidden = !smartPulse && !steadyFocus;
   $('elSourceEdgePanel').hidden = !(window.__NATIVE_DESKTOP__ && p.files?.length
     && ['smart','region'].includes(mode) && ['coupled','ampacity'].includes($('selElAction').value));
   $('elSourceEdge').checked = el.adaptive_mesh?.source_edge_detail === true;
-  $('elLoadFocus').disabled = (el.transient_backend === 'gpu' && !$('elTreeGpuExtended').checked) || $('elRefineVias').checked;
+  $('elLoadFocus').disabled = smartPulse &&
+    ((el.transient_backend === 'gpu' && !$('elTreeGpuExtended').checked) || $('elRefineVias').checked);
   $('elLoadFocus').checked = !$('elLoadFocus').disabled && el.adaptive_mesh?.load_focus === true;
   $('elLoadFocusNote').textContent = $('elLoadFocus').disabled
-    ? '请取消单独指定的过孔细化。使用 GPU 时还需启用四叉树 GPU 扩展。'
-    : '按各网铜损、器件功耗和散热路径保护核心区，合并远处简单铜边。初算后可在 2D 显示网格。接近限值时将用原网格复算。';
+    ? '请取消单独指定的过孔细化。GPU 脉冲还需启用四叉树 GPU 扩展。'
+    : '保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。接近限值时用原网格复算。';
   $('elAdaptiveSolver').disabled = forceCg;
   $('elAdaptiveSolver').value = forceCg ? 'cg' : el.adaptive_mesh?.solver ?? 'auto';
   $('legacyAdaptive').style.display = mode === 'legacy' ? '' : 'none';
@@ -2412,13 +2464,6 @@ function syncElectricalForm() {
   $('wrapElEventMode').style.display = el.action === 'coupled' ? 'flex' : 'none';
   $('viaHistoryConfig').hidden = !el.enabled || el.action !== 'coupled' || p.runMode !== 'pulse';
   $('viaRefineBox').hidden = !['smart','region'].includes(mode);
-  if (viaHistoryProject !== p) {
-    viaHistoryProject = p;
-    $('viaHistoryIds').value = '';
-    $('elRefineVias').checked = false;
-    $('elRefineRadius').disabled = true;
-    $('elRefineRadius').value = '1';
-  }
   syncSolverRecommendation();
   $('elSearchBox').style.display = el.action === 'ampacity' ? 'flex' : 'none';
   $('elManualGeomBox').style.display = !(p.files && p.files.length > 0) ? 'flex' : 'none';
@@ -3268,7 +3313,7 @@ function renderSourceAuditSummary() {
   const items = rows.map((r) => {
     const warnTxt = r.warnings.length ? ` <span style="color:var(--danger-text);">⚠ ${escapeHtml(r.warnings.join('、'))}</span>` : '';
     const modeTag = r.copperOnly ? '仅铜焊盘' : '几何面';
-    return `<div class="mono" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">` +
+    return `<div class="mono" style="overflow-wrap:anywhere;">` +
       `<strong>${escapeHtml(r.name)}</strong> L${r.layer} ${r.powerW}W · 铜覆盖 ${r.rawPct ?? '—'}% / 网格 ${r.fillPct ?? '—'}% · ${modeTag} · 过孔 ${r.viaCount ?? 0}${warnTxt}` +
       `</div>`;
   }).join('');
@@ -4403,6 +4448,7 @@ function renderElectricalResults() {
     .slice()
     .sort((a, b) => Number(b.peak_A || 0) - Number(a.peak_A || 0));
   const { current: peakViaCurrent, density: peakViaDensity } = viaPeaks(sortedVias);
+  const slots = platedSlotTable(el);
   const peakVia = peakViaCurrent || el.via_top10?.[0];
   const actualBackend = actualTransientBackend(el);
 
@@ -4410,7 +4456,7 @@ function renderElectricalResults() {
     { label: '分析模式', val: actionLabels[rt.action] || rt.action || '电热' },
     actualBackend ? { label: '瞬态热求解 · 实际后端', val: actualBackend } : null,
     inCurrentA != null ? { label: '注入总电流', val: `${inCurrentA.toFixed(2)} A` } : null,
-    el.copper_W != null ? { label: '铜皮+过孔总损耗', val: `${Number(el.copper_W).toFixed(3)} W` } : null,
+    el.copper_W != null ? { label: slots ? '铜皮、过孔及槽孔总损耗' : '铜皮+过孔总损耗', val: `${Number(el.copper_W).toFixed(3)} W` } : null,
     el.effective_mOhm != null ? { label: '等效回路电阻 R_eq', val: `${Number(el.effective_mOhm).toFixed(3)} mΩ` } : null,
     maxDropMv != null ? { label: '相对入口最大压降', val: `${Number(maxDropMv).toFixed(2)} mV` } : null,
     peakJ != null ? { label: '峰值电流密度 J', val: `${Number(peakJ).toFixed(2)} A/mm²` } : null,
@@ -4528,6 +4574,7 @@ function renderElectricalResults() {
     const condParts = [
       st.project.runMode ? `工况 ${st.project.runMode}` : null,
       st.project.ambient != null ? `T_amb=${st.project.ambient}°C` : null,
+      amp.trials?.[0]?.limit_C != null ? `温限 ${Number(amp.trials[0].limit_C)} °C` : null,
       elCfg.rise_limit_K != null ? `ΔT≤${elCfg.rise_limit_K}K` : null,
       elCfg.drop_limit_mV != null ? `ΔV≤${elCfg.drop_limit_mV}mV` : null,
       elCfg.return_mode ? `回流 ${elCfg.return_mode}` : null,
@@ -4644,6 +4691,18 @@ function renderElectricalResults() {
     </div>
   `;
 
+  const slotsTableHtml = slots ? `
+    <div style="grid-column:1/-1;min-width:0;">
+      <div style="font-weight:600;font-size:12px;margin-bottom:4px;">${escapeHtml(slots.title)}</div>
+      <div class="mini-table-wrap" style="max-height:135px;">
+        <table class="mini-table">
+          <thead><tr>${slots.columns.map(label => `<th>${escapeHtml(label)}</th>`).join('')}</tr></thead>
+          <tbody>${slots.rows.map(row => `<tr>${row.map(value => `<td class="mono">${escapeHtml(value)}</td>`).join('')}</tr>`).join('')}</tbody>
+        </table>
+      </div>
+      <div class="note-hint">层间净电流从上层流向下层为正。槽孔损耗已计入总铜损。</div>
+    </div>` : '';
+
   // Automatic Copper Necking & Via Bottleneck Diagnostics (Task B)
   let diagHtml = '';
   const diag = selectedNet.diagnostics;
@@ -4727,7 +4786,7 @@ function renderElectricalResults() {
     `;
   }
 
-  host.innerHTML = `${cardsHtml}${networksHtml}${eventHtml}${pulseBannerHtml}${ampHtml}${warnHtml}${diagHtml}<div class="el-tables-grid">${portsTableHtml}${viasTableHtml}</div>`;
+  host.innerHTML = `${cardsHtml}${networksHtml}${eventHtml}${pulseBannerHtml}${ampHtml}${warnHtml}${diagHtml}<div class="el-tables-grid">${portsTableHtml}${viasTableHtml}${slotsTableHtml}</div>`;
 
   host.querySelectorAll('[data-net-index]').forEach(btn => {
     btn.onclick = () => selectNetwork(Number(btn.dataset.netIndex));
@@ -4898,7 +4957,7 @@ function openPowerModelModal(sourceName) {
   const p = store.state.project;
   const sel = $('pmSrcSelect');
   sel.innerHTML = p.sources
-    .map((s) => `<option value="${s[0]}" ${s[0] === sourceName ? 'selected' : ''}>${s[0]} (基准 ${s[6]} W)</option>`)
+    .map((s) => `<option value="${escapeHtml(s[0])}" ${s[0] === sourceName ? 'selected' : ''}>${escapeHtml(s[0])} (基准 ${Number(s[6])} W)</option>`)
     .join('');
   loadSinglePowerModelForm(sel.value);
   $('dlgPowerModel').showModal();
@@ -4916,11 +4975,23 @@ function loadSinglePowerModelForm(name) {
   renderPmParamFields(baseP, pm);
 }
 
+function updatePowerFeedbackNote() {
+  const p = store.state.project;
+  const name = $('pmSrcSelect').value;
+  const hasJunction = Object.hasOwn(buildCauerSolverDict(p.sources, p.packages), name)
+    || Object.hasOwn(p.packagePaths || {}, name);
+  $('pmFeedbackNote').textContent =
+    $('pmKind').value !== 'off' && $('pmNode').value === 'Junction' && !hasJunction
+      ? '此器件未绑定封装，求解时将采用焊盘加权温度。需要结温反馈时请配置 Cauer 或多热路模型。' : '';
+}
+
 function renderPmParamFields(baseP, pm) {
   const kind = $('pmKind').value;
   const grid = $('pmParamsGrid');
   const krWrap = $('pmKrWrap');
   krWrap.style.display = kind === 'mos_split' ? 'flex' : 'none';
+  $('pmKrTable').value = rdsTableText(pm);
+  updatePowerFeedbackNote();
 
   if (kind === 'off') {
     grid.innerHTML = '<div class="note-hint" style="grid-column:1/-1;">当前器件采用恒定功耗。</div>';
@@ -4940,9 +5011,7 @@ function renderPmParamFields(baseP, pm) {
       <div class="field"><label>开关损耗 P_sw <span class="unit">W</span></label><input id="pmPSw" type="number" step="0.1" value="${pm?.pSw ?? (baseP * 0.3).toFixed(2)}"></div>
       <div class="field"><label>其他损耗 P_other <span class="unit">W</span></label><input id="pmPOther" type="number" step="0.1" value="${pm?.pOther ?? 0}"></div>
     `;
-    if (pm?.krTable?.length) {
-      $('pmKrTable').value = pm.krTable.map((pt) => `${pt[0]}, ${pt[1]}`).join('\n');
-    }
+    grid.insertAdjacentHTML('beforeend', `<div class="field"><label>无倍率表时 α <span class="unit">1/K</span></label><input id="pmCondAlpha" type="number" step="0.0001" value="${Number(pm?.kind === 'mos_split' ? pm.alpha ?? 0.004 : 0.004)}"></div>`);
   }
 }
 
@@ -5066,8 +5135,9 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     store.markProjectDirty('geometry');
     showGerberReport([
       `铜层 ${parsedFiles.length} 个 · ${parsedFiles.map((file) => file.name).join('、')}`,
+      `铜厚暂按 ${newCu.join(' / ')} µm 设置。请按板厂成品叠层核对铜厚、介质厚度和孔壁镀铜厚度。`,
       parsed.edge ? `板框 · ${parsed.edge.name}` : '缺少独立板框，使用铜图包围框',
-      parsed.drill ? `钻孔 · ${parsed.drill.name}` : '未识别钻孔文件，请核对是否需要手动加过孔',
+      parsed.drill ? `钻孔 · ${parsed.drill.name}` : '未识别钻孔文件。如有过孔，请将钻孔文件与铜层一起打包后重新导入。',
       ...new Set([...(parsed.report ?? []), ...(prev.notes ?? [])]),
     ], !parsed.edge || !parsed.drill);
     const compCnt = prev.components?.length || 0;
@@ -5376,6 +5446,7 @@ function bindEvents() {
   bindNum('inRho', (v) => (store.state.project.rho = v));
   bindNum('inCp', (v) => (store.state.project.cp = v));
   bindNum('inRhoCu', (v) => (store.state.project.rhoCu = v));
+  bindNum('inCpCu', (v) => (store.state.project.cpCu = v));
 
   $('chkNonlinear').onchange = () => {
     const p = store.state.project;
@@ -5416,11 +5487,19 @@ function bindEvents() {
   };
   bindNum('inEmissivity', (v) => (store.state.project.nonlinear.radiation.emissivity = v));
   $('chkRadiation').onchange = () => {
-    store.state.project.nonlinear.radiation.enabled = $('chkRadiation').checked;
+    const nl = store.state.project.nonlinear;
+    if (nl.autoNaturalConv) nl.autoRadiation = $('chkRadiation').checked;
+    else nl.radiation.enabled = $('chkRadiation').checked;
     store.markProjectDirty();
   };
   $('chkAutoNatConv').onchange = () => {
-    store.state.project.nonlinear.autoNaturalConv = $('chkAutoNatConv').checked;
+    const nl = store.state.project.nonlinear;
+    nl.autoNaturalConv = $('chkAutoNatConv').checked;
+    store.markProjectDirty();
+    syncFormFromState();
+  };
+  $('selNatOrientation').onchange = () => {
+    store.state.project.nonlinear.orientation = $('selNatOrientation').value;
     store.markProjectDirty();
   };
   $('chkTimOcc').onchange = () => {
@@ -5731,20 +5810,27 @@ function bindEvents() {
   };
   $('btnApplyPowerCsv').onclick = () => {
     const parsed = parsePowerCsv($('txtPowerCsv').value);
+    const p = store.state.project;
+    const names = new Set(p.sources.map(row => row[0]));
+    for (const ref of Object.keys(parsed.models)) {
+      if (!names.has(ref)) {
+        parsed.warnings.push(`未找到热源 ${ref}，已跳过`);
+        delete parsed.models[ref];
+      }
+    }
     const count = Object.keys(parsed.models).length;
     if (!count) {
       $('csvFitSummary').textContent = parsed.warnings.join('；') || '未解析到有效模型';
       return;
     }
-    const p = store.state.project;
     Object.assign(p.nonlinear.powerModels, parsed.models);
     p.nonlinear.enabled = true;
     p.mode = 'load';
-    const fitLines = Object.entries(parsed.models).map(([ref, m]) =>
-      m.r2 !== undefined
-        ? `${ref}: P0=${m.p0}W, β=${m.beta}W/K, R²=${m.r2}`
-        : `${ref}: P0=${m.p0}W, α=${m.alpha}/K`
-    );
+    const fitLines = Object.entries(parsed.models).map(([ref, m]) => {
+      const slope = m.kind === 'beta' ? `β=${m.beta} W/K` : `α=${m.alpha}/K`;
+      const fit = m.r2 !== undefined ? `，R²=${m.r2}` : '';
+      return `${ref} P0=${m.p0} W，${slope}，${m.tempNode}${fit}`;
+    });
     $('csvFitSummary').textContent = `已导入 ${count} 个器件：${fitLines.join(' | ')}${
       parsed.warnings.length ? ' · 提示: ' + parsed.warnings.join('；') : ''
     }`;
@@ -5754,6 +5840,7 @@ function bindEvents() {
     showToast(`已导入 ${count} 个器件 P(T) 模型并启用非线性求解`);
   };
   $('pmSrcSelect').onchange = () => loadSinglePowerModelForm($('pmSrcSelect').value);
+  $('pmNode').onchange = updatePowerFeedbackNote;
   $('pmKind').onchange = () => {
     const name = $('pmSrcSelect').value;
     const src = store.state.project.sources.find((s) => s[0] === name);
@@ -5766,11 +5853,12 @@ function bindEvents() {
     if (kind === 'off') {
       delete p.nonlinear.powerModels[name];
     } else {
+      if (!Number.isFinite($('pmTRef').valueAsNumber)) return showToast('请填写参考温度');
       const model = {
         enabled: true,
         kind,
         tempNode: $('pmNode').value,
-        tRef: Number($('pmTRef').value) || 25,
+        tRef: $('pmTRef').valueAsNumber,
       };
       if (kind === 'alpha') {
         model.p0 = Number($('pmP0').value);
@@ -5782,8 +5870,17 @@ function bindEvents() {
         model.pCond = Number($('pmPCond').value);
         model.pSw = Number($('pmPSw').value);
         model.pOther = Number($('pmPOther').value);
-        model.krTable = parseRdsOnTable($('pmKrTable').value);
+        model.alpha = $('pmCondAlpha').valueAsNumber;
+        try {
+          model.krTable = parseRdsOnTable($('pmKrTable').value);
+        } catch (err) {
+          return showToast(err.message);
+        }
       }
+      if ([...$('pmParamsGrid').querySelectorAll('input')].some(el => !Number.isFinite(el.valueAsNumber)))
+        return showToast('请填写完整的功耗参数');
+      if ([model.pCond, model.pSw, model.pOther, model.p0].some(v => v < 0))
+        return showToast('基准功耗和各项损耗不能为负');
       p.nonlinear.powerModels[name] = model;
       p.nonlinear.enabled = true;
       p.mode = 'load';
@@ -5795,11 +5892,23 @@ function bindEvents() {
 
   // Shunt I^2R helper
   const updateShuntPreview = () => {
-    const I = Number($('shuntI').value) || 0;
-    const Rm = Number($('shuntR').value) || 0;
-    const P = I * I * Rm * 1e-3;
-    $('shuntResult').textContent = `P = I²·R = ${P.toFixed(3)} W`;
-    return P;
+    const p = store.state.project;
+    const row = p.sources[$('shuntTarget').selectedIndex];
+    const button = $('btnApplyShunt');
+    try {
+      if (!row) throw new Error('请选择写入热源');
+      const entry = shuntPowerInput($('shuntI').valueAsNumber, $('shuntR').valueAsNumber,
+                                    p.nonlinear.powerModels?.[row[0]]);
+      const note = entry.model ? `，请使用 ${entry.model.tRef ?? 25} °C 下的阻值` : '';
+      $('shuntResult').textContent = `P = I²·R = ${Number(entry.watts.toPrecision(9))} W${note}`;
+      button.textContent = entry.model ? '写入功耗并同步 P0' : '写入功耗';
+      button.disabled = false;
+      return {row, ...entry};
+    } catch (error) {
+      $('shuntResult').textContent = error.message;
+      button.disabled = true;
+      return null;
+    }
   };
   $('btnShuntCalc').onclick = () => {
     const p = store.state.project;
@@ -5812,15 +5921,18 @@ function bindEvents() {
   };
   $('shuntI').oninput = updateShuntPreview;
   $('shuntR').oninput = updateShuntPreview;
+  $('shuntTarget').onchange = updateShuntPreview;
   $('btnApplyShunt').onclick = () => {
-    const idx = Number($('shuntTarget').value);
-    const P = Math.round(updateShuntPreview() * 1000) / 1000;
-    store.state.project.sources[idx][6] = P;
+    const entry = updateShuntPreview();
+    if (!entry) return;
+    const { row, watts, model } = entry;
+    row[6] = watts;
+    if (model) store.state.project.nonlinear.powerModels[row[0]] = model;
     $('dlgShunt').close();
     store.markProjectDirty();
     syncFormFromState();
     renderAllViews();
-    showToast(`已写入分流电阻功耗 ${P} W`);
+    showToast(`已写入 ${row[0]} 的基准功耗 ${Number(watts.toPrecision(9))} W${model ? '，已同步 P0' : ''}`);
   };
 
   // Operating conditions & Mesh
@@ -6205,6 +6317,7 @@ function bindEvents() {
         const n = Number(raw);
         ensureElectrical()[field] = raw !== '' && Number.isFinite(n) && n > 0 ? n : null;
         store.markProjectDirty('excitation');
+        syncElectricalForm();
       };
     };
     bindOptLimit('inElRiseLimit', 'rise_limit_K');
@@ -6532,9 +6645,20 @@ function bindEvents() {
     }
   };
   $('chkThermalMesh').onchange = (event) => {
-    store.state.showThermalMesh = event.target.checked && !!store.state.thermalMeshOverlay;
+    const requested = event.target.checked;
+    syncThermalMesh(store.state);
+    if (requested && !store.state.thermalMeshOverlay) {
+      if (event.target.dataset.generate === 'true') {
+        void probeSolverRecommendation({ meshOnly: true });
+        return;
+      }
+      showToast($('thermalMeshToggle').title, 5200);
+      return;
+    }
+    store.state.showThermalMesh = event.target.checked = requested;
     if (workProgress?.meshReview) workProgress.showMesh = store.state.showThermalMesh;
     editor2d.render(store.state);
+    if (requested) showToast($('thermalMeshToggle').title);
   };
   $('chkShowHeat2D').onchange = () => {
     store.updateView({ showThermalOverlay: $('chkShowHeat2D').checked });
@@ -7017,6 +7141,7 @@ function init() {
   });
 
   bindEvents();
+  syncThermalMesh(store.state);
   document.addEventListener('keydown', event => {
     if (!store.state.meshInspecting) return;
     // Inert controls still respond to programmatic .click() from editor shortcuts.
@@ -7049,6 +7174,7 @@ function init() {
   store.subscribe((state, channel) => {
     if (channel === 'project-loaded') stageArchiveOption.clear();
     else if (channel === 'geometry') stageArchiveOption.selected();
+    if (channel === 'board' || (channel === 'result-cleared' && !state.board)) syncViaDiameters(state);
     if (workProgress?.meshReview && workProgress.revision !== state.projectRevision) cancelChangedMesh(workProgress);
     if (syncThermalMesh(state)) editor2d.render(state);
     const regionButton = $('btnElRegionPick');
@@ -7077,6 +7203,7 @@ function init() {
       });
     }, 450);
   });
+  syncViaDiameters(store.state);
   syncFormFromState();
   renderAllViews();
 

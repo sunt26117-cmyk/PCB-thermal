@@ -8,6 +8,7 @@ import engine
 from electrical.coupling import probe_solver
 from verify_boundaries import boundary_payload, NONLINEAR
 from verify_ecu_thermal import housing
+from verify_adaptive import coupled_payload
 
 
 def probe(d):
@@ -23,6 +24,21 @@ def probe(d):
 
 
 def run():
+    # The worker can finish before the live mesh poll. Both kinds of final
+    # report must remain independently drawable without a temperature raster.
+    for adaptive in (False, True):
+        d, e = coupled_payload(adaptive)
+        e['thermal_mode'] = 'smart' if adaptive else 'board'
+        initial = probe(d)
+        for action in ('coupled', 'ampacity'):
+            e['action'] = action
+            report = engine.run(deepcopy(d))['electrical']
+            assert report['thermal_mesh'] == initial['mesh']
+            if report['thermal_mesh'] == 'quadtree':
+                assert report['adaptive_mesh']['overlay'] == initial['overlay']
+            else:
+                assert report['grid_shape'] == initial['grid_shape'] == [80, 40]
+    print('PASS mesh geometry for preview, coupled and ampacity')
     for adaptive in (False, True):
         d = boundary_payload(adaptive, 'pulse')
         d['electrical']['thermal_mode'] = 'smart' if adaptive else 'board'

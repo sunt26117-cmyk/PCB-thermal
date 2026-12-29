@@ -12,6 +12,24 @@ from verify_load_focus import fixture
 from verify_submodel import _gerber_rect, _make_outline_gerber, _wrap_gerber
 from electrical.coupling import probe_solver, _mesh_overlay
 from types import SimpleNamespace
+from unittest.mock import patch
+
+
+def test_desktop_overlay_budget():
+    # Exercise both sides of the original 350k guard without a thermal solve.
+    ids = np.arange(600 * 600, dtype=np.int32)
+    net = SimpleNamespace(mesh=SimpleNamespace(size=np.ones(len(ids), np.uint16),
+        shape=(600, 600), origin=np.column_stack((ids % 600, ids // 600)),
+        pitch=np.array([.0001, .0001])))
+    with patch.dict(os.environ, PCB_THERMAL_NATIVE_64BIT='0'):
+        assert not _mesh_overlay(net)
+    if np.dtype(np.intp).itemsize == 8:
+        with patch.dict(os.environ, PCB_THERMAL_NATIVE_64BIT='1'):
+            with patch('pcbthermal.memory.check_desktop_budget', return_value=(False, {})):
+                assert not _mesh_overlay(net)
+            with patch('pcbthermal.memory.check_desktop_budget', return_value=(True, {})):
+                assert _mesh_overlay(net)['overlay']['count'] == len(ids)
+    print('PASS desktop mesh display budget and portable fallback')
 
 
 def decode(blob):
@@ -33,7 +51,7 @@ def decode(blob):
 
 def test_limits():
     assert not _mesh_overlay(SimpleNamespace())
-    assert not _mesh_overlay(SimpleNamespace(mesh=SimpleNamespace(size=range(350001))))
+    assert not _mesh_overlay(SimpleNamespace(mesh=SimpleNamespace(size=range(1_000_001))))
     request = fixture(True)
     cold = probe_solver(deepcopy(request))
     assert cold['load_focus']['active']
@@ -80,10 +98,12 @@ def test_dense_fallback():
     assert status['networks'] == 1 and not status['active'] and status['reason']
     e = engine.run(request)['electrical']
     assert e['thermal_mesh'] == 'full_fine' and e['resolved'] and e['exceeded']
+    assert cold['grid_shape'] == e['grid_shape'] and min(e['grid_shape']) > 1
     assert e['adaptive_mesh']['load_focus'] == status and 'review_s' not in status
     print('PASS dense full-fine fallback without a second limit review')
 
 
 if __name__ == '__main__':
+    test_desktop_overlay_budget()
     test_limits()
     test_dense_fallback()

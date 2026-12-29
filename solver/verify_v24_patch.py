@@ -57,10 +57,11 @@ def problem():
     return p, rim
 
 
-def run_grid(p, rim, step, tree=False, *, source_edge_detail=False):
+def run_grid(p, rim, step, tree=False, *, source_edge_detail=False,
+             transfer=None, raster_topology=None):
     start = perf_counter()
     if tree:
-        mesh = quadtree.build(p, 8*step, 3, 2, allow_coarse_raster=True,
+        mesh = quadtree.build(p, 8*step, 3, 2, allow_coarse_raster=True, raster_topology=raster_topology,
                               source_edge_detail=source_edge_detail)
         net = CoupledNetwork(p, mesh, False, (240, 240))
         i, j, _ = mesh.faces.T
@@ -80,13 +81,20 @@ def run_grid(p, rim, step, tree=False, *, source_edge_detail=False):
     rise = np.zeros_like(net.C).reshape(len(net.C), -1)
     pins = np.zeros_like(rise, dtype=bool)
     pins[:4, edge] = True
-    for layer in range(4):
-        rise[layer, edge] = map_coordinates(rim[layer], [y[edge]*4+.5, x[edge]*4+.5], order=1)
+    load = net.Q.ravel()
+    if transfer is None:
+        for layer in range(4):
+            rise[layer, edge] = map_coordinates(rim[layer], [y[edge]*4+.5, x[edge]*4+.5], order=1)
+    else:
+        # A parent-board transfer provides native-cell temperatures and
+        # projected Joule heat. Do not interpolate the legacy 0.25 mm trace.
+        rise[:4, edge], joule = transfer(mesh if tree else None, edge)
+        load = load + joule.ravel()
     require(rise[pins].min() > 0., 'Invalid boundary interpolation')
     u = rise.ravel()
     free = np.flatnonzero(~pins.ravel())
     matrix = net.K.tocsr()[free][:, free].tocsr()
-    rhs = (net.Q.ravel()-net.K @ u)[free]
+    rhs = (load-net.K @ u)[free]
     if len(free) >= 100000:
         ref = SteadyReference({})
         def solve(load):
@@ -118,6 +126,18 @@ def run_grid(p, rim, step, tree=False, *, source_edge_detail=False):
     result = dict(base_mm=step, rows=int(net.C.size), capacity_J_K=float(net.C.sum()),
                   peak_C=float(values.max()+25), target_C=float(cells[0, 7, 8]+25),
                   residual_W=residual, source_error_W=power_error, corrections=it, seconds=perf_counter()-start)
+    if transfer is not None:
+        # Net export into the cut is the reaction at the imposed temperature
+        # DOFs, including deposition and deferred flux on those DOFs.
+        reaction = load - net.K @ u
+        if tree:
+            reaction -= net.divergence(net.correction_flux(u))
+        export = float(reaction[pins.ravel()].sum())
+        ambient = float(net.g_amb.ravel() @ u)
+        balance = abs(float(load.sum()) - ambient - export)
+        require(balance <= 1.e-8, 'Window energy imbalance')
+        result.update(rim_export_W=export, ambient_W=ambient, balance_W=balance,
+                      load_W=float(load.sum()), joule_W=float(joule.sum()))
     if tree:
         result.update(leaves=len(mesh.size), hanging_faces=len(net.hanging),
                       min_mm=float(mesh.pitch.min()*mesh.size.min()*1000),

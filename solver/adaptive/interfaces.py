@@ -697,6 +697,15 @@ def interfaces(problem, mesh, metal_area=None):
         foil = foil * mesh.face_aperture[None, :]
         foil_copper = foil_copper * mesh.face_aperture[None, :]
         substrate = substrate * mesh.face_aperture[None, :]
+    if board.plated_slots:
+        # Each XY column carries only its own share of the liner. No
+        # cross-slot pair, and no additional round-via well or record.
+        from pcbthermal.slotwall import footprints, thermal_terms
+        planes, ids, conductance = thermal_terms(
+            board, capacity, footprints(board, mesh=mesh), bottom=len(slab)-1)
+        nodes = planes[:, None]*len(mesh.size) + ids
+        vias = (np.append(vias[0], nodes[:-1]), np.append(vias[1], nodes[1:]),
+                np.append(vias[2], conductance))
     return Interfaces(foil, substrate, vertical, vias, slab, sheet, capacity,
                       np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh),
                       foil_copper=foil_copper, copper_width=cw,

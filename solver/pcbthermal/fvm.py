@@ -507,6 +507,19 @@ class Network:
             # (sheet of the copper nodes before the rule, sheet of a pixel with copper, sheet of a bare pixel), the last two per layer in W/K
             self._face_context = (self.S[:L].copy(), m.k_copper * t_cu + k_lam * (slab - t_cu), k_lam * slab)
         pin_extra = self._add_ladder(edge_board, cell) if use_rule else None
+        if b.plated_slots:
+            # Parallel copper channels bypass the dielectric ladder. Adding
+            # them before _add_ladder would scale or split them as resin.
+            from .slotwall import footprints, thermal_terms
+            walls = footprints(b, shape=(ny, nx), pitch=(dx, dy), active=self.active)
+            bottom = self.laminate_layers[-1] if L == 1 and self.laminate_layers else None
+            _, ids, g = thermal_terms(b, self.C.reshape(self.nl, -1), walls, bottom=bottom)
+            if L > 1:
+                self.gz.reshape(L-1, -1)[:, ids] += g
+            else:
+                axial = np.zeros((ny, nx))
+                axial.flat[ids] = g[0]
+                self.extra_links.append((0, bottom, axial))
         if not b.h_side:
             self.side_area = self.g_side
             self.g_side = np.zeros_like(self.side_area)
@@ -925,6 +938,8 @@ class Network:
         """
         if self.block_info:
             raise ValueError("SOR does not support metal blocks: use the direct solver or the conjugate gradients")
+        if self.problem.board.plated_slots and self.n_board == 1 and self.ladder is None:
+            raise ValueError('单层金属化槽孔不支持旧版 SOR，请使用直接法或共轭梯度法')
         L, ny, nx = self.nl, self.ny, self.nx
         K, Q = self.K, self.Q
         if omega is None:

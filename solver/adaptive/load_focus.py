@@ -20,6 +20,38 @@ def _indices(idx, count, span, start, pitch, length):
     return np.clip(np.minimum(lo[:, None]+np.arange(int((hi-lo).max())+1), hi[:, None]), 0, length-1)
 
 
+def _include_disk_halo(blocked, seeds, radius):
+    """Exact Euclidean dilation. Only seeds within radius can affect a strip."""
+    pad = int(np.ceil(radius))
+    ny, nx = seeds.shape
+    rows = max(pad, 1_000_000 // nx)
+    for start in range(0, ny, rows):
+        end = min(start + rows, ny)
+        lo = max(0, start - pad)
+        band = seeds[lo:end + pad]
+        if band.any():
+            distances = distance_transform_edt(~band)
+            blocked[start:end] |= distances[start-lo:end-lo] <= radius
+            del distances
+
+
+def _hot_fraction(member, density, high):
+    # pixel_node has the C-order of mask[mask]. Sum planes in that same
+    # order without allocating a floating-point (layers, ny, nx) volume.
+    total = np.zeros_like(high, dtype=float)
+    pos = 0
+    for layer in member.mask:
+        count = np.count_nonzero(layer)
+        if count:
+            total[layer] += density[member.pixel_node[pos:pos+count]]
+            pos += count
+    if pos != len(member.pixel_node):
+        raise ValueError('电网像素与功率映射数量不一致')
+    positive = total[total > 0]
+    if positive.size:
+        high |= total >= np.quantile(positive, .9, overwrite_input=True)
+
+
 def _blocked(rt, net, fine, power):
     blocked = (rt.cut_pixels | rt.unresolved_mask).any(axis=0)
     bx, by = rt.blocked_x.any(axis=0), rt.blocked_y.any(axis=0)
@@ -30,19 +62,14 @@ def _blocked(rt, net, fine, power):
     # All selected branches count, even when cold current rounds to zero.
     # This also covers both sides of every electrical contact.
     # Circular physical buffers, enlarged by both pixel half-diagonals.
-    blocked |= distance_transform_edt(~net.any(axis=0)) <= 2*fine/rt.pitch + np.sqrt(2.)
+    _include_disk_halo(blocked, net.any(axis=0), 2*fine/rt.pitch + np.sqrt(2.))
     high = np.zeros_like(blocked)
     for member, density in power:
         # Scatter the pre-existing 1 A solve back to its original pixels.
         # Within each net ranking is independent of its absolute drive.
-        field = np.zeros(member.mask.shape, dtype=float)
-        field[member.mask] = density[member.pixel_node]
-        total = field.sum(axis=0)
-        positive = total[total > 0]
-        if positive.size:
-            high |= total >= np.quantile(positive, .9)
+        _hot_fraction(member, density, high)
     if high.any():
-        blocked |= distance_transform_edt(~high) <= 8*fine/rt.pitch + np.sqrt(2.)
+        _include_disk_halo(blocked, high, 8*fine/rt.pitch + np.sqrt(2.))
     return blocked
 
 

@@ -7,7 +7,10 @@ import {
   checkThicknessClosure,
   computeHeatsinkEquivalent,
   parsePowerCsv,
+  shuntPowerInput,
   parseRdsOnTable,
+  thermalInputs,
+  rdsTableText,
   recommendMeshForBoard,
   computeMeshPresetsAndStats,
   computeZoomAtCursor,
@@ -133,6 +136,75 @@ Q1_UH,125,6.0`;
   assert.ok(r2.models.Q1_UH.r2 > 0.9999);
   assert.equal(r2.models.Q1_UH.validMinC, 25);
   assert.equal(r2.models.Q1_UH.validMaxC, 125);
+});
+
+test('power imports retain empty columns, feedback nodes and low-power coefficients', () => {
+  const rows = [
+    'Tref_C,Ref,P0_W,Alpha_per_K,Beta,TempNode',
+    ',Q2,0.2,,0.001,Pad', '0,Rs,0.000002,0.0000001,,Junction',
+    '25,bad1,,.001,,Pad', '25,bad2,1,,,Pad', '25,bad3,1,.1,invalid,Pad',
+    '25,bad4,1,.1,,Body', '25,bad5,1,.1,.2,Pad',
+  ];
+  for (const sep of [',', ';', '\t']) {
+    const {models, warnings} = parsePowerCsv(rows.join('\n').replaceAll(',', sep));
+    assert.deepEqual(Object.keys(models), ['Q2', 'Rs']);
+    assert.equal(warnings.length, 5);
+    const q = models.Q2;
+    assert.equal(q.kind, 'beta');
+    assert.equal(q.tempNode, 'Pad');
+    assert.ok(Math.abs(q.p0 + q.beta*(125 - q.tRef) - 0.3) < 1e-14);
+    assert.equal(models.Rs.tRef, 0);
+    assert.equal(models.Rs.alpha, 1e-7);
+    assert.equal(models.Rs.p0, 2e-6);
+  }
+  const fit = parsePowerCsv('Ref,Temperature_C,Power_W,TempNode\nR,0,.1,Pad\nR,50,.2,Pad\nR,,.2,Pad\nR,20,,Pad');
+  assert.equal(fit.models.R.pointsCount, 2);
+  assert.equal(fit.models.R.tempNode, 'Pad');
+  assert.equal(fit.warnings.length, 2);
+});
+
+test('shunt helper synchronizes the active reference without replacing split or measured losses', () => {
+  const old = {kind:'alpha', enabled:true, p0:.2, alpha:.004};
+  const entry = shuntPowerInput(10, 1, old);
+  assert.equal(entry.watts, .1);
+  assert.equal(entry.model?.p0, .1);
+  assert.equal(entry.model?.alpha, .004);
+  assert.equal(old.p0, .2);
+  const beta = shuntPowerInput(1, .2, {kind:'beta', beta:1e-6});
+  assert.equal(beta.model?.p0, .0002);
+  assert.equal(beta.model?.beta, 1e-6);
+  assert.equal(shuntPowerInput(0, 1, undefined).watts, 0);
+  for (const m of [{kind:'mos_split'}, {kind:'beta', r2:.99}])
+    assert.throws(() => shuntPowerInput(10, 1, m));
+  for (const [i,r] of [[-1,1],[NaN,1],[0,-1],[1,0],[2,Infinity]])
+    assert.throws(() => shuntPowerInput(i,r, undefined));
+});
+
+test('each MOS has an independent table and partial or invalid rows cannot silently change models', () => {
+  const pts = [[0, 1], [120, 1.5]];
+  assert.deepEqual(parseRdsOnTable(rdsTableText({krTable: pts})), pts);
+  assert.equal(rdsTableText(undefined), '');
+  assert.equal(rdsTableText({kind:'mos_split'}), '');
+  assert.deepEqual(parseRdsOnTable('# no table'), []);
+  for (const bad of ['25,1', '25,1\n25,2', '25,1\n50,-2', 'A\n25,1\n50,2', '25,1,2\n80,1.5'])
+    assert.throws(() => parseRdsOnTable(bad));
+});
+
+test('thermal inputs keep measured films separate from automatic convection and carry copper heat capacity', () => {
+  const nl = {convectionInputMode:'combined', radiation:{enabled:true,emissivity:.87}, orientation:'vertical'};
+  const original = structuredClone(nl);
+  const manual = thermalInputs({nonlinear:nl});
+  assert.equal(manual.rhoCu, 8960);
+  assert.equal(manual.cpCu, 385);
+  assert.equal(manual.nonlinear.radiation.enabled, false);
+  assert.equal(thermalInputs({nonlinear:{...nl,autoNaturalConv:true}}).nonlinear.radiation.enabled, false);
+  const active = thermalInputs({rhoCu:9000,cpCu:500,nonlinear:{...nl,autoNaturalConv:true,autoRadiation:true}});
+  assert.deepEqual([active.rhoCu,active.cpCu], [9000,500]);
+  assert.equal(active.nonlinear.convectionInputMode, 'conv_only');
+  assert.equal(active.nonlinear.orientation, 'vertical');
+  assert.deepEqual(active.nonlinear.radiation, {enabled:true,emissivity:.87});
+  assert.equal(thermalInputs({nonlinear:{...nl,autoNaturalConv:false,autoRadiation:true}}).nonlinear.radiation.enabled, false);
+  assert.deepEqual(nl, original);
 });
 
 test('parseRdsOnTable sorts piecewise Kr(Tj) points', () => {
@@ -541,6 +613,15 @@ test('findActiveTopHotspots merges global and multiple fine windows and suppress
   assert.equal(hits[2].tempC, 80);
   // Overlapped global coarse peak of 90 K (115 °C) inside w1 must NOT appear
   assert.ok(hits.every((h) => h.tempC !== 115));
+});
+
+test('rectangular heating outside copper is flagged without mutating an existing report', () => {
+  const src = [['Q1', 1, 10, 10, 4, 4, 1]];
+  const port = {name:'Q1', role:'source', raw:.9097, warnings:[]};
+  assert.match(buildSourceAuditRows(src, [port])[0].warnings[0], /9\.03%/);
+  assert.deepEqual(port.warnings, []);
+  for (const extra of [{raw:1}, {copperOnly:true}, {pad_shares:[{share:1}]}])
+    assert.deepEqual(buildSourceAuditRows(src, [{...port, ...extra}])[0].warnings, []);
 });
 
 test('buildSourceAuditRows and formatPeakMemory handle available and missing solver metrics cleanly', () => {

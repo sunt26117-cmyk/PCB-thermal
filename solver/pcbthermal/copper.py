@@ -1145,7 +1145,8 @@ def import_copper(layers, outline=None, drills=(), pixel_mm=None, cell_mm=2.0, s
         for h in df.holes:
             plated = h.plated if h.plated is not None else df.plated
             if h.is_slot and h.diameter > 0:
-                cut_voids.append(("slot", h.x - x0, h.y - y0, h.x_end - x0, h.y_end - y0, h.diameter * 0.5))
+                for (ax, ay), (bx, by) in zip(h.centreline, h.centreline[1:]):
+                    cut_voids.append(("slot", ax - x0, ay - y0, bx - x0, by - y0, h.diameter * 0.5))
             elif plated is False and h.diameter > 0:
                 cut_voids.append(("circle", h.x - x0, h.y - y0, h.diameter * 0.5))
 
@@ -1219,7 +1220,9 @@ def import_copper(layers, outline=None, drills=(), pixel_mm=None, cell_mm=2.0, s
             elif not plated:
                 skipped["unplated"] += 1
             elif x0 <= h.x <= x1 and y0 <= h.y <= y1:
-                holes.append({"x_mm": float(h.x - x0), "y_mm": float(h.y - y0), "d_mm": float(max(h.diameter, 0.1)), "kind": "via"})
+                if not 0 < h.diameter < math.inf:
+                    raise ValueError("钻孔直径必须为正数")
+                holes.append({"x_mm": float(h.x - x0), "y_mm": float(h.y - y0), "d_mm": float(h.diameter), "kind": "via"})
                 partial += 1 if short else 0
     if partial:
         warnings.append(f"{partial} of the {len(holes)} vias have a layer span that is not the whole board (blind, buried or micro vias, from the drill file function): "

@@ -180,15 +180,23 @@ class Topology:
 
         self.labels = labels
         self.parent = np.arange(count+1, dtype=np.int32)
-        for rim in self.rims:
-            if not rim[0].size:
-                continue
-            adjacent = np.unique(labels[:, rim[0], rim[1]])
+        self.slot_contacts = []
+        if getattr(board, 'plated_slots', ()):
+            from .slots import slot_contacts
+            self.slot_contacts = slot_contacts(self, artwork)
+
+        def join_wall(values):
+            adjacent = np.unique(values)
             adjacent = adjacent[adjacent > 0]
             if adjacent.size > 1:
                 root = self.root(adjacent[0])
                 for island in adjacent[1:]:
                     self.parent[self.root(island)] = root
+        for rim in self.rims:
+            if rim[0].size:
+                join_wall(labels[:, rim[0], rim[1]])
+        for wall in self.slot_contacts:
+            join_wall(labels[wall.pixels])
         for n in range(1, count+1):
             self.parent[n] = self.root(n)
 
@@ -707,6 +715,13 @@ class Topology:
                 require(point, '求解需要有面积的接触区，或指定 via_index 和层号')
                 ix = np.array([np.abs(self.x-x).argmin()])
                 iy = np.array([np.abs(self.y-y).argmin()])
+                # A pick can identify a slot's net but never imposes an
+                # equipotential on its distributed wall during a solve.
+                for wall in self.slot_contacts:
+                    if shapely.intersects_xy(shapely.Polygon(wall.slot.ring*1000.), x, y):
+                        layers, rows, cols = wall.pixels
+                        ix, iy = cols[layers == k], rows[layers == k]
+                        break
                 for i, v in enumerate(self.problem.vias):
                     if math.hypot(x-v.x*1000, y-v.y*1000) <= v.diameter*500:
                         iy, ix = self.rims[i]
@@ -737,6 +752,9 @@ class Topology:
         return mask, [p for _, p in contacts], selected
 
     def describe(self, mask, selected):
-        return dict(shape=list(mask.shape), pitch_mm=self.pitch, origin_mm=[0., self.height-self.ny*self.pitch],
-                    via_indices=selected, pixel_count=int(mask.sum()),
-                    mask_bits_le=encoded(np.packbits(mask.ravel(), bitorder='little'), 'u1'))
+        result = dict(shape=list(mask.shape), pitch_mm=self.pitch, origin_mm=[0., self.height-self.ny*self.pitch],
+                      via_indices=selected, pixel_count=int(mask.sum()),
+                      mask_bits_le=encoded(np.packbits(mask.ravel(), bitorder='little'), 'u1'))
+        if self.slot_contacts:
+            result['slot_indices'] = [c.index for c in self.slot_contacts if c.selected(mask)]
+        return result

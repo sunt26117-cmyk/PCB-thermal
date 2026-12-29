@@ -229,14 +229,22 @@
             </div>
 
             <div class="form-grid">
-              <div class="field">
-                <label for="inViaD">默认过孔孔径 <span class="unit">mm</span></label>
-                <input id="inViaD" type="number" step="0.05" min="0.1" max="3.0">
+              <div class="field" id="manualViaField">
+                <label for="inViaD">新阵列默认孔径 <span class="unit">mm</span></label>
+                <input id="inViaD" type="number" step="0.05" min="0.1" max="3.0" aria-describedby="viaDiameterNote">
+              </div>
+              <div class="field" id="importedViaField" style="display:none">
+                <label for="importedViaCount">金属化圆孔 <span class="unit">自动识别</span></label>
+                <output id="importedViaCount" class="cae-input" aria-describedby="viaDiameterNote"></output>
               </div>
               <div class="field">
                 <label for="inViaWall">孔壁镀铜厚 <span class="unit">µm</span></label>
-                <input id="inViaWall" type="number" step="1" min="5" max="100">
+                <input id="inViaWall" type="number" step="1" min="5" max="100" aria-describedby="viaWallNote">
               </div>
+            </div>
+            <div class="note-hint">
+              <div id="viaDiameterNote" style="max-height:5em;overflow:auto">默认孔径仅用于新建的手动过孔阵列。</div>
+              <div id="viaWallNote">孔壁镀铜厚度请按板厂工艺核对。</div>
             </div>
           </div>
         </details>
@@ -411,6 +419,10 @@
                   <label for="inRhoCu">铜 ρ_Cu <span class="unit">kg/m³</span></label>
                   <input id="inRhoCu" type="number" step="10" min="5000" max="12000">
                 </div>
+                <div class="field">
+                  <label for="inCpCu">铜 c_p <span class="unit">J/(kg·K)</span></label>
+                  <input id="inCpCu" type="number" step="1" min="1" max="30000">
+                </div>
               </div>
             </details>
 
@@ -422,6 +434,11 @@
                   <span>启用电热非线性耦合 (Picard)</span>
                 </label>
                 <span class="unit">自动直算</span>
+              </div>
+              <div class="field">
+                <label for="inTLimit">全局温限 <span class="unit">°C</span></label>
+                <input id="inTLimit" type="number" step="5" min="-100" max="2000" value="175">
+                <span class="note-hint">电热求解和载流评估均使用该限值。另设温升限时取更严格的一项。</span>
               </div>
 
               <div id="nonlinearFields" style="display:none;flex-direction:column;gap:6px;">
@@ -473,7 +490,17 @@
                   </label>
                 </div>
 
-                <div class="form-grid-3">
+                <div id="naturalOrientation" hidden>
+                  <div class="field">
+                    <label for="selNatOrientation">板面朝向</label>
+                    <select id="selNatOrientation">
+                      <option value="horizontal">水平放置，顶层朝上</option>
+                      <option value="vertical">竖直放置，板高沿竖直方向</option>
+                    </select>
+                    <span class="note-hint">自动计算板面的纯对流系数，替代手填 h。辐射需另行勾选。</span>
+                  </div>
+                </div>
+                <div class="form-grid">
                   <div class="field">
                     <label for="inTolT">收敛 ΔT <span class="unit">K</span></label>
                     <input id="inTolT" type="number" step="0.005" value="0.02">
@@ -481,10 +508,6 @@
                   <div class="field">
                     <label for="inRelax">松弛因子</label>
                     <input id="inRelax" type="number" step="0.05" min="0.1" max="1.0" value="0.5">
-                  </div>
-                  <div class="field">
-                    <label for="inTLimit">报警限值 <span class="unit">°C</span></label>
-                    <input id="inTLimit" type="number" step="5" min="60" max="250" value="175">
                   </div>
                 </div>
               </div>
@@ -912,6 +935,7 @@
                   <input id="inElDropLimit" type="number" step="5" min="1" max="50000" placeholder="可选">
                 </div>
               </div>
+              <p id="elLimitInfo" class="note-hint"></p>
               <div id="elMeshReviewPanel" hidden>
                 <label class="check-label"><input id="elAutoContinueMesh" type="checkbox" checked> 网格生成后自动继续</label>
                 <p class="note-hint">取消勾选后，正式求解会暂停，等你检查网格后再继续。自动继续时也可在 2D 勾选「显示求解网格」。</p>
@@ -920,7 +944,7 @@
               </div>
               <div id="elLoadFocusPanel" hidden>
                 <label class="check-label"><input id="elLoadFocus" type="checkbox"> 按电流与器件功耗分区（实验）</label>
-                <p class="note-hint" id="elLoadFocusNote">保留各电网、发热器件、热接触和测点附近的细格，合并远处简单铜边。初算后可在 2D 打开求解网格。</p>
+                <p class="note-hint" id="elLoadFocusNote">保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。</p>
               </div>
               <div id="elSourceEdgePanel" hidden>
                 <label class="check-label"><input id="elSourceEdge" type="checkbox" aria-describedby="elSourceEdgeNote"> 细化热源附近的铜边（实验）</label>
@@ -1710,7 +1734,7 @@
               <option value="off">恒定功耗 (无温漂)</option>
               <option value="alpha">模式 A: P0·[1 + α(T - T_ref)]</option>
               <option value="beta">模式 B: P0 + β(T - T_ref)</option>
-              <option value="mos_split">BLDC MOS 拆分: P_cond·Kr(Tj) + P_sw</option>
+              <option value="mos_split">MOS 拆分 · P_cond·Kr(T) + P_sw + P_other</option>
             </select>
           </div>
           <div class="field">
@@ -1728,12 +1752,10 @@
         <div id="pmParamsGrid" class="form-grid-3"></div>
         <div id="pmKrWrap" class="field" style="display:none;">
           <label for="pmKrTable">分段归一化 Rds(on) 倍率表 (每行 T_C, Kr)</label>
-          <textarea id="pmKrTable" rows="3" class="mono" class="cae-textarea mono">25, 1.00
-75, 1.28
-125, 1.62
-150, 1.82
-175, 2.04</textarea>
+          <textarea id="pmKrTable" rows="3" class="cae-textarea mono" placeholder="示例&#10;25, 1.00&#10;125, 1.62"></textarea>
+          <span class="note-hint">按导通基准功耗对应的温度归一化。输入至少两个不同温度，表外按端点斜率外推。留空时用线性温漂。</span>
         </div>
+        <div id="pmFeedbackNote" class="note-hint"></div>
         <div class="row-between">
           <span class="note-hint">配置任意器件温漂后，建议勾选「启用电热非线性耦合」执行 Picard 迭代。</span>
           <button id="btnSaveSinglePm" type="button" class="btn btn-xs btn-primary">保存该器件模型</button>
@@ -1861,14 +1883,15 @@
         </div>
         <div class="field">
           <label for="shuntI">有效电流 I_rms <span class="unit">A</span></label>
-          <input id="shuntI" type="number" step="1" value="50">
+          <input id="shuntI" type="number" min="0" step="any" value="50">
         </div>
         <div class="field">
           <label for="shuntR">阻值 R <span class="unit">mΩ</span></label>
-          <input id="shuntR" type="number" step="0.1" value="1.0">
+          <input id="shuntR" type="number" min="0" step="any" value="1.0">
         </div>
       </div>
       <div id="shuntResult" class="closure-bar">P = I²·R = 2.50 W</div>
+      <p class="note-hint">仅写入当前工况的基准功耗。载流反推时该值不会随试算电流自动变化。多阶段工况按各阶段指定功耗计算。</p>
     </div>
     <div class="modal-foot">
       <button type="button" class="btn modal-close">取消</button>

@@ -154,6 +154,44 @@ def _validate_rectangular_faces(shape, origin, size, faces):
     return True
 
 
+def _validate_half_edges(shape, origin, size, faces):
+    """Independently certify a sparse rectangular partition in O(leaves) space.
+
+    On a dyadic 2:1 mesh each side consists of exactly two half-edges.
+    Match each geometric contact, including both halves of a hanging face,
+    and count claims separately so that duplicates cannot disappear in OR.
+    A complete matching makes the covering multiplicity constant across
+    every interior edge. The checked total area forces it to be one.
+    """
+    n = len(size)
+    used = np.zeros(n, np.uint8)
+    claims = 0
+    for axis, limit in enumerate(shape[::-1]):
+        for positive, at_edge in enumerate((origin[:, axis] == 0, origin[:, axis] + size == limit)):
+            used[at_edge] |= 3 << (4*axis + 2*positive)
+            claims += 2 * np.count_nonzero(at_edge)
+    for start in range(0, len(faces), 65536):
+        i, j, axis = faces[start:start + 65536].T
+        if (np.any(i == j) or np.any(i < 0) or np.any(i >= n) or np.any(j < 0) or
+                np.any(j >= n) or np.any((axis != 0) & (axis != 1))):
+            raise ValueError('Invalid face entry')
+        a, b = size[i], size[j]
+        if np.any((a < b) | (a > 2*b) | ((a == b) & (i > j))):
+            raise ValueError('2:1 balance violation or reversed face')
+        normal = origin[j, axis] - origin[i, axis]
+        offset = origin[j, 1-axis] - origin[i, 1-axis]
+        if np.any(((normal != a) & (normal != -b)) | (offset < 0) | (offset + b > a)):
+            raise ValueError('Nonadjacent face in rectangular mesh')
+        # Bits 0..7 are the lower/upper halves of -X, +X, -Y, +Y.
+        first = np.where(a == b, 3, 1 + (offset > 0))
+        np.bitwise_or.at(used, i, (first << (4*axis + 2*(normal > 0))).astype(np.uint8))
+        np.bitwise_or.at(used, j, (3 << (4*axis + 2*(normal < 0))).astype(np.uint8))
+        claims += 3*len(i) + np.count_nonzero(a == b)
+    if claims != 8*n or np.any(used != 255):
+        raise ValueError('Duplicate or missing rectangular half-edge')
+    return True
+
+
 def validate_mesh_topology(mesh, *, full_rectangle=False):
     """Verify dyadic alignment, non-overlap, 2:1 balance, and complete shared faces."""
     ny, nx = mesh.shape
@@ -176,12 +214,12 @@ def validate_mesh_topology(mesh, *, full_rectangle=False):
         if (np.any(origin[:, 0] + size > nx) or np.any(origin[:, 1] + size > ny)
                 or np.sum(size.astype(np.int64) ** 2) != pixels):
             raise ValueError('Leaf coverage mismatch in rectangular mesh')
-        # Bound workspace by leaf count even on sparse grids. Keep the
-        # interval sweep for cut cells, omitted faces or large index ranges.
+        # Keep the interval sweep for cut cells or omitted faces.
         omitted = getattr(mesh, 'omitted_faces', None)
-        if (pixels <= 8 * n and n * n <= np.iinfo(np.intp).max
-                and mesh.face_aperture is None and (omitted is None or not np.size(omitted))):
-            return _validate_rectangular_faces(mesh.shape, origin, size, faces)
+        if mesh.face_aperture is None and (omitted is None or not np.size(omitted)):
+            if pixels <= 8*n and n*n <= np.iinfo(np.intp).max:
+                return _validate_rectangular_faces(mesh.shape, origin, size, faces)
+            return _validate_half_edges(mesh.shape, origin, size, faces)
     seen_cells = set()
     for x, y, s in zip(origin[:, 0].tolist(), origin[:, 1].tolist(), size.tolist()):
         key = (x, y, s)
@@ -468,6 +506,11 @@ def _vector_boundary_targets(zones, step_base, width, height):
     return target
 
 
+def _copper_pixels(samples):
+    """Keep corrected binary masks as-is and threshold raw coverage bytes."""
+    return samples if samples.dtype == bool else samples >= 128
+
+
 def _eval_cu_at(points_xy, board, source, masks, zones):
     """Evaluate boolean copper occupancy (layers, M) at arbitrary SI (x, y) points."""
     m = len(points_xy)
@@ -479,7 +522,7 @@ def _eval_cu_at(points_xy, board, source, masks, zones):
         row = ((board.height - y) / source.pix).astype(np.intp)
         col = (x / source.pix).astype(np.intp)
         ok = (row >= 0) & (row < mask.shape[0]) & (col >= 0) & (col < mask.shape[1])
-        cu[k, ok] = mask[row[ok], col[ok]] >= 128
+        cu[k, ok] = _copper_pixels(mask[row[ok], col[ok]])
     for z in zones:
         p = z.polygon
         lo, hi = p.min(axis=0), p.max(axis=0)
@@ -629,6 +672,143 @@ def _mark_boxes(grid, boxes, x_coords, y_coords):
             grid[np.ix_(iy, ix)] = True
 
 
+def _use_raster_pyramid(nx, ny, max_leaves):
+    # Keep the tiled, sparse traversal for huge empty forests. A V24 raster
+    # fits in 16 MB of target sizes (32 MB for roots wider than 128 pixels).
+    pixels = nx * ny
+    return pixels <= 1 << 24 and (not max_leaves or pixels <= 128 * max_leaves)
+
+
+def _pool2(values, op):
+    """Reduce each 2x2 block, including a final unpaired row or column."""
+    out = values[::2, ::2].copy()
+    for child in (values[::2, 1::2], values[1::2, ::2], values[1::2, 1::2]):
+        dst = out[:child.shape[0], :child.shape[1]]
+        op(dst, child, out=dst)
+    return out
+
+
+def _split_pyramid(target, root, max_leaves):
+    """Per dyadic level, keep the original split mask and its 2:1 closure."""
+    ny, nx = target.shape
+    requested = count = nx * ny
+    levels = [(None, None)]  # unit pixels cannot split
+    side = 2
+    while side <= root:
+        target = _pool2(target, np.minimum)
+        direct = target < side
+        direct[ny // side:, :] = True
+        direct[:, nx // side:] = True
+        # A split cell requires its four face-neighbours to stay at least
+        # that fine. Carry this demand to their parents before moving up.
+        previous = levels[-1][1]
+        balanced = direct if previous is None else (
+            direct | _pool2(binary_dilation(previous), np.logical_or))
+        levels.append((direct, balanced))
+        # Every complete uncut parent replaces four children, even if it
+        # will itself be replaced. Partial edge blocks are always split.
+        requested -= 3 * (direct.size - np.count_nonzero(direct))
+        count -= 3 * (balanced.size - np.count_nonzero(balanced))
+        side *= 2
+    if max_leaves and requested > max_leaves:
+        raise ValueError('四叉树加密超出内存预算')
+    if max_leaves and count > max_leaves:
+        raise ValueError('四叉树平衡加密超出内存预算')
+    return levels, count
+
+
+def _raster_leaves(shape, levels, count, pitch, board, source, masks):
+    """Emit complete blocks. Balance-only children inherit their parent's material."""
+    ny, nx = shape
+    cells = np.empty((count, 3), np.intp)
+    copper_at = np.empty((board.layers, count), bool)
+    offset = 0
+    for level, (_, split) in enumerate(levels):
+        side = 1 << level
+        if level + 1 < len(levels):
+            parent = levels[level + 1][1]
+            active = parent.repeat(2, 0).repeat(2, 1)[:ny // side, :nx // side]
+            if split is not None:
+                active &= ~split[:active.shape[0], :active.shape[1]]
+        elif split is not None:
+            active = ~split
+        else:
+            active = np.ones(shape, bool)
+        y, x = np.nonzero(active)
+        del active
+        end = offset + len(x)
+        cells[offset:end, 0] = x * side
+        cells[offset:end, 1] = y * side
+        cells[offset:end, 2] = side
+        # The sparse traversal samples the lower-left pixel of a requested
+        # leaf once, then copies that sample through all subsequent splits.
+        for start in range(offset, end, 65536):
+            stop = min(end, start + 65536)
+            anchor = cells[start:stop, :2].copy()
+            for k in range(level + 1, len(levels)):
+                direct = levels[k][0]
+                inherit = ~direct[anchor[:, 1] >> k, anchor[:, 0] >> k]
+                if not inherit.any():
+                    break
+                anchor[inherit] &= -(1 << k)
+            copper_at[:, start:stop] = _eval_cu_at((anchor + .5)*pitch, board, source, masks, ())
+        offset = end
+    if offset != count:
+        raise ValueError('Rectangular leaf count mismatch')
+    return cells, copper_at
+
+
+def _raster_faces(shape, root, cells, copper_at):
+    """Match the sparse walk's exact tile, root, child and face order.
+
+    Within a root, subtrees occupy contiguous Morton intervals. The leaf
+    containing an adjacent pixel is the last interval starting at or before
+    its key. This needs no full-board grid of integer leaf IDs.
+    """
+    ny, nx = shape
+    block = max(64, root)
+    across = (nx + block - 1) // block
+    spread = np.zeros(root, dtype=np.int64)
+    positions = np.arange(root, dtype=np.int64)
+    for k in range(root.bit_length() - 1):
+        spread |= (positions & (1 << k)) << k
+
+    def key(x, y):
+        tile = (y // block) * across + x // block
+        local = (y % block // root) * (block // root) + x % block // root
+        return (tile.astype(np.int64) * block**2 + local * root**2
+                + spread[x % root] + 2 * spread[y % root])
+
+    keys = key(cells[:, 0], cells[:, 1])
+    order = keys.argsort()
+    keys = keys[order]
+    cells, copper_at = cells[order], copper_at[:, order]
+    size = cells[:, 2]
+    neighbors = np.full((len(cells), 4), -1, np.int32)
+    for start in range(0, len(cells), 65536):
+        x, y, side = cells[start:start + 65536].T
+        for direction, (a, b, inside) in enumerate((
+                (x-1, y, x > 0), (x+side, y, x+side < nx),
+                (x, y-1, y > 0), (x, y+side, y+side < ny))):
+            i = np.flatnonzero(inside)
+            j = np.searchsorted(keys, key(a[i], b[i]), side='right') - 1
+            if np.any(size[j] > 2 * side[i]):
+                raise ValueError('2:1 balance violation in raster mesh')
+            take = (size[j] > side[i]) | ((size[j] == side[i]) & (j < start + i))
+            neighbors[start + i[take], direction] = j[take]
+    faces = np.empty((np.count_nonzero(neighbors >= 0), 3), np.intp)
+    offset = 0
+    for start in range(0, len(cells), 65536):
+        group = neighbors[start:start + 65536]
+        i, direction = np.nonzero(group >= 0)
+        end = offset + len(i)
+        faces[offset:end, 0] = group[i, direction]
+        faces[offset:end, 1] = start + i
+        faces[offset:end, 2] = direction // 2
+        offset = end
+    return cells, copper_at, faces
+
+
 def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, max_leaves,
                     refine_radius, contact_boxes, source, masks, rings, edge_boxes, ring_tree,
                     zones, boxes_l1, boxes_l2, local_targets=None, raster_seed=None, via_targets=(),
@@ -656,6 +836,15 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
     leaves = {}
     leaf_cover = {}
     leaf_edge = {}
+    targets = None
+    if masks and not rings and not zones and _use_raster_pyramid(nx, ny, max_leaves):
+        targets = np.empty((ny, nx), np.uint8 if root <= 128 else np.uint16)
+        # The pyramid emits leaves in the original 64-pixel traversal order
+        # independently of the halo-padded work windows used for seeding.
+        if not via_targets:
+            block = max(256, root)
+    if local_targets is not None and not np.any(local_targets):
+        local_targets = None
 
     def tile(x0, y0):
         # Include one extra base cell beyond the halo for edge detection across roots.
@@ -693,17 +882,23 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
 
         xs = (np.arange(left, right) + 0.5) * pitch[0]
         ys = (np.arange(bottom, top) + 0.5) * pitch[1]
-        x, y = np.meshgrid(xs, ys)
         cu = np.zeros((board.layers, th, tw), bool)
-        for k, mask in masks.items():
-            row = ((board.height - y) / source.pix).astype(np.intp)
-            col = (x / source.pix).astype(np.intp)
-            ok = (row >= 0) & (row < mask.shape[0]) & (col >= 0) & (col < mask.shape[1])
-            cu[k, ok] = mask[row[ok], col[ok]] >= 128
+        if masks:
+            row = ((board.height - ys) / source.pix).astype(np.intp)
+            col = (xs / source.pix).astype(np.intp)
+            for k, mask in masks.items():
+                rows = (row >= 0) & (row < mask.shape[0])
+                cols = (col >= 0) & (col < mask.shape[1])
+                if rows.all() and cols.all():
+                    cu[k] = _copper_pixels(mask[np.ix_(row, col)])
+                else:
+                    cu[k][np.ix_(rows, cols)] = _copper_pixels(mask[np.ix_(row[rows], col[cols])])
         seed = np.zeros_like(active)
         if tile_cover is not None:
             seed |= (tile_cover > 0.0) & (tile_cover < 1.0)
             seed |= tile_edge > 0.0
+        if zones:
+            x, y = np.meshgrid(xs, ys)
         for z in zones:
             if (z.polygon.min(axis=0) >= upper).any() or (z.polygon.max(axis=0) <= offset).any():
                 continue
@@ -721,7 +916,7 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
         nearby = ((bounds[:, 0] <= upper) & (bounds[:, 1] >= offset)).all(axis=1)
         for lo, hi in bounds[nearby]:
             start, end = (np.asarray(lo) - pitch * (0.5 * sub)), (np.asarray(hi) + pitch * (0.5 * sub))
-            seed |= (x >= start[0]) & (x <= end[0]) & (y >= start[1]) & (y <= end[1])
+            seed |= ((xs >= start[0]) & (xs <= end[0])) & ((ys >= start[1]) & (ys <= end[1]))[:, None]
         if raster_seed is not None:
             b_left = left // sub
             b_bot = bottom // sub
@@ -772,7 +967,7 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                 if np.any(m2):
                     m2 = binary_dilation(m2, np.ones((3, 3), bool), iterations=1)
                     target_size[m2] = 1
-            if local_targets is not None and np.any(local_targets):
+            if local_targets is not None:
                 levels = local_targets[b_bot:b_top, b_left:b_right]
                 if levels.size:
                     expanded = np.repeat(np.repeat(levels, sub, axis=0), sub, axis=1)[:th, :tw]
@@ -800,6 +995,15 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                 dy = np.maximum(np.abs(ys - vy) - pitch[1] / 2, 0.)
                 target_size[dy[:, None]**2 + dx**2 <= radius**2] = 1
             fine = None
+
+        if targets is not None:
+            # Use exactly the same physical targets as the cut-cell traversal.
+            # Drop the halo only after it has influenced the tile's interior.
+            core = targets[y0:y0+block, x0:x0+block]
+            a, b = y0 - bottom, x0 - left
+            region = np.s_[a:a+core.shape[0], b:b+core.shape[1]]
+            core[:] = np.where(fine[region], 1, root) if sub == 1 else target_size[region]
+            return
 
         def visit(i, j, size):
             if i >= nx or j >= ny:
@@ -849,6 +1053,14 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
             tile(x, y)
             if max_leaves and len(leaves) > max_leaves:
                 raise ValueError('四叉树加密超出内存预算')
+    if targets is not None:
+        levels, count = _split_pyramid(targets, root, max_leaves)
+        del targets
+        cells, material = _raster_leaves((ny, nx), levels, count, pitch, board, source, masks)
+        del levels
+        cells, material, faces = _raster_faces((ny, nx), root, cells, material)
+        return Mesh((ny, nx), pitch, cells[:, :2], cells[:, 2], material, faces, {},
+                    extra_level=extra_level, base_size=sub, root_size=root)
     if not leaves:
         raise ValueError('Empty board at selected resolution')
 
@@ -1053,6 +1265,84 @@ def source_edge_targets(problem, rt, base, shape, halo, refine=(), refine_radius
                       isolated_cells=int(enclosed.sum()))
 
 
+def source_quadrants(problem, rt, base, original, mask, halo, detail, refine=(),
+                     refine_radius=0., contact_boxes=()):
+    """Trim only redundant source-edge splits on a registered 4:1 raster.
+
+    A 2x2 quadrant may replace four native cells if its halo and one
+    extra pixel (the opposite side of any candidate edge) are uniform
+    on every layer. Bare resin on a heater layer can carry a steep
+    gradient even well away from an edge. Always leave it at full detail.
+    """
+    detail['uniform_quadrants'] = 0
+    heated = {h.layer for h in problem.heaters}
+    if not heated or len(rt.source_layers) != rt.layers:
+        return None
+    eligible = mask & (original < 2)
+    # Preserve isolated holes filled by source_edge_targets, and avoid
+    # relaxing a quadrant between two dense native bands.
+    eligible[1:-1, 1:-1] &= ~(mask[1:-1, :-2] & mask[1:-1, 2:]
+                              & mask[:-2, 1:-1] & mask[2:, 1:-1])
+    ny, nx = mask.shape
+
+    def protect(lo, hi, pad):
+        left, bottom = np.maximum(0, np.floor((lo-pad)/base)).astype(np.intp)
+        right, top = np.minimum([nx, ny], np.ceil((hi+pad)/base)).astype(np.intp)
+        if right > left and top > bottom:
+            eligible[bottom:top, left:right] = False
+
+    for via in problem.vias:
+        center = np.array([via.x, via.y])
+        protect(center, center, .5*via.diameter+halo*base)
+    for point in refine:
+        center = np.asarray(point)
+        protect(center, center, refine_radius+max(2*base, problem.board.total_thickness()))
+    for lo, hi in contact_boxes:
+        protect(np.asarray(lo), np.asarray(hi), halo*base)
+    if not eligible.any():
+        return None
+
+    # Keep the level-one splits formerly induced by all four sides of
+    # each native base cell. Then only four-to-one replacements are possible.
+    targets = original.astype(np.int8)
+    targets[mask] = 2
+    targets[(targets == 0) & binary_dilation(targets == 2)] = 1
+    targets[targets == 0] = -1
+    quadrants = targets.repeat(2, 0).repeat(2, 1)
+    offset = np.arange(-halo-1, halo+3)
+    trimmed = 0
+    # Bound index gathers independently of the area of the source windows.
+    flat = eligible.ravel()
+    for start in range(0, flat.size, 1024):
+        cells = np.flatnonzero(flat[start:start+1024])+start
+        if not cells.size:
+            continue
+        by, bx = divmod(cells, nx)
+        y = 2*by.repeat(4)+np.tile([0, 0, 1, 1], len(cells))
+        x = 2*bx.repeat(4)+np.tile([0, 1, 0, 1], len(cells))
+        inside = ((2*x >= halo+1) & (2*y >= halo+1) &
+                  (2*x+halo+3 <= rt.nx) & (2*y+halo+3 <= rt.ny))
+        y, x = y[inside], x[inside]
+        row = 2*y[:, None, None]+offset[None, :, None]
+        col = 2*x[:, None, None]+offset[None, None, :]
+        ok = np.ones(len(y), bool)
+        for k in rt.source_layers:
+            labels = rt.labels[k, row, col]
+            same = (labels == labels[:, :1, :1]).all((1, 2))
+            raw = rt.raw[k, row, col]
+            solid = (labels[:, 0, 0] > 0) & (raw == 255).all((1, 2))
+            if k not in heated:
+                solid |= (labels[:, 0, 0] == 0) & (raw == 0).all((1, 2))
+            ok &= same & solid
+            ok &= ~(rt.unresolved_mask[k, row, col] | rt.cut_pixels[k, row, col]).any((1, 2))
+            ok &= ~rt.blocked_x[k, row, col[:, :, :-1]].any((1, 2))
+            ok &= ~rt.blocked_y[k, row[:, :-1], col].any((1, 2))
+        quadrants[y[ok], x[ok]] = 1
+        trimmed += int(ok.sum())
+    detail['uniform_quadrants'] = trimmed
+    return quadrants if trimmed else None
+
+
 def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
           refine_radius=0., contact_boxes=(), max_extra_level=2,
           artwork=None, raster_topology=None, allow_coarse_raster=False, via_targets=(), load_focus=None,
@@ -1083,12 +1373,9 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
             raster_topology = RasterTopology(problem, artwork or {})
         if not allow_coarse_raster:
             step_base = min(step_base, source.pix)
-        # Corrected topology, transposed to the top-down raster layout used
-        # by _eval_cu_at and the mask tiling below.
-        masks = {
-            k: (raster_topology.foil[k][::-1].astype(np.uint8) * 255)
-            for k in source.layers
-        }
+        # Corrected topology is already binary. Reverse rows by view, so
+        # sampling needs no second board-sized copy of every copper layer.
+        masks = {k: np.asarray(raster_topology.foil[k], dtype=bool)[::-1] for k in source.layers}
     rings = board.rings()
     edge_boxes, _, ring_tree = _ring_edge_boxes(rings) if rings else (None, (), None)
     zones = [z for z in problem.zones if z.layer not in masks and z.fill]
@@ -1161,6 +1448,12 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
         else:
             status.update(active=False, reason='仅支持原始铜图双级细化')
     while True:
+        # Use exactly the unpartitioned grid when plan, topology validation
+        # or the partitioned build declined. Never relax the same patch twice.
+        selected = quadrant_targets
+        if selected is None and detail_mask is not None and not (rings or zones or via_targets):
+            selected = source_quadrants(problem, raster_topology, step_base, original_targets,
+                                        detail_mask, halo, detail, refine, refine_radius, contact_boxes)
         use_l1 = boxes_l1 if extra_level >= 1 else []
         use_l2 = boxes_l2 if extra_level >= 2 else []
         if extra_level == 1 and boxes_l2:
@@ -1172,7 +1465,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 max_leaves, refine_radius, contact_boxes, source, masks,
                 rings, edge_boxes, ring_tree, zones, use_l1, use_l2,
                 local_targets=local_targets, raster_seed=raster_seed, via_targets=via_targets,
-                quadrant_targets=quadrant_targets,
+                quadrant_targets=selected,
             )
             if source_edge_detail:
                 mesh.source_edge_detail = detail
@@ -1204,6 +1497,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 if quadrant_targets is not None:
                     load_focus[1].update(active=False, reason='触发网格预算保护')
                     quadrant_targets = None
+                    continue
                 if detail_mask is not None:
                     # Retry the unmodified R1-R4 mesh before reducing mandatory detail.
                     detail = dict(active=False, reason='热源铜边加密超出网格预算，恢复原始目标')

@@ -21,7 +21,7 @@ from verify_v24_accuracy import Audit, check_connectivity, check_room, payload, 
 
 
 def split_maps(target, seed, halo, levels):
-    """A level-two raster target splits all four quadrants of its base cell."""
+    """Source quadrant merging preserves the original level-one closure."""
     # A cell split once forces every face-neighbour to be at most its size.
     # R1-R4 can require two local levels, so seed this closure at half base.
     split = binary_dilation(target == 2) | (target > 0)
@@ -40,10 +40,10 @@ def split_maps(target, seed, halo, levels):
     return maps
 
 
-def counts(target, maps):
+def counts(target, maps, trimmed=0):
     """Yield counts keyed by the number of native pixels per side."""
     n2 = int(np.count_nonzero(target == 2))
-    hist = {1: 16*n2, 2: 4*(int(maps[0].sum()) - n2)}
+    hist = {1: 16*n2 - 4*trimmed, 2: 4*(int(maps[0].sum()) - n2) + trimmed}
     for level, split in enumerate(maps):
         side = 4 << level
         # Count complete unsplit blocks. Each larger such block replaces
@@ -89,7 +89,7 @@ def seed_mask(p, rt, hot, base):
     return seed
 
 
-def compare_small(p, rt, hot, base, halo, level, hist, target, maps, detail=False):
+def compare_small(p, rt, hot, base, halo, level, hist, target, maps, detail=False, quadrants=None):
     mesh = quadtree.build(p, base*(1 << level), level, halo, hot, refine_radius=base*1e-3,
                           max_extra_level=2, raster_topology=rt, allow_coarse_raster=True,
                           source_edge_detail=detail)
@@ -101,7 +101,12 @@ def compare_small(p, rt, hot, base, halo, level, hist, target, maps, detail=Fals
         require(len(points) == count, f'Size {size} count mismatch')
         x, y = (points//max(4, size)).T
         if size < 4:
-            valid = maps[0][y, x] & ((target[y, x] == 2) == (size == 1))
+            if quadrants is not None:
+                px, py = (points//2).T
+                native = quadrants[py, px] == 2
+            else:
+                native = target[y, x] == 2
+            valid = maps[0][y, x] & (native == (size == 1))
         else:
             index = size.bit_length()-3
             valid = ~maps[index][y, x]
@@ -110,18 +115,8 @@ def compare_small(p, rt, hot, base, halo, level, hist, target, maps, detail=Fals
         require(np.all(valid), f'Size {size} location mismatch')
 
 
-def study(tiny, source_edge_detail=False):
-    d = payload('full', 'smart', 150., tiny=tiny)
-    if tiny:
-        if source_edge_detail:
-            # Touch the lower edge of the strip in the registered detail test.
-            d['sources'][0][3] = 1.1
-        # Two off-net islands separated by a 25 um gap within a base cell.
-        from verify_submodel import _gerber_rect, _wrap_gerber
-        d['files'][0]['text'] = _wrap_gerber([_gerber_rect(.5, 1, 7.5, 3),
-                                              _gerber_rect(.4, .25, .625, .5),
-                                              _gerber_rect(.65, .25, .95, .5)])
-    start = time.perf_counter()
+def setup_board(d):
+    """Shared dual-raster V24 preparation, including physical connectivity checks."""
     cfg = d['electrical']
     dc_art, art = {}, {}
     dc, _ = engine.board(Audit(d, {}).dc_input(d), artwork=dc_art)
@@ -140,6 +135,24 @@ def study(tiny, source_edge_detail=False):
     levels = range(1, 9)
     base, = {coupled.raster_fine_cells(p, d['cell'], level, 2)[0] for level in levels}
     hot = coupled._hotspots(circuit, p.board.ambient, base)
+    return p, circuit, rt, connectivity, base, hot
+
+
+def study(tiny, source_edge_detail=False):
+    d = payload('full', 'smart', 150., tiny=tiny)
+    if tiny:
+        if source_edge_detail:
+            # Touch the lower edge of the strip in the registered detail test.
+            d['sources'][0][3] = 1.1
+        # Two off-net islands separated by a 25 um gap within a base cell.
+        from verify_submodel import _gerber_rect, _wrap_gerber
+        d['files'][0]['text'] = _wrap_gerber([_gerber_rect(.5, 1, 7.5, 3),
+                                              _gerber_rect(.4, .25, .625, .5),
+                                              _gerber_rect(.65, .25, .95, .5)])
+    start = time.perf_counter()
+    p, circuit, rt, connectivity, base, hot = setup_board(d)
+    cells = rt.nx*rt.ny
+    levels = range(1, 9)
     layers, per_node, extra, overhead = coupled.mesh_costs(p, d, circuit, {})
     fixed = int(memory.baseline_bytes() + overhead + per_node*extra)
     per_leaf = per_node*layers + 1024
@@ -154,17 +167,21 @@ def study(tiny, source_edge_detail=False):
     original = target
     for halo in (1, 2):
         detail = {}
+        quadrants = None
         if source_edge_detail:
             mask, detail = quadtree.source_edge_targets(p, rt, base*.001, original.shape, halo,
                                                        hot, base*.001)
             require(mask is not None and detail['active'], 'Inactive source detail')
+            quadrants = quadtree.source_quadrants(p, rt, base*.001, original, mask, halo,
+                                                   detail, hot, base*.001)
             target = original.copy()
             detail['promoted_cells'] = int(np.count_nonzero(target[mask] < 2))
             target[mask] = 2
         maps = split_maps(target, seed, halo, max(levels))
-        for level, hist in enumerate(counts(target, maps), 1):
+        for level, hist in enumerate(counts(target, maps, detail.get('uniform_quadrants', 0)), 1):
             if tiny:
-                compare_small(p, rt, hot, base, halo, level, hist, target, maps, source_edge_detail)
+                compare_small(p, rt, hot, base, halo, level, hist, target, maps, source_edge_detail,
+                              quadrants)
             root = 4 << level
             total = sum(hist.values())
             area = sum(s*s*n for s, n in hist.items())

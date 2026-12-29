@@ -140,7 +140,7 @@ def artwork(d, notes):
     for h in holes:
         if h.is_slot and h.plated:
             raise ValueError('信号几何暂不支持金属化槽孔，请核对钻孔属性')
-        center = s.LineString([(h.x,h.y), (h.x_end,h.y_end)]) if h.is_slot else s.Point(h.x,h.y)
+        center = s.LineString(h.centreline) if h.is_slot else s.Point(h.x,h.y)
         if not 0 < h.diameter < math.inf:
             raise ValueError('钻孔直径无效')
         cuts.append(center.buffer(h.diameter/2, quad_segs=QUADRANTS))

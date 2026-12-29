@@ -94,7 +94,8 @@ def eval_piecewise_kr(T_C, table):
     return 1.0
 
 
-def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_idx, ambient_C, *, scheduled_W=None):
+def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_idx, ambient_C, *,
+                          scheduled_W=None, transient=False):
     """Compute P(T) and feedback temperatures.
 
     Absolute schedules replace P0 at Tref, including explicit alpha/beta P0.
@@ -123,6 +124,8 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
         if not model or not model.get('enabled', True) or (scheduled_W is not None and target == 0):
             powers[j] = target
             continue
+        if node_mode == 'Junction' and tj_key not in aux_name_to_idx:
+            warnings.append(f'{name} 未绑定封装结温节点，功耗反馈采用焊盘加权温度')
         kind = model.get('kind', 'alpha')
         t_ref = float(model.get('tRef', 25.0))
         dT = T_fb - t_ref
@@ -137,6 +140,11 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
             kr_pts = model.get('krTable')
             if kr_pts and len(kr_pts) >= 2:
                 kr = eval_piecewise_kr(T_fb, kr_pts)
+                if abs(eval_piecewise_kr(t_ref, kr_pts) - 1.) > 0.01:
+                    warnings.append(f'{name} 在参考温度 {t_ref:g} °C 下的 Rds(on) 倍率偏离 1 超过 1%，请核对导通损耗基准')
+                temps = [float(p[0]) for p in kr_pts]
+                if not min(temps) <= T_fb <= max(temps):
+                    warnings.append(f'{name} 的反馈温度超出 Rds(on) 倍率表范围，已按端点斜率外推')
             else:
                 alpha_c = float(model.get('alpha', 0.004))
                 kr = max(0.05, 1.0 + alpha_c * dT)
@@ -153,7 +161,10 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
         t_min = model.get('validMinC')
         t_max = model.get('validMaxC')
         if t_min is not None and t_max is not None and (T_fb < t_min - 0.5 or T_fb > t_max + 0.5):
-            warnings.append(f'{name} 温度 {T_fb:.1f}°C 超出拟合区间 [{t_min:.0f}, {t_max:.0f}]°C')
+            # A transient may have thousands of steps. Use one warning per
+            # source and fitted range, independent of the sampled temperature.
+            label = '瞬态反馈温度' if transient else f'温度 {T_fb:.1f}°C'
+            warnings.append(f'{name} {label} 超出拟合区间 [{t_min:.0f}, {t_max:.0f}]°C')
         powers[j] = max(0.0, min(5000.0, float(p_val)))
     return powers, fb_temps, warnings
 

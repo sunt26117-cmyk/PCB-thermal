@@ -5,19 +5,19 @@
 @brief Excellon (and XNC) drill files, and Gerber X2 drill layers: the holes with position, diameter, plating and slot end.
 @details Handles METRIC and INCH headers (or M71/M72), the format hint of the header (`METRIC,000.000`, `FILE_FORMAT=3:3` comments, default 3.3 metric and 2.4 inch),
          leading or trailing zero suppression (LZ/TZ, as the Excellon wording keeps the zeros that are written), explicit decimal points, tool definitions (`T01C0.8`) and the
-         comment form some CAD tools use (`;T01 Holesize 1. = 12.000000 ... PLATED MILS`), the repeat command `R<n>X..Y..`, routed slots (`G00 .. M15 .. G01 .. M16`, one slot per
-         straight segment) and canned slots (`X..Y..G85X..Y..`). Plating comes from the tool comment, the file function (`; #@! TF.FileFunction,Plated,1,4,PTH` or `NonPlated`)
-         or `;TYPE=PLATED`; None when the file does not say (the caller falls back on the file name). Refused (`UnsupportedFeatureError`): incremental mode (ICI, G91), routed arcs
-         (G02/G03), pattern commands (M25, M01 patterns), canned circles, origin shifts (G93 with an offset other than zero; G93X0Y0 is accepted), a tool used without a diameter, and a file without any unit.
+         comment form some CAD tools use (`;T01 Holesize 1. = 12.000000 ... PLATED MILS`), repeats, straight and circular routing
+         (G00, M15, G01/G02/G03, M16/M17) and canned slots (G85). Plating comes from the tool, X2, TYPE or Xpedition Contents.
+         Incremental mode, patterns, canned circles and nonzero origin shifts are refused.
 """
 
+import math
 import re
 from pathlib import Path
 from typing import List, NamedTuple, Optional
 
 from . import limits
 from .errors import GerberError, UnsupportedFeatureError
-from .parser import MAX_OPERATIONS, Layer, parse_number
+from .parser import MAX_OPERATIONS, Layer, arc_points, parse_number
 
 MAX_HOLES = MAX_OPERATIONS     # holes and slots of one drill file (a repeat command R<n> must not multiply a line into a hang)
 
@@ -30,6 +30,11 @@ class Hole(NamedTuple):
     plated: Optional[bool]
     x_end: Optional[float] = None
     y_end: Optional[float] = None
+    path: tuple = ()  # non-straight slot, sampled cutter centres including both ends
+
+    @property
+    def centreline(self):
+        return self.path or ((self.x, self.y), (self.x_end, self.y_end))
 
     @property
     def is_slot(self):
@@ -54,6 +59,7 @@ def drill_function(text):
     @param text Excellon file content.
     @return tuple (plated True/False/None when the file does not say, first copper layer or None, last copper layer or None).
     """
+    contents = None
     for line in text.splitlines()[:60]:
         s = line.strip()
         m = re.match(r";\s*#@!\s*TF\.FileFunction,([^,*]+)(?:,(\d+),(\d+))?", s)
@@ -64,7 +70,65 @@ def drill_function(text):
         m = re.match(r";\s*TYPE\s*=\s*(NON_)?PLATED", s, re.I)
         if m:
             return (m.group(1) is None), None, None
-    return None, None, None
+        m = re.fullmatch(r";\s*Contents\s*:\s*Thru\s*/\s*(?:Mill|Drill)\s*/\s*((?:Non|Un)[ _-]?)?Plated", s, re.I)
+        if m:
+            contents = m.group(1) is None
+    return contents, None, None
+
+
+def _arc_center(start, end, words, clockwise, where, resolution):
+    """Excellon A is the tool-centre radius. I and J are signed offsets from the start."""
+    x, y = start
+    dx, dy = end[0] - x, end[1] - y
+    radius_keys = words.keys() & {"A", "R"}
+    offsets = words.keys() & {"I", "J"}
+    if len(radius_keys) + bool(offsets) != 1:
+        raise GerberError(f"{where} 圆弧需要一种圆心定义，请检查半径 A/R 或偏移 I/J")
+    if offsets:
+        cx, cy = x + words.get("I", 0.), y + words.get("J", 0.)
+        r = math.hypot(x - cx, y - cy)
+        if r <= 0 or abs(math.hypot(end[0] - cx, end[1] - cy) - r) > resolution * 2:
+            raise GerberError(f"{where} 圆弧 I/J 对应的起点和终点半径不一致或为零")
+    else:
+        signed = words[next(iter(radius_keys))]
+        r = abs(signed)
+        half = math.hypot(dx, dy) * .5
+        if half == 0 or signed == 0 or half > abs(signed) + resolution:
+            raise GerberError(f"{where} 圆弧半径与弦长不符，整圆需用 I/J 或分段输出")
+        # Positive radius selects the minor arc. Negative selects the major arc.
+        scale = math.sqrt(max(0., signed * signed - half * half)) / (2 * half)
+        if clockwise != (signed < 0):
+            scale = -scale
+        cx, cy = x + dx * .5 - dy * scale, y + dy * .5 + dx * scale
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        raise GerberError(f"{where} 圆心坐标无效")
+    return cx, cy, clockwise, r
+
+
+def _same_circle(prev, arc, resolution):
+    """Accumulate a consistent circle despite rounding of off-axis endpoints."""
+    if prev is None:
+        return None
+    x, y, cw, r, count = prev
+    tol = min(.002, 2 * resolution, .002 * r)
+    if cw != arc[2] or math.dist((x, y), arc[:2]) > tol or abs(r - arc[3]) > tol:
+        return None
+    n = count + 1
+    return x + (arc[0]-x)/n, y + (arc[1]-y)/n, cw, r + (arc[3]-r)/n, n
+
+
+def _route_hole(points, circle, diameter, plated):
+    """Reduce only a closed, consistently directed, concentric cut to a drilled hole."""
+    start, end = points[0], points[-1]
+    if circle and start == end:
+        cx, cy, _, radius, _ = circle
+        return Hole(cx, cy, 2 * radius + diameter, plated)
+    # Xpedition can plunge in the middle and then retrace the first half.
+    # Use the extreme centres, not the plunge point, for the overall span.
+    if len(points) > 2 and (all(p[0] == start[0] for p in points) or all(p[1] == start[1] for p in points)):
+        start, end = min(points), max(points)
+        return Hole(*start, diameter, plated, *end)
+    return Hole(*start, diameter, plated, *end, tuple(points) if len(points) > 2 else ())
 
 
 def is_gerber_text(text):
@@ -109,10 +173,12 @@ def _read_drill(text, name):
     raw, mm_sizes, tool_plated = {}, {}, {}
     holes = []
     tool = None
-    in_header = True
-    slot_start = None
-    cur_g = None                                                              # routing mode: "0" (move), "1" (cut) or None (drill hits)
+    route = []
+    circle = None
+    segments = 0
+    cur_g = None  # 0 positions the tool, 1/2/3 cut, None drills
     last_xy = (0.0, 0.0)
+    positioned = False
     # [ \t]* and not \s*: with (?m)^ a \s* runs across the following blank lines at every line start, which is quadratic in a file of blank lines (review: 80 kB took 4.5 s)
     has_m48 = re.search(r"(?m)^[ \t]*M48\b", text) is not None
     seen_m48 = False
@@ -126,16 +192,27 @@ def _read_drill(text, name):
     def diameter(t):
         """!@brief Diameter of a tool in mm. @param t Tool number. @return float. @throws GerberError If the tool has no diameter."""
         if t in mm_sizes:
-            return mm_sizes[t]
-        if t in raw:
-            return raw[t] * (unit or 1.0)
-        raise GerberError(f"{name}: tool T{t} is used without a diameter")
+            size = mm_sizes[t]
+        elif t in raw:
+            size = raw[t] * (unit or 1.0)
+        else:
+            raise GerberError(f"{name}: tool T{t} is used without a diameter")
+        if not 0 < size < math.inf:
+            raise GerberError(f"{name}: T{t} 刀具直径必须为正数")
+        return size
 
     def plating(t):
         """!@brief Plating of a tool, falling back on the file. @param t Tool number. @return True, False or None."""
         return tool_plated[t] if tool_plated.get(t) is not None else file_plated
 
-    for rawline in text.splitlines():
+    def finish_route():
+        nonlocal circle
+        if len(route) > 1:
+            holes.append(_route_hole(route, circle, diameter(tool), plating(tool)))
+        route.clear()
+        circle = None
+
+    for lineno, rawline in enumerate(text.splitlines(), 1):
         line = rawline.strip()
         if not line:
             continue
@@ -171,7 +248,8 @@ def _read_drill(text, name):
                 else:
                     tool_plated[t] = None
             continue
-        up = line.upper()
+        line = line.partition(";")[0].strip().rstrip("*").upper()
+        up = line
         if up.startswith(("METRIC", "INCH")):
             unit = 25.4 if up.startswith("INCH") else 1.0
             # Excellon names the zeros that are KEPT (LZ = leading zeros kept, trailing omitted; TZ = trailing zeros kept, leading omitted): the opposite of the Gerber FS wording
@@ -198,13 +276,25 @@ def _read_drill(text, name):
             refuse("Excellon pattern commands (M25, M01, M02 with offsets)")
         if up.startswith(("G82", "G83", "G84", "G32", "G33")):
             refuse(f"Excellon canned cycle {up[:3]}")
+        if re.search(r"G4[12](?!\d)", up):
+            refuse(f"第 {lineno} 行启用了 G41/G42 刀具补偿，请导出未补偿的刀具中心轨迹")
         if up == "M48":
             seen_m48 = True
             continue
         if line == "%" and has_m48 and not seen_m48:
             continue                                                       # a stray % line before M48 (PADS, Fritzing) is not the end of a header
         if line == "%" or up.startswith("M95"):
-            in_header = False
+            continue
+        if up.startswith("T") or up in ("M16", "M17", "G05", "G5", "G81", "M30"):
+            finish_route()
+            cur_g = None
+            if up == "M30":
+                break
+            if not up.startswith("T"):
+                continue
+        if up == "M15":
+            if positioned and not route:
+                route.append(last_xy)
             continue
         m_inline = re.match(r"T(\d+)([XY].*)$", line)
         if m_inline:
@@ -219,9 +309,11 @@ def _read_drill(text, name):
                     raw[tool] = float(c.group(1))
                 continue
         rep = re.match(r"R(\d+)(?:X([-+]?[\d.]+))?(?:Y([-+]?[\d.]+))?$", line)
-        if rep and holes and nint is not None:                              # repeat the last hole n more times with an offset (Allegro, Excellon "R" command)
+        if rep and cur_g is None and holes and nint is not None:           # R is a radius while routing an arc
+            if holes[-1].is_slot:
+                refuse(f"第 {lineno} 行使用 R 重复铣槽，请展开槽轨迹后再导入")
             n = int(rep.group(1))
-            if len(holes) + n > MAX_HOLES:
+            if len(holes) + segments + n > MAX_HOLES:
                 raise GerberError(f"{name}: the repeat {line} makes more than {MAX_HOLES} holes")
             ddx = parse_number(rep.group(2), nint, ndec, zeros) * unit if rep.group(2) else 0.0
             ddy = parse_number(rep.group(3), nint, ndec, zeros) * unit if rep.group(3) else 0.0
@@ -230,17 +322,16 @@ def _read_drill(text, name):
                 holes.append(Hole(h.x + k * ddx, h.y + k * ddy, h.diameter, h.plated))
             last_xy = (h.x + n * ddx, h.y + n * ddy)
             continue
-        if line in ("M16", "M17", "G05", "G81"):                                    # tool up / end of the route / back to drilling
-            slot_start, cur_g = None, None
-            continue
-        g = re.match(r"G0([0-3])", line)
+        g = re.match(r"G0?([0-3])(?!\d)", line)
         if g:
-            if g.group(1) in "23":
-                refuse("routed arcs (G02/G03) in an Excellon file")
             cur_g = g.group(1)
-        if g or line.startswith(("X", "Y")):
-            if g and not in_header:                                           # a routed slot: G00 (start), M15 (tool down), G01 (end), M16 (tool up)
-                line = line[3:]
+            line = line[g.end():].strip()
+            if cur_g == "0":
+                finish_route()
+            if not line:
+                continue  # interpolation mode only
+        is_arc = cur_g in ("2", "3")
+        if g or line.startswith(("X", "Y")) or (is_arc and line.startswith(("I", "J", "A", "R"))):
             if unit is None:                                                  # no METRIC or INCH line: inch when the file talks about mils or inches (Allegro)
                 if re.search(r"INCH|MILS", text.upper()):
                     unit = 25.4
@@ -252,12 +343,16 @@ def _read_drill(text, name):
                     refuse("an Excellon file without unit information (no METRIC, INCH, M71 or M72): the unit must be chosen by the user")
             if nint is None:
                 nint, ndec = (2, 4) if unit == 25.4 else (3, 3)
-            if zeros_from_suffix and re.search(r"[XY][-+]?\d+(?![\d.])", line):
+            if not 0 <= ndec <= 12 or not 0 <= nint <= 12:
+                raise GerberError(f"{name}: invalid drill coordinate format")
+            if zeros_from_suffix and re.search(r"[XYIJAR][-+]?\d+(?![\d.])", line):
                 # M71,TZ is not in the Excellon or XNC specifications: it is read as METRIC,TZ only for the unit and for coordinates with a decimal point (Upverter writes them);
                 # a coordinate without one would depend on that reading of the suffix, and a wrong guess moves every hole by a power of ten
                 refuse("coordinates without a decimal point after M71/M72 with a ,TZ or ,LZ suffix (the zero convention of that form is not specified)")
             slot = re.match(r"(X[-+]?[\d.]+)?(Y[-+]?[\d.]+)?G85(X[-+]?[\d.]+)?(Y[-+]?[\d.]+)?$", line)
             if slot:                                                          # canned slot "X..Y..G85X..Y..": from the first point to the second
+                finish_route()
+                cur_g = None
                 def coord(word, prev):
                     """!@brief One coordinate of a slot line. @param word "X.." / "Y.." or None. @param prev Value kept when the word is missing. @return Value (mm)."""
                     return parse_number(word[1:], nint, ndec, zeros) * unit if word else prev
@@ -265,25 +360,54 @@ def _read_drill(text, name):
                 ex, ey = coord(slot.group(3), sx), coord(slot.group(4), sy)
                 holes.append(Hole(sx, sy, diameter(tool), plating(tool), ex, ey))
                 last_xy = (ex, ey)
+                positioned = True
+                if len(holes) + segments > MAX_HOLES:
+                    raise GerberError(f"{name}: more than {MAX_HOLES} holes and route segments")
                 continue
-            mx = re.search(r"X([-+]?[\d.]+)", line)
-            my = re.search(r"Y([-+]?[\d.]+)", line)
-            if not (mx or my):
+            where = f"{name or 'Excellon'} 第 {lineno} 行"
+            if is_arc:
+                # A is a radius in the same format as X/Y. Only the G-code and
+                # X/Y are modal. Reusing a previous radius can silently cut the wrong arc.
+                body = "".join(line.split())
+                fields = re.findall(r"([XYIJARF])([-+]?(?:\d+\.?\d*|\.\d+))", body)
+                if "".join(k + v for k, v in fields) != body or len(dict(fields)) != len(fields):
+                    raise GerberError(f"{where} G0{cur_g} 圆弧参数不完整或重复")
+            else:
+                fields = re.findall(r"([XY])([-+]?[\d.]+)", line)
+            if not fields:
                 continue
+            words = {k: parse_number(v, nint, ndec, zeros) * unit for k, v in fields if k != "F"}
+            if not words:
+                continue  # feed rate only
+            if not all(math.isfinite(v) for v in words.values()):
+                raise GerberError(f"{where} 坐标无效")
             # A coordinate that is left out keeps its previous value (modal), as many CAD tools write repeated columns
-            x = parse_number(mx.group(1), nint, ndec, zeros) * unit if mx else last_xy[0]
-            y = parse_number(my.group(1), nint, ndec, zeros) * unit if my else last_xy[1]
-            last_xy = (x, y)
+            x, y = words.get("X", last_xy[0]), words.get("Y", last_xy[1])
             if cur_g == "0":
-                slot_start = (x, y)
+                finish_route()
+                route.append((x, y))
+            elif is_arc:
+                if not route:
+                    raise GerberError(f"{where} G0{cur_g} 圆弧缺少起点，请检查 G00 定位")
+                resolution = unit * 10**-ndec
+                arc = _arc_center(last_xy, (x, y), words, cur_g == "2", where, resolution)
+                circle = (*arc, 1) if len(route) == 1 else _same_circle(circle, arc, resolution)
+                pts = arc_points(*last_xy, x, y, *arc[:3])
+                segments += len(pts)
+                route.extend(pts)
             elif cur_g == "1":
-                if slot_start is not None:                                    # one slot per straight segment of the route
-                    holes.append(Hole(slot_start[0], slot_start[1], diameter(tool), plating(tool), x, y))
-                slot_start = (x, y)                                           # the route continues from here (modal G01 coordinates)
+                if route and (x, y) != last_xy:
+                    circle = None
+                    segments += 1
+                if not route or (x, y) != last_xy:
+                    route.append((x, y))
             else:
                 holes.append(Hole(x, y, diameter(tool), plating(tool)))
-            if len(holes) > MAX_HOLES:
-                raise GerberError(f"{name}: more than {MAX_HOLES} holes")
+            last_xy = (x, y)
+            positioned = True
+            if len(holes) + segments > MAX_HOLES:
+                raise GerberError(f"{name}: more than {MAX_HOLES} holes and route segments")
+    finish_route()
     sizes = {t: diameter(t) for t in set(raw) | set(mm_sizes)}
     return DrillFile(holes, file_plated, (first, last) if first else None, sizes)
 

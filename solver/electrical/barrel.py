@@ -49,9 +49,11 @@ class BarrelModel:
         stride = len(net.mesh.size) if adaptive else net.nx*net.ny
         matrix = circuit.mapping.tocsc()
         first = circuit.foil_count
-        if not np.all(np.diff(matrix.indptr[first:]) == 1):
+        end = getattr(circuit, 'slot_start', circuit.size)
+        self.via_columns = slice(first, end)
+        if not np.all(np.diff(matrix.indptr[first:end+1]) == 1):
             raise ValueError('缺少过孔中心位置')
-        self.centers = matrix.indices[matrix.indptr[first:-1]].copy()
+        self.centers = matrix.indices[matrix.indptr[first:end]].copy()
         gap, response, contact = [], [], []
         rows, cols, values = [], [], []
         for index, via, ids in circuit.barrels:
@@ -76,23 +78,26 @@ class BarrelModel:
         self.gap = np.asarray(gap)
         self.h = np.asarray(response)
         self.contact = np.asarray(contact)
-        shape = (matrix.shape[0], circuit.size-first)
+        shape = (matrix.shape[0], end-first)
         loads = sp.csc_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))), shape)
         if not np.allclose(loads.sum(axis=0), 1., rtol=0., atol=1e-12):
             raise ValueError('孔壁热源投影不守恒')
-        circuit.mapping = sp.hstack((matrix[:, :first], loads), format='csr')
+        parts = [matrix[:, :first], loads]
+        if end < circuit.size:
+            parts.append(matrix[:, end:])
+        circuit.mapping = sp.hstack(parts, format='csr')
 
     def feedback(self, circuit, sol):
         # heat already contains the barrel share of rim contact losses AND
         # both endpoint half loads of every axial branch. Never add them twice.
-        q = sol['heat'][circuit.foil_count:].reshape(self.contact.shape)
+        q = sol['heat'][self.via_columns].reshape(self.contact.shape)
         wall_rise = (self.h @ q[..., None])[..., 0]
         seg = sol['loss'][circuit.first_barrel:].reshape(self.gap.shape)
         return wall_rise, seg/(12.*self.gap)
 
     def report(self, circuit, sol, base, ctx):
         board = ctx['state'][self.centers].reshape(self.contact.shape) + ctx['ambient']
-        wall = base[circuit.foil_count:].reshape(self.contact.shape) + self.feedback(circuit, sol)[0]
+        wall = base[self.via_columns].reshape(self.contact.shape) + self.feedback(circuit, sol)[0]
         watts = sol['loss'][circuit.first_barrel:].reshape(self.gap.shape)
         mid, mean, peak, fraction = axial_profile(wall, watts, self.gap)
         return [dict(board_layer_C=board[i].tolist(), barrel_layer_C=wall[i].tolist(),

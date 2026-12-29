@@ -304,6 +304,7 @@ class PicardStepper:
         self._history_step = None
         self._probing = False
         self._pending_accept = None
+        self._power_warnings = ()
         self._accelerator = None
         self._owns_accelerator = tree_backend is None
         self._last_backend_sig = None
@@ -368,14 +369,15 @@ class PicardStepper:
             self.system = K, C, Q, ground, border, cross
         # Multistage tables specify absolute W. Pulse and PWM scale the full model.
         absolute = self.data.get('runMode') == 'multistage'
-        power, _, _ = eval_component_powers(self.data['sources'], self.cfg.get('powerModels'),
+        power, _, warnings = eval_component_powers(self.data['sources'], self.cfg.get('powerModels'),
                                             temp, self.unit, self.aux, self.ambient,
-                                            scheduled_W=scale if absolute else None)
+                                            scheduled_W=scale if absolute else None, transient=True)
         if not absolute:
             power *= scale
         if forced is not None:
             indices, values = forced
             power[indices] = values
+        self._power_warnings = warnings if warnings and np.any(power) else ()
         hanging = signature = None
         K, C, Q, ground, border, cross = self.system
         rhs = Q @ power
@@ -549,6 +551,7 @@ class PicardStepper:
         if hasattr(self.joule, 'probe_calls'):
             self.joule.probe_calls += 1
         saved_log = self.log
+        saved_warnings = self._power_warnings
         saved_on_accept = self.on_accept
         saved_factor = self.factor
         saved_factor_scale = self.factor_scale
@@ -582,6 +585,7 @@ class PicardStepper:
                     fvm._close_factor(self.factor)
             self._probing = saved_probing
             self.log = saved_log
+            self._power_warnings = saved_warnings
             self.on_accept = saved_on_accept
             self.factor = saved_factor
             self.factor_scale = saved_factor_scale
@@ -745,6 +749,11 @@ class PicardStepper:
                     budget = meter(source, average, film_state[self.boundary], storage)
                 log = self.log
                 log['steps'] += 1
+                if self._power_warnings and not self._probing:
+                    # The adaptive clock snapshots log with a shallow copy.
+                    # Replace, never append to a list shared with a rejected step.
+                    seen = log.get('power_warnings', ())
+                    log['power_warnings'] = list(dict.fromkeys((*seen, *self._power_warnings)))
                 log['max_iterations'] = max(log['max_iterations'], iteration)
                 log['max_dT_K'] = max(log['max_dT_K'], delta)
                 log['max_dP_pct'] = max(log['max_dP_pct'], 100 * dp)

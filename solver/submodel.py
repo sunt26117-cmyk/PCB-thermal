@@ -102,6 +102,7 @@ def plan_submodel_window(
     vias=(),
     pads=(),
     required_probes=(),
+    plated_slots=(),
 ):
     """Plan a coarse-face-aligned submodel window with integer refinement ratios.
 
@@ -169,6 +170,13 @@ def plan_submodel_window(
     for i, via in enumerate(vias):
         diameter = via.diameter * 1000
         features.append([f'V{i}', 0, via.x * 1000, via.y * 1000, diameter, diameter])
+    first_slot = len(features)
+    for i, slot in enumerate(plated_slots):
+        # The boundary strip can grow to one coarse cell if the budget
+        # reduces mx/my later. Reserve that clearance for the entire sweep.
+        lo, hi = slot.ring.min(axis=0)*1000, slot.ring.max(axis=0)*1000
+        guard = np.array([dx_g*(1 - 1/mx), dy_g*(1 - 1/my)])
+        features.append([f'PTH-slot-{i+1}', 0, *((lo+hi)/2), *(hi-lo+2*guard)])
     for _ in range(min(len(features) + 2, nx_g + ny_g + 1)):
         cut_l = c_left > 0
         cut_r = c_right < nx_g
@@ -187,7 +195,7 @@ def plan_submodel_window(
         gy_b = dy_est if cut_b else 0.0
         gy_t = dy_est if cut_t else 0.0
         changed = False
-        for s in features:
+        for feature_id, s in enumerate(features):
             s0x, s1x = float(s[2]) - 0.5 * float(s[4]), float(s[2]) + 0.5 * float(s[4])
             s0y, s1y = float(s[3]) - 0.5 * float(s[5]), float(s[3]) + 0.5 * float(s[5])
             inside_i = (
@@ -198,11 +206,14 @@ def plan_submodel_window(
             )
             if inside_i:
                 continue
+            # Even tangency with the outer edge would leave one side of
+            # a plated liner without a board-side cell.
+            tol = -1e-7 if feature_id >= first_slot else 1e-7
             overlaps_b = not (
-                s1x <= sx_b0 + 1e-7
-                or s0x >= sx_b1 - 1e-7
-                or s1y <= sy_b0 + 1e-7
-                or s0y >= sy_b1 - 1e-7
+                s1x <= sx_b0 + tol
+                or s0x >= sx_b1 - tol
+                or s1y <= sy_b0 + tol
+                or s0y >= sy_b1 - tol
             )
             if overlaps_b:
                 # Expand cut edges to cleanly enclose this straddling source inside I
@@ -456,6 +467,10 @@ def _build_submodel_network(
         rings = mb.mesh_rings or (mb.outline,)
         shift = np.array([sub_x0, sub_y0]) * 1e-3
         sub_p.board.mesh_rings = tuple(ring - shift for ring in rings)
+        if mb.plated_slots:
+            from pcbthermal.slotwall import window_slots
+            sub_p.board.plated_slots = window_slots(
+                mb.plated_slots, shift, (sub_p.board.width, sub_p.board.height))
 
     # Copper geometry: raw Gerber re-rasterization OR shifted drawn zones / full copper
     sub_pix_mm = 0.0
@@ -1789,6 +1804,7 @@ def _plan(d, g_ctx, margin_mm, fine_cell_mm, target_names):
         fine_cell_mm=fine_cell_mm,
         target_names=target_names,
         vias=g_ctx['prob'].vias,
+        plated_slots=b_g.plated_slots,
         pads=list(d.get('pads', [])) + [pad for blk in d.get('heatsinkBlocks', [])
                                         for pad in blk.get('pads', []) if not blk.get('dynamic')
                                         or max(pad[3:5]) <= 2 * margin_mm],

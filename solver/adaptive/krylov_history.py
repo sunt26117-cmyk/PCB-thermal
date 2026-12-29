@@ -1,8 +1,8 @@
-"""Initial guesses for a sequence of solves on ONE fixed Schur interior.
+"""Initial guesses for a sequence of solves on one fixed SPD operator.
 
 The caller owns the operator, runs the original solve and all residual checks,
 and discards this object on a failed/rejected step. No probes or Schur columns.
-All vectors are in reduced coordinates, before the enclosure back substitution.
+For enclosure solves all vectors are in reduced coordinates before back substitution.
 """
 import math
 

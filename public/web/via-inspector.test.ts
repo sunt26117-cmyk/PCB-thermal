@@ -1,13 +1,55 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { StateStore } from './state.js';
-import { filterVias, nearbyVias, parseViaHistoryIndices, pickViaChartStep, sectionHTML,
+import { filterVias, importedViaSummary, nearbyVias, parseViaHistoryIndices, pickViaChartStep, platedSlotTable, sectionHTML,
   viaFrame, viaHistory, viaHistoryMoment, viaHistoryStep, viaPeaks } from './via-inspector.js';
+
+test('Gerber summary uses solver diameters, excludes manual additions, arrays and NPTH', () => {
+  const project = { files: [{}], drill: {}, viaD: 1.9, electrical: { via_arrays: [{ diameter_mm: 1.2 }] },
+    vias: [[10, 1, 1.5], {x_mm: 11, y_mm: 2, diameter_mm: 0.45}] };
+  const board = { vias: [[3, 2, 0.9], [4, 2, 0.18], [5, 2, 0.18000000000000002],
+    [6, 1, 0.084], [10, 1, 1.5], [11, 2, 0.45]], non_plated: [[1, 1, 2.1]] };
+  const expected = { label: '4 个 · 3 种孔径', note: '按钻孔文件逐孔取值，Ø0.084 mm × 1、Ø0.18 mm × 2、Ø0.9 mm × 1。' };
+  assert.deepEqual(importedViaSummary(project, board), expected);
+  assert.deepEqual(importedViaSummary({...project, viaD: 0.55}, board), expected);
+  assert.equal(importedViaSummary(project, {vias: [...board.vias].reverse()})?.label, '暂无统计');
+});
+
+test('Gerber summary distinguishes missing drills, pending preview, empty PTH and manual boards', () => {
+  const project = { files: [{}], drill: {} };
+  assert.equal(importedViaSummary({...project, files: []}, {vias: [[1, 2, 0.3]]}), null);
+  assert.equal(importedViaSummary({...project, drill: null}, null)?.label, '未识别钻孔文件');
+  assert.equal(importedViaSummary(project, null)?.label, '暂无统计');
+  assert.equal(importedViaSummary(project, {vias: [[1, 2, NaN]]})?.label, '暂无统计');
+  assert.equal(importedViaSummary(project, {vias: [], non_plated: [[1, 2, 0.9]]})?.label, '0 个');
+});
 
 const via = { via_index: 14, x_mm: 10, y_mm: 15, sample_s: 5,
   board_layer_C: [31,32], layer_C: [81,82], barrel_layer_C: [41,42], rim_contact: [1,0],
   barrel_mid_C: [43], barrel_peak_C: [44], barrel_peak_fraction: [0.68],
   segments_A: [-2.3], segment_W: [0.00123] };
+
+test('plated slots stay outside round via tables and retain signed gap currents and pulse timing', () => {
+  assert.equal(platedSlotTable({ vias: [via] }), null);
+  assert.equal(platedSlotTable({ plated_slots: [] }), null);
+  const slot = { slot_index: 0, perimeter_mm: 6.513274, axial_A: [4, -2.5],
+    copper_W: .0031, axial_W: .0027, tangential_W: .0003, contact_W: .0001 };
+  const result = platedSlotTable({ vias: [via], sample_s: .02, plated_slots: [
+    { ...slot, network_name: '主网络' }, { ...slot, slot_index: 4, network_name: 'B', axial_A: [0] },
+  ] })!;
+  assert.equal(result.title, '金属化槽孔 · 2 个 · 0.02 s 脉冲快照');
+  assert.deepEqual(result.rows[0], ['槽 1', '主网络', '6.513', 'L1→L2 4.0000 / L2→L3 -2.5000',
+    '3.1000', '2.7000 / 0.3000 / 0.1000']);
+  assert.deepEqual(result.rows[1].slice(0, 4), ['槽 5', 'B', '6.513', 'L1→L2 0.0000']);
+  assert.ok(result.rows.every(row => row.length === result.columns.length));
+});
+
+test('single-layer slots show no axial current, missing losses remain unknown', () => {
+  const result = platedSlotTable({ plated_slots: [{ slot_index: 1, axial_A: [], tangential_W: .001 }] })!;
+  assert.doesNotMatch(result.title, /脉冲/);
+  assert.ok(!result.columns.includes('网络'));
+  assert.deepEqual(result.rows[0], ['槽 2', '—', '单层，无层间电流', '—', '— / 1.0000 / —']);
+});
 
 function setup() {
   const store = new StateStore();

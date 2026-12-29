@@ -8,6 +8,33 @@ const phaseLabel = phase => phase === 'cool' ? '冷却' : '加热';
 const timeLabel = time => String(Number(time.toFixed(6))) + ' s';
 const maxHistoryVias = 4;
 
+// /preview returns the deduplicated plated round holes in mm, followed by
+// project.vias (legacy manual additions). Slots and NPTH are not in this list.
+export function importedViaSummary(project, board) {
+  if (!project.files?.length) return null;
+  if (!project.drill) return { label: '未识别钻孔文件', note: '请将钻孔文件与铜层一起打包导入。' };
+  const rows = board?.vias;
+  const manual = project.vias ?? [];
+  const unavailable = { label: '暂无统计', note: '预览成功后显示钻孔文件中的金属化圆孔孔径。' };
+  if (!Array.isArray(rows) || !Array.isArray(manual) || manual.length > rows.length) return unavailable;
+  const count = rows.length - manual.length;
+  for (const [i, via] of manual.entries()) {
+    const expected = Array.isArray(via) ? via : [via?.x_mm, via?.y_mm, via?.diameter_mm ?? 0.3];
+    const row = rows[count + i];
+    if (![0, 1, 2].every(k => finite(row?.[k]) && Math.abs(row[k] - expected[k]) < 1e-8)) return unavailable;
+  }
+  if (!count) return { label: '0 个', note: '钻孔文件中无可用的金属化圆孔。非金属化孔和槽孔单独处理。' };
+  const sizes = new Map();
+  for (let i = 0; i < count; ++i) {
+    const d = rows[i]?.[2];
+    if (!finite(d) || d <= 0) return unavailable;
+    const mm = Number(d.toFixed(6)); // Ignore roundoff from the mm → m → mm conversion.
+    sizes.set(mm, (sizes.get(mm) || 0) + 1);
+  }
+  const distribution = [...sizes].sort(([a], [b]) => a - b).map(([mm, n]) => `Ø${mm} mm × ${n}`);
+  return { label: `${count} 个 · ${sizes.size} 种孔径`, note: `按钻孔文件逐孔取值，${distribution.join('、')}。` };
+}
+
 export function parseViaHistoryIndices(text) {
   const tokens = text.trim().split(/[\s,，、]+/).filter(Boolean);
   const ids = tokens.map(token => /^#?\d+$/.test(token) ? Number(token.replace(/^#/, '')) : NaN);
@@ -21,6 +48,33 @@ export function viaPeaks(vias) {
   const peak = key => vias.reduce((best, row) =>
     finite(row[key]) && (!best || row[key] > best[key]) ? row : best, null);
   return { current: peak('peak_A'), density: peak('peak_A_mm2') };
+}
+
+// Slots have their own index space and signed layer-to-layer currents.
+// Return plain text; the results renderer escapes every cell, including net names.
+export function platedSlotTable(report) {
+  const slots = report?.plated_slots;
+  if (!Array.isArray(slots) || !slots.length) return null;
+  const named = slots.some(row => row?.network_name != null);
+  const snapshot = finite(report.sample_s) ? ` · ${timeLabel(report.sample_s)} 脉冲快照` : '';
+  const milliwatts = watts => finite(watts) ? fmt(1000 * watts) : '—';
+  return {
+    title: `金属化槽孔 · ${slots.length} 个${snapshot}`,
+    columns: ['槽号', ...(named ? ['网络'] : []), '周长 (mm)', '层间净电流 (A)',
+      '总损耗 (mW)', '轴向 / 环向 / 接触 (mW)'],
+    rows: slots.map(row => {
+      const currents = row?.axial_A;
+      const axial = !Array.isArray(currents) ? '—' : currents.length
+        ? currents.map((amps, i) => `L${i + 1}→L${i + 2} ${fmt(amps)}`).join(' / ')
+        : '单层，无层间电流';
+      return [
+        Number.isSafeInteger(row?.slot_index) && row.slot_index >= 0 ? `槽 ${row.slot_index + 1}` : '—',
+        ...(named ? [String(row?.network_name ?? '—')] : []),
+        fmt(row?.perimeter_mm, 3), axial, milliwatts(row?.copper_W),
+        [row?.axial_W, row?.tangential_W, row?.contact_W].map(milliwatts).join(' / '),
+      ];
+    }),
+  };
 }
 
 export function nearbyVias(runtime, x, y, scale) {

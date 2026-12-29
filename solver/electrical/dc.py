@@ -85,6 +85,9 @@ class Circuit:
         for i in selected:
             iy, ix = topology.rims[i]
             protected[:, iy, ix] = True
+        slots = [c for c in getattr(topology, 'slot_contacts', ()) if c.selected(mask)]
+        for c in slots:
+            protected[c.pixels] = True
         if topology.blocked_x.any():
             bx = topology.blocked_x
             protected[:, :, :-1] |= bx
@@ -99,7 +102,8 @@ class Circuit:
         area = np.bincount(self.pixel_node)
         n = self.foil_count = len(area)
         self.side = np.sqrt(area) * pitch
-        self.size = n + len(selected)*board.layers
+        self.slot_start = n + len(selected)*board.layers
+        self.size = self.slot_start + sum(len(c.xy)*board.layers for c in slots)
         self.budget_bytes = self.size*2400 + mask.size*24
         require(self.size <= 600000 and self.size * 2400 + mask.size*24 < memory.limit_bytes(),
                 '电网络超出内存预算，请调整电网格或缩小选中网络')
@@ -130,6 +134,13 @@ class Circuit:
             cross_section = v.copper_area(board.via_plating)*1e6
             vertical.append((ids[:-1], ids[1:], heights, np.full(len(heights), cross_section)))
             self.barrels.append((i, v, ids))
+        # Keep circular PTH axial branches last for the barrel feedback and
+        # history reducers. Slot wall unknowns follow circular PTH unknowns.
+        self.slot_walls = []
+        if slots:
+            from .slots import append_walls
+            self.slot_walls = append_walls(slots, board, nodes, self.slot_start, edges,
+                                           pitch, self.thickness, heights)
         self.first_barrel = sum(len(e[0]) for e in edges)
         self.u, self.v, length, self.area = (np.concatenate(a) for a in zip(*(edges + vertical)))
         self.a, self.b = self.groups[self.u], self.groups[self.v]
@@ -182,8 +193,12 @@ class Circuit:
                 nr, nc = nr + r0, nc + c0
                 best = int(np.argmin((nr - row_b)**2 + (nc - col_b)**2))
                 cells[idx_b] = (layer_b * ny + int(nr[best])) * nx + int(nc[best])
-        columns = np.concatenate((self.pixel_node, np.arange(self.foil_count, self.size)))
+        columns = np.concatenate((self.pixel_node, np.arange(self.foil_count, self.slot_start)))
         weights = np.concatenate((weights, np.ones(len(extra))))
+        if self.slot_walls:
+            from .slots import projection
+            pieces = [(cells, columns, weights), *projection(self.slot_walls, net)]
+            cells, columns, weights = (np.concatenate(arrays) for arrays in zip(*pieces))
         self.mapping = sp.csr_matrix((weights, (cells, columns)), shape=(net.K.shape[0], self.size))
         require(np.allclose(self.mapping.sum(axis=0), 1, atol=1e-10, rtol=0), '电热投影未归一化')
 
@@ -222,14 +237,15 @@ class Circuit:
         # No thermal DOFs for massless barrels. Close their local electrical
         # feedback at fixed board temperature, including in rollback probes.
         trial = temp.copy()
+        via = slice(self.foil_count, self.slot_start)
         correction = np.zeros_like(self.wall.gap)
         for _ in range(20):
             sol = self._solve_dc(current, trial, correction)
             rise, updated = self.wall.feedback(self, sol)
-            wall = temp[self.foil_count:] + rise.ravel()
-            if max(abs(wall-trial[self.foil_count:]).max(), abs(updated-correction).max()) <= 1e-8:
+            wall = temp[via] + rise.ravel()
+            if max(abs(wall-trial[via]).max(), abs(updated-correction).max()) <= 1e-8:
                 return sol
-            trial[self.foil_count:] = wall
+            trial[via] = wall
             correction = updated
         raise ValueError('过孔电热反馈未收敛，请检查过孔接触及电流')
 
@@ -333,6 +349,8 @@ class Circuit:
         result = dict(ports=ports, copper_W=power, via_top10=via_rows[:10], vias=via_rows,
                       kcl_error_A=sol['kcl_error_A'], power_error_W=sol['power_error_W'],
                       nodes=self.dofs, branches=len(amps))
+        if self.slot_walls:
+            result['plated_slots'] = [wall.report(sol, self.area) for wall in self.slot_walls]
         if current:
             result['effective_mOhm'] = power/current**2*1000
             if len(ports) == 2 or self.cfg.get('return_mode','shared') == 'shared':

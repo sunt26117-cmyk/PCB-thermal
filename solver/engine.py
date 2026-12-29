@@ -94,8 +94,30 @@ def _ring_contained_in_any(ring, existing_holes):
     return False
 
 
-def _mesh_rings(edge, drills, box):
+def _slot_rings(hole):
+    """Sweep one tool path without turning a curved slot into its end chord."""
+    path = getattr(hole, 'path', ())
+    if path:
+        from shapely import LineString
+        cut = LineString(path).buffer(hole.diameter / 2, quad_segs=16)
+        if not cut.interiors:
+            yield np.asarray(cut.exterior.coords[:-1]), path[len(path) // 2]
+            return
+        # A loop may enclose material. The board model takes the union of
+        # voids, so sweep each segment rather than filling the entire exterior.
+    else:
+        path = ((hole.x, hole.y), (hole.x_end, hole.y_end))
+    for a, b in zip(path, path[1:]):
+        direction = np.arctan2(b[1] - a[1], b[0] - a[0])
+        angles = direction + np.linspace(-np.pi / 2, np.pi / 2, 33)
+        arc = hole.diameter / 2 * np.column_stack((np.cos(angles), np.sin(angles)))
+        yield np.vstack((arc + b, a - arc)), (np.asarray(a) + b) / 2
+
+
+def _mesh_rings(edge, drills, box, *, plated_slots=None):
     from pcbthermal.geometry import points_in_polygon, polygon_area_signed
+    if plated_slots is None:
+        plated_slots = []
     origin = np.asarray(box[:2], float)
     outer = np.asarray(edge.polygons[0].outer if edge else [
         box[:2], (box[2], box[1]), box[2:], (box[0], box[3])], float)
@@ -109,35 +131,53 @@ def _mesh_rings(edge, drills, box):
                 hr = hr[::-1]
             holes.append(hr)
     box_lo, box_hi = np.asarray(box[:2], float), np.asarray(box[2:], float)
+    # Only original profile cutouts can duplicate an Excellon PTH. Keep
+    # drill-file NPTHs separate, even when add_opening skips a contained cut.
+    profile_count = len(holes)
+    others = []
+
+    def add_opening(ring, center):
+        rlo, rhi = ring.min(axis=0), ring.max(axis=0)
+        if np.any(rhi < box_lo) or np.any(rlo > box_hi):
+            return
+        if not np.any(points_in_polygon(np.r_[ring[:, 0], center[0]], np.r_[ring[:, 1], center[1]], outer)):
+            return
+        if not _ring_contained_in_any(ring, holes):
+            holes.append(ring[::-1] if polygon_area_signed(ring) > 0 else ring)
+
     for drill in drills:
         df_plated = getattr(drill, 'plated', None)
         for hole in drill.holes:
             h_plated = getattr(hole, 'plated', None)
             plated = df_plated if h_plated is None else h_plated
             if hole.is_slot:
-                direction = np.arctan2(hole.y_end - hole.y, hole.x_end - hole.x)
-                angles = direction + np.linspace(-np.pi / 2, np.pi / 2, 33)
-                arc = hole.diameter / 2 * np.column_stack((np.cos(angles), np.sin(angles)))
-                ring = np.vstack((arc + (hole.x_end, hole.y_end), (hole.x, hole.y) - arc))
-                center = np.array([(hole.x + hole.x_end) * 0.5, (hole.y + hole.y_end) * 0.5])
+                for piece, (ring, center) in enumerate(_slot_rings(hole)):
+                    if plated:
+                        from pcbthermal.slotwall import PlatedSlot
+                        check(not piece, '金属化槽孔暂不支持围出孤岛的闭合铣削路径')
+                        clockwise = ring[::-1] if polygon_area_signed(ring) > 0 else ring
+                        path = np.asarray(hole.centreline, float)
+                        plated_slots.append(PlatedSlot((clockwise-origin)*.001,
+                                                       (path-origin)*.001, hole.diameter*.001))
+                        # Validated below, including any matching profile hole.
+                        holes.append(clockwise)
+                        continue
+                    others.append(ring)
+                    add_opening(ring, center)
             elif plated is False and hole.diameter > 0:
                 # An inscribed 128-gon differs from the analytic circle by 0.0402% in area.
                 angles = np.linspace(0.0, -2.0 * np.pi, 128, endpoint=False)
                 r = hole.diameter * 0.5
                 ring = np.column_stack((hole.x + r * np.cos(angles), hole.y + r * np.sin(angles)))
-                center = np.array([hole.x, hole.y])
-            else:
-                continue
-            rlo, rhi = ring.min(axis=0), ring.max(axis=0)
-            if rhi[0] < box_lo[0] or rlo[0] > box_hi[0] or rhi[1] < box_lo[1] or rlo[1] > box_hi[1]:
-                continue
-            if not np.any(points_in_polygon(np.r_[ring[:, 0], center[0]], np.r_[ring[:, 1], center[1]], outer)):
-                continue
-            if _ring_contained_in_any(ring, holes):
-                continue
-            if polygon_area_signed(ring) > 0:
-                ring = ring[::-1]
-            holes.append(ring)
+                others.append(ring)
+                add_opening(ring, (hole.x, hole.y))
+    if plated_slots:
+        from pcbthermal.slotwall import validate_openings
+        duplicate = validate_openings(
+            plated_slots, (outer-origin)*.001, ((h-origin)*.001 for h in others),
+            profile=((h-origin)*.001 for h in holes[:profile_count]), origin_mm=origin)
+        if duplicate:
+            holes = [h for i, h in enumerate(holes) if i not in duplicate]
     rings = [outer, *holes]
     return tuple((ring - origin) * 0.001 for ring in rings) if len(rings) > 1 else ()
 
@@ -174,9 +214,11 @@ def board(d, meta=None, artwork=None):
             ]
         check(not any('blind' in n for n in notes), '不支持盲埋孔，请检查钻孔文件')
         p = imp.to_problem(thickness_mm=h)
-        p.board.mesh_rings = _mesh_rings(edge, drills, imp.box_mm)
+        plated_slots = []
+        p.board.mesh_rings = _mesh_rings(edge, drills, imp.box_mm, plated_slots=plated_slots)
+        p.board.plated_slots = tuple(plated_slots)
         if p.board.mesh_rings:
-            notes.append('已计入内轮廓、直线槽孔及非金属化安装孔的开口与侧壁，弧端与圆孔以折线近似，未计槽壁镀铜。')
+            notes.append('已计入内轮廓、槽孔及非金属化安装孔的开口与侧壁，圆弧以折线近似。')
         if meta is not None:
             flashes, linked = attach_pins(candidates(layers, imp.box_mm), d.get('parts', {}), imp.box_mm, L)
             holes = {(round(v.x * 1000, 3), round(v.y * 1000, 3)) for v in p.vias}
@@ -206,6 +248,10 @@ def board(d, meta=None, artwork=None):
     kz, kxy, rho, cp = vals([d['kz'], d['kxy'], d['rho'], d['cp']], 0.001, 30000)
     if d.get('kcu') is not None:
         b.materials.k_copper = float(vals([d['kcu']], 50, 500)[0])
+    if d.get('rhoCu') is not None:
+        b.materials.rho_copper = float(vals([d['rhoCu']], 5000, 12000)[0])
+    if d.get('cpCu') is not None:
+        b.materials.cp_copper = float(vals([d['cpCu']], 1, 30000)[0])
     if L == 1:
         check(not d.get('gaps') and h > cu[0]*.001, '单层板须保留基材厚度且无层间介质')
         b.materials.k_fr4_through, b.materials.k_fr4_inplane = kz, kxy
@@ -231,6 +277,10 @@ def board(d, meta=None, artwork=None):
     for via in p.vias:
         check(via.diameter > 0 and 0 <= via.x <= b.width and 0 <= via.y <= b.height,
               '过孔直径或位置无效')
+    if b.plated_slots:
+        from pcbthermal.slotwall import validate_vias
+        validate_vias(b, p.vias)
+        notes.append(f'金属化槽孔 {len(b.plated_slots)} 个，按孔壁镀铜厚 {b.via_plating*1e6:g} µm 计入垂向导热和热容。')
     b.validate()
     return p, notes
 
@@ -436,10 +486,19 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
         vals([cfg.get('relax', 0.5)], 1e-6, 1)
         vals([cfg.get('maxIter', 50)], 1, 1000)
         check(int(cfg.get('maxIter', 50)) == cfg.get('maxIter', 50), '迭代上限必须为整数')
-        for model in (cfg.get('powerModels') or {}).values():
+        for ref, model in (cfg.get('powerModels') or {}).items():
             for key in ('alpha', 'beta', 'tRef', 'p0', 'pCond', 'pSw', 'pOther'):
                 if key in model:
                     check(np.isfinite(float(model[key])), '功耗参数必须为有限数值')
+            if model.get('enabled', True) and model.get('kind') == 'mos_split' and model.get('krTable'):
+                try:
+                    table = np.asarray(model['krTable'], dtype=float)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f'{ref} 的 Rds(on) 倍率表格式错误') from exc
+                check(table.ndim == 2 and table.shape[1] == 2 and len(table) >= 2
+                      and np.isfinite(table).all() and (table[:, 1] > 0).all()
+                      and len(np.unique(table[:, 0])) == len(table),
+                      f'{ref} 的 Rds(on) 倍率表需要至少两个不同温度，每个温度对应一个正倍率')
         vals([cfg.get('tLimitC', 175)], -100, 2000)
     meta = {}
     p, notes = board(d, meta if preview else None, artwork)
@@ -473,6 +532,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
         info['face_px'] = src0.pixels_per_cell(b.width / nx, b.height / ny)
         notes.append(f"铜图 {info['pixel_um']:.3g} µm/像素，单元面计算每边 {info['face_px']} 像素。")
     if preview:
+        info['grid_cell_mm'] = cell
         info['non_plated'] = artwork.get('non_plated', [])
         src = copper.resolve(None, p)
         cover = b.cover(nx, ny, b.width / nx, b.height / ny)
@@ -861,11 +921,14 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         if 'thermal_factor' not in context:
             context['thermal_factor'] = FrozenFactor(net, border)
             context['thermal_factor'].native_stats = native_stats
-            # Only the pre-pulse steady reference uses this PyAMG smoother.
             # Transient steps and event probes own separate FrozenFactors.
             context['thermal_factor'].steady_sweeps = bool(
                 native_stats and native_stats.get('variable_copper') and not border
                 and getattr(net.boundary.law, 'raster_k0', None) is not None)
+        if (run_mode == 'steady' and joule is not None and net.iterative and not border
+                and not net.boundary.variable and net.boundary.law is None
+                and K.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8):
+            context['thermal_factor'].begin_fixed_steady()
     # Check that every active thermal connected component has at least one dissipation anchor.
     if not np.all(ambient_g > 0):
         if adaptive:
@@ -1595,6 +1658,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             stepper.close()
 
     if is_nl:
+        for warning in stepper.log.get('power_warnings', ()):
+            if warning not in notes:
+                notes.append(warning)
         nl_log['peak_C'] = stepper.log['peak_C']
         t_stat = thermal_status(stepper.log['peak_C'], nl_cfg)
         if is_fuse_status(t_stat):

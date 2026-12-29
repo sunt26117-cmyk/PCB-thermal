@@ -280,6 +280,50 @@ def check_scope():
     np.testing.assert_allclose(net.C.sum(), original.C.sum(), rtol=1.e-12, atol=0.)
 
 
+def check_uniform_quadrants():
+    from unittest.mock import patch
+    # One straight bank starts at x=15. Its right edge pixel and two
+    # additional columns stay native. Only x=18..19 may be regrouped.
+    planes = np.zeros((2, 32, 32), np.uint8)
+    planes[0, :, 15:] = 255
+    p, mesh = build(planes)
+    with patch('adaptive.quadtree.source_quadrants', return_value=None):
+        _, original = build(planes)
+    saved = mesh.source_edge_detail['uniform_quadrants']
+    assert saved > 0 and len(original.size)-len(mesh.size) == 3*saved
+    x, y = mesh.origin.T
+    protected = (x >= 12) & (x < 18)
+    assert protected.sum() == 6*32 and np.all(mesh.size[protected] == 1)
+    assert np.any((x == 18) & (y == 18) & (mesh.size == 2))
+    rt = mesh.raster_topology
+    targets = rt.refinement_targets(.1, rt.width, rt.height)
+    selected = mesh.source_edge_mask
+
+    def retained(**kw):
+        grid = quadtree.source_quadrants(p, rt, 1.e-4, targets, selected, 2, {}, **kw)
+        return grid is None or grid[9, 9] == 2
+
+    assert not retained()
+    for arr, replacement in ((rt.raw, 1), (rt.labels, 101), (rt.cut_pixels, True),
+                             (rt.unresolved_mask, True), (rt.blocked_x, True), (rt.blocked_y, True)):
+        value = arr[1, 18, 18]
+        arr[1, 18, 18] = replacement
+        assert retained()
+        arr[1, 18, 18] = value
+    targets[4, 4] = 2
+    assert retained()
+    targets[4, 4] = 0
+    point = np.array([.00047, .00047])
+    assert retained(refine=[point])
+    assert retained(contact_boxes=[(point, point)])
+    p.add_via(.47, .47, .1)
+    assert retained()
+    # Swapping the copper bank onto the far layer makes the source-side
+    # dielectric the protected region throughout this window.
+    _, bare = build(planes[::-1])
+    assert bare.source_edge_detail['uniform_quadrants'] == 0
+
+
 if __name__ == '__main__':
     worst = max(check_legal(turns) for turns in range(4))
     check_ambiguous()
@@ -288,5 +332,6 @@ if __name__ == '__main__':
     check_scope()
     check_straight()
     check_subresolution()
+    check_uniform_quadrants()
     print(f'PASS gray corners, straight fringes, unresolved gap rejection, two layers, four rotations, nominal and nonlinear SPD, '
           f'max conductance error {worst:.3e} W/K, no false bridges, source scope and budget fallback')

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createMeshReview, decodeThermalMesh, drawThermalMesh, preparedMeshOverlay } from './thermal-mesh.js';
+import { createMeshReview, decodeThermalMesh, drawThermalMesh, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 
 function overlay(cells: number[][], pitch = [.5, .25]) {
   const bytes = Buffer.alloc(cells.length * 6);
@@ -22,7 +22,7 @@ test('little-endian origins and pitch follow the actual fine lattice, including 
 test('reject invalid dimensions, headers and malformed or oversized records before painting', () => {
   const good = overlay([[0, 0, 2]]);
   for (const invalid of [undefined, null, {}, { ...good, encoding: 'u32' }, { ...good, count: 0 },
-    { ...good, count: 1.5 }, { ...good, count: 350001, data: 'A'.repeat(350001 * 8) },
+    { ...good, count: 1.5 }, { ...good, count: 1_000_001, data: 'A'.repeat(1_000_001 * 8) },
     { ...good, data: null }, { ...good, data: '!!!!!!!!' }, { ...good, data: 'AAAAAAAAA' },
     { ...good, data: 'AAAAAA==' }, { ...good, data: 'AA AA AA' },
     ...[[1], [1, 1, 1], [NaN, .25], [0, 1], [1, -1], [.5, Infinity], ['0.5', .25], [.49, .25]]
@@ -79,10 +79,46 @@ test('prepared regular fallback draws exactly the reported XY lattice within the
   assert.deepEqual(drawn[0].segments, [
     [10,50,10,10], [50,50,50,10], [90,50,90,10], [10,50,90,50], [10,10,90,10],
   ]);
-  for (const grid_shape of [[0,1], [3.2,4], [1000,351], [65536,1], [-2,3], [1], null]) {
+  const big = preparedMeshOverlay({mesh:'board', grid_shape:[1000, 800]});
+  const lines = decodeThermalMesh(big, 100, 80);
+  assert.equal(lines.vertical.length + lines.horizontal.length, 1802);
+  for (const grid_shape of [[0,1], [3.2,4], [65536,1], [-2,3], [1], null]) {
     assert.equal(preparedMeshOverlay({mesh:'board',grid_shape}),null);
   }
   assert.equal(preparedMeshOverlay({mesh:'quadtree',grid_shape:[2,1]}),null);
+});
+
+test('thermal preview and restored results use the solver grid and invalidate old settings', () => {
+  const state = {
+    project: {cell: 1, electrical: {enabled: false}},
+    board: {nx: 40, ny: 30, grid_cell_mm: 1}, electricalRuntime: {},
+    result: {stale: true, data: {nx: 80, ny: 60, fields_meta: {nx: 10, ny: 10}}},
+  };
+  assert.equal(selectThermalMesh(state, null).raw.count, 1200);
+  state.project.cell = .5;
+  assert.equal(selectThermalMesh(state, null).raw, null);
+  state.result.stale = false;
+  const grid = selectThermalMesh(state, null).raw;
+  assert.equal(grid.count, 4800);
+  assert.equal(selectThermalMesh({...state, thermalMeshOverlay: grid}, null).raw, grid);
+});
+
+test('coupled and ampacity grids survive missing progress events, without treating imagery as leaves', () => {
+  const probe = {mesh:'board', grid_shape:[5,2]};
+  const state = {
+    project: {electrical: {enabled:true, action:'coupled'}},
+    result: {stale:false, data:{nx:40, ny:20}},
+  };
+  const pick = (data: object, action='coupled', stale=false) =>
+    selectThermalMesh({...state, electricalRuntime:{action, data, stale}}, probe).raw;
+  assert.equal(pick({thermal_mesh:'board'}, 'coupled', true).count, 10);
+  assert.equal(pick({thermal_mesh:'full_fine'}).count, 800);
+  assert.equal(pick({thermal_mesh:'board', grid_shape:[80,40]}, 'ampacity').count, 3200);
+  assert.equal(pick({thermal_mesh:'quadtree'}), null);
+  const leaves = overlay([[0,0,1]]);
+  assert.equal(pick({thermal_mesh:'quadtree', adaptive_mesh:{overlay:leaves}}, 'ampacity'), leaves);
+  state.project.electrical.action = 'dc';
+  assert.equal(pick({thermal_mesh:'board'}), null);
 });
 
 const paused = { job_id:'job', mesh_id:'one', mesh_ready:true, mesh_paused:true };

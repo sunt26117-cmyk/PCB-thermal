@@ -219,7 +219,9 @@ def thermal_benchmark():
             return balance(cells, root, budget, **kw)
         return timed_case('BLDC thermal', leaves, root, budget, kw['nx'], kw['ny'], new=actual)
 
-    with patch.object(qt, '_balance', measure):
+    # Explicitly exercise the sparse balance pass, even when production
+    # would choose the rectangular pyramid (see verify_raster_tree.py).
+    with patch.object(qt, '_use_raster_pyramid', return_value=False), patch.object(qt, '_balance', measure):
         probe_solver(reconstructed())
     assert seen
 

@@ -247,10 +247,21 @@ class FrozenFactor:
         self.native_stats = None
         self.transient_copper = False
         self.steady_sweeps = False
+        self._recycle = False
+        self._history = None
         self.history_step = None
         self.native = None
 
+    def begin_fixed_steady(self):
+        """One independent Picard trial, even when ampacity reuses the AMG hierarchy."""
+        self._history = None
+        self._recycle = self.net.iterative and not self.border and not self.retries
+        if self._recycle:
+            self.steady_sweeps = True
+
     def close(self):
+        self._recycle = False
+        self._history = None
         if self.native is not None:
             self.native.close()
             self.native = None
@@ -517,13 +528,27 @@ class FrozenFactor:
                     fields['cg_residual_W'] = float(np.linalg.norm(rhs_flat - matrix @ xk))
                 progress.update(**fields)
 
+            # Reuse *only* a CG initial guess. Never change the physical RHS,
+            # Picard relaxation, residual tolerances or accepted temperature.
+            recycle = (self._recycle and self.preconditioner is not None
+                       and not trial and rhs_flat is not None and initial is not None)
+            if recycle:
+                seed = self._steady_seed(matrix, rhs_flat, initial)
+            else:
+                seed = initial
             solver = JacobiCG(matrix, self.preconditioner,
                               maxiter=40 if trial else 5000,
                               on_iteration=_report if active else None)
             try:
-                solution = solver.solve(rhs, initial)
+                solution = solver.solve(rhs, seed)
             finally:
                 self.cg_iterations += solver.iterations
+            if recycle and self._history is not None:
+                try:
+                    x = solution.ravel()
+                    self._history.after(x, matrix @ x, self._steady_meta)
+                except MemoryError:
+                    self._drop_history('allocation')
             self.cg_residual = max(self.cg_residual, solver.residual)
             if active:
                 progress.emit_now(
@@ -533,6 +558,35 @@ class FrozenFactor:
                     cg_residual_W=solver.residual,
                 )
             return solution
+
+    def _drop_history(self, reason):
+        self._history = None
+        self._recycle = False
+        self.cg_info['history_skip'] = reason
+
+    def _steady_seed(self, matrix, rhs, initial):
+        """Project recent solutions of this *same* fixed SPD system only."""
+        from .krylov_history import KrylovHistory
+        try:
+            if self._history is None:
+                # Ten persistent FP64 vectors, plus CG and projection workspaces.
+                required = memory.process_rss_bytes() + 24 * rhs.nbytes
+                if not memory.check_desktop_budget('steady_history', required)[0]:
+                    self._drop_history('budget')
+                    return initial
+                self._history = KrylovHistory(matrix, self.cg_info)
+                self._steady_meta = dict(stage='steady', iteration=0, dt=None,
+                                         weight=None, scale=None, start=None)
+            elif self._history.A is not matrix:
+                self._drop_history('matrix_changed')
+                return initial
+            self._steady_meta['iteration'] += 1
+            x0 = initial.ravel()
+            guess = self._history.before(rhs, x0, self._steady_meta)
+            return guess.reshape(initial.shape)
+        except MemoryError:
+            self._drop_history('allocation')
+            return initial
 
     def solve(self, matrix, rhs, signature, initial=None):
         if self.net.iterative or self.budget_fallback == 'cg':

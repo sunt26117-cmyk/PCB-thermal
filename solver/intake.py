@@ -224,6 +224,8 @@ def combined_drills(first, confirm, layers, notes):
         name = f.get('name', '')
         text = f['text']
         df = gerber.read_drill(text, name)
+        if re.search(r'(?im)^[ \t]*G0?[23](?!\d)', text) and not gerber.excellon.is_gerber_text(text):
+            notes.append(f'{name} 的圆弧按刀具中心轨迹解析。同向同心的闭合整圆按圆孔导入，孔径为轨迹直径加刀径，请核对刀补和孔表。')
         if not copper.span_is_whole_board(df.span, stack):
             raise ValueError('不支持盲埋孔 ' + name)
         hint_plated = f.get('plated')
@@ -245,6 +247,11 @@ def combined_drills(first, confirm, layers, notes):
             plated = bool(df.plated if h.plated is None else h.plated)
             h = h._replace(plated=plated)
             kind_tag = ('slot_pth' if plated else 'slot_npth') if h.is_slot else ('via' if plated else 'npth')
+            if h.path:
+                # Endpoint equality says nothing about the swept path: two
+                # semicircles can have the same ends on opposite sides.
+                path = tuple((round(x, 8), round(y, 8)) for x, y in h.path)
+                kind_tag = (kind_tag, min(path, path[::-1]))
             bmap = buckets.setdefault((kind_tag, span_key), {})
 
             if h.is_slot:

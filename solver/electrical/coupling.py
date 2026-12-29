@@ -1,4 +1,5 @@
 """Public DC, network-pick, electrothermal and ampacity entry points."""
+import os
 from time import perf_counter
 
 import numpy as np
@@ -145,13 +146,22 @@ class JouleLoad:
 
 
 def _mesh_overlay(net):
-    """Exact XY leaf origins in finest grid units. Never rasterize for display."""
+    """Return actual XY counts or exact leaves, independent of live progress delivery."""
     mesh = getattr(net, 'mesh', None)
-    if mesh is None or not 0 < len(mesh.size) <= 350000 or max(mesh.shape) > 65535:
+    if mesh is None:
+        if hasattr(net, 'nx') and hasattr(net, 'ny'):
+            return dict(grid_shape=[int(net.nx), int(net.ny)])
+        return {}
+    # The desktop renderer merges contiguous edges. Budget for its sort buffers,
+    # decoded coordinates, IPC and saved/live copies before sending large trees.
+    limit = 1_000_000 if os.environ.get('PCB_THERMAL_NATIVE_64BIT') == '1' and np.dtype(np.intp).itemsize == 8 else 350_000
+    count = len(mesh.size)
+    if not 0 < count <= limit or max(mesh.shape) > 65535:
         return {}
     from pcbthermal import memory
     import base64
-    if not memory.check_desktop_budget('mesh_overlay', memory.process_rss_bytes()+len(mesh.size)*40)[0]:
+    reserve = count * (192 if count > 350_000 else 40)
+    if not memory.check_desktop_budget('mesh_overlay', memory.process_rss_bytes()+reserve)[0]:
         return {}
     try:
         raw = np.empty((len(mesh.size), 3), dtype='<u2')
@@ -171,14 +181,11 @@ def _publish_prepared_mesh(ctx, mode, spacing, pause):
     payload = dict(mesh=mode, board_nodes=count, nodes=count, fine_cell_mm=float(spacing),
                    prepare_seconds=meta.get('prepare_seconds', {}),
                    raster_cpu=meta.get('raster_cpu', {}), load_focus=meta.get('load_focus'))
-    if hasattr(net, 'mesh'):
-        payload.update(_mesh_overlay(net))
-        if 'overlay' not in payload:
-            payload['reason'] = '受网格规模或内存预算限制，无法显示网格线'
-    else:
-        payload['grid_shape'] = [int(net.nx), int(net.ny)]
-        if meta.get('reason'):
-            payload['reason'] = '网格守卫已选用整板细网格'
+    payload.update(_mesh_overlay(net))
+    if 'grid_shape' in payload and meta.get('reason'):
+        payload['reason'] = '网格守卫已选用整板细网格'
+    elif 'grid_shape' not in payload and 'overlay' not in payload:
+        payload['reason'] = '受网格规模或内存预算限制，无法显示网格线'
     start = perf_counter()
     if progress.is_active():
         progress.emit_now(message='网格已生成，等待继续热仿真' if pause else '网格已生成，正在准备热求解')
@@ -410,6 +417,12 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
             mesh_wait_s = _publish_prepared_mesh(ctx, mesh_mode, spacing, pause)
     trials = []
 
+    def attach_mesh(report):
+        if meta:
+            report['adaptive_mesh'] = dict(meta)
+        target = report['adaptive_mesh'] if mesh_mode == 'quadtree' else report
+        target.update(_mesh_overlay(ctx['net']))
+
     def diagnostics():
         return dict(total_s=perf_counter()-start-mesh_wait_s, mesh_wait_s=mesh_wait_s,
                     board_topology_s=topology_done-start,
@@ -487,8 +500,8 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
             electrical['via_history'] = load.via_recorder.data
         electrical.update(summary, sample_s=load.powered_time, history=load.power_history,
                           thermal_mesh=mesh_mode, thermal_cell_mm=spacing)
+        attach_mesh(electrical)
         if meta:
-            electrical['adaptive_mesh'] = dict(meta, **_mesh_overlay(ctx['net']))
             for key in ('cg_preconditioner', 'cg_iterations', 'cg_max_residual_W',
                         'boundary_factorizations', 'boundary_refactors'):
                 if key in result:
@@ -514,7 +527,6 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                         allow_response=allow_response)
         result = dict(ampacity=bounds, thermal_cell_mm=spacing, thermal_mesh=mesh_mode,
                       performance=diagnostics())
-        if meta:
-            result.update(thermal_mesh=mesh_mode, adaptive_mesh=meta)
+        attach_mesh(result)
         return dict(electrical=result, notes=ctx['notes'])
     return evaluate(rated, report=True)

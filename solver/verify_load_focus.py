@@ -17,7 +17,7 @@ import numpy as np
 
 import engine
 from adaptive import quadtree
-from adaptive.load_focus import plan
+from adaptive.load_focus import _include_disk_halo, _hot_fraction, plan
 from pcbthermal.model import Problem
 from verify_submodel import _base_payload, _gerber_rect, _make_outline_gerber, _wrap_gerber
 
@@ -101,6 +101,71 @@ def run(focus):
     np.testing.assert_allclose(tj_minus_pad, [.04 * 2.5, .07 * 2.2], atol=1e-4, rtol=0)
     assert r['z'][-1][0][2] > .001  # A measurable remote response during the pulse.
     return r
+
+
+def test_projection_buffers():
+    from scipy.ndimage import distance_transform_edt
+    # Cut through the middle of the first strip boundary, including the first
+    # and last columns. Protecting any extra points would alter the mesh.
+    seeds = np.zeros((1050, 1000), bool)
+    seeds[[0, 997, 1000, 1003, 1049], [999, 42, 1, 450, 0]] = True
+    blocked = np.zeros_like(seeds)
+    radius = 32 + np.sqrt(2.)
+    _include_disk_halo(blocked, seeds, radius)
+    np.testing.assert_array_equal(blocked, distance_transform_edt(~seeds) <= radius)
+    rng = np.random.default_rng(127)
+    mask = rng.random((4, 71, 111)) < .4
+    mask[1] = False
+    member = SimpleNamespace(mask=mask, pixel_node=rng.integers(0, 120, mask.sum()))
+    density = rng.random(120)
+    high = np.zeros(mask.shape[1:], bool)
+    _hot_fraction(member, density, high)
+    ref = np.zeros(mask.shape)
+    ref[mask] = density[member.pixel_node]
+    ref = ref.sum(axis=0)
+    np.testing.assert_array_equal(high, ref >= np.quantile(ref[ref > 0], .9))
+
+
+def test_steady_focus():
+    def steady(enabled):
+        return dict(fixture(enabled), runMode='steady')
+    a, b = [engine.run(steady(enabled)) for enabled in (False, True)]
+    plain, focused = a['electrical'], b['electrical']
+    assert focused['adaptive_mesh']['load_focus']['active']
+    nodes = [e['performance']['thermal_nodes'] for e in (plain, focused)]
+    assert nodes[1] < nodes[0] and focused['resolved']
+    np.testing.assert_allclose(b['steady'], a['steady'], atol=.01, rtol=0)
+    np.testing.assert_allclose(focused['peak_C'], plain['peak_C'], atol=.01, rtol=0)
+    np.testing.assert_allclose(focused['max_drop_mV'], plain['max_drop_mV'], rtol=.001)
+    for net in focused['networks']:
+        np.testing.assert_allclose(net['projected_W'], net['copper_W'], atol=1e-12, rtol=0)
+    # The opt-in mesh must never decide a marginal temperature limit.
+    marginal = steady(True)
+    marginal['electrical']['rise_limit_K'] = focused['peak_C'] - marginal['ambient'] + .1
+    checked = engine.run(marginal)['electrical']
+    review = checked['adaptive_mesh']['load_focus']
+    assert not review['active'] and review['review_s'] > 0
+    np.testing.assert_allclose(checked['peak_C'], plain['peak_C'], atol=1e-8, rtol=0)
+    print('PASS steady focus + limit review', nodes, 'peak difference K', abs(plain['peak_C']-focused['peak_C']))
+
+
+def test_steady_fallback():
+    from electrical.coupling import probe_solver
+    from pcbthermal import memory
+    request = dict(fixture(False), runMode='steady')
+    options = request['electrical']['adaptive_mesh']
+    options['source_edge_detail'] = True
+    plain = probe_solver(request)
+    options['load_focus'] = True
+    original = memory.check_desktop_budget
+    for failed in ('load_focus', 'load_focus_topology'):
+        def guard(stage, required, **kwargs):
+            return (False, {}) if stage == failed else original(stage, required, **kwargs)
+        with patch.object(memory, 'check_desktop_budget', guard):
+            retry = probe_solver(request)
+        assert not retry['load_focus']['active'] and retry['load_focus']['reason']
+        assert retry['overlay'] == plain['overlay'] and retry['nodes'] == plain['nodes']
+    print('PASS steady fallback retains source-edge mesh', plain['nodes'])
 
 
 def test_uniform_relaxation():
@@ -288,6 +353,9 @@ def test_load_focus():
 
 
 if __name__ == '__main__':
+    test_projection_buffers()
+    test_steady_focus()
+    test_steady_fallback()
     test_uniform_relaxation()
     test_rectangular_topology()
     test_protected_thermal_edges()

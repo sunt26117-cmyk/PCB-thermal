@@ -404,13 +404,14 @@ def prepare(problem, d, circuit, info, artwork):
         status = meta['load_focus'] = dict(active=False)
         from electrical.transient_backend import extended_quadtree_requested
         electrical = d.get('electrical') or {}
-        if (d['runMode'] == 'pulse' and electrical.get('action','coupled') == 'coupled'
+        steady = d['runMode'] == 'steady'
+        if (d['runMode'] in ('steady', 'pulse') and electrical.get('action','coupled') == 'coupled'
                 and electrical.get('thermal_mode') == 'smart'
-                and (electrical.get('transient_backend') != 'gpu' or extended_quadtree_requested(d))
+                and (steady or electrical.get('transient_backend') != 'gpu' or extended_quadtree_requested(d))
                 and level >= 1 and not via_targets and radius <= 4*fine):
             focus = (circuit, status, power, d)
         else:
-            status['reason'] = '工况分区需要智能电热脉冲，GPU 需开启四叉树扩展。手动孔细化及超大半径沿用原网格'
+            status['reason'] = '工况分区仅用于智能电热耦合，GPU 脉冲需开启四叉树扩展。手动孔细化及超大半径沿用原网格'
     stage('hotspots', '构建四叉树、平衡网格并检查铜岛')
     el = d.get('electrical') or {}
     kernels = None
