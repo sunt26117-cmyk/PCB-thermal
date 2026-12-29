@@ -1,0 +1,101 @@
+name: Windows V24 registered heater contacts
+
+# Public Gerber and integer geometry only. No thermal solution or interval is imported.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PCB_THERMAL_NATIVE_64BIT: '1'
+  PCB_THERMAL_DISABLE_GPU: '1'
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+
+jobs:
+  measure:
+    runs-on: windows-2022
+    timeout-minutes: 245
+    strategy:
+      fail-fast: false
+      matrix:
+        grid: [coarse, fine]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - run: python -B solver/verify_v24_contact.py --self-test
+      - run: python -B solver/verify_v24_contact_pair.py --self-test
+      - name: Solve at 0, 10 and 35 A and independently bracket 150 C
+        run: python -B solver/verify_v24_contact_pair.py --grid ${{ matrix.grid }} --out result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registered-${{ matrix.grid }}
+          path: result/
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: warn
+
+  compare:
+    runs-on: windows-2022
+    needs: measure
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          path: grids
+          pattern: registered-*
+      - name: Verify fixed fields, repeats and all trial endpoints
+        run: >-
+          python -B solver/verify_v24_contact_pair.py --compare grids/registered-coarse
+          grids/registered-fine --out comparison.json
+      - name: Summarize diagnostic results including any missed numerical gates
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          d = json.loads(Path('comparison.json').read_bytes())
+          assert d['status'] == 'diagnostic_only' and not d['formal_pass'] and not d['ampacity_verified']
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf8') as out:
+              out.write('### Registered contacts, no V24 certification\n\n')
+              for r in d['comparisons']:
+                  out.write(f"- {r['current_A']} A, max {r['nested']['maximum_K']:.6f} K, thermal checks {r['within_thresholds']}\n")
+              out.write(f"- Worst current difference {d['current_worst_relative']:.5%}\n")
+          if not d['thermal_within_gates'] or not d['current_within_gate']:
+              print('::warning::Registered reference remains outside the numerical gates.')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registered-comparison
+          path: |
+            comparison.json
+            grids/*/*.json
+            grids/*/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Require independent intervals and temperature agreement at every fixed current
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          d = json.loads(Path('comparison.json').read_bytes())
+          assert d['current_within_gate'], 'Independent intervals disagree by more than 2 percent'
+          assert d['thermal_within_gates'], 'At least one registered field misses a thermal gate'
