@@ -1,0 +1,62 @@
+{
+  "note": "Same captured 2 s standard CPU case. Only root pitch and ordinary level change. Native peak comparison and final common display cells. This is not a mesh-converged reference.",
+  "inputs": {
+    "lower": {
+      "cell_mm": 1.0,
+      "max_level": 2,
+      "rows": 869664
+    },
+    "higher": {
+      "cell_mm": 1.6,
+      "max_level": 3,
+      "rows": 1122462
+    }
+  },
+  "common_1mm_active_cells": 4796,
+  "common_1mm_world_K": {
+    "peak": 2.71523380279541,
+    "p95": 0.14402611255645736,
+    "rms": 0.09085430177886346,
+    "samples": 19184
+  },
+  "common_1mm_by_layer_K": [
+    {
+      "peak": 2.71523380279541,
+      "p95": 0.17827773094177246,
+      "rms": 0.11964148092676563,
+      "samples": 4796
+    },
+    {
+      "peak": 1.4668936729431152,
+      "p95": 0.1655137538909912,
+      "rms": 0.09796228049444203,
+      "samples": 4796
+    },
+    {
+      "peak": 0.7929000854492188,
+      "p95": 0.13605618476867676,
+      "rms": 0.0735226653694429,
+      "samples": 4796
+    },
+    {
+      "peak": 0.8305253982543945,
+      "p95": 0.11010503768920898,
+      "rms": 0.06084194216041036,
+      "samples": 4796
+    }
+  ],
+  "endpoint_probe_delta_K": {
+    "peak": 0.3271512045644478,
+    "p95": 0.29604321222052654,
+    "rms": 0.20527660833073758,
+    "samples": 6
+  },
+  "peak_temp_delta_K": 0.3908507462084465,
+  "native_layer_peak_delta_K": [
+    0.3908507462084465,
+    0.2700872526314768,
+    0.3341005771848913,
+    0.47048710915847636
+  ],
+  "terminal_delta_mV": 0.010552398627570625
+}

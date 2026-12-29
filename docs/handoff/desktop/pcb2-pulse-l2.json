@@ -1,0 +1,174 @@
+{
+  "scope": "Private PCB2, reconstructed 8 A and 6 x 1 W case. Linux x86_64, two CPU quota, one fresh process per run. No hardware rating. Interactive desktop payloads, same mesh, CPU automatic. Standard and estimate differ in time policy only.",
+  "sources": {
+    "K": "44902d1",
+    "L2": "613b538"
+  },
+  "cell_mm": 1.6,
+  "max_level": 3,
+  "max_extra_level": 2,
+  "copper_pixel_mm": 0.1,
+  "dc_cell_mm": 0.2,
+  "thermal": {
+    "leaves": 187077,
+    "faces": 403181,
+    "nodes": 1122462,
+    "nnz": 7845218,
+    "solver": "cg",
+    "extra_level": 2
+  },
+  "results": {
+    "K": {
+      "wall_s": 796.8374039290065,
+      "cpu_s": 786.4920085030001,
+      "peak_rss_bytes": 1812717568.0,
+      "mean_active_cores": 0.9870169304616024,
+      "metrics": {
+        "peak_C": 53.13960278700261,
+        "board_peak_C": 53.13960278700261,
+        "exceeded": false,
+        "sample_s": 2.0,
+        "max_drop_mV": 20.747395970682323,
+        "copper_W": 0.1659791677264471,
+        "projected_W": 0.1659791677264471,
+        "substeps_accepted": 161,
+        "max_step_balance_W": 9.166001291305292e-13
+      },
+      "power_projection_abs_W": 0.0,
+      "seconds_by_stage": {
+        "prepare": 23.787953046004986,
+        "steady": 114.06573536299402,
+        "main": 658.4576136549877,
+        "probe": 0
+      },
+      "relative_to_K": 1.0
+    },
+    "standard": {
+      "wall_s": 307.6636888380017,
+      "cpu_s": 529.07155298,
+      "peak_rss_bytes": 1765130240.0,
+      "mean_active_cores": 1.7196424933284187,
+      "metrics": {
+        "peak_C": 53.139602787002794,
+        "board_peak_C": 53.139602787002794,
+        "exceeded": false,
+        "sample_s": 2.0,
+        "max_drop_mV": 20.747395972820733,
+        "copper_W": 0.16597916775470814,
+        "projected_W": 0.16597916775470814,
+        "substeps_accepted": 161,
+        "max_step_balance_W": 2.4851232183209504e-12
+      },
+      "power_projection_abs_W": 0.0,
+      "seconds_by_stage": {
+        "prepare": 23.536578682003892,
+        "steady": 39.251554786998895,
+        "main": 244.34038412319205,
+        "probe": 0
+      },
+      "relative_to_K": 2.589962458483608,
+      "main_step_cpu": {
+        "calls": 322,
+        "team_samples": 322,
+        "min_observed_threads": 2
+      },
+      "telemetry": {
+        "team_source": "preconditioner",
+        "steady_calls": 16,
+        "steady_team_samples": 16,
+        "steady_min_observed_threads": 2,
+        "setups": 14,
+        "short_calls": 4,
+        "calls": 334
+      },
+      "same_accepted_steps_as_K": true,
+      "against_K": {
+        "steps": [
+          161,
+          161
+        ],
+        "display": {
+          "max_K": 9.313225746154785e-10,
+          "p95_K": 9.974659986866641e-18,
+          "hotspot_K": 0.0
+        },
+        "powered": {
+          "max_K": 1.2280487737825752e-10,
+          "p95_K": 4.3917564029882705e-12,
+          "hotspot_K": 1.8474111129762605e-13
+        },
+        "pulse": {
+          "max_K": 9.313225746154785e-10,
+          "p95_K": 1.0733855617490611e-17,
+          "hotspot_K": 0.0
+        },
+        "probes": {
+          "max_K": 3.674927029351238e-11,
+          "p95_K": 1.0553335982876888e-11,
+          "hotspot_K": 2.5224267119483557e-13
+        }
+      }
+    },
+    "estimate": {
+      "wall_s": 201.27613771399774,
+      "cpu_s": 343.10787085799996,
+      "peak_rss_bytes": 1835032576.0,
+      "mean_active_cores": 1.704662434180535,
+      "metrics": {
+        "peak_C": 53.140645769101724,
+        "board_peak_C": 53.140645769101724,
+        "exceeded": false,
+        "sample_s": 2.0,
+        "max_drop_mV": 20.747410299111465,
+        "copper_W": 0.16597928238251167,
+        "projected_W": 0.16597928238251167,
+        "substeps_accepted": 65,
+        "max_step_balance_W": 2.1895107948921577e-10
+      },
+      "power_projection_abs_W": 0.0,
+      "seconds_by_stage": {
+        "prepare": 25.745340474997647,
+        "steady": 38.266182036008104,
+        "main": 136.9074466949969,
+        "probe": 0
+      },
+      "relative_to_K": 3.9589263435751554,
+      "main_step_cpu": {
+        "calls": 136,
+        "team_samples": 136,
+        "min_observed_threads": 2
+      },
+      "telemetry": {
+        "team_source": "preconditioner",
+        "steady_calls": 16,
+        "steady_team_samples": 16,
+        "steady_min_observed_threads": 2,
+        "setups": 13,
+        "short_calls": 0,
+        "calls": 152
+      },
+      "same_accepted_steps_as_K": false,
+      "against_K": {
+        "steps": [
+          161,
+          65
+        ],
+        "display": {
+          "max_K": 0.006046295166015625,
+          "p95_K": 0.0002113211899995803,
+          "hotspot_K": 0.0
+        },
+        "powered": {
+          "max_K": 0.001546171948557884,
+          "p95_K": 0.00017030470206924606,
+          "hotspot_K": 0.0010429820991149086
+        },
+        "pulse": {
+          "max_K": 0.006046295166015625,
+          "p95_K": 0.00022077560424804688,
+          "hotspot_K": 0.000965118408203125
+        }
+      }
+    }
+  }
+}
