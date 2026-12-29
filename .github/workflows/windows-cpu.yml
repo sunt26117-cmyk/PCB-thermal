@@ -80,6 +80,8 @@ jobs:
           git -C amgcl checkout --detach %REV% || exit /b 1
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DAMGCL_NO_BOOST /DNDEBUG /I amgcl /LD amg_cpu.cpp /Fe:amg_cpu.dll || exit /b 1
+          cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DAMGCL_NO_BOOST /DNDEBUG /I amgcl verify_kernels.cpp /Fe:verify_kernels.exe || exit /b 1
+          verify_kernels.exe || exit /b 1
           cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DNDEBUG /LD raster_cpu.cpp /Fe:raster_cpu.dll || exit /b 1
           python smoke.py
       - run: python -B solver/verify_cpu_policy.py

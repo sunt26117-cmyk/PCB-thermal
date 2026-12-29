@@ -15,6 +15,16 @@ Use a clean, trusted directory. The checkout and generated binaries stay local.
 The smoke test uses ctypes with a 400-row SPD system and checks true residuals
 at one and two threads. See amg_cpu.h for the C ABI.
 
+## Numerical checks
+
+Compile `verify_kernels.cpp` with the same include path, C++17, OpenMP and
+precise floating-point flags as the DLL, omitting `/LD`. The standalone test
+compares 18,000 row sums with the pinned AMGCL implementation. It exercises
+unaligned vectors, empty and uneven thread partitions and an exact 64-bit
+integer reference for the compensated FP64 inner product. The Windows x64
+build uses SSE2 without requiring AVX. The inner product changes summation
+order. Acceptance still uses the true residual of the current operator.
+
 ## Optional desktop packaging
 
 After successful tests, from desktop/amgcl in the same PowerShell session run

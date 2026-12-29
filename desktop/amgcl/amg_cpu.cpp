@@ -24,6 +24,10 @@
 #ifndef _OPENMP
 #error OpenMP required
 #endif
+// SSE2 is part of the Windows x64 baseline. No AVX or fast-math required.
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 namespace {
 // Mirrors the absolute native limits in solver/adaptive/native_amg.py.
 // The host checks the selected route and process memory before calling us.
@@ -78,6 +82,24 @@ struct Jacobi : amgcl::relaxation::damped_jacobi<B> {
     template<class M, class X>
     static double dot_row(const M& a, int i, const X& x) {
         // Keep the pinned builtin backend's exact row summation order.
+#if !defined(__AVX2__) || !defined(__FMA__)
+        const auto b = a.ptr[i], width = a.ptr[i+1] - b;
+        if (width == 6 || width == 7) {
+            const auto *v = a.val + b;
+            const auto *c = a.col + b;
+            // Same four partial sums and final binary tree as
+            // backend/detail/matrix_ops.hpp (no AVX2/FMA specialization).
+            double s0 = 0., s1 = 0., s2 = 0., s3 = 0.;
+            s0 += v[0]*x[c[0]];
+            s1 += v[1]*x[c[1]];
+            s2 += v[2]*x[c[2]];
+            s3 += v[3]*x[c[3]];
+            s0 += v[4]*x[c[4]];
+            s1 += v[5]*x[c[5]];
+            if (width == 7) s2 += v[6]*x[c[6]];
+            return (s0 + s1) + (s2 + s3);
+        }
+#endif
         return amgcl::backend::detail::crs_row_dot_impl<double>::apply(
             a.col, a.val, x, a.ptr[i], a.ptr[i+1]);
     }
@@ -133,9 +155,81 @@ struct Jacobi : amgcl::relaxation::damped_jacobi<B> {
     }
 };
 using Backend = amgcl::backend::builtin<double,int,std::ptrdiff_t>;
-using Solver = amgcl::make_solver<
-    amgcl::amg<Backend,amgcl::coarsening::smoothed_aggregation,Jacobi>,
-    amgcl::solver::cg<Backend>>;
+using AMG = amgcl::amg<Backend,amgcl::coarsening::smoothed_aggregation,Jacobi>;
+#if defined(_M_X64) || defined(__SSE2__)
+// The hot loop has four independent Kahan recurrences, all in FP64. The
+// order differs from the builtin one-stream sum. Merge the main parts and
+// low parts in a fixed order with Neumaier compensation. No omp reduction
+// or completion-order dependent accumulation. No changed stopping gates.
+struct FourDot {
+    struct Partial {
+        double sum = 0., correction = 0.;
+        void add(double v) noexcept {
+            const double t = sum + v;
+            correction += std::abs(sum) >= std::abs(v) ?
+                (sum - t) + v : (v - t) + sum;
+            sum = t;
+        }
+    };
+
+    static Partial segment(const double *x, const double *y,
+                           int first, int last) noexcept {
+        __m128d a = _mm_setzero_pd(), b = _mm_setzero_pd();
+        __m128d ca = _mm_setzero_pd(), cb = _mm_setzero_pd();
+        int i = first;
+        for (; i + 4 <= last; i += 4) {
+            const __m128d pa = _mm_mul_pd(_mm_loadu_pd(x+i), _mm_loadu_pd(y+i));
+            const __m128d pb = _mm_mul_pd(_mm_loadu_pd(x+i+2), _mm_loadu_pd(y+i+2));
+            const __m128d da = _mm_sub_pd(pa, ca), db = _mm_sub_pd(pb, cb);
+            const __m128d ta = _mm_add_pd(a, da), tb = _mm_add_pd(b, db);
+            ca = _mm_sub_pd(_mm_sub_pd(ta, a), da);
+            cb = _mm_sub_pd(_mm_sub_pd(tb, b), db);
+            a = ta;
+            b = tb;
+        }
+        double high[4], low[4];
+        _mm_storeu_pd(high, a);   _mm_storeu_pd(high+2, b);
+        _mm_storeu_pd(low, ca);   _mm_storeu_pd(low+2, cb);
+        Partial out;
+        for (int k=0; k<4; ++k) out.add(high[k]);
+        for (int k=0; k<4; ++k) out.add(-low[k]);
+        for (; i<last; ++i) out.add(x[i]*y[i]);
+        return out;
+    }
+
+    // Both vector types used in these CG calls have contiguous storage.
+    static const double *data(const Backend::vector &v) noexcept { return v.data(); }
+    template<class T>
+    static const double *data(const amgcl::iterator_range<T*> &v) noexcept { return v.begin(); }
+    template<class X, class Y>
+    double operator()(const X& a, const Y& b) const {
+        const int count = omp_get_max_threads();
+        if (count < 1 || count > 64 || a.size() > static_cast<std::size_t>(max_rows))
+            return amgcl::backend::inner_product(a,b);
+        const int n = static_cast<int>(a.size());
+        const double *x = data(a), *y = data(b);
+        Partial sums[64]{};
+        // Inherit ThreadScope's team limit. Split by the *actual* team so
+        // a smaller dynamic team cannot miss the last part of the input.
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num(), team = omp_get_num_threads();
+            sums[tid] = segment(x,y,n*tid/team,n*(tid+1)/team);
+        }
+        Partial total;
+        for (int t=0; t<count; ++t) {
+            total.add(sums[t].sum);
+            total.add(sums[t].correction);
+        }
+        return total.sum + total.correction;
+    }
+    int rank() const noexcept { return 0; }
+};
+using CG = amgcl::solver::cg<Backend,FourDot>;
+#else
+using CG = amgcl::solver::cg<Backend>;
+#endif
+using Solver = amgcl::make_solver<AMG,CG>;
 Solver::params parameters(bool polynomial) {
     Solver::params p;
     p.solver.tol = 1e-11;
@@ -474,8 +568,8 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
         auto y=amgcl::make_iterator_range(x,x+n);
         auto limits = parameters(false).solver;
         if (trial) limits.maxiter = 40;
-        const auto [iters,err] = border ? amgcl::solver::cg<Backend>(n,limits)(A,block,b,y) :
-            h ? h->solver(A,b,y) : amgcl::solver::cg<Backend>(n,limits)(A,diagonal,b,y);
+        const auto [iters,err] = border ? CG(n,limits)(A,block,b,y) :
+            h ? h->solver(A,b,y) : CG(n,limits)(A,diagonal,b,y);
         if (!std::isfinite(err) || iters>=limits.maxiter) return -2;
         double r2=0., b2=0.;
         #pragma omp parallel for reduction(+:r2,b2)
