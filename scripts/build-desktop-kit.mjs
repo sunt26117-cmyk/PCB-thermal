@@ -29,6 +29,8 @@ def add_tree(zf, src_dir, dst_prefix, exclude_names=(), exclude_suffixes=()):
             continue
         if '__pycache__' in p.parts or '.venv' in p.parts or 'dist' in p.parts or 'build' in p.parts:
             continue
+        if p.suffix.lower() in {'.exe', '.dll', '.pyd', '.so', '.pyc', '.pyo'}:
+            continue
         if p.name in exclude_names or any(p.name.endswith(s) for s in exclude_suffixes):
             continue
         rel = p.relative_to(src_dir).as_posix()
@@ -45,7 +47,8 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
                  'check_hardware.bat', 'verify_hardware.py', 'verify_mesh_ipc.py', 'verify_runtime.py'):
         zf.write(desktop_dir / name, prefix + name)
     for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'si-loop-sensitivity.md',
-                 'electrothermal-acceleration.md', 'desktop-pulse-v24.md'):
+                 'electrothermal-acceleration.md', 'desktop-pulse-v24.md',
+                 'mesh-performance.md', 'si-mixed-pwm.md'):
         zf.write(root / 'docs' / name, prefix + 'docs/' + name)
     zf.write(root / 'scripts' / 'package-windows.py', prefix + 'scripts/package-windows.py')
     # Explicit source allowlist. Never ship locally compiled DLLs or the build checkout.
@@ -57,7 +60,7 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
     zf.write(root / 'node_modules/three/LICENSE', prefix + 'vendor/three/LICENSE')
 
     # Full Python solver
-    add_tree(zf, solver_dir, 'solver/', exclude_suffixes=('.pyc', '.pyo'))
+    add_tree(zf, solver_dir, 'solver/')
 
     # Frontend UI (no redundant single-file HTML / browser WASM zips / test files)
     zf.write(root / 'public' / 'index.html', prefix + 'public/index.html')
