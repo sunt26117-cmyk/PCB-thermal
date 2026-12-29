@@ -1,8 +1,9 @@
 """Optional two-level thermal allocation. No change to the electrical graph.
 
-Only relax extra raster splits outside loaded copper and heat paths. A
-block can be relaxed only if each layer is uniformly bare or solid copper
-throughout the original raster and agrees with its corrected island label.
+Relax only outside loaded copper and heat paths. The balanced route
+merges complete base siblings after construction. Each layer over a
+candidate block must be uniformly bare or solid copper
+throughout the original raster and agree with its corrected island label.
 """
 import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter
@@ -52,7 +53,7 @@ def _hot_fraction(member, density, high):
         high |= total >= np.quantile(positive, .9, overwrite_input=True)
 
 
-def _blocked(rt, net, fine, power):
+def _blocked(rt, net, fine, power, status=None):
     blocked = (rt.cut_pixels | rt.unresolved_mask).any(axis=0)
     bx, by = rt.blocked_x.any(axis=0), rt.blocked_y.any(axis=0)
     blocked[:, :-1] |= bx
@@ -62,7 +63,11 @@ def _blocked(rt, net, fine, power):
     # All selected branches count, even when cold current rounds to zero.
     # This also covers both sides of every electrical contact.
     # Circular physical buffers, enlarged by both pixel half-diagonals.
-    _include_disk_halo(blocked, net.any(axis=0), 2*fine/rt.pitch + np.sqrt(2.))
+    selected = net.any(axis=0)
+    _include_disk_halo(blocked, selected, 2*fine/rt.pitch + np.sqrt(2.))
+    if status is not None:
+        status['network_pixels'] = int(selected.sum())
+    del selected
     high = np.zeros_like(blocked)
     for member, density in power:
         # Scatter the pre-existing 1 A solve back to its original pixels.
@@ -70,13 +75,15 @@ def _blocked(rt, net, fine, power):
         _hot_fraction(member, density, high)
     if high.any():
         _include_disk_halo(blocked, high, 8*fine/rt.pitch + np.sqrt(2.))
+    if status is not None:
+        status.update(power_pixels=int(high.sum()), protected_pixels=int(blocked.sum()))
     return blocked
 
 
-def _protect(problem, contacts, hot, fine, data):
+def _protect(problem, contacts, hot, fine, data, *, via_pad=0.):
     groups = {}
     for via in problem.vias:
-        radius = max(fine, via.diameter*500. + .5*fine)
+        radius = max(fine, via.diameter*500. + max(.5*fine, via_pad))
         groups.setdefault(radius, []).append((via.x*1000., via.y*1000.))
     if len(hot):
         groups.setdefault(4*fine, []).extend(np.asarray(hot)*1000.)
@@ -96,9 +103,15 @@ def _protect(problem, contacts, hot, fine, data):
     return points, boxes
 
 
-def _uniform(rt, blocked, y, x, ny, nx):
+def _uniform(rt, blocked, y, x, ny, nx, *, pad=0):
     rows = _indices(y, ny, rt.height, rt.y_origin, rt.pitch, rt.ny)[:, :, None]
     cols = _indices(x, nx, rt.width, 0., rt.pitch, rt.nx)[:, None, :]
+    if pad:
+        # Check material on both sides of the parent boundary. Include the
+        # same number of native pixels even on a fractional-pixel alignment.
+        offsets = np.arange(1, pad+1)
+        rows = np.concatenate((rows[:, :1]-offsets[:, None], rows, rows[:, -1:]+offsets[:, None]), 1)
+        cols = np.concatenate((cols[:, :, :1]-offsets, cols, cols[:, :, -1:]+offsets), 2)
     ok = ~blocked[rows, cols].any((1, 2))
     for k in range(rt.layers):
         raw, labels = rt.raw[k][rows, cols], rt.labels[k][rows, cols]
@@ -110,27 +123,59 @@ def _uniform(rt, blocked, y, x, ny, nx):
 
 
 def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data, max_level,
-         *, keep_native=None):
-    """Return per-quadrant targets (negative = untouched), or keep baseline."""
+         *, keep_native=None, balanced=False):
+    """Return quadrant targets, or a base-parent eligibility mask for post-balance merging."""
     if (rt is None or not hasattr(circuit, 'mask') or circuit.mask.shape != rt.foil.shape
-            or not 3. <= fine/rt.pitch <= 4.01 or not np.any(circuit.mask)
+            or not np.any(circuit.mask)
             or getattr(circuit.topology, 'raster_topology', None) is not rt):
+        raise ValueError('仅支持共用原始铜图的双级电热细化')
+    if balanced:
+        ny, nx = targets.shape
+        if max_level != 2:
+            raise ValueError('平衡后合并要求普通细化等级 max_level=2')
+        if (not 2.5 <= fine/rt.pitch < 3. or abs(rt.y_origin) > 1.e-9
+                or abs(rt.nx*rt.pitch-rt.width) > 1.e-9
+                or abs(problem.board.height*1000.-rt.height) > 1.e-9
+                or abs(problem.board.width*1000.-rt.width) > 1.e-9
+                or abs(ny*fine-rt.height) > 1.e-9 or abs(nx*fine-rt.width) > 1.e-9):
+            raise ValueError('平衡后合并要求铜图和基础格均与板面对齐，且边长比需在 [2.5, 3) 内')
+    elif not 3. <= fine/rt.pitch <= 4.01:
         raise ValueError('仅支持共用原始铜图的双级电热细化')
     if not np.any(targets == 2):
         raise ValueError('没有二级铜图细化')
     extra = 64*2**20 + rt.foil.size*16 + rt.nx*rt.ny*64 + targets.size*24
     if not memory.check_desktop_budget('load_focus', memory.process_rss_bytes()+extra)[0]:
         raise ValueError('工况分区内存不足')
-    blocked = _blocked(rt, circuit.mask, fine, power)
-    points, boxes = _protect(problem, contacts, hot, fine, data)
+    if balanced:
+        from pcbthermal.viawell import rim_sampling
+        # Protect at least two base pitches beyond each drill and the entire
+        # copper continuity ray used for its thermal connection.
+        via_pad = max(2*fine, rt.pitch*rim_sampling(rt.pitch*.001)[1])
+        status['via_halo_mm'] = via_pad
+        blocked = _blocked(rt, circuit.mask, fine, power, status)
+        points, boxes = _protect(problem, contacts, hot, fine, data, via_pad=via_pad)
+    else:
+        blocked = _blocked(rt, circuit.mask, fine, power)
+        points, boxes = _protect(problem, contacts, hot, fine, data)
     # The outer board, routed openings and manual polygons keep the original
-    # criterion. Initially restrict to rectangular imported boards.
+    # criterion. Only the post-balance route can preserve cut cells exactly.
+    guarded = None
     rings = problem.board.rings()
     if rings:
         from pcbthermal.geometry import board_region
         import shapely
         shape = board_region(rings)
-        if not shape.equals(shapely.box(0., 0., problem.board.width, problem.board.height)):
+        if balanced:
+            outer = shapely.Polygon(rings[0])
+            slots = problem.board.plated_slots
+            if (not shape.is_valid or not outer.equals(outer.convex_hull)
+                    or len(rings) != 1+len(slots)
+                    or any(len(slot.path) != 2 or not np.array_equal(slot.ring, ring)
+                           for slot, ring in zip(slots, rings[1:]))):
+                raise ValueError('平衡后合并仅支持凸板框及已核对的直镀槽')
+            guarded = shape
+            shapely.prepare(guarded)
+        elif not shape.equals(shapely.box(0., 0., problem.board.width, problem.board.height)):
             raise ValueError('异形板或开槽板沿用原网格')
     # The old forest also splits nominally unmarked neighbours of each
     # fully refined parent for 2:1 balance. Protect those induced splits
@@ -180,9 +225,25 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
                 ok &= ((gap*gap).sum(1) > radius**2) & (dist[:, 1] > radius + .5*np.hypot(dx, dy))
             for low, high in boxes:
                 ok &= ((coords < low-[dx/2, dy/2]) | (coords > high+[dx/2, dy/2])).any(axis=1)
+            if balanced:
+                # A partial last group may be just one base cell wide.
+                ok &= (x < int(nx)-1) & (y < int(ny)-1)
+            if guarded is not None:
+                # Entire parent plus two base pitches must clear every wall.
+                half = np.array([dx, dy])/2 + 2*fine
+                rects = shapely.box(*((coords-half)*.001).T, *((coords+half)*.001).T)
+                ok &= shapely.contains_properly(guarded, rects)
             if ok.any():
-                ok[ok] = _uniform(rt, blocked, y[ok], x[ok], ny, nx)
+                ok[ok] = _uniform(rt, blocked, y[ok], x[ok], ny, nx, pad=2 if balanced else 0)
             result[y[ok], x[ok]] -= 1
+        if balanced:
+            # Only unrequested 2x2 base groups. Keep all R1-R4 and induced
+            # fine splits intact, including any uniform quadrants around them.
+            status.update(method='balanced_siblings', network_halo_mm=2*fine, power_halo_mm=8*fine,
+                          edge_halo_mm=2*rt.pitch, boundary_halo_mm=2*fine, merged_pitch_mm=2*fine,
+                          networks=len(power), sources=len(problem.heaters), probes=len(data.get('probes', [])),
+                          hotspots=len(hot), vias=len(problem.vias), plated_slots=len(problem.board.plated_slots))
+            return result == -2
         if level == 0:
             level1[:2*nr, :2*nc][result.repeat(2,0).repeat(2,1) == -2] = -2
         status['relaxed_level_'+str(level)] = int((result[chosen] == (-2 if level == 0 else level-1)).sum())
@@ -199,4 +260,74 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
     if not active:
         status['reason'] = '没有满足保护条件的均匀区域可放松，沿用原网格'
         return None
+    return result
+
+
+def merge_balanced(mesh, eligible, status):
+    """Contract only four complete base siblings on the already balanced mesh.
+
+    No neighbour is split or regrouped to enable a merge. All affected faces
+    must be open, so duplicate half-faces become one full face. The cut-cell
+    and slot-wall records outside these groups keep their original values.
+    """
+    from dataclasses import replace
+
+    side = mesh.base_size
+    n = len(mesh.size)
+    h, w = eligible.shape
+    ids = np.flatnonzero(mesh.size == side)
+    x, y = mesh.origin[ids].T // side
+    take = (x < 2*w) & (y < 2*h)
+    lookup = np.full((2*h, 2*w), -1, np.intp)
+    lookup[y[take], x[take]] = ids[take]
+    groups = lookup.reshape(h, 2, w, 2).transpose(0, 2, 1, 3)[eligible].reshape(-1, 4)
+    groups = groups[(groups >= 0).all(axis=1)]
+    status.update(before_leaves=n, eligible_groups=len(groups))
+
+    # Faces put the larger leaf first. A smaller neighbour anywhere on a
+    # parent's four sides would violate 2:1 after contraction.
+    i, j, _ = mesh.faces.T
+    blocked = np.zeros(n, bool)
+    blocked[i[mesh.size[i] > mesh.size[j]]] = True
+    if mesh.cover is not None:
+        blocked |= (mesh.cover != 1.) | (mesh.edge_length != 0.)
+        blocked[mesh.faces[mesh.face_aperture != 1., :2]] = True
+        blocked[mesh.omitted_faces[:, :2]] = True
+    groups = groups[~blocked[groups].any(axis=1)]
+    if not len(groups):
+        raise ValueError('无满足材料、保护区及相邻网格 2:1 要求的完整基础格组')
+    leaders = groups[:, 0]
+    if not (mesh.copper[:, groups] == mesh.copper[:, leaders, None]).all():
+        raise ValueError('候选格材料不一致')
+    size = mesh.size.copy()
+    size[leaders] *= 2
+    keep = np.ones(n, bool)
+    keep[groups[:, 1:]] = False
+    index = np.cumsum(keep)-1
+    index[groups] = index[leaders, None]
+    size = size[keep]
+
+    # Retain the orientation and order of untouched faces. Canonicalize and
+    # deduplicate only those touching a changed leaf.
+    touched = np.zeros(n, bool)
+    touched[groups] = True
+    changed = touched[i] | touched[j]
+    other = mesh.faces[~changed].copy()
+    other[:, :2] = index[other[:, :2]]
+    a, b = index[i[changed]], index[j[changed]]
+    axis = mesh.faces[changed, 2]
+    swap = (size[a] < size[b]) | ((size[a] == size[b]) & (a > b))
+    local = np.column_stack((np.where(swap, b, a), np.where(swap, a, b), axis))
+    local = np.unique(local[a != b], axis=0)
+    cut = {}
+    if mesh.cover is not None:
+        omitted = mesh.omitted_faces.copy()
+        omitted[:, :2] = index[omitted[:, :2]]
+        cut.update(cover=mesh.cover[keep], edge_length=mesh.edge_length[keep], omitted_faces=omitted,
+                   face_aperture=np.r_[mesh.face_aperture[~changed], np.ones(len(local))])
+    result = replace(mesh, origin=mesh.origin[keep], size=size, copper=mesh.copper[:, keep],
+                     faces=np.vstack((other, local)), **cut)
+    if not np.isclose(result.area.sum(), mesh.area.sum(), rtol=1.e-12, atol=0.):
+        raise ValueError('合并后板材面积不守恒')
+    status.update(after_leaves=len(size), relaxed_level_0=len(groups), relaxed_level_1=0, relaxed_level_2=0)
     return result

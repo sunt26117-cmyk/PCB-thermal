@@ -59,6 +59,156 @@ def fixture(focus):
     return d
 
 
+def balanced_fixture(enabled):
+    """Registered 5:2 copper raster with a narrow slit, via, and plated slot."""
+    from verify_excellon import mill
+    d = _base_payload(width=16., height=10., cu=[35, 35], cell=1.,
+                      run_mode='pulse', steps=4, heat=.01, cool=.01)
+    # Two island centres and an intervening void in a 0.25 mm cell.
+    top = [_gerber_rect(.5, 2.4, 4.5, 3.6), _gerber_rect(5.3, 1., 6.3, 9.),
+           _gerber_rect(6.4, 1., 6.8, 9.), _gerber_rect(8., 1., 13., 9.)]
+    outline = [(0, .5), (.5, 0), (15.5, 0), (16, .5), (16, 9.5), (15.5, 10), (.5, 10), (0, 9.5)]
+    d.update(fields=False, rasterMM=.1,
+             edge=dict(name='board.gko', text=_make_outline_gerber(outline)),
+             files=[dict(name='top.gtl', text=_wrap_gerber(top)),
+                    dict(name='bottom.gbl', text=_wrap_gerber([_gerber_rect(0., 0., 16., 10.)]))],
+             sources=[['Q', 1, 2.5, 3., 1., 1., .1]], probes=[['P', 1, 2.5, 3., 1., 1.]],
+             drill=dict(name='mill.ncd', text=mill('G00X9500Y5000\nM15\nG01X10500', 'Plated', '.800')),
+             pth=True, vias=[[11.5, 2.5, .3]])
+    d['electrical'] = dict(
+        enabled=True, action='coupled', thermal_mode='smart', transient_backend='cpu',
+        pixel_mm=.1, cell_mm=.2, alpha_per_K=.00393, maps=False, current_A=4., auto_time_step=True,
+        ports=[dict(layer=1, x_mm=x, y_mm=3., w_mm=.4, h_mm=.8) for x in (1., 4.)],
+        adaptive_mesh=dict(max_level=2, max_extra_level=2, halo=2, solver='cg',
+                           load_focus=True, balanced_focus=enabled))
+    return d
+
+
+def test_balanced_protection():
+    # A 0.5 mm parent occupies raw pixels 50:55 in each axis, plus a
+    # two-pixel material halo. A blocked edge can have one endpoint outside.
+    raw = np.full((2, 100, 100), 255, np.uint8)
+    labels = np.ones_like(raw, dtype=np.int32)
+    cut = np.zeros_like(raw, dtype=bool)
+    rt = SimpleNamespace(width=10., height=10., pitch=.1, y_origin=0., nx=100, ny=100,
+                         layers=2, raw=raw, foil=labels > 0, labels=labels, cut_pixels=cut,
+                         unresolved_mask=cut.copy(), blocked_x=cut[:, :, 1:].copy(),
+                         blocked_y=cut[:, 1:, :].copy())
+    c = SimpleNamespace(mask=cut.copy(), topology=SimpleNamespace(raster_topology=rt))
+    c.mask[0, 1, 1] = True
+    problem = Problem.new(10, 10, 2)
+    target = np.zeros((40, 40), np.uint8)
+    target[2, 2] = 2
+
+    def permitted(level=2, enabled=True):
+        result = plan(rt, target, problem, .25, c, (), (), {}, (), {}, level, balanced=enabled)
+        return result[10, 10]
+
+    assert permitted()
+    for array, y, x, value in ((raw, 50, 48, 254), (labels, 50, 51, 2),
+                               (rt.blocked_x, 50, 47, True), (rt.blocked_y, 56, 51, True),
+                               (cut, 54, 54, True), (rt.unresolved_mask, 54, 50, True),
+                               (c.mask, 50, 45, True)):
+        old = array[1, y, x]
+        array[1, y, x] = value
+        assert not permitted()
+        array[1, y, x] = old
+    with np.testing.assert_raises(ValueError):
+        permitted(enabled=False)
+    with np.testing.assert_raises(ValueError):
+        permitted(level=1)
+    rt.y_origin = -.05
+    with np.testing.assert_raises(ValueError):
+        permitted()
+    rt.y_origin = 0.
+    c.topology.raster_topology = None
+    with np.testing.assert_raises(ValueError):
+        permitted()
+
+
+def test_balanced_fallback():
+    from electrical.coupling import probe_solver
+    d = balanced_fixture(True)
+    cfg = d['electrical']['adaptive_mesh']
+    cfg['load_focus'] = False
+    plain = probe_solver(d)
+    cfg['load_focus'] = True
+    with patch.object(quadtree, 'validate_mesh_topology', side_effect=ValueError('injected')):
+        refused = probe_solver(d)
+    assert not refused['load_focus']['active'] and refused['load_focus']['reason'] == 'injected'
+    assert refused['overlay'] == plain['overlay'] and refused['nnz'] == plain['nnz']
+    cfg['halo'] = 1
+    refused = probe_solver(d)['load_focus']
+    assert not refused['active'] and 'Halo' in refused['reason']
+    legacy = fixture(True)
+    original = probe_solver(legacy)
+    legacy['electrical']['adaptive_mesh']['balanced_focus'] = True
+    repeated = probe_solver(legacy)
+    assert repeated['load_focus'] == original['load_focus'] and repeated['overlay'] == original['overlay']
+
+
+def test_balanced_focus():
+    from electrical.dc import Circuit
+    from scipy.sparse import csr_matrix
+    inspected = []
+    original = Circuit.map_to_heat
+
+    def capture(circuit, net):
+        original(circuit, net)
+        inspected.append((net.mesh, net.C.copy(), net.links.copper_width, circuit.mapping))
+
+    with patch.object(Circuit, 'map_to_heat', capture):
+        left, right = [engine.run(balanced_fixture(enabled)) for enabled in (False, True)]
+    from verify_pcb2_focus import preflight
+    audit, assigned = preflight(balanced_fixture(True))
+    assert audit['protected_merges'] == 0 and audit['partial_faces'] > 0
+    a, b = left['electrical'], right['electrical']
+    assert not a['adaptive_mesh']['load_focus']['active']
+    status = b['adaptive_mesh']['load_focus']
+    assert status['active'] and status['method'] == 'balanced_siblings', status
+    assert status['plated_slots'] == status['vias'] == status['networks'] == 1
+    assert status['protected_pixels'] >= status['network_pixels'] >= status['power_pixels'] > 0
+    (old, ca, wa, ma), (new, cb, wb, mb) = inspected
+    assert (status['before_leaves'], status['after_leaves']) == (len(old.size), len(new.size))
+    assert len(old.size) - len(new.size) == 3*status['relaxed_level_0'] > 0
+    assert new.residual_multi_island == 0 and quadtree.validate_mesh_topology(new)
+    # Reconstruct the exact contraction independently on the common XY grid.
+    owner = np.full(new.shape, -1, np.intp)
+    for index, ((x, y), size) in enumerate(zip(new.origin, new.size)):
+        owner[y:y+size, x:x+size] = index
+    parent = owner[old.origin[:, 1], old.origin[:, 0]]
+    np.testing.assert_array_equal(assigned, parent)
+    changed = new.size[parent] != old.size
+    assert (parent >= 0).all() and np.all(old.size[changed] == old.base_size)
+    assert np.all(new.size[parent[changed]] == 2*old.base_size)
+    np.testing.assert_array_equal(new.cover[parent], old.cover)
+    np.testing.assert_array_equal(new.edge_length[parent], old.edge_length)
+    # Preserve the same copper crossing width at every shared face on every
+    # layer. Contracting pairs of open half-faces must never bridge a slit.
+    n = len(new.size)
+
+    def widths(mesh, ids, rows):
+        a, b, _ = mesh.faces.T
+        a, b = ids[a], ids[b]
+        used = a != b
+        for w in rows:
+            yield csr_matrix((w[used], (np.minimum(a, b)[used], np.maximum(a, b)[used])), shape=(n, n))
+
+    for u, v in zip(widths(old, parent, wa), widths(new, np.arange(n), wb), strict=True):
+        assert abs(u-v).max() < 1.e-14
+    for c, d in zip(ca, cb, strict=True):
+        np.testing.assert_allclose(np.bincount(parent, c), d, atol=1.e-16, rtol=1.e-12)
+    # Every column of the electrical projection retains its support and weight.
+    row = (np.arange(len(ca))[:, None]*n + parent).ravel()
+    reindex = csr_matrix((np.ones(len(row)), (row, np.arange(len(row)))), shape=(cb.size, ca.size))
+    assert abs(reindex @ ma - mb).max() < 1.e-12
+    assert a['resolved'] and b['resolved'] and a['exceeded'] == b['exceeded']
+    assert abs(right['transient_balance_W']) < 1.e-8
+    np.testing.assert_allclose(a['peak_C'], b['peak_C'], rtol=0, atol=.01)
+    np.testing.assert_allclose(a['max_drop_mV'], b['max_drop_mV'], rtol=.001)
+    print('PASS post-balance groups, copper widths, slot edge, heat capacity and projection', status)
+
+
 def run(focus):
     d = fixture(focus)
     r = engine.run(d)
@@ -359,5 +509,8 @@ if __name__ == '__main__':
     test_uniform_relaxation()
     test_rectangular_topology()
     test_protected_thermal_edges()
+    test_balanced_protection()
+    test_balanced_fallback()
+    test_balanced_focus()
     test_load_focus()
     print('PASS load-focused quadtree with two rails, two packages and a remote probe')

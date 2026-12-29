@@ -1435,14 +1435,26 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
     if via_targets:
         extra_level = allowed_extra
     quadrant_targets = None
+    eligible = None
     if load_focus is not None:
         circuit, status, power, data = load_focus
         if extra_level == 2 and not zones and local_targets is not None:
             from .load_focus import plan
             try:
-                quadrant_targets = plan(raster_topology, local_targets, problem, step_base*1000.,
-                                        circuit, contact_boxes, refine, status, power, data, max_level,
-                                        keep_native=detail_mask)
+                cfg = data.get('adaptive_mesh') or {}
+                # Keep the established 3–4 pixel route, including its existing fallbacks.
+                balanced = (cfg.get('balanced_focus') is True and raster_topology is not None
+                            and step_base*1000./raster_topology.pitch < 3.)
+                if balanced and ((data.get('electrical') or {}).get('transient_backend') != 'cpu'
+                                 or halo != 2 or via_targets or source_edge_detail or cfg.get('source_patch_detail')):
+                    raise ValueError('平衡后合并仅适用于双圈 Halo 的 CPU 网格，不能叠加手动孔或热源局部细化')
+                selection = plan(raster_topology, local_targets, problem, step_base*1000.,
+                                 circuit, contact_boxes, refine, status, power, data, max_level,
+                                 keep_native=detail_mask, balanced=balanced)
+                if balanced:
+                    eligible = selection
+                else:
+                    quadrant_targets = selection
             except (ValueError, MemoryError) as exc:
                 status.update(active=False, reason=str(exc) or '工况分区不可用')
         else:
@@ -1477,23 +1489,40 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 mesh.residual_multi_island = raster_topology.residual_multi_island(mesh)
             elif source is not None:
                 mesh.raster_topology = raster_topology
-            if quadrant_targets is not None:
+            if quadrant_targets is not None or eligible is not None:
                 from pcbthermal import memory
                 try:
                     required = memory.process_rss_bytes()+len(mesh.size)*2600+16*2**20
+                    if eligible is not None:
+                        required += 32*eligible.size
                     if not memory.check_desktop_budget('load_focus_topology', required)[0]:
                         raise ValueError('工况网格复核预算不足')
                     if mesh.residual_multi_island:
                         raise ValueError('工况网格存在未分离铜岛')
+                    if eligible is not None:
+                        from .load_focus import merge_balanced
+                        merged = merge_balanced(mesh, eligible, status)
+                        validate_mesh_topology(merged, full_rectangle=not rings)
+                        if raster_kernels is not None:
+                            merged.raster_kernels = raster_kernels
+                        if raster_topology.residual_multi_island(merged):
+                            raise ValueError('合并网格存在未分离铜岛')
+                        status['active'] = True
+                        return merged
                     validate_mesh_topology(mesh, full_rectangle=True)
                 except (ValueError, MemoryError) as exc:
                     load_focus[1].update(active=False, reason=str(exc) or '工况网格复核失败')
+                    if eligible is not None:
+                        return mesh
                     quadrant_targets = None
                     del mesh
                     continue
             return mesh
         except ValueError as exc:
             if max_leaves and extra_level > 0 and '内存预算' in str(exc):
+                if eligible is not None:
+                    load_focus[1].update(active=False, reason='触发网格预算保护')
+                    eligible = None
                 if quadrant_targets is not None:
                     load_focus[1].update(active=False, reason='触发网格预算保护')
                     quadrant_targets = None
