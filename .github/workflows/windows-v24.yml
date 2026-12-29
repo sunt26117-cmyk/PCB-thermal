@@ -9,7 +9,7 @@ on:
         description: Grid to run
         default: all
         type: choice
-        options: [all, coarse, fine, edge, patch, paired-patch, paired-edge, matched]
+        options: [all, coarse, fine, edge, patch, paired-patch, paired-edge, matched, pad-model]
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ permissions:
 jobs:
   search:
     runs-on: windows-2022
-    timeout-minutes: ${{ matrix.grid == 'matched' && 335 || 180 }}
+    timeout-minutes: ${{ (matrix.grid == 'matched' || matrix.grid == 'pad-model') && 335 || 180 }}
     strategy:
       fail-fast: false
       matrix:
@@ -64,8 +64,38 @@ jobs:
           name: v24-matched-fields
           path: matched/*.npy
           if-no-files-found: warn
+      - name: Check a separate thermal contact assumption from the six pin-4 paste flashes
+        if: matrix.grid == 'pad-model'
+        shell: pwsh
+        run: |
+          python -B solver/verify_v24_real_pads.py --dry-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_v24_real_pads.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_v24_real_pads.py --output pad-model
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $c = Get-Content pad-model/comparison.json -Raw | ConvertFrom-Json
+          if ($c.formal_pass -ne $false -or $c.ampacity_verified -ne $false) { throw 'Mixed V24 fixtures' }
+          if ($c.status -notin @('pad_model_pass', 'diagnostic_only')) { throw 'Incomplete pad study' }
+          "Separate pin-4 contact assumption. Historical V24 unchanged." >> $env:GITHUB_STEP_SUMMARY
+          "Result $($c.status). 10 A uniform error $($c.rated.metrics.maximum_K) K. $($c.reason)" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.grid == 'pad-model'
+        with:
+          name: v24-pad-model
+          path: pad-model/*.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.grid == 'pad-model'
+        with:
+          name: v24-pad-model-fields
+          path: |
+            pad-model/*.npz
+            pad-model/*.npy
+          retention-days: 7
+          if-no-files-found: warn
       - name: Check the trial audit and run the production current search
-        if: matrix.grid != 'matched'
+        if: matrix.grid != 'matched' && matrix.grid != 'pad-model'
         shell: pwsh
         run: |
           python -B solver/verify_v24_ampacity.py --self-test
@@ -77,7 +107,7 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Require a bounded interval with audited load and thermal balance
-        if: matrix.grid != 'matched'
+        if: matrix.grid != 'matched' && matrix.grid != 'pad-model'
         shell: python
         run: |
           import json, os
@@ -98,7 +128,7 @@ jobs:
           if paired:
               print('Paired engineering criteria', report['engineering_pass'], report['candidate_vs_baseline'])
       - uses: actions/upload-artifact@v4
-        if: always() && matrix.grid != 'matched'
+        if: always() && matrix.grid != 'matched' && matrix.grid != 'pad-model'
         with:
           name: v24-${{ matrix.grid }}
           path: v24-${{ matrix.grid }}.json
