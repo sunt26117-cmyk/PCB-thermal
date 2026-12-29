@@ -1,6 +1,6 @@
 # V24 整板分块参考收敛研究
 
-**第三轮 10 A 整板对照中，0.50 mm 同面积最大差降到 0.799 K，原生峰温差降到 0.058 K。** 更细的原生粗控制体对照仍有两处超过 1 K，最大差 1.092 K。三轮均保留 50 µm 电铜图、25 µm 热铜图、原热源与全部电热反馈。原有[规则网格验收](v24-reference-stages.md)仍未通过。此处仅完成 10 A 整板对照，无法确认 150 °C 载流上限。
+**第四轮 10 A 整板对照中，0.50 mm 同面积最大差为 0.801 K，原生峰温差为 0.055 K。** 更细的原生粗控制体对照仍有一处超过 1 K，最大差 1.004474 K。四轮均保留 50 µm 电铜图、25 µm 热铜图、原热源与全部电热反馈。原有[规则网格验收](v24-reference-stages.md)仍未通过。仅凭这些 10 A 整板对照，无法确认 150 °C 载流上限。
 
 ## 首轮整板实测
 
@@ -139,6 +139,19 @@ $refined = Join-Path $out 'refined'
 
 第三轮原生粗控制体最大差 1.091559 K、面积加权 P95 为 0.163486 K。0.50 mm 同面积最大温差 0.799218 K、P95 为 0.161742 K，峰温差 0.057768 K。热容相对差 2.22×10⁻¹⁶，热平衡差不超过 1.34×10⁻¹⁰ W，最终逐项残差不超过 2.45×10⁻⁹ W。
 
+### 第四轮
+
+[第四轮原始报告](handoff/desktop/v24-blocks-round4.json)中，0.50 mm 同面积最大差为 0.801297 K，P95 为 0.160837 K。原生峰温差为 0.055404 K，测点最大差为 0.126634 K。第三轮超过 0.8 K 的 92 个样本按原面积重新积分后，最大差为 0.205651 K，原最差位置的有符号误差为 −0.083961 K。
+
+| 档位 | 热节点 | 非零元 | 迭代次数（Picard / CG） | 原生峰温 °C | 顶层热点 mm | 铜耗 W | 峰值 RSS GB | 耗时 s |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| 第四轮粗 | 1,007,216 | 6,923,830 | 16 / 480 | 96.583951 | 10.375、30.325 | 0.322289979 | 1.287 | 155.6 |
+| 第四轮细 | 4,028,864 | 27,571,892 | 16 / 568 | 96.528547 | 10.3375、30.3375 | 0.322375116 | 1.949 | 344.7 |
+
+原生粗控制体 575,552 个铜层样本中，仅第二层 A 区 (44.85, 40.35) mm 的 100 × 100 µm 单元仍超 1 K。粗档比细档对应区域均温低 1.0044741879 K，按完整精度判为未通过。原生面积加权 P95 为 0.162442 K。两档热容均为 34.109392396 J/K，焦耳热投影误差小于 5.56×10⁻¹⁷ W，热平衡差小于 1.43×10⁻¹⁰ W，最终逐项残差小于 2.45×10⁻⁹ W。
+
+离线重建第五轮的标记时，该最差单元覆盖的四个 50 µm 格全部入选。粗档预计在同一区域划分为 16 个 25 µm 格，细档为 64 个 12.5 µm 格。整板预计 1,015,840 和 4,063,360 个热节点。此处只做了标记及规模预检，实际是否通过仍由独立整板解决定。
+
 ### 复测后续轮次
 
 下列命令接续前两轮的检查点变量。顺序传入每一轮完整的分块目录。每次按老版本摘要、当前输入、数值库和物理审计核验旧档，重建标记。对需要恢复的当前档位，还会检查当前版本的源码摘要。
@@ -148,6 +161,10 @@ $third = Join-Path $out 'third'
 & $py -B solver/verify_v24_blocks.py --pilot $pilot --refine-from $blocks $refined --stages $third --grid coarse --report "$out/third-coarse.json"
 & $py -B solver/verify_v24_blocks.py --pilot $pilot --refine-from $blocks $refined --stages $third --grid fine --report "$out/third-fine.json"
 & $py -B solver/verify_v24_blocks.py --pilot $pilot --refine-from $blocks $refined --stages $third --report "$out/third-both.json"
+$fourth = Join-Path $out 'fourth'
+& $py -B solver/verify_v24_blocks.py --pilot $pilot --refine-from $blocks $refined $third --stages $fourth --grid coarse --report "$out/fourth-coarse.json"
+& $py -B solver/verify_v24_blocks.py --pilot $pilot --refine-from $blocks $refined $third --stages $fourth --grid fine --report "$out/fourth-fine.json"
+& $py -B solver/verify_v24_blocks.py --pilot $pilot --refine-from $blocks $refined $third --stages $fourth --report "$out/fourth-both.json"
 ```
 
 ## 独立分块载流试算
@@ -163,10 +180,46 @@ $third = Join-Path $out 'third'
 
 双孔小板以 40 °C 为试算温限。启用历史后，整次搜索 CG 迭代从 7,597 次降到 4,132 次。两种方法均得到约 10.490395 至 10.498568 A 的区间，上下界变化小于 7×10⁻¹⁰ A，全部试算、全部热单元的最大温差为 3.13×10⁻⁹ K 以内。这个小板数值不适用于 BLDC。
 
+## Windows 固定版本复核
+
+[独立脚本](../scripts/verify-v24-cold.py)和[手动工作流](../.github/workflows/windows-v24-cold.yml)仅处理公开 BLDC 夹具。从 [Windows 分块任务 52581037998](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52581037998) 的 `nested-checkpoints` 读取两档规则和第一至第四轮共十份 NPZ。原 Windows 运行的源码固定为 `2692d46f693acec899604283724f75b424f4861c`，求解器摘要为 `a4991e06b190ddcf43e7a9f748b6961654d97f7086a3d00b26982c561445e651`。这和本页 Linux 实测的代码快照不同。复核器放在求解器目录之外，原始源码独立检出，避免修改求解器摘要。
+
+1. 核验运行来源、完整 Git 提交、源码摘要、板文件、清单、各份 NPZ 及内部字段、数值库、物理输入和验收门槛。原始工件过期、缺损或版本失配时，脚本拒绝继续。已有 JSON 不能替代原生字段。
+2. 重建第四轮原生误差，检查最差控制体覆盖的全部子区确实会细分，再生成第五轮。若未通过且最差处仍可细化，按同样规则补第六轮。若不能继续细化，或第六轮仍未达到阈值，停止搜索并保留诊断结果。每次求解都使用原始内存保护。
+3. 对合格的粗、细两档分别运行原搜索的 0 A、10 A 前缀。重新生成的四层温升和实际焦耳热与该档额定解逐点对照。要求所有边界和父格编号一致，热点层、坐标相同，温升最大差不超过 10⁻⁶ K。焦耳热逐点允许 10⁻¹² W 绝对误差加原值的 10⁻⁸，投影守恒仍单独按 10⁻¹² W 检查。原搜索 JSON 没有保存四层 FP64 原生场，前缀报告记录本次回放。
+4. 通过前缀校验后，启动两个独立的 150 °C 搜索任务。每个任务在实际接受 10 A 后重新进行同一组逐点校验，完成后才继续后面的电流试算。记录 0.01 A 区间、热点、上界超限事件、每轮线性真残差和热平衡。将两档区间交叉取端点，计算最坏相对差，与 2% 比较。
+5. 两档搜索均得到有效区间后，另起两个独立的 35 A 冷启动进程。两档固定同一电流和六个 1 W 热源，比较原生与 0.50 mm 同面积温差、峰温、铜耗和各层焦耳热。温度按面积平均，功率按面积对应的控制体求和。35 A 只是独立的高电流对照点。超温且收敛时如实记录超限，未收敛时不构造通过或超限结论。
+
+在 Windows 上使用 Python 3.12 x64。以下小板自检无需下载原生检查点。请使用新目录检出固定版本。
+
+```powershell
+$pin = '2692d46f693acec899604283724f75b424f4861c'
+$source = Join-Path $env:TEMP ('v24-' + [guid]::NewGuid())
+git worktree add --detach $source $pin
+$env:PYTHONUTF8 = '1'
+$env:PCB_THERMAL_NATIVE_64BIT = '1'
+$env:PCB_THERMAL_DISABLE_GPU = '1'
+$env:OPENBLAS_NUM_THREADS = '1'
+$env:OMP_NUM_THREADS = '1'
+$env:MKL_NUM_THREADS = '1'
+& $py -m pip install -r "$source/desktop/requirements.txt"
+& $py -B scripts/verify-v24-cold.py --source $source --self-test
+```
+
+双孔小板使用两层铜、40 °C 限制和独立 11 A 试算。Linux x64 自检的 10 A 最大温差为 5.46×10⁻⁹ K 以内，逐点焦耳热差不超过 3.12×10⁻¹⁴ W。对称条带的粗档可能在两个等温镜像单元中选择不同最大值，小板会逐项核对两处同温。公开 BLDC 仍要求热点坐标严格相同。
+
+GitHub 手动运行可使用下列命令，工作流只需内置的只读令牌。
+
+```powershell
+gh workflow run windows-v24-cold.yml --ref main
+```
+
+复核产物按任务分为 `cold-json-prepare`、`cold-json-search-coarse`、`cold-json-search-fine` 与 `cold-json-fixed`。各自带 SHA-256 清单，最终 `compare.json` 汇总两档电流区间和 35 A 对照。公开夹具的 `cold-public-checkpoints` 仅保留三天，供同一工作流的独立搜索共享。35 A 原生场只在执行对照的机器上临时使用。任一档搜索中断后，若对应检查点仍可用，可在 GitHub 选择重新运行失败的任务。该档电流搜索需从 0 A 开始。工程诊断始终保留 `formal_pass=false` 和 `ampacity_verified=false`。
+
 ## 数据版本
 
 本次使用 `44902d1` 上的研发快照。Linux x64，2 核、8 GiB，单线程 BLAS，NumPy 2.3.5、SciPy 1.17.0、PyAMG 5.4.1。原规则诊断的源码摘要是 `6226ed5071f1caa77c147ab6faf3ab170e630f69e2e5e58052ea33b4353c7b42`。第一轮分块实算的源码摘要是 `03f172809e609cf95f8bc31550503d08aec0b1206b5ef6d9fc513d527240ce2a`。归档是该版本的原始双档比较报告。粗、细两档此前已各自运行，汇总进程读取已审计的两份结果，故两项 `resumed` 均为真。实算后补充了孔柱工作区预算、检查点校验、局部半像素接口和自检。后续源码摘要会随验证代码变化。
 
 第二轮在同一环境的独立只读副本上运行，源码摘要为 `556df68ab998c7d9dfa79ce450abab4e0af897691cb2588e24a23ec0cc976b54`。两档使用不同进程，报告中的耗时包含导入、组装和迭代，受同期其他任务影响。单档保存审计结果后，再由汇总进程读取两个检查点。两份分块报告均保留实算时的源码摘要与输入摘要。
 
-第三轮的源码摘要为 `b93e6a4cc92e8eadd611611fdba30fa85fb3829cea21da396ba28054f97cb8b7`。这一轮使用 A+ 216 个、A 1,542 个、B 1,216 个、C 2,622 个、远场 34,404 个母格。额外细分 6,185 个 50 µm 格。原生场配对和重新积分均基于同一轮两份 FP64 检查点。归档只包含体积较小的 JSON，原生场需按命令从公开夹具重新生成。
+第三、四轮的源码摘要均为 `b93e6a4cc92e8eadd611611fdba30fa85fb3829cea21da396ba28054f97cb8b7`。第三轮使用 A+ 216 个、A 1,542 个、B 1,216 个、C 2,622 个、远场 34,404 个母格。额外细分 6,185 个 50 µm 格。第四轮包括 A+ 266 个、A 1,578 个、B 1,235 个、C 2,599 个、远场 34,322 个母格，额外细分 7,335 个 50 µm 格。原生场配对和重新积分均基于同一轮两份 FP64 检查点。归档只包含体积较小的 JSON，原生场需按命令从公开夹具重新生成。

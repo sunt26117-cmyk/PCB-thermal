@@ -1,0 +1,301 @@
+name: Windows V24 cold verification
+
+# Only the original public BLDC fixture is supported. All solver code and the
+# R4 checkpoint source are immutable. This is independent of formal V24.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PCB_THERMAL_NATIVE_64BIT: '1'
+  PCB_THERMAL_DISABLE_GPU: '1'
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+
+jobs:
+  prepare:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: '2692d46f693acec899604283724f75b424f4861c'
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt
+      - run: python -m pip check
+      - name: Verify the original public R4 run
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/52581037998" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '2692d46f693acec899604283724f75b424f4861c' -or
+              $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
+              $run.event -ne 'workflow_dispatch' -or $run.path -ne '.github/workflows/windows-v24-nested.yml') {
+            throw "Original R4 run provenance check failed"
+          }
+          Write-Host "Verified R4 source" $run.id $run.head_sha
+      - uses: actions/download-artifact@v4
+        with:
+          name: nested-checkpoints
+          path: work/r4
+          run-id: '52581037998'
+          github-token: ${{ github.token }}
+      - name: Check both small-board grids
+        run: python -B scripts/verify-v24-cold.py --source pinned --self-test
+      - name: Audit R4, then resolve R5 and only if needed R6
+        timeout-minutes: 100
+        shell: pwsh
+        run: |
+          $common = @('--source','pinned','--checkpoints','work/r4','--levels','work/added','--out','evidence')
+          python -B scripts/verify-v24-cold.py @common --phase prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Replay 0 A and 10 A against both native four-layer fields
+        timeout-minutes: 50
+        shell: pwsh
+        run: |
+          $common = @('--source','pinned','--checkpoints','work/r4','--levels','work/added','--out','evidence')
+          foreach ($grid in @('coarse','fine')) {
+            python -B scripts/verify-v24-cold.py @common --phase prefix --grid $grid
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cold-public-checkpoints
+          path: |
+            work/r4/manifest.json
+            work/r4/*/*.npz
+            work/added/manifest.json
+            work/added/*/*.npz
+          retention-days: 3
+          compression-level: 1
+          overwrite: true
+          if-no-files-found: error
+      - name: Print and hash diagnostic reports
+        if: always()
+        shell: python
+        run: |
+          import hashlib, json, os
+          from pathlib import Path
+          out = Path('evidence')
+          out.mkdir(exist_ok=True)
+          hashes = {}
+          for path in sorted(out.glob('*.json')):
+              if path.name.startswith('sha-'):
+                  continue
+              raw = path.read_bytes()
+              hashes[path.name] = hashlib.sha256(raw).hexdigest()
+              try:
+                  report = json.loads(raw)
+              except ValueError:
+                  print(path.name, 'incomplete JSON')
+                  continue
+              print(path.name, hashes[path.name], report.get('status'), report.get('reason',''))
+              for key in ('target','rated_check','ampacity','brackets','current_worst_relative'):
+                  if key in report:
+                      print(key, report[key])
+              for row in report.get('trials', []):
+                  print(row['current_A'], 'A', row['peak_C'], 'C', row['status'], 'balance W', row['balance_W'])
+          name = 'prepare'
+          (out/f'sha-{name}.json').write_text(json.dumps(hashes, indent=2), encoding='utf8')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cold-json-prepare
+          path: evidence/*.json
+          overwrite: true
+          if-no-files-found: warn
+
+  search:
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 320
+    strategy:
+      fail-fast: false
+      matrix:
+        grid: [coarse, fine]
+    env:
+      GRID: ${{ matrix.grid }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: '2692d46f693acec899604283724f75b424f4861c'
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt
+      - run: python -m pip check
+      - uses: actions/download-artifact@v4
+        with:
+          name: cold-public-checkpoints
+          path: work
+      - name: Bracket 150 C and check the actual 10 A state before proceeding
+        timeout-minutes: 300
+        shell: pwsh
+        run: |
+          $common = @('--source','pinned','--checkpoints','work/r4','--levels','work/added','--out','evidence')
+          python -B scripts/verify-v24-cold.py @common --phase search --grid $env:GRID
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Print and hash diagnostic reports
+        if: always()
+        shell: python
+        run: |
+          import hashlib, json, os
+          from pathlib import Path
+          out = Path('evidence')
+          out.mkdir(exist_ok=True)
+          hashes = {}
+          for path in sorted(out.glob('*.json')):
+              if path.name.startswith('sha-'):
+                  continue
+              raw = path.read_bytes()
+              hashes[path.name] = hashlib.sha256(raw).hexdigest()
+              try:
+                  report = json.loads(raw)
+              except ValueError:
+                  print(path.name, 'incomplete JSON')
+                  continue
+              print(path.name, hashes[path.name], report.get('status'), report.get('reason',''))
+              for key in ('target','rated_check','ampacity','brackets','current_worst_relative'):
+                  if key in report:
+                      print(key, report[key])
+              for row in report.get('trials', []):
+                  print(row['current_A'], 'A', row['peak_C'], 'C', row['status'], 'balance W', row['balance_W'])
+          name = os.environ['GRID']
+          (out/f'sha-{name}.json').write_text(json.dumps(hashes, indent=2), encoding='utf8')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cold-json-search-${{ matrix.grid }}
+          path: evidence/*.json
+          overwrite: true
+          if-no-files-found: warn
+
+  fixed:
+    needs: search
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: '2692d46f693acec899604283724f75b424f4861c'
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt
+      - run: python -m pip check
+      - uses: actions/download-artifact@v4
+        with:
+          name: cold-public-checkpoints
+          path: work
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cold-json-search-*
+          path: evidence
+          merge-multiple: true
+      - name: Check successful search evidence
+        shell: python
+        run: |
+          from pathlib import Path
+          import json, hashlib
+          root=Path('evidence')
+          for grid in ('coarse','fine'):
+              p=root/f'search-{grid}.json'
+              digest=json.loads((root/f'sha-{grid}.json').read_bytes())[p.name]
+              data=p.read_bytes()
+              assert hashlib.sha256(data).hexdigest()==digest
+              result=json.loads(data)
+              assert result['phase']=='search' and result['search_status']=='bracketed'
+              assert result['status']=='diagnostic_only' and result['formal_pass'] is False
+              assert result['rated_check']['same_hotspot']
+      - name: Cold-start both 35 A trials and compare native fields and integrated powers
+        timeout-minutes: 75
+        shell: pwsh
+        run: |
+          $common = @('--source','pinned','--checkpoints','work/r4','--levels','work/added','--out','evidence')
+          foreach ($grid in @('coarse','fine')) {
+            python -B scripts/verify-v24-cold.py @common --phase fixed --grid $grid
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python -B scripts/verify-v24-cold.py @common --phase compare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish sensitivity and interval checks
+        shell: python
+        run: |
+          from pathlib import Path
+          import json, os
+          d=json.loads(Path('evidence/compare.json').read_bytes())
+          assert d['status']=='diagnostic_only' and not d['formal_pass'] and not d['ampacity_verified']
+          c=d['comparison_35A']
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+              f.write(f"### Public BLDC, independent R{d['target']} diagnostics\n\n")
+              for grid,b in d['brackets'].items():
+                  f.write(f"- {grid} 150 °C bracket {b['lower_A']:.8f}–{b['upper_A']:.8f} A\n")
+              f.write(f"- Worst interval difference {d['current_worst_relative']:.4%}\n")
+              f.write(f"- 35 A macro / native / peak differences {c['macro']['maximum_K']:.6f} / "
+                      f"{c['nested']['maximum_K']:.6f} / {c['macro']['native_peak_K']:.6f} K\n")
+              f.write(f"- 35 A copper difference {c['joule']['copper_difference_W']:.8f} W\n")
+              f.write("\nNo formal V24 certification.\n")
+          assert d['current_within_two_percent'], 'Bracket sensitivity exceeds two percent'
+          assert c['within_thresholds'], '35 A grid sensitivity exceeds the thermal gates'
+      - name: Print and hash diagnostic reports
+        if: always()
+        shell: python
+        run: |
+          import hashlib, json, os
+          from pathlib import Path
+          out = Path('evidence')
+          out.mkdir(exist_ok=True)
+          hashes = {}
+          for path in sorted(out.glob('*.json')):
+              if path.name.startswith('sha-'):
+                  continue
+              raw = path.read_bytes()
+              hashes[path.name] = hashlib.sha256(raw).hexdigest()
+              try:
+                  report = json.loads(raw)
+              except ValueError:
+                  print(path.name, 'incomplete JSON')
+                  continue
+              print(path.name, hashes[path.name], report.get('status'), report.get('reason',''))
+              for key in ('target','rated_check','ampacity','brackets','current_worst_relative'):
+                  if key in report:
+                      print(key, report[key])
+              for row in report.get('trials', []):
+                  print(row['current_A'], 'A', row['peak_C'], 'C', row['status'], 'balance W', row['balance_W'])
+          name = 'fixed'
+          (out/f'sha-{name}.json').write_text(json.dumps(hashes, indent=2), encoding='utf8')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cold-json-fixed
+          path: evidence/*.json
+          overwrite: true
+          if-no-files-found: warn
