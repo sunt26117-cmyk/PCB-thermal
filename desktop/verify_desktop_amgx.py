@@ -22,6 +22,14 @@ from verify_amgx_backend import emulate
 
 def check_cpu_diagnostics():
     from adaptive import native_amg
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        assert app.desktop_edition(root, True) == '轻量版'
+        marker = root / 'nvidia/cu12/bin/cudss64_0.dll'
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        assert app.desktop_edition(root, True) == '完整版'
+        assert app.desktop_edition(root, False) == '源码版'
     current = SimpleNamespace(solve_current=object(), solve_diagonal_short=object(), last_kernel_threads=object())
     with_block = SimpleNamespace(**vars(current), solve_border_current=object())
     profiles = [dict(threads=2, available=4, native_threads=0, raster_threads=2),

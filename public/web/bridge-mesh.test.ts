@@ -8,18 +8,20 @@ const source = readFileSync(new URL('../bridge.js', import.meta.url), 'utf8');
 test('a slow desktop startup cannot switch to the absent web worker and reconnects in place', async () => {
   const api: Record<string, any> = {};
   const status = {dataset:{} as Record<string, string>, textContent:''};
+  const badge = {textContent:'v1.0'};
   const retry = {hidden:true, onclick:() => Promise.resolve()};
   const timers: number[] = [];
   let attempts = 0, workers = 0;
   const document = {
     getElementById: (id:string) => id === 'offline' ? status : id === 'retryDesktopEngine' ? retry : null,
+    querySelector: (selector:string) => selector === '.header-brand .ver-tag' ? badge : null,
     querySelectorAll: () => [], addEventListener() {}
   };
   const fetch = async (path: string) => {
     if (path === '/health') return Response.json({service:'bldc-pcb-thermal-desktop', mode:'native-64bit'});
     assert.equal(path, '/api/native-info');
     if (++attempts === 1) throw new Error('slow startup');
-    return Response.json({native:true, token:'private', cpus:2});
+    return Response.json({native:true, token:'private', cpus:2, build_label:'v1.0 L · 完整版'});
   };
   await runInNewContext(source, {
     window:api, document, fetch, AbortController, URLSearchParams,
@@ -28,11 +30,13 @@ test('a slow desktop startup cannot switch to the absent web worker and reconnec
   });
   assert.equal(workers, 0);
   assert.equal(status.dataset.state, 'error');
+  assert.equal(badge.textContent, 'v1.0');
   assert.equal(retry.hidden, false);
   await assert.rejects(api.localRequest('/run', {}), /重新连接/);
   await Promise.all([retry.onclick(), api.restartThermalEngine()]);
   assert.equal(attempts, 2);
   assert.equal(api.__NATIVE_DESKTOP__, true);
+  assert.equal(badge.textContent, 'v1.0 L · 完整版');
   assert.equal(status.dataset.state, 'ready');
   assert.equal(retry.hidden, true);
   assert.deepEqual(timers, [3000,120000,120000]);

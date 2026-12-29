@@ -136,6 +136,8 @@ def exercise(page, base, step, evidence):
                                 && !document.querySelector('#btnEcu').disabled""", timeout=120000)
         block = page.evaluate("window.__SOLVER_CAPS__.block_border_cpu")
         assert block is True, 'The UI did not receive the native enclosure solver capability'
+        assert info['build_label'] == 'v1.0 L · 完整版'
+        assert page.locator('.header-brand .ver-tag').text_content() == info['build_label']
         page.locator('#btnEcu').click()
         with page.expect_response(lambda r: r.url.endswith('/api/solve/ecu-step'), timeout=120000) as call:
             page.locator('#ecuFile').set_input_files(step)
@@ -169,6 +171,7 @@ def exercise(page, base, step, evidence):
         layers = check_layers(page, evidence)
         assert not errors, errors
         return dict(backend=info['backend'], bundled_amgcl=info['capabilities']['amgcl'],
+                    build_label=info['build_label'],
                     amgcl_status=info['capabilities']['amgcl_status'], block_border_cpu=block,
                     ui_native_ready_s=ready_s, peak_C=peak, **layers)
     except Exception:

@@ -80,6 +80,20 @@ def resolve_app_paths() -> dict[str, Path]:
 
 
 PATHS = resolve_app_paths()
+
+
+def desktop_edition(base: Path, frozen: bool) -> str:
+    """Identify the installed package even on a PC with no GPU or driver."""
+    if not frozen:
+        return '源码版'
+    # Do not use device availability or an external CUDA add-on as evidence
+    # of which EXE was opened. Both editions use the same historical name.
+    return '完整版' if (base / 'nvidia/cu12/bin/cudss64_0.dll').is_file() else '轻量版'
+
+
+EDITION = desktop_edition(PATHS['base'], bool(getattr(sys, 'frozen', False)))
+BUILD_LABEL = f'v1.0 L · {EDITION}'
+
 if str(PATHS["solver"]) not in sys.path:
     sys.path.insert(0, str(PATHS["solver"]))
 
@@ -989,6 +1003,7 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                     {
                         "native": True,
                         "version": "1.0.0",
+                        "build_label": BUILD_LABEL,
                         "backend": runtime.backend_name,
                         "cpus": os.cpu_count() or 1,
                         "capabilities": solver_capabilities(runtime.amgx),
@@ -1314,7 +1329,7 @@ def main() -> None:
             # that setting enabled for the native window.
             webview.settings['ALLOW_DOWNLOADS'] = True
             webview.create_window(
-                "BLDC PCB Thermal CAE v1.0.0 — 原生 64 位高速求解版",
+                f"BLDC PCB Thermal CAE {BUILD_LABEL} — 原生 64 位高速求解版",
                 url,
                 width=1480,
                 height=920,

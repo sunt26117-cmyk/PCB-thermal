@@ -121,6 +121,8 @@ async function detectNativeBackend() {
     window.__NATIVE_DESKTOP__ = true;
     window.__DESKTOP_HOST__ = true;
     window.__SOLVER_CAPS__ = info.capabilities || { cpus: info.cpus };
+    const versionTag = document.querySelector?.('.header-brand .ver-tag');
+    if (versionTag && typeof info.build_label === 'string') versionTag.textContent = info.build_label;
     if (['pending','busy','no_memory','timeout'].includes(window.__SOLVER_CAPS__.amgx_status)) {
       window.requestAmgxCheck = () => (amgxCheck ??= checkAmgx(window.__SOLVER_CAPS__));
     }
