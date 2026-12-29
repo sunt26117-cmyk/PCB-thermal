@@ -57,10 +57,11 @@ def problem():
     return p, rim
 
 
-def run_grid(p, rim, step, tree=False):
+def run_grid(p, rim, step, tree=False, *, source_edge_detail=False):
     start = perf_counter()
     if tree:
-        mesh = quadtree.build(p, 8*step, 3, 2, allow_coarse_raster=True)
+        mesh = quadtree.build(p, 8*step, 3, 2, allow_coarse_raster=True,
+                              source_edge_detail=source_edge_detail)
         net = CoupledNetwork(p, mesh, False, (240, 240))
         i, j, _ = mesh.faces.T
         require(not mesh.residual_multi_island and np.all((mesh.size[i] <= 2*mesh.size[j])
@@ -74,7 +75,8 @@ def run_grid(p, rim, step, tree=False):
         row, col = np.indices((n, n)).reshape(2, -1)
         x, y = (col+.5)*step, (row+.5)*step
         edge = np.flatnonzero((col == 0) | (row == 0) | (col == n-1) | (row == n-1))
-    require(np.isclose(net.Q.sum(), 1., rtol=0, atol=1e-12), 'Lost source power')
+    power_error = float(abs(net.Q.sum()-1.))
+    require(power_error <= 1.e-12, 'Lost source power')
     rise = np.zeros_like(net.C).reshape(len(net.C), -1)
     pins = np.zeros_like(rise, dtype=bool)
     pins[:4, edge] = True
@@ -115,11 +117,15 @@ def run_grid(p, rim, step, tree=False):
     cells = values.reshape(4, 12, factor, 12, factor).mean(axis=(2, 4))
     result = dict(base_mm=step, rows=int(net.C.size), capacity_J_K=float(net.C.sum()),
                   peak_C=float(values.max()+25), target_C=float(cells[0, 7, 8]+25),
-                  residual_W=residual, corrections=it, seconds=perf_counter()-start)
+                  residual_W=residual, source_error_W=power_error, corrections=it, seconds=perf_counter()-start)
     if tree:
         result.update(leaves=len(mesh.size), hanging_faces=len(net.hanging),
                       min_mm=float(mesh.pitch.min()*mesh.size.min()*1000),
                       contact_stripes=sum(len(entry[1]) for entry in net.links.raster_contacts))
+        if source_edge_detail:
+            result.update(detail=mesh.source_edge_detail,
+                          mesh_signature=fingerprint(mesh.origin, mesh.size, mesh.faces),
+                          channel_signature=fingerprint(net.links.foil_copper, net.links.copper_width))
     return result, cells, values
 
 
@@ -138,10 +144,10 @@ def check_rectangles():
     require(not geometry.axis_aligned_rectangle(poly[[0, 2, 1, 3]]), 'Self-crossing pad')
 
 
-def pixel_metrics(field, reference):
+def pixel_metrics(field, reference, origin=(X0, Y0)):
     delta = field-reference
     k, j, i = np.unravel_index(abs(delta).argmax(), delta.shape)
-    at = dict(layer=int(k)+1, x_mm=float(X0+.025*(i+.5)), y_mm=float(Y0+.025*(j+.5)))
+    at = dict(layer=int(k)+1, x_mm=float(origin[0]+.025*(i+.5)), y_mm=float(origin[1]+.025*(j+.5)))
     return dict(pixel_max_K=float(abs(delta[k, j, i])), pixel_worst_at=at,
                 pixel_p95_K=float(np.percentile(abs(delta), 95)),
                 max_250um_K=float(abs(delta.reshape(4, 24, 10, 24, 10).mean((2, 4))).max()))
@@ -176,7 +182,7 @@ def study():
     rows = {'uniform_025um': ref}
     for name, step in [('uniform_500um', .5), ('uniform_250um', .25), ('uniform_125um', .125),
                        ('uniform_100um', .1), ('uniform_050um', .05), ('previous', .1),
-                       ('adaptive', .1), ('edge_trial', .1)]:
+                       ('adaptive', .1), ('edge_trial', .1), ('detail_grid', .1), ('detail', .1)]:
         if name == 'previous':
             # Isolate the face law. The exact same tree and heat load remain.
             with patch('adaptive.interfaces._raster_contacts', return_value=()):
@@ -184,6 +190,11 @@ def study():
         elif name == 'edge_trial':
             row, grid, field = edge_trial(p, rim)
             edge_field = field
+        elif name == 'detail_grid':
+            with patch('adaptive.interfaces._gray_corners', return_value=()):
+                row, grid, field = run_grid(p, rim, step, True, source_edge_detail=True)
+        elif name == 'detail':
+            row, grid, field = run_grid(p, rim, step, True, source_edge_detail=True)
         else:
             row, grid, field = run_grid(p, rim, step, name == 'adaptive')
         delta = abs(grid-cells)
@@ -200,6 +211,14 @@ def study():
             and new['contact_stripes'] > 0, 'Invalid comparison mesh')
     require(new['full_max_K'] < min(1., old['full_max_K']) and new['native_peak_delta_K'] < 1.
             and new['pixel_max_K'] < old['pixel_max_K'], 'Q3 contact regression')
+
+    plain, detail = rows['detail_grid'], rows['detail']
+    require(plain['mesh_signature'] == detail['mesh_signature']
+            and plain['channel_signature'] == detail['channel_signature'],
+            'Corner contact changed copper channels or mesh')
+    require(detail['detail']['corner_pixels'] > 0 and detail['detail']['isolated_cells'] == 1
+            and detail['pixel_max_K'] < min(1., plain['pixel_max_K'])
+            and detail['max_250um_K'] < 1., 'Q3 native detail regression')
 
     # Hold the boundary and both grids fixed. Changing coverage to 0/255
     # changes capacity too, so keep this separate from the conservation test.

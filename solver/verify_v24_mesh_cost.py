@@ -89,9 +89,10 @@ def seed_mask(p, rt, hot, base):
     return seed
 
 
-def compare_small(p, rt, hot, base, halo, level, hist, target, maps):
+def compare_small(p, rt, hot, base, halo, level, hist, target, maps, detail=False):
     mesh = quadtree.build(p, base*(1 << level), level, halo, hot, refine_radius=base*1e-3,
-                          max_extra_level=2, raster_topology=rt, allow_coarse_raster=True)
+                          max_extra_level=2, raster_topology=rt, allow_coarse_raster=True,
+                          source_edge_detail=detail)
     quadtree.validate_mesh_topology(mesh, full_rectangle=True)
     require(mesh.extra_level == 2 and not mesh.residual_multi_island, 'Unresolved fixture')
     require(len(mesh.size) == sum(hist.values()), 'Leaf count mismatch')
@@ -109,9 +110,12 @@ def compare_small(p, rt, hot, base, halo, level, hist, target, maps):
         require(np.all(valid), f'Size {size} location mismatch')
 
 
-def study(tiny):
+def study(tiny, source_edge_detail=False):
     d = payload('full', 'smart', 150., tiny=tiny)
     if tiny:
+        if source_edge_detail:
+            # Touch the lower edge of the strip in the registered detail test.
+            d['sources'][0][3] = 1.1
         # Two off-net islands separated by a 25 um gap within a base cell.
         from verify_submodel import _gerber_rect, _wrap_gerber
         d['files'][0]['text'] = _wrap_gerber([_gerber_rect(.5, 1, 7.5, 3),
@@ -147,11 +151,20 @@ def study(tiny):
     seed = seed_mask(p, rt, hot, base)
     first, second = int((target == 1).sum()), int((target == 2).sum())
     rows = []
+    original = target
     for halo in (1, 2):
+        detail = {}
+        if source_edge_detail:
+            mask, detail = quadtree.source_edge_targets(p, rt, base*.001, original.shape, halo,
+                                                       hot, base*.001)
+            require(mask is not None and detail['active'], 'Inactive source detail')
+            target = original.copy()
+            detail['promoted_cells'] = int(np.count_nonzero(target[mask] < 2))
+            target[mask] = 2
         maps = split_maps(target, seed, halo, max(levels))
         for level, hist in enumerate(counts(target, maps), 1):
             if tiny:
-                compare_small(p, rt, hot, base, halo, level, hist, target, maps)
+                compare_small(p, rt, hot, base, halo, level, hist, target, maps, source_edge_detail)
             root = 4 << level
             total = sum(hist.values())
             area = sum(s*s*n for s, n in hist.items())
@@ -160,7 +173,7 @@ def study(tiny):
             require(base_area == (target.size-4*np.count_nonzero(~maps[1]))*16,
                     'Base area mismatch')
             estimate = fixed + per_leaf*total
-            rows.append(dict(halo=halo, max_level=level, root_mm=base*(1 << level),
+            rows.append(dict(source_edge_detail=detail, halo=halo, max_level=level, root_mm=base*(1 << level),
                              leaves=total, thermal_rows=layers*total, count_by_pixel_side=hist,
                              refined_coverage=1-hist[root]*root**2/area, base_or_finer_coverage=base_area/area,
                              estimated_cg_bytes=estimate, exceeds_budget=estimate >= budget))
@@ -177,10 +190,11 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--self-test', action='store_true')
     mode.add_argument('--report', type=Path)
+    parser.add_argument('--source-edge-detail', action='store_true', help='Promote source and Joule edges')
     args = parser.parse_args()
     if args.report is not None and args.report.exists():
         parser.error('Supply a new report path')
-    result = study(args.self_test)
+    result = study(args.self_test, args.source_edge_detail)
     if args.report is not None:
         with args.report.open('x', encoding='utf-8') as f:
             json.dump(result, f, indent=2, allow_nan=False)
