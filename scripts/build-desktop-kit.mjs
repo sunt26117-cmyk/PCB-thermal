@@ -48,7 +48,7 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
         zf.write(desktop_dir / name, prefix + name)
     for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'si-loop-sensitivity.md',
                  'electrothermal-acceleration.md', 'desktop-pulse-v24.md',
-                 'mesh-performance.md', 'si-mixed-pwm.md'):
+                 'v24-q3.md', 'v24-mesh-cost.md', 'mesh-performance.md', 'si-mixed-pwm.md'):
         zf.write(root / 'docs' / name, prefix + 'docs/' + name)
     zf.write(root / 'scripts' / 'package-windows.py', prefix + 'scripts/package-windows.py')
     # Explicit source allowlist. Never ship locally compiled DLLs or the build checkout.
