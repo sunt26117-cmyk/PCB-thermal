@@ -21,6 +21,7 @@ export function createDefaultElectrical() {
     transient_backend: 'auto',
     auto_time_step: false,
     fast_auto_step: false,
+    quick_estimate: false,
     large_board_cpu: true,
     large_board_amgx: false,
     fast_pulse_cpu: false,
@@ -209,6 +210,7 @@ export function normalizeElectrical(raw) {
     ...(off.length && { cpu_opt_out: off }),
     auto_time_step: raw.auto_time_step === true,
     fast_auto_step: raw.fast_auto_step === true && raw.reject_over_target !== true,
+    quick_estimate: raw.fast_auto_step === true && raw.quick_estimate === true && raw.reject_over_target !== true,
     large_board_cpu: raw.large_board_cpu === true ||
       (raw.large_board_cpu === undefined && !off.includes('fast_pulse_cpu')),
     large_board_amgx: raw.quadtree_amgx === true && raw.large_board_amgx === true,
@@ -285,6 +287,7 @@ export function serializeElectricalConfig(raw) {
     ...(norm.cpu_opt_out && { cpu_opt_out: norm.cpu_opt_out }),
     ...(norm.auto_time_step && { auto_time_step: true }),
     ...(norm.fast_auto_step && { fast_auto_step:true }),
+    ...(norm.quick_estimate && { quick_estimate:true }),
     ...(!norm.large_board_cpu && { large_board_cpu:false }),
     ...(norm.quadtree_amgx && norm.large_board_amgx && { large_board_amgx:true }),
     ...(norm.fast_pulse_cpu && { fast_pulse_cpu: true }),
@@ -631,8 +634,10 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
       if (el.auto_time_step) out.auto_time_step = true;
       if (el.auto_time_step && el.reject_over_target && el.transient_backend === 'cpu')
         out.reject_over_target = true;
-      if (desktop && el.auto_time_step && el.fast_auto_step && !el.reject_over_target && el.transient_backend === 'cpu')
+      if (desktop && el.auto_time_step && el.fast_auto_step && !el.reject_over_target && el.transient_backend === 'cpu') {
         out.fast_auto_step = true;
+        if (el.quick_estimate) out.quick_estimate = true;
+      }
       if (globalThis.window?.__NATIVE_DESKTOP__ && el.fast_pulse_cpu && el.transient_backend === 'cpu') {
         out.fast_pulse_cpu = true;
         if (el.variable_copper_amg && variableCopperCandidate(project)) out.variable_copper_amg = true;

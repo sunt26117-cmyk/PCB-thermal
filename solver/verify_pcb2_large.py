@@ -50,11 +50,12 @@ def require(condition, message):
 def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm=None,
             current_A=8., mos_W=1., heat_s=2., cool_s=2., steps=12, load_focus=True,
             auto_time_step=True, max_level=2, max_extra_level=2, electrical_cell_mm=.2,
-            history=False, balanced_focus=False, solver='cg', protect_high_loss=False):
+            history=False, balanced_focus=False, solver='cg', protect_high_loss=False, quick_estimate=False):
     """Build a fresh production request. No DLL paths or saved worker settings."""
     require(route in ROUTES and mode in ('pulse', 'steady'), 'Invalid route or mode')
     require(solver in ('auto', 'cg'), 'Invalid solver')
     require(route != 'amgx' or mode == 'pulse', 'AMGX is a pulse route')
+    require(not quick_estimate or route == 'fast', 'Use --quick-estimate with --route fast')
     require(not protect_high_loss or route != 'amgx', 'High copper loss protection requires CPU')
     if thermal_cell_mm is None:
         thermal_cell_mm = max(1., 10*pixel_mm)
@@ -117,6 +118,8 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
     if route == 'fast':
         require(mode == 'pulse' and auto_time_step, 'Fast stepping needs automatic pulse timesteps')
         cfg['fast_auto_step'] = True
+        if quick_estimate:
+            cfg['quick_estimate'] = True
     if route == 'amgx':
         cfg.update(transient_backend='gpu', quadtree_gpu=True, quadtree_gpu_extended=True,
                    quadtree_amgx=True, large_board_amgx=True, amgx_reuse='resetup')
@@ -229,7 +232,8 @@ def measure(data, route, report_path, *, preflight=False):
     if not reason and data['electrical'].get('auto_time_step'):
         from adaptive_time import ThermalClock
         clock = report['auto_time_step'] or {}
-        expected = ThermalClock({}, fast=True).target if route == 'fast' else ThermalClock.target
+        expected = ThermalClock({}, fast=route == 'fast',
+                                estimate=data['electrical'].get('quick_estimate') is True).target
         if not clock.get('steps') or clock.get('target_K') != expected:
             reason = 'requested time-step policy was not used'
     if reason:
@@ -337,6 +341,7 @@ def main():
     parser.add_argument('--cool-s', type=float, default=2.)
     parser.add_argument('--steps', type=int, default=12)
     parser.add_argument('--auto-time-step', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--quick-estimate', action='store_true', help='Opt in to a 0.075 K time indicator with --route fast')
     parser.add_argument('--load-focus', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--history', action='store_true')
     parser.add_argument('--balanced-focus', action='store_true')

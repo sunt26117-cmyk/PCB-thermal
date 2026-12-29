@@ -503,13 +503,13 @@ def prediction_guards():
         assert _midpoint_seed(a, rhs, start, end) is None
 
 
-def coupled(*, large, fast=False, reject=False, history=False):
+def coupled(*, large, fast=False, reject=False, history=False, estimate=False):
     data, cfg = coupled_payload(True, 'pulse')
     data.update(heat=2., cool=2., fields=False, steps=12)
     data['sources'][0][2:4] = [10.13, 5.07]
     cfg.update(thermal_mode='smart', transient_backend='cpu', event_locator='high', rise_limit_K=.5,
                auto_time_step=True, tj_limits_C={'Q': 175.}, large_board_cpu=large,
-               fast_auto_step=fast, reject_over_target=reject, krylov_history=history)
+               fast_auto_step=fast, quick_estimate=estimate, reject_over_target=reject, krylov_history=history)
     cfg['adaptive_mesh']['solver'] = 'cg'
     original, probe = PicardStepper._cpu_solve, PicardStepper.probe_step
     checks = set()
@@ -559,7 +559,7 @@ def coupled(*, large, fast=False, reject=False, history=False):
     else:
         assert 'native_amg' not in log
     clock = log['auto_time_step']
-    assert clock['target_K'] == (.025 if fast and not reject else .01)
+    assert clock['target_K'] == ((.075 if estimate else .025) if fast and not reject else .01)
     assert bool(clock.get('reject_over_target')) == reject
     times = np.asarray(r['t'])
     assert clock['steps'] == len(times)-1 and np.all(np.diff(times) > 0)
@@ -594,5 +594,7 @@ if __name__ == '__main__':
         np.testing.assert_allclose(projected[1], reference[1], atol=1.e-7, rtol=0.)
         fast = coupled(large=True, fast=True)
         assert len(fast[0]) <= len(accelerated[0])
-        coupled(large=True, fast=True, reject=True)
+        preview = coupled(large=True, fast=True, estimate=True)
+        assert len(preview[0]) <= len(fast[0])
+        coupled(large=True, fast=True, reject=True, estimate=True)
     print('Large CPU pulse routing, step reuse, fallback and probe isolation passed')

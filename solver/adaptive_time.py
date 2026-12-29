@@ -30,12 +30,12 @@ class ThermalClock:
     max_halvings = 20
     max_attempts = 20000
 
-    def __init__(self, log, reject=False, *, fast=False):
+    def __init__(self, log, reject=False, *, fast=False, estimate=False):
         # Explicit exploratory mode changes only the time-grid indicator.
         # Reject/retry mode, physical equations and linear tolerances stay fixed.
         self.fast = bool(fast and not reject)
         if self.fast:
-            self.target = .025
+            self.target = .075 if estimate is True else .025
         self.stats = log.setdefault('auto_time_step', dict(
             target_K=self.target, max_indicator_K=0., over_target=0, floor_hits=0, steps=0))
         self.slope = self.previous_dt = self.suggested = None

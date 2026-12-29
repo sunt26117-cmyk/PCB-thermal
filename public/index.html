@@ -1102,7 +1102,13 @@
                 </div>
                 <div id="elAutoStepPanel" hidden>
                   <label><input id="elAutoStep" type="checkbox"> 自动时间步（实验）</label>
-                  <label id="elFastAutoStepPanel" hidden><input id="elFastAutoStep" type="checkbox"> 快速试算（仅 CPU）</label>
+                  <label id="elFastAutoStepPanel" hidden>时间步精度（仅 CPU）
+                    <select id="elFastAutoStep" aria-describedby="elTimeStepHint">
+                      <option value="standard">标准 · 0.01 K</option>
+                      <option value="fast">快速试算 · 0.025 K</option>
+                      <option value="estimate">快速预估 · 0.075 K</option>
+                    </select>
+                  </label>
                   <label><input id="elRejectStep" type="checkbox"> 曲率超标时缩步重算（实验）</label>
                   <p class="note-hint">缩步重算需要仅 CPU、固定边界和固定导热率的四叉树。网格回退时请关闭重算。</p>
                   <p class="note-hint" id="elTimeStepHint">根据已接受步的全场温度曲率调整下一步，默认目标 0.01 K。该指标不能保证温差上限。</p>

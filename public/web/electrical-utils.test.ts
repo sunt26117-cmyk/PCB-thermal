@@ -64,6 +64,16 @@ test('smart desktop large CPU route, explicit opt-out and optional fast 2 s step
   assert.equal(solve().quadtree_gpu, undefined);
   assert.equal(solve().fast_auto_step, undefined);
   assert.equal(solve({fast_auto_step:true}).fast_auto_step, true);
+  const preview = {fast_auto_step:true, quick_estimate:true};
+  assert.equal(solve(preview).quick_estimate, true);
+  assert.equal(solve({quick_estimate:true}).quick_estimate, undefined);
+  assert.equal(solve({fast_auto_step:true}).quick_estimate, undefined);
+  assert.equal(solve({...preview, reject_over_target:true}).quick_estimate, undefined);
+  assert.equal(solve({...preview, auto_time_step:false}).quick_estimate, undefined);
+  assert.equal(solve({...preview, transient_backend:'gpu'}).quick_estimate, undefined);
+  assert.equal(solve(preview, 'ampacity').quick_estimate, undefined);
+  assert.equal(normalizeElectrical(serializeElectricalConfig({...p.electrical,...preview})).quick_estimate, true);
+  assert.equal(normalizeElectrical({fast_auto_step:true}).quick_estimate, false);
   assert.equal(solve({fast_auto_step:true, reject_over_target:true}).fast_auto_step, undefined);
   assert.equal(solve({fast_auto_step:true, transient_backend:'gpu'}).fast_auto_step, undefined);
   assert.equal(solve({fast_auto_step:true, auto_time_step:false}).fast_auto_step, undefined);

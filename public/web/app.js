@@ -2504,9 +2504,12 @@ function syncElectricalForm() {
   $('elRejectStep').checked = el.reject_over_target === true && !$('elRejectStep').disabled;
   $('elFastAutoStepPanel').hidden = !window.__NATIVE_DESKTOP__ || $('elRejectStep').disabled;
   $('elFastAutoStep').disabled = $('elFastAutoStepPanel').hidden || $('elRejectStep').checked;
-  $('elFastAutoStep').checked = el.fast_auto_step === true && !$('elFastAutoStep').disabled;
-  $('elTimeStepHint').textContent = $('elFastAutoStep').checked
-    ? '快速试算将温度曲率目标放宽到 0.025 K，可能减少时间步。临近温限时请关闭后复核。'
+  $('elFastAutoStep').value = el.fast_auto_step === true && !$('elFastAutoStep').disabled
+    ? (el.quick_estimate === true ? 'estimate' : 'fast') : 'standard';
+  $('elTimeStepHint').textContent = $('elFastAutoStep').value === 'estimate'
+    ? '快速预估适合筛选方案。0.075 K 是温度曲率目标，不能保证温差上限。短脉冲和越限时间请用标准档复核。'
+    : $('elFastAutoStep').value === 'fast'
+    ? '快速试算将温度曲率目标放宽到 0.025 K，可能减少时间步。临近温限时请用标准档复核。'
     : '根据已接受步的全场温度曲率调整下一步，默认目标 0.01 K。该指标不能保证温差上限。';
   $('elFastPulseCpuPanel').hidden = !smartPulse;
   $('elFastPulseCpu').disabled = el.transient_backend !== 'cpu';
@@ -6781,8 +6784,16 @@ function bindEvents() {
       store.markProjectDirty();
       syncElectricalForm();
     };
+    $('elFastAutoStep').onchange = () => {
+      const el = ensureElectrical();
+      const mode = $('elFastAutoStep').value;
+      el.fast_auto_step = mode === 'fast' || mode === 'estimate';
+      el.quick_estimate = mode === 'estimate';
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
     for (const [id, key] of [['elRejectStep','reject_over_target'], ['elChebyshev','cpu_chebyshev'],
-                            ['elFastAutoStep','fast_auto_step'], ['elLargeAmgx','large_board_amgx'],
+                            ['elLargeAmgx','large_board_amgx'],
                             ['elVariableCopperAmg','variable_copper_amg'],
                             ['elPulseReuse','reuse_thermal_pattern'],
                             ['elBorderedAmgCpu','bordered_amg_cpu'],
@@ -6792,7 +6803,10 @@ function bindEvents() {
         const el = ensureElectrical();
         if (key === 'cpu_chebyshev' || key === 'bordered_amg_cpu') setCpuOption(el, key, $(id).checked);
         else el[key] = $(id).checked;
-        if (key === 'reject_over_target' && el.reject_over_target) el.fast_auto_step = false;
+        if (key === 'reject_over_target' && el.reject_over_target) {
+          el.fast_auto_step = false;
+          el.quick_estimate = false;
+        }
         store.markProjectDirty();
         syncElectricalForm();
       };

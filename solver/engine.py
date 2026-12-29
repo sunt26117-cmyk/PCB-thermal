@@ -1680,7 +1680,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             fast = (cfg.get('fast_auto_step') is True and cfg.get('thermal_mode') == 'smart'
                     and cfg.get('transient_backend', 'cpu') == 'cpu'
                     and cfg.get('reject_over_target') is not True)
-            clock = ThermalClock(stepper.log, reject=cfg.get('reject_over_target') is True, fast=fast)
+            # Only explicit CPU pulse studies can use the coarsest clock.
+            # A stored UI preference must never loosen an ampacity search.
+            estimate = (fast and cfg.get('quick_estimate') is True and cfg.get('action') == 'coupled'
+                        and d.get('runMode') == 'pulse' and cfg.get('transient_backend') == 'cpu')
+            clock = ThermalClock(stepper.log, reject=cfg.get('reject_over_target') is True,
+                                 fast=fast and cfg.get('action') != 'ampacity', estimate=estimate)
         for stage in range(count):
             stage_dur = duration * (2 ** stage) / ((2 ** count) - 1)
             stage_steps = n_steps
