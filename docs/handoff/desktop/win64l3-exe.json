@@ -1,0 +1,455 @@
+{
+  "workflow": "https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680887",
+  "bundle": {
+    "commit": "fe943a8d8fb512f34752d37e8bcf30f2a9fb7276",
+    "executable": "BLDC_PCB_Thermal_v1.0.exe",
+    "bytes": 937073889,
+    "sha256": "09bfbb9ef7b8a66cfbaab1f44acd5d3aff6fe0ec6cd339f93bf0bfc4ed2017fd",
+    "archive_verified": true,
+    "amgx_external": true
+  },
+  "artifacts": [
+    {
+      "id": 18192796776,
+      "name": "windows-x64-full-part2",
+      "size_in_bytes": 312673353,
+      "digest": "sha256:bd96dbe53f9c4caf5220d2500f7f8d8fd30ad4f3285c901bc598217a1f7279d6"
+    },
+    {
+      "id": 18192642126,
+      "name": "windows-x64-full-evidence",
+      "size_in_bytes": 792203,
+      "digest": "sha256:7579f75626490cbdf373c3268724fafe7ba492408e605acf19db1ed687995a56"
+    },
+    {
+      "id": 18191958872,
+      "name": "windows-x64-full-part3",
+      "size_in_bytes": 312673352,
+      "digest": "sha256:b2d0be43271641518d7008a26deaaec10375b52436c5412e4f3d0b8f07bec2eb"
+    },
+    {
+      "id": 18191299389,
+      "name": "windows-x64-full-part1",
+      "size_in_bytes": 312673353,
+      "digest": "sha256:c0a75627d7dacc083f91204b8786311edcd182b1d889a4d9c6f78f72f0ad3da1"
+    },
+    {
+      "id": 18191159732,
+      "name": "windows-x64-full",
+      "size_in_bytes": 938020156,
+      "digest": "sha256:f31dc4b41d0b33cd5406b2e5efc96dc71f189091240a9ea1eaeeb2ce940893b9"
+    }
+  ],
+  "joined_parts": {
+    "bytes": 938019596,
+    "sha256": "3e752039f96685087cdda87b7dead860715b2fa9946812cdc75ccac3be1f487f"
+  },
+  "bundled_amgcl_revision": "99a44ca31adb3434c043e35838d824e642b77de5",
+  "cuda_and_cad": [
+    "nvidia-cublas-cu12==12.9.1.4",
+    "nvidia-cuda-runtime-cu12==12.9.79",
+    "nvidia-cudss-cu12==0.7.1.6",
+    "cadquery-ocp-novtk==7.9.3.1.1",
+    "cadquery-ocp-proxy==7.9.3.1.1"
+  ],
+  "ui": {
+    "status": "passed",
+    "backend": "Intel MKL Pardiso (多核)",
+    "build_label": "v1.0 L3 · 完整版",
+    "bundled_amgcl": true,
+    "amgcl_status": "ready",
+    "block_border_cpu": true,
+    "software_webgl": true,
+    "all_layers_restored": true,
+    "step_solids": 1,
+    "step_volume_mm3": 288.0,
+    "ui_solve": true
+  },
+  "project_library": {
+    "isolated": true,
+    "preview_with_field": true,
+    "restarted": true,
+    "document_match": true,
+    "viewer_field_match": true,
+    "trash_restore": true,
+    "purged": true,
+    "remaining_projects": 0,
+    "recomputed": false
+  },
+  "webview": {
+    "status": "passed",
+    "native": true,
+    "webgl2": true,
+    "frozen": true,
+    "layer": "L4",
+    "renderer": "edgechromium",
+    "backend": "Intel MKL Pardiso (多核)"
+  },
+  "probe_recovery": [
+    "PASS probe recovery 1 changing False Schur False native calls 8",
+    "PASS probe recovery 3 changing False Schur True native calls 8",
+    "PASS probe recovery 3 changing True Schur False native calls 8",
+    "PASS probe recovery 0 changing True Schur False native calls 8"
+  ],
+  "synthetic_short_pulse": {
+    "runtime_environment": "windows",
+    "platform": "Windows-2022Server-10.0.20348-SP0",
+    "repeats": 3,
+    "summary": [
+      {
+        "route": "large_pulse",
+        "threads": 1,
+        "backend": "scipy-jacobi",
+        "status": "passed",
+        "samples": 3,
+        "median_s": 1.5762950000000728,
+        "min_s": 1.57358000000022,
+        "max_s": 1.583987400000069,
+        "max_error_K": 4.3794565196542123e-11,
+        "max_residual_scaled": 6.817554914946113e-12,
+        "mean_active_cores_median": 0.9962989604588591,
+        "fallback": [],
+        "max_peak_rss_bytes": 380080128.0
+      },
+      {
+        "route": "large_pulse",
+        "threads": 2,
+        "backend": "amgcl+short_omp",
+        "status": "passed",
+        "samples": 3,
+        "median_s": 2.446395499999994,
+        "min_s": 2.4103900000001204,
+        "max_s": 2.514561899999876,
+        "max_error_K": 4.3794565196542123e-11,
+        "max_residual_scaled": 5.745635501384749e-12,
+        "mean_active_cores_median": 1.986340720459963,
+        "fallback": [],
+        "max_peak_rss_bytes": 653709312.0,
+        "min_observed_threads": 2
+      }
+    ]
+  },
+  "bldc_8A_no_added_mos": {
+    "case": "BLDC 100 mm VIN 8 A",
+    "heat_s": 2.0,
+    "wall_s": 55.81299999999999,
+    "large_board_cpu": true,
+    "block_border_cpu": true,
+    "request": {
+      "solver": "auto",
+      "step_auto": true,
+      "backend": "cpu",
+      "grid": "smart",
+      "fast_pulse_cpu_present": false
+    },
+    "selection": {
+      "solver": "cg",
+      "auto_reason": "large_pulse_amgcl",
+      "budget_fallback": null,
+      "auto_cpu_skip": null,
+      "auto_cpu_limit": null
+    },
+    "native_amg": {
+      "threads": 2,
+      "calls": 81,
+      "setups": 10,
+      "cpu": {
+        "logical": 4,
+        "physical": 2,
+        "available": 4,
+        "available_physical": 2,
+        "threads": 2,
+        "native_threads": 0,
+        "raster_threads": 2,
+        "reason": "physical",
+        "limits": {
+          "OMP_NUM_THREADS": 2,
+          "MKL_NUM_THREADS": 2,
+          "OPENBLAS_NUM_THREADS": 2,
+          "BLIS_NUM_THREADS": 2
+        },
+        "cpu_set_threads": 4,
+        "cpu_set_cores": 2,
+        "efficiency_classes": {
+          "0": 2
+        },
+        "cpu_set_restricted": false,
+        "processor_group": 0
+      },
+      "large_board": true,
+      "chebyshev": true,
+      "rows": 655627,
+      "nnz": 4565857,
+      "step_reuse": true,
+      "steady_history": true,
+      "predict_increment": true,
+      "chebyshev_setups": 10,
+      "team_source": "preconditioner",
+      "min_observed_threads": 2,
+      "team_samples": 81,
+      "amg_threads": 2,
+      "amg_samples": 81,
+      "k_max_bytes": 52450160,
+      "k_steady_seed_spmv": 10,
+      "k_steady_used": 10,
+      "k_steady_dirs": 30,
+      "k_steady_est_ratio_sum": 0.746855778610578,
+      "steady_calls": 11,
+      "steady_team_samples": 11,
+      "main_team_samples": 70,
+      "steady_min_observed_threads": 2,
+      "main_min_observed_threads": 2,
+      "main_amg_threads": 2,
+      "main_amg_samples": 70,
+      "reused_time_steps": 10,
+      "predicted_corrections": 22,
+      "stage_refreshes": 7,
+      "predicted_increments": 13,
+      "actual_threads": 2
+    },
+    "acceleration": {
+      "requested": "cpu",
+      "actual": "cpu",
+      "gpu_calls": 0,
+      "cpu_calls": 70,
+      "cpu_probe_hits": 0,
+      "cpu_probe_factors": 0,
+      "gpu_seconds": 0.0,
+      "main": {
+        "factors": 0,
+        "reuse": 0,
+        "max_l1_W": 0.0
+      },
+      "probe": {
+        "factors": 0,
+        "reuse": 0,
+        "max_l1_W": 0.0
+      }
+    },
+    "clock": {
+      "target_K": 0.01,
+      "max_indicator_K": 0.00933875029208502,
+      "over_target": 0,
+      "floor_hits": 0,
+      "steps": 34
+    },
+    "resolved": true,
+    "steps": 35,
+    "peak_C": 25.733677598780872,
+    "drop_mV": 21.633713688651277,
+    "copper_W": 0.17306970950907619,
+    "projected_W": 0.17306970950907619,
+    "max_step_balance_W": 5.900835375882707e-14,
+    "field_output": true
+  },
+  "dense_public_six_mos": {
+    "case": "BLDC 100 mm VIN 8 A, six 1 W loads",
+    "heat_s": 2.0,
+    "wall_s": 210.61,
+    "large_board_cpu": true,
+    "block_border_cpu": true,
+    "request": {
+      "solver": "auto",
+      "step_auto": true,
+      "backend": "cpu",
+      "grid": "smart",
+      "fast_pulse_cpu_present": false
+    },
+    "selection": {
+      "solver": "cg",
+      "auto_reason": "large_pulse_amgcl",
+      "budget_fallback": null,
+      "auto_cpu_skip": null,
+      "auto_cpu_limit": null
+    },
+    "native_amg": {
+      "threads": 2,
+      "calls": 345,
+      "setups": 13,
+      "cpu": {
+        "logical": 4,
+        "physical": 2,
+        "available": 4,
+        "available_physical": 2,
+        "threads": 2,
+        "native_threads": 0,
+        "raster_threads": 2,
+        "reason": "physical",
+        "limits": {
+          "OMP_NUM_THREADS": 2,
+          "MKL_NUM_THREADS": 2,
+          "OPENBLAS_NUM_THREADS": 2,
+          "BLIS_NUM_THREADS": 2
+        },
+        "cpu_set_threads": 4,
+        "cpu_set_cores": 2,
+        "efficiency_classes": {
+          "0": 2
+        },
+        "cpu_set_restricted": false,
+        "processor_group": 0
+      },
+      "large_board": true,
+      "chebyshev": true,
+      "rows": 1095276,
+      "nnz": 7587654,
+      "step_reuse": true,
+      "steady_history": true,
+      "predict_increment": true,
+      "chebyshev_setups": 13,
+      "team_source": "preconditioner",
+      "min_observed_threads": 2,
+      "team_samples": 349,
+      "amg_threads": 2,
+      "amg_samples": 345,
+      "k_max_bytes": 87622080,
+      "k_steady_seed_spmv": 12,
+      "k_steady_used": 12,
+      "k_steady_dirs": 38,
+      "k_steady_est_ratio_sum": 0.8765918590947672,
+      "steady_calls": 13,
+      "steady_team_samples": 13,
+      "main_team_samples": 336,
+      "steady_min_observed_threads": 2,
+      "main_min_observed_threads": 2,
+      "main_amg_threads": 2,
+      "main_amg_samples": 332,
+      "reused_time_steps": 13,
+      "short_retries": 2,
+      "last_short_rejection": "diagonal CG rejected (-2)",
+      "predicted_corrections": 146,
+      "predicted_increments": 135,
+      "stage_refreshes": 6,
+      "short_threads": 2,
+      "short_samples": 4,
+      "main_short_threads": 2,
+      "main_short_samples": 4,
+      "short_calls": 4,
+      "short_iterations": 4,
+      "actual_threads": 2
+    },
+    "acceleration": {
+      "requested": "cpu",
+      "actual": "cpu",
+      "gpu_calls": 0,
+      "cpu_calls": 336,
+      "cpu_probe_hits": 0,
+      "cpu_probe_factors": 0,
+      "gpu_seconds": 0.0,
+      "main": {
+        "factors": 0,
+        "reuse": 0,
+        "max_l1_W": 0.0
+      },
+      "probe": {
+        "factors": 0,
+        "reuse": 0,
+        "max_l1_W": 0.0
+      }
+    },
+    "clock": {
+      "target_K": 0.01,
+      "max_indicator_K": 0.05639395762017345,
+      "over_target": 3,
+      "floor_hits": 5,
+      "steps": 167
+    },
+    "resolved": true,
+    "steps": 168,
+    "peak_C": 53.42548753293151,
+    "drop_mV": 22.155399234866803,
+    "copper_W": 0.1772431938788742,
+    "projected_W": 0.17724319387887416,
+    "max_step_balance_W": 5.419664717010164e-12,
+    "field_output": true,
+    "cell_mm": 1.5,
+    "pixel_mm": 0.15,
+    "source_edge_detail": {
+      "active": true,
+      "method": "overlap",
+      "windows": 22,
+      "halo": 2,
+      "pad_mm": 1.5999999999999999,
+      "pitch_mm": [
+        0.09363295880149813,
+        0.09363295880149813
+      ],
+      "step_mm": 0.09363295880149813,
+      "mixed_cells": 957,
+      "selected_cells": 1984,
+      "promoted_cells": 1939,
+      "corner_pixels": 0,
+      "straight_pixels": 0
+    },
+    "requested_mesh": {
+      "solver": "auto",
+      "max_level": 2,
+      "max_extra_level": 2,
+      "halo": 2,
+      "source_edge_detail": true
+    }
+  },
+  "small_archived_input": {
+    "runtime_environment": "windows",
+    "repeats": 2,
+    "status": "passed",
+    "summary": [
+      {
+        "route": "pulse",
+        "threads": 1,
+        "backend": "jacobi",
+        "status": "passed",
+        "samples": 2,
+        "median_s": 1.5480469499999572,
+        "min_s": 1.5479119999999966,
+        "max_s": 1.5481818999999177,
+        "max_error_K": 0.0,
+        "max_residual_scaled": 3.029839735477106e-13,
+        "mean_active_cores_median": 0.9992429569111689,
+        "fallback": [
+          "cpu_thread_limit"
+        ],
+        "max_peak_rss_bytes": 111579136.0,
+        "mesh_solvers": [
+          "cg"
+        ],
+        "reference_mesh_solvers": [
+          "cg"
+        ],
+        "solver_changed": false,
+        "scaling_excluded": "mixed pulse workload",
+        "main_team_samples": 0,
+        "main_unsampled_trials": 2,
+        "main_min_observed_threads": null
+      },
+      {
+        "route": "pulse",
+        "threads": 2,
+        "backend": "jacobi",
+        "status": "passed",
+        "samples": 2,
+        "median_s": 2.5910634499999787,
+        "min_s": 2.585614699999951,
+        "max_s": 2.5965122000000065,
+        "max_error_K": 1.9206858326015208e-13,
+        "max_residual_scaled": 3.0298011728477213e-13,
+        "mean_active_cores_median": 0.8442516811347971,
+        "fallback": [
+          "cpu_thread_limit"
+        ],
+        "max_peak_rss_bytes": 112332800.0,
+        "mesh_solvers": [
+          "cg"
+        ],
+        "reference_mesh_solvers": [
+          "cg"
+        ],
+        "solver_changed": false,
+        "scaling_excluded": "mixed pulse workload",
+        "main_team_samples": 0,
+        "main_unsampled_trials": 2,
+        "main_min_observed_threads": null
+      }
+    ]
+  }
+}

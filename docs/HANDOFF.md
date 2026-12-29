@@ -4,9 +4,30 @@
 
 ## L 版交接
 
+**当前交付为 Windows x64 L3 完整版。** [源码 fe943a8](https://github.com/sunt26117-cmyk/PCB-thermal/commit/fe943a8d8fb512f34752d37e8bcf30f2a9fb7276) · [下载完整 ZIP](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680887/artifacts/18191159732) · [构建与验证](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680887) · [成品数据与校验值](handoff/desktop/win64l3-exe.json)。GitHub Actions 下载需要登录且有保留期。解压后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，核对标题 `v1.0 L3 · 完整版`。完整包内置 MKL、AMGCL、STEP 和 cuDSS，AMGX 使用单独的可信运行库。发布物与源码分开保存。
+
+EXE 为 937,073,889 字节，SHA-256 为 `09bfbb9ef7b8a66cfbaab1f44acd5d3aff6fe0ec6cd339f93bf0bfc4ed2017fd`。在 PowerShell 中使用 `Get-FileHash -Algorithm SHA256 .\BLDC_PCB_Thermal_v1.0.exe`。整包与合并分卷的 ZIP 压缩方式不同，请优先核对 EXE。
+
+同一源码已通过[桌面窗口和仿真](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680692)、[原生 CPU](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632763151)和[通用检查](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680725)。本地前端 209/209。Windows Server 2022 两物理核用成品 EXE 对公开 BLDC 板通流 8 A、加热 2 s。两个工况均为智能加密、仅 CPU、自动选型和自动时间步。采样分子为观察到双线程的次数，分母为对应求解次数。
+
+| 工况 | 热节点 | 非零元 | 前置稳态 | 瞬态主步 | 接受步 | 用时 | 板峰温 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 仅通流 | 655,627 | 4,565,857 | 11/11 | 70/70 | 35 | 55.81 s | 25.734 °C |
+| 六颗 MOS 各加 1 W，铜边细化 | 1,095,276 | 7,587,654 | 13/13 | 336/336 | 168 | 210.61 s | 53.425 °C |
+
+大算例含 4 次短步求解，最大步热平衡差 5.42 × 10⁻¹² W。两行工况不同，不能相除求加速比。成品另通过 WebView2 原生窗口、STEP 实体读取、3D 切层与恢复、工程库重启免重算和回收站还原检查。
+
 **L3 更新**　桌面智能加密增加了[非整数边长比下的热源铜边细化](pcb2-focus.md#l3-热源铜边对照)。沿用实验开关，默认关闭。0.25 mm 基础格与 0.10 mm 铜图配对时，按实际交叠面积识别只覆盖条带或角部的铜，保留 4∶1 对齐时原有的热接触修正。初算和结果记录目标等级、实际小格尺寸与回退原因。参见[启动说明](win64l-start.txt)、[112 万节点性能对照](win64l-large-board.md#112-万热节点的单次冷启动)和[实板对照数据](handoff/desktop/pcb2-source-overlap.json)。
 
-**后续重点**　182.65 万行的 PCB2 压力试验换步长时触发 AMGCL 主存预算保护。核查时分开看预条件器、实际线程采样和迭代数。不要通过绕过内存预算提高速度。公开 BLDC 板的登记网格 R9 在 0、10、35 A 下达到内部温差要求，仍需单独检查留出工况、150 °C 搜索和规则参考收敛。不得据此给出额定载流。
+### L3 接手顺序
+
+1. **大板内存与速度。** 先看 [182 万节点回退](win64l-large-board.md#182-万节点的内存回退实测)和[脱敏记录](handoff/desktop/pcb2-upper-budget.json)。2 s 仿真完成。前 4 次主步 AMGCL 后触发主存保护，随后 312 次对角预条件 PCG 均采到双线程。严格性能验收标记为回退。优先检查换步长时的旧层级释放、临时矩阵峰值和自动步长下限，保留现有内存保护。
+2. **公开板温差与载流。** [R9](v24-blocks.md)在 0、10、35 A 下达到嵌套网格内部温差要求。继续跟进[固定网格留出工况与两档独立搜索](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52620945876)，分别验 20、36 A 及 150 °C 夹逼区间。此前[独立交叉对照](v24-cross-check.md)的 0.25 mm 公共场仍超 1 K，原规则参考未收敛。保留 `formal_pass=false`，禁止据此给出额定载流。
+3. **真实硬件。** 继续在 4、8、16 物理核的 Windows 电脑及有独显的电脑上做同工况、同精度配对复测。当前两物理核成绩仅代表该环境，GPU 仍需实卡验证。不要把无显卡回退检查当成硬件测速。
+
+PCB2 私有工程与逐格回放独立交付，未提交原图、工程或坐标。解压后用“工程 → 打开工程 JSON…”载入 `869664/standard.json`。选择“初算并推荐”后，在“高级设置 · 求解器与时间步”复核仅 CPU 和时间步，再点“运行电热耦合”。`1122462` 供加密对照，`1261848` 用于 L3 热源铜边复核。第三组仅实测标准档。私有板测试假设 8 A、六颗 MOS 各 1 W，不代表实际工况。
+
+### L2 及更早版本记录
 
 **Windows L2 完整版**　[`613b538` 构建](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624994420) · [完整 ZIP](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624994420/artifacts/18189326898) · [实测与校验值](handoff/desktop/win64l2-exe.json)。Actions 下载有保留期。解压后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，窗口显示 `v1.0 L2 · 完整版`。937,066,011 字节，EXE SHA-256 为 `b96ec8cef82fd500618f1a0e04b4849c7878a0cb4736dca725d38cb987d526c8`。仅完整 ZIP 和分卷合并 ZIP 的压缩格式有差别，核对时优先使用解压后的 EXE 摘要。
 
@@ -31,7 +52,7 @@
 | 任务 | 本次范围与结论 |
 |---|---|
 | P0-A 局部与整板 | [Gerber 局部重采样](v24-source-patch.md)已接入指定工况的整板迭代。六窗最差差值降至 0.90 K 以内。[规则参考](v24-reference-stages.md)原始 0.50/0.25 mm 的 10 A 最大差仍为 8.573616 K。 |
-| P0-B 150 °C 反推 | [工程试算](v24-engineering.md)与[登记孔缘的独立搜索](v24-blocks.md)已执行。后者两档区间最坏偏差为 0.30349%，但 35 A 全场未达 1 K。[2,800 万行规则参考](v24-uniform.md)仍有局部误差。保留 `formal_pass=false`，不得据此给出额定电流。 |
+| P0-B 150 °C 反推 | 早期双档搜索区间最坏偏差为 0.30349%。[R9](v24-blocks.md) 在 35 A 下最大差降至 0.979309 K。[2,800 万行规则参考](v24-uniform.md)仍有局部误差。保留 `formal_pass=false`，载流上限仍待独立验证。 |
 | P0-C Windows | [公开板九次验证](handoff/desktop/win64l-cpu-final.json)用原生 Windows x64 两物理核，标准档 2.66×，快速预估 4.63×。4、8、16 物理核的本机性能仍需对应硬件。 |
 | P0-C GPU | [可选 AMGX](amgx-large-board.md)已接独立自检、桌面选择、同一步 CPU 回退和[配对基准](amgx-benchmark.md)。完整版内置 cuDSS，AMGX 使用可信外部库。K 版 RTX 5060 记录限于旧版与当时的网格，新版硬件速度和显存仍待实卡确认。 |
 | P1 信号与标定 | [金属化槽的回流路径](si-plated-slots.md)、[PWM 波形比对](si-measurement.md)已实现。仍需真实连接器、回流、端接和示波器波形。热仿真须核对成品铜厚、孔铜、叠层、焊盘和实际损耗，详见[工况审查](thermal-input-review.md)。 |

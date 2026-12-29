@@ -1,0 +1,80 @@
+{
+  "status": "fallback",
+  "platform": "linux",
+  "wall_s": 1274.2774449979916,
+  "mean_active_cores": 1.7294026771018247,
+  "peak_rss_bytes": 2777972736.0,
+  "metrics": {
+    "resolved": true,
+    "peak_C": 53.08153229054673,
+    "board_peak_C": 53.08153229054673,
+    "sample_s": 2.0,
+    "max_drop_mV": 20.7337780215701,
+    "copper_W": 0.16587022416099573,
+    "projected_W": 0.1658702241609957,
+    "kcl_error_A": 6.588365408788377e-10,
+    "power_error_W": 4.566069744527113e-13,
+    "exceeded": false,
+    "first_exceeded": null,
+    "substeps_accepted": 161,
+    "thermal_mesh": "quadtree",
+    "balance_W": 4.243716489327198e-12,
+    "max_step_balance_W": 4.243716489327198e-12
+  },
+  "auto_time_step": {
+    "target_K": 0.01,
+    "max_indicator_K": 0.012798346373589462,
+    "over_target": 1,
+    "floor_hits": 2,
+    "steps": 160
+  },
+  "solver_selection": {
+    "requested": "auto",
+    "selected": "cg",
+    "auto_reason": null,
+    "auto_cpu_skip": null,
+    "auto_cpu_limit": null,
+    "budget_fallback": "cg"
+  },
+  "purpose": "Memory fallback stress only. Linux laboratory adapter with two native threads under a two-core quota. Other work ran concurrently. Not a speed comparison or Windows default selection.",
+  "memory_limit_bytes": 8589934592,
+  "conditions": {
+    "unmeasured": true,
+    "current_A": 8,
+    "heat_s": 2,
+    "cool_s": 0,
+    "per_mos_W": 1,
+    "ambient_C": 25,
+    "pixel_mm": 0.1,
+    "electrical_cell_mm": 0.2,
+    "thermal_cell_mm": 1,
+    "mesh_request": {
+      "enabled": true,
+      "load_focus": true,
+      "solver": "auto",
+      "max_extra_level": 2,
+      "max_level": 3,
+      "halo": 2
+    }
+  },
+  "transient_iterations": 322,
+  "native_amg": {
+    "rows": 1826472,
+    "nnz": 12527380,
+    "calls": 20,
+    "steady_calls": 16,
+    "steady_team_samples": 16,
+    "steady_min_observed_threads": 2,
+    "main_team_samples": 316,
+    "main_min_observed_threads": 2,
+    "main_amg_samples": 4,
+    "main_amg_threads": 2,
+    "main_diagonal_samples": 312,
+    "main_diagonal_threads": 2,
+    "diagonal_calls": 312,
+    "fallback": "AMGCL host budget",
+    "fallback_code": "memory_budget",
+    "memory_pauses": 1
+  },
+  "leaves": 304412
+}
