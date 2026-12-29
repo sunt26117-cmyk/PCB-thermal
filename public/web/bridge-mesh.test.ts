@@ -21,7 +21,7 @@ test('a slow desktop startup cannot switch to the absent web worker and reconnec
     if (path === '/health') return Response.json({service:'bldc-pcb-thermal-desktop', mode:'native-64bit'});
     assert.equal(path, '/api/native-info');
     if (++attempts === 1) throw new Error('slow startup');
-    return Response.json({native:true, token:'private', cpus:2, build_label:'v1.0 L · 完整版'});
+    return Response.json({native:true, token:'private', cpus:2, build_label:'v1.0 L1 · 完整版'});
   };
   await runInNewContext(source, {
     window:api, document, fetch, AbortController, URLSearchParams,
@@ -36,7 +36,7 @@ test('a slow desktop startup cannot switch to the absent web worker and reconnec
   await Promise.all([retry.onclick(), api.restartThermalEngine()]);
   assert.equal(attempts, 2);
   assert.equal(api.__NATIVE_DESKTOP__, true);
-  assert.equal(badge.textContent, 'v1.0 L · 完整版');
+  assert.equal(badge.textContent, 'v1.0 L1 · 完整版');
   assert.equal(status.dataset.state, 'ready');
   assert.equal(retry.hidden, true);
   assert.deepEqual(timers, [3000,120000,120000]);

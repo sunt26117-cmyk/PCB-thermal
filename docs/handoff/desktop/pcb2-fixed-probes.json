@@ -1,0 +1,89 @@
+{
+  "scope": "Private PCB2 8 A, 6 x 1 W, 2 s, CPU automatic, quick estimate, high precision at 100 mV. Added metal enclosure. One run per version, two OpenMP threads on Linux x86_64. No rating.",
+  "enclosure": {
+    "mode": "metal",
+    "length": 70.0,
+    "width": 90.0,
+    "height": 15.0,
+    "wall": 1.0,
+    "density": 2700.0,
+    "specific": 900.0,
+    "conductivity": 200.0,
+    "inside": 8.0,
+    "outside": 15.0
+  },
+  "baseline": {
+    "wall_s": 454.8709925739968,
+    "mean_active_cores": 1.3239882753394725,
+    "peak_rss_bytes": 1767264256.0,
+    "event_probes": 65,
+    "main": {
+      "calls": 161,
+      "team_samples": 161,
+      "min_observed_threads": 2
+    },
+    "probe_calls": 131,
+    "probe_samples_2T": 0,
+    "main_setup_and_linear_s": 156.71969395402994,
+    "probe_setup_and_linear_s": 222.9380862199323,
+    "total_probe_s": 241.2502590540098,
+    "cpu": {
+      "cpu_probe_factors": 0,
+      "cpu_probe_hits": 0
+    },
+    "metrics": {
+      "peak_C": 52.751547796644545,
+      "board_peak_C": 52.751547796644545,
+      "exceeded": false,
+      "max_drop_mV": 20.736959515510573,
+      "copper_W": 0.1658956761364194,
+      "projected_W": 0.1658956761364194,
+      "max_step_balance_W": 8.846257060213247e-13,
+      "substeps_accepted": 65
+    }
+  },
+  "candidate": {
+    "wall_s": 271.2459189640067,
+    "mean_active_cores": 1.7103305071755215,
+    "peak_rss_bytes": 1730224128.0,
+    "event_probes": 65,
+    "main": {
+      "calls": 161,
+      "team_samples": 161,
+      "min_observed_threads": 2
+    },
+    "probe_calls": 131,
+    "probe_samples_2T": 131,
+    "main_setup_and_linear_s": 118.94235034903977,
+    "probe_setup_and_linear_s": 77.78749923598662,
+    "total_probe_s": 90.85422350397857,
+    "cpu": {
+      "cpu_probe_native_calls": 131,
+      "cpu_probe_min_threads": 2,
+      "cpu_probe_team_samples": 131,
+      "cpu_probe_iterations": 1486,
+      "cpu_probe_factors": 24,
+      "cpu_probe_hits": 37,
+      "cpu_probe_predictions": 63
+    },
+    "metrics": {
+      "peak_C": 52.75154779664459,
+      "board_peak_C": 52.75154779664459,
+      "exceeded": false,
+      "max_drop_mV": 20.73695951438606,
+      "copper_W": 0.16589567611844308,
+      "projected_W": 0.16589567611844308,
+      "max_step_balance_W": 2.7267077484793845e-12,
+      "substeps_accepted": 65
+    }
+  },
+  "speed_ratio": 1.6769689819162088,
+  "identical_step_sequence": true,
+  "field_max_K": {
+    "powered_0": 5.767764044151136e-11,
+    "probes_0": 5.715250495086366e-11,
+    "aux_0": 5.328515406688439e-13,
+    "display_0": 9.313225746154785e-10
+  },
+  "power_end_p95_K": 7.926104217403918e-12
+}

@@ -1,8 +1,10 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L 版基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
+**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L / L1 基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
 
 ## L 版交接
+
+**L1 更新**　固定金属外壳开启高精度越限定位时，旧版虽有多核主步，额外的中点探测仍在单核求解。L1 给主步和探测分别分配原生分块 PCG，保留前置稳态 Schur 补，在运行详情分开显示实测线程。PCB2 追加外壳、100 mV 阈值的两核单次对照中，161 次主步与 131 次探测线性求解全部实测双线程，耗时从 454.87 s 降到 271.25 s，末态最大差 5.77×10⁻¹¹ K。[结果和复现](win64l-large-board.md#l1-追加对照--固定金属外壳和高精度越限定位) · [数据](handoff/desktop/pcb2-fixed-probes.json)。
 
 **大板 CPU 的结论**　按用户提供的 PCB2 图纸重建通电 2 s、冷却 0 s 工程，电流假设为 8 A，六个器件各 1 W。两核 Linux x64 每档跑三次。旧版单线程中位 662.03 s，新版标准档 225.01 s，快速预估 168.31 s。标准档与旧版 162 个接受步逐项一致，2 s 原生温度最大差 9.08×10⁻¹¹ K。快速预估接受 65 步，末态最大差 0.001548 K。详见[数据](handoff/desktop/pcb2-pulse-l.json)。这些数字反映指定工况下的计算性能，原板实际电流、功耗和热边界须由工程确认。
 

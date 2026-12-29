@@ -2,6 +2,12 @@ name: Windows x64 full build
 
 on:
   workflow_dispatch:
+    inputs:
+      split_download:
+        description: Also provide a three-part ZIP for clients with a per-file transfer cap
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -245,3 +251,60 @@ jobs:
           name: windows-x64-full-evidence
           if-no-files-found: ignore
           path: windows-full/evidence/
+      - name: Prepare optional short-lived download parts from the tested files
+        if: inputs.split_download
+        shell: python
+        run: |
+          from hashlib import sha256
+          from pathlib import Path
+          from tempfile import TemporaryFile
+          from zipfile import ZipFile
+
+          root = Path('windows-full')
+          release = ['BLDC_PCB_Thermal_v1.0.exe', 'check_multicore.cmd', 'START-HERE.txt', 'SHA256SUMS.txt']
+          files = [root / 'release' / name for name in release]
+          files.extend(sorted(p for p in (root / 'evidence').rglob('*') if p.is_file()
+                              and not any(s.startswith('.') for s in p.parts)))
+          with TemporaryFile() as stream:
+              with ZipFile(stream, 'w') as archive:
+                  for path in files:
+                      archive.write(path, path.relative_to(root).as_posix())
+              length = stream.tell()
+              chunk = (length + 2) // 3
+              stream.seek(0)
+              digest = sha256()
+              for index in range(1, 4):
+                  with Path(f'windows-full.zip.00{index}').open('xb') as part:
+                      remaining = min(chunk, length-stream.tell())
+                      while remaining:
+                          data = stream.read(min(8 << 20, remaining))
+                          if not data:
+                              raise IOError('Short read of the tested package')
+                          digest.update(data)
+                          part.write(data)
+                          remaining -= len(data)
+              print(f"Three-part ZIP, {length} bytes, SHA-256 {digest.hexdigest()}")
+      - uses: actions/upload-artifact@v4
+        if: inputs.split_download
+        with:
+          name: windows-x64-full-part1
+          path: windows-full.zip.001
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: inputs.split_download
+        with:
+          name: windows-x64-full-part2
+          path: windows-full.zip.002
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: inputs.split_download
+        with:
+          name: windows-x64-full-part3
+          path: windows-full.zip.003
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

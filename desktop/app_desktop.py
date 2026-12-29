@@ -92,7 +92,7 @@ def desktop_edition(base: Path, frozen: bool) -> str:
 
 
 EDITION = desktop_edition(PATHS['base'], bool(getattr(sys, 'frozen', False)))
-BUILD_LABEL = f'v1.0 L · {EDITION}'
+BUILD_LABEL = f'v1.0 L1 · {EDITION}'
 
 if str(PATHS["solver"]) not in sys.path:
     sys.path.insert(0, str(PATHS["solver"]))
