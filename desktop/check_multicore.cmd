@@ -13,8 +13,20 @@ set "REPORTS=%LOCALAPPDATA%\PCB-Thermal\cpu-check"
 if not exist "%REPORTS%\" mkdir "%REPORTS%"
 if not exist "%REPORTS%\" exit /b 1
 set "REPORT=%REPORTS%\CPU-%RANDOM%-%RANDOM%"
+set "OPTION="
+if /i "%~1"=="--large-pulse" goto large
+echo 1. 常规网格（10 万节点，默认）
+echo 2. 大板脉冲（约 87 万节点，含 2 线程原生求解验证）
+choice /c 12 /n /d 1 /t 10 /m "请选择测试 [1/2]，10 秒后自动运行常规网格。"
+if errorlevel 3 exit /b 1
+if errorlevel 2 goto large
+if errorlevel 1 goto run
+exit /b 1
+:large
+set "OPTION=--large-pulse"
+:run
 echo 正在测试本机多核求解速度与精度。首次启动需要解包，请耐心等待。
-start "" /wait "%APP%" --cpu-check --repeats 3 --report "%REPORT%.json" --summary-file "%REPORT%.txt"
+start "" /wait "%APP%" --cpu-check %OPTION% --repeats 3 --report "%REPORT%.json" --summary-file "%REPORT%.txt"
 set "RC=%ERRORLEVEL%"
 if exist "%REPORT%.txt" type "%REPORT%.txt"
 if exist "%REPORT%.json" echo 详细报告 "%REPORT%.json"

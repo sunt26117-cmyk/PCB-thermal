@@ -1,6 +1,7 @@
 """Measure desktop CPU scaling with fresh workers and independent numerical checks.
 
 Default: an analytic 100,000-node thermal grid, both direct and iterative routes.
+Use --large-pulse to verify the desktop 2/4/8-thread transient CPU kernels.
 Use --pulse for the long BLDC VIN test or --smoke to check the pulse harness.
 Only native Windows x64 runs can produce Windows scaling ratios.
 """
@@ -38,6 +39,10 @@ from pcbthermal.cpu_policy import cpu_profile, native_library_path
 WINDOWS = sys.platform == 'win32' and ctypes.sizeof(ctypes.c_void_p) == 8 and sysconfig.get_platform() == 'win-amd64'
 TEAMS = (1, 2, 4, 8)
 RESIDUAL_LIMIT = 1e-10
+LARGE_ROWS, LARGE_NNZ = 869_664, 6_013_702
+# Product dt*weight controls the production preconditioner reuse window.
+LARGE_STEPS = ((.001, .5, 'short'), (.01, .5, 'setup'), (.02, .5, 'reuse'),
+               (.005, 1., 'reuse'), (.0025, 1., 'reuse'), (.021, .5, 'setup'))
 
 
 def runtime_environment():
@@ -134,6 +139,117 @@ def matrix_sample(route, row, bench):
             factor.close()
     row.update(wall_s=perf_counter()-wall, cpu_s=process_time()-cpu)
     row.update(hw.verify_solution(matrix, rhs, result, exact), peak_C=float(result.max()+25.))
+
+
+def verify_large_native(stats, team):
+    """Only measured PCG work counts. A serial retry must fail the self-check."""
+    hw.require(team in (2, 4, 8) and stats.get('large_board') is True
+               and stats.get('step_reuse') is True, 'Large pulse CPU route not selected')
+    for key in ('fallback', 'memory_pauses', 'short_retries', 'short_unavailable',
+                'diagonal_calls', 'chebyshev_fallback'):
+        hw.require(not stats.get(key), f'Large pulse fallback: {key}={stats.get(key)}')
+    expected = dict(threads=team, team_source='preconditioner', min_observed_threads=team,
+                    amg_threads=team, short_threads=team, team_samples=6, amg_samples=5,
+                    short_samples=1, calls=5, short_calls=1, setups=2, chebyshev_setups=2,
+                    reused_time_steps=3)
+    for key, value in expected.items():
+        hw.require(stats.get(key) == value, f'Expected {key}={value}, observed {stats.get(key)}')
+
+
+def large_sequence(row, bench, conductance):
+    """Manufactured fixed thermal network. Time only the linear solves and cleanup."""
+    import numpy as np
+    from scipy import sparse
+    from adaptive.coupled import JacobiCG
+    from nonlinear_step import PicardStepper
+
+    n, team = conductance.shape[0], row['threads']
+    mass = np.linspace(.001, .004, n)
+    mode = np.sin(np.arange(n)*.031)
+    seed = np.zeros(n)
+    stages = row['stages'] = []
+    data = dict(runMode='pulse', ambient=25., nonlinear={}, electrical=dict(
+        action='coupled', thermal_mode='smart', transient_backend='cpu',
+        auto_time_step=True, large_board_cpu=True))
+    # Only the linear stage is exercised. Its RHS comes from the analytic field.
+    def load(matrix, index):
+        exact = .1 + (.03 + index*.001)*mode
+        return matrix @ exact, exact
+
+    net = SimpleNamespace(mesh=True, iterative=True, K=conductance,
+                          boundary=SimpleNamespace(law=None, variable=False))
+    stats = None
+    elapsed = used = 0.
+    with ExitStack() as stack:
+        if team > 1:
+            stats = row['native'] = bench.engine._large_pulse_stats(data, dict(net=net, joule=load), None)
+            hw.require(stats and not stats.get('fallback') and stats['threads'] == team,
+                       'Large pulse admission failed or thread budget changed')
+            stepper = stack.enter_context(PicardStepper(net, None, data, None, {}, joule=load))
+            stepper.log['native_amg'] = stats
+        for index, (dt, weight, phase) in enumerate(LARGE_STEPS):
+            matrix = (sparse.diags(mass/dt) + weight*conductance).tocsr()
+            rhs, exact = load(matrix, index)
+            stage = dict(dt_s=dt, weight=weight, phase=phase if stats else 'reference')
+            if stats:
+                prior = stats.copy()
+                iterations = stepper.log.get('cg_iterations', 0)
+            cpu, wall = process_time(), perf_counter()
+            if stats:
+                seed = stepper._cpu_solve(matrix, rhs, 0, (dt, weight), None, seed)
+            else:
+                factor = JacobiCG(matrix)
+                seed = factor.solve(rhs, initial=seed)
+                stage['cg_iterations'] = factor.iterations
+                del factor
+            stage.update(wall_s=perf_counter()-wall, cpu_s=process_time()-cpu)
+            elapsed += stage['wall_s']
+            used += stage['cpu_s']
+            stages.append(stage)
+            stage.update(hw.verify_solution(matrix, rhs, seed, exact))
+            if stats:
+                stage.update(observed_threads=stats.get('actual_threads'),
+                             cg_iterations=stepper.log['cg_iterations'] - iterations)
+                counter = {'short': 'short_calls', 'setup': 'setups', 'reuse': 'reused_time_steps'}[phase]
+                hw.require(stats.get(counter, 0) == prior.get(counter, 0)+1
+                           and stats.get('team_samples', 0) == prior.get('team_samples', 0)+1
+                           and stage['observed_threads'] == team,
+                           f'Stage {index+1} lacks verified {team}T {phase} work')
+            del matrix
+        cpu, wall = process_time(), perf_counter()
+    row.update(wall_s=elapsed+(perf_counter()-wall), cpu_s=used+(process_time()-cpu),
+               cg_iterations=sum(s['cg_iterations'] for s in stages),
+               max_error_K=max(s['max_error_K'] for s in stages),
+               residual_scaled=max(s['residual_scaled'] for s in stages))
+    if stats:
+        verify_large_native(stats, team)
+    row['backend'] = 'amgcl+short_omp' if stats else 'scipy-jacobi'
+
+
+def large_sample(row, bench):
+    from scipy import sparse
+    from adaptive import native_amg
+
+    team = row['threads']
+    row.update(nodes=LARGE_ROWS, nnz=LARGE_NNZ)
+    if team > 1:
+        hw.require(WINDOWS and row['dll_sha256'].get('amg_cpu.dll'), 'Windows x64 and amg_cpu.dll required')
+        lib = native_amg._load_library()
+        hw.require(all(hasattr(lib, name) for name in ('solve_current', 'solve_diagonal_short', 'last_kernel_threads')),
+                   'The installed AMGCL library lacks large pulse support')
+    # Bound CSR construction, stage matrices and vectors before allocation.
+    # Native setup and reuse independently recheck the current process RSS.
+    required = bench.memory.process_rss_bytes() + 96*LARGE_NNZ + 192*LARGE_ROWS
+    if team > 1:
+        required += 200*LARGE_NNZ + 256*LARGE_ROWS
+    ok, row['host_budget'] = bench.memory.check_desktop_budget('large_cpu_benchmark', required)
+    hw.require(ok, 'Insufficient memory budget for the large thermal operator')
+    # Symmetric, strictly diagonally dominant seven-band graph. No artwork.
+    k = sparse.diags([-.20, -.10, -.15, 1., -.15, -.10, -.20],
+                     [-36636, -336, -1, 0, 1, 336, 36636], shape=(LARGE_ROWS, LARGE_ROWS), format='csr')
+    hw.require(k.nnz == LARGE_NNZ and native_amg.supported_size(k, large=True)
+               and not native_amg.supported_size(k), 'Unexpected large thermal matrix')
+    large_sequence(row, bench, k)
 
 
 def pulse_input(args, bench):
@@ -273,6 +389,8 @@ def worker(args):
                        mkl_unavailable=None if fvm.USE_PARDISO else reason)
             if args.worker == 'pulse':
                 pulse_sample(args, row, bench)
+            elif args.worker == 'large_pulse':
+                large_sample(row, bench)
             else:
                 matrix_sample(args.worker, row, bench)
             row.update(pardiso=fvm.pardiso_stats(), mkl_pool_limit=fvm.current_mkl_threads(),
@@ -307,6 +425,8 @@ def launch(args, folder, number, route, team):
         cmd.append('--pulse')
     if args.smoke:
         cmd.append('--smoke')
+    if route == 'large_pulse':
+        cmd.append('--large-pulse')
     if args.load_focus:
         cmd.append('--load-focus')
     for key in ('board', 'request', 'amgcl_dir'):
@@ -373,8 +493,10 @@ def summarize(samples, repeats):
                          fallback=sorted({r['fallback'] for r in rows if r.get('fallback')}))
             if all(r.get('peak_rss_bytes') is not None for r in rows):
                 entry['max_peak_rss_bytes'] = max(r['peak_rss_bytes'] for r in rows)
+            if route == 'large_pulse' and team > 1:
+                entry['min_observed_threads'] = min((r.get('native') or {}).get('min_observed_threads', 0) for r in rows)
             # Do not attribute backend changes, mixed pulse work or a fallback to scaling.
-            if not entry['fallback'] and entry['backend'] in ('MKL-Pardiso', 'amgcl') and route != 'pulse':
+            if not entry['fallback'] and entry['backend'] in ('MKL-Pardiso', 'amgcl') and route in ('direct', 'iterative'):
                 first = 1 if route == 'direct' else 4
                 key = next(iter(config))
                 excluded = next(filter(None, map(scaling_exclusion, rows)), None)
@@ -388,6 +510,42 @@ def summarize(samples, repeats):
                     entry['scaling_excluded'] = f'no matching {first}T reference'
         table.append(entry)
     return table
+
+
+def large_pulse_verdict(report):
+    """Return a reason if the whole Windows exercise cannot be certified."""
+    if report['status'] != 'passed':
+        return 'One or more large-pulse samples failed or used inconsistent backends'
+    if ENVIRONMENT != 'windows' or any(r.get('runtime_environment') != 'windows' for r in report['samples']):
+        return 'Native Windows x64 not verified'
+    teams = report['teams']
+    if 2 not in teams:
+        return 'At least two available CPU threads required'
+    if 1 not in teams or Counter(r['threads'] for r in report['samples']) != Counter(teams * report['repeats']):
+        return 'Incomplete set of pulse samples'
+    for r in report['samples']:
+        team = r['threads']
+        if (r.get('route') != 'large_pulse' or r.get('nodes') != LARGE_ROWS or r.get('nnz') != LARGE_NNZ
+                or len(r.get('stages', [])) != len(LARGE_STEPS) or r.get('fallback')):
+            return 'Unexpected large pulse workload or fallback'
+        if team == 1:
+            if r['backend'] != 'scipy-jacobi' or r.get('native'):
+                return 'Expected single-thread SciPy reference'
+        else:
+            if r['backend'] != 'amgcl+short_omp' or not r.get('dll_sha256', {}).get('amg_cpu.dll'):
+                return 'Missing native large-pulse solver or DLL fingerprint'
+            try:
+                verify_large_native(r.get('native') or {}, team)
+            except RuntimeError as exc:
+                return str(exc)
+        for stage, (dt, weight, phase) in zip(r['stages'], LARGE_STEPS):
+            if (stage.get('dt_s') != dt or stage.get('weight') != weight
+                    or stage.get('phase') != (phase if team > 1 else 'reference')
+                    or (team > 1 and stage.get('observed_threads') != team)
+                    or not 0 <= stage.get('residual_scaled', math.inf) <= RESIDUAL_LIMIT
+                    or not 0 <= stage.get('max_error_K', math.inf) <= hw.MAX_ERROR_K):
+                return 'Missing stage evidence or invalid solution'
+    return None
 
 
 def measured_choices(table):
@@ -421,8 +579,13 @@ def readout(report):
             continue
         lines.append(f"{label}  {row['median_s']:.4f} s  {row['mean_active_cores_median']:.2f} 核  "
                      f"{row['max_error_K']:.3g} K  {row['max_residual_scaled']:.3g}"
+                     + (f"  实测最低 {row['min_observed_threads']} 线程" if 'min_observed_threads' in row else '')
                      + ('  有回退' if row['fallback'] else ''))
-    if report['grid_recommendations']:
+    if report.get('case') == 'large_pulse':
+        lines.append('大板脉冲多核验证通过。每轮核验 1 次短步、5 次 AMGCL 求解和 3 次变步长复用。'
+                     if report['large_pulse_verified'] else '未通过 Windows 大板多核验证，请检查线程上限、原生库和内存预算。')
+        lines.append('单线程使用 SciPy。不同求解器只列耗时。')
+    elif report['grid_recommendations']:
         lines.append('10 万节点测试建议，仅供同类问题参考，不自动修改工程或系统设置。')
         for name, pick in report['grid_recommendations'].items():
             lines.append(f"{name}  {pick['threads']}T  相对 {pick['reference_threads']}T 为 {pick['speedup']:.2f} 倍")
@@ -435,13 +598,16 @@ def run(args):
     profile = cpu_profile()
     levels = [n for n in TEAMS if n <= profile['threads']]
     case = 'smoke' if args.smoke else 'request' if args.request else 'bldc' if args.pulse or args.board else 'grid'
-    routes = ('direct', 'iterative') if case == 'grid' else ('pulse',)
+    if args.large_pulse:
+        case, routes = 'large_pulse', ('large_pulse',)
+    else:
+        routes = ('direct', 'iterative') if case == 'grid' else ('pulse',)
     report = dict(case=case, utc=datetime.now(timezone.utc).isoformat(), windows_x64=WINDOWS,
                   runtime_environment=ENVIRONMENT,
                   platform=platform.platform(), python=platform.python_version(), libraries=hw.library_inventory(),
                   profile=profile, repeats=args.repeats, teams=levels, skipped=[n for n in TEAMS if n not in levels],
-                  reference='manufactured solution' if case == 'grid' else 'first 1-thread run',
-                  residual_limit=RESIDUAL_LIMIT, max_error_limit_K=hw.MAX_ERROR_K if case == 'grid' else 1e-4,
+                  reference='first 1-thread run' if routes == ('pulse',) else 'manufactured solution',
+                  residual_limit=RESIDUAL_LIMIT, max_error_limit_K=1e-4 if routes == ('pulse',) else hw.MAX_ERROR_K,
                   samples=[])
     teams = sorted(set(levels + [profile['threads']])) if case == 'grid' else levels
     report['teams'] = teams
@@ -451,7 +617,7 @@ def run(args):
     with TemporaryDirectory(prefix='pcb-cpu-') as temporary:
         for i in range(args.repeats):
             # Test the actual direct-solver limit on 3/5/6/7-core hosts too.
-            # The native iterative DLL accepts only 4- and 8-thread teams.
+            # The default grid admits only 4/8T native teams. Large pulses also admit 2T.
             for n in teams if i % 2 == 0 else reversed(teams):
                 for route in routes:
                     if route != 'direct' and n not in levels:
@@ -477,13 +643,14 @@ def main(argv=None):
     case.add_argument('--board', type=Path, help='BLDC acceptance ZIP in a source kit')
     case.add_argument('--request', type=Path, help='Archived smart CPU pulse input.json')
     case.add_argument('--smoke', action='store_true', help='Small smart CPU pulse')
+    case.add_argument('--large-pulse', action='store_true', help='Synthetic 869664-row variable-step CPU check')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--load-focus', action='store_true', help='Require load focus on the reconstructed BLDC pulse')
     parser.add_argument('--amgcl-dir', type=Path, help='Trusted local absolute directory of built DLLs')
     parser.add_argument('--report', type=Path, required=True, help='New JSON output path')
     parser.add_argument('--summary-file', type=Path, help='New, human-readable UTF-8 text file')
     parser.add_argument('--no-pause', action='store_true', help=argparse.SUPPRESS)
-    parser.add_argument('--worker', choices=['direct', 'iterative', 'pulse'], help=argparse.SUPPRESS)
+    parser.add_argument('--worker', choices=['direct', 'iterative', 'pulse', 'large_pulse'], help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.load_focus and not (args.pulse or args.board):
@@ -500,6 +667,13 @@ def main(argv=None):
     report = run(args)
     table = report['summary'] = summarize(report['samples'], args.repeats)
     report['status'] = 'passed' if table and all(r['status'] == 'passed' for r in table) else 'failed'
+    if args.large_pulse:
+        error = large_pulse_verdict(report)
+        report['large_pulse_verified'] = error is None
+        if error:
+            report['error'] = error
+            report['status'] = 'failed'
+            print(error, flush=True)
     report['tested_threads'] = {route: sorted(r['threads'] for r in table if r['route']==route)
                                 for route in sorted({r['route'] for r in table})}
     report['windows_scaling_measured'] = any('speedup' in row for row in table)
@@ -512,7 +686,7 @@ def main(argv=None):
         with args.summary_file.open('x', encoding='utf-8-sig') as summary:
             summary.write(readout(report))
     print('Route       Team Backend              Median(s)      Max dT(K)   Max residual   Scaling')
-    names = {'amg': 'PyAMG-CG', 'jacobi': 'Jacobi-CG', 'amgcl': 'AMGCL'}
+    names = {'amg': 'PyAMG-CG', 'jacobi': 'Jacobi-CG', 'amgcl': 'AMGCL', 'short_omp': 'Short-PCG'}
     for row in table:
         backend = '+'.join(names.get(k, k) for k in row['backend'].split('+'))
         print(f"{row['route']:<11} {row['threads']:>3}T {backend:<20}", end=' ')

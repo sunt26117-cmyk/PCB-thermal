@@ -89,6 +89,67 @@ def check_load_focus():
         assert cpu.pulse_input(args, bench)['electrical']['adaptive_mesh']['load_focus'] is True
 
 
+def check_large_pulse():
+    # Real SciPy reference and independent FP64 checks on a tiny SPD network.
+    from scipy import sparse
+    matrix = sparse.diags([-.2, 1., -.2], [-1, 0, 1], shape=(64, 64), format='csr')
+    baseline = dict(threads=1)
+    cpu.large_sequence(baseline, bench, matrix)
+    assert baseline['backend'] == 'scipy-jacobi' and 'native' not in baseline
+    assert len(baseline['stages']) == 6 and baseline['cg_iterations'] > 0
+    assert baseline['residual_scaled'] <= 1.e-10 and baseline['max_error_K'] <= 1.e-7
+    with patch.object(bench.memory, 'check_desktop_budget', return_value=(False, {})), \
+            patch.object(sparse, 'diags', side_effect=AssertionError('Allocated before admission')):
+        try:
+            cpu.large_sample(dict(threads=1), bench)
+        except RuntimeError as exc:
+            assert 'budget' in str(exc)
+        else:
+            raise AssertionError('Skipped large pulse memory guard')
+
+    # Synthetic report records exercise attribution only, not kernel execution.
+    def record(team):
+        row = dict(baseline, threads=team, route='large_pulse', nodes=cpu.LARGE_ROWS, nnz=cpu.LARGE_NNZ,
+                   status='passed', runtime_environment='windows', mean_active_cores=1.,
+                   dll_sha256={'amg_cpu.dll': 'a'*64})
+        if team > 1:
+            row.update(backend='amgcl+short_omp', native=dict(
+                large_board=True, step_reuse=True, threads=team, team_source='preconditioner',
+                min_observed_threads=team, amg_threads=team, short_threads=team, team_samples=6,
+                amg_samples=5, short_samples=1, calls=5, short_calls=1, setups=2,
+                chebyshev_setups=2, reused_time_steps=3))
+            row['stages'] = [dict(stage, phase=key[2], observed_threads=team)
+                             for stage, key in zip(baseline['stages'], cpu.LARGE_STEPS)]
+        return row
+
+    with patch.object(cpu, 'ENVIRONMENT', 'windows'):
+        for teams in ([1, 2], [1, 2, 4, 8]):
+            rows = [record(team) for team in teams] * 3
+            report = dict(case='large_pulse', status='passed', teams=teams, repeats=3, samples=rows)
+            assert cpu.large_pulse_verdict(report) is None
+            table = cpu.summarize(rows, 3)
+            assert all('speedup' not in r and r['samples'] == 3 for r in table)
+            assert [r['min_observed_threads'] for r in table[1:]] == teams[1:]
+            text = cpu.readout(dict(report, summary=table, large_pulse_verified=True,
+                                    profile=dict(threads=teams[-1], available_physical=teams[-1]),
+                                    runtime_environment='windows'))
+            assert '实测最低 2 线程' in text and '大板脉冲多核验证通过' in text
+        assert cpu.large_pulse_verdict(dict(report, teams=[1], samples=[record(1)]*3))
+        for change in (dict(runtime_environment='wine'), dict(backend='amg'), dict(dll_sha256={}),
+                       dict(fallback='memory'), dict(stages=[]), dict(native={}), dict(nodes=100000)):
+            assert cpu.large_pulse_verdict(dict(report, samples=rows[:-1]+[dict(rows[-1], **change)]))
+        for change in (dict(team_samples=5), dict(min_observed_threads=1), dict(amg_threads=4),
+                       dict(reused_time_steps=2), dict(short_samples=0), dict(memory_pauses=1),
+                       dict(fallback='failed'), dict(chebyshev_fallback='missing')):
+            bad = dict(rows[-1], native=dict(rows[-1]['native'], **change))
+            assert cpu.large_pulse_verdict(dict(report, samples=rows[:-1]+[bad]))
+        for change in (dict(residual_scaled=1.e-8), dict(max_error_K=1.e-4),
+                       dict(observed_threads=1), dict(phase='setup'), dict(dt_s=.002)):
+            bad = deepcopy(rows[-1])
+            bad['stages'][0].update(change)
+            assert cpu.large_pulse_verdict(dict(report, samples=rows[:-1]+[bad]))
+
+
 def check_pulse(folder):
     raw = {k+'_0': np.ones(3) for k in ('powered', 'time', 'accepted', 'probes', 'aux')}
     old, new = folder/'0.json', folder/'1.json'
@@ -122,6 +183,7 @@ def check_pulse(folder):
 if __name__ == '__main__':
     check_environment()
     check_summary()
+    check_large_pulse()
     check_load_focus()
     with TemporaryDirectory() as tmp:
         check_pulse(Path(tmp))

@@ -127,6 +127,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Content grid.txt
           python -B desktop/app_desktop.py --cpu-check --smoke --repeats 2 --report pulse.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B desktop/app_desktop.py --cpu-check --large-pulse --repeats 3 --report large-pulse.json --summary-file large-pulse.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content large-pulse.txt
       - name: Require native Windows and eligible backends
         shell: python
         run: |
@@ -135,6 +139,15 @@ jobs:
           grid, pulse = [json.loads(Path(f'{name}.json').read_text(encoding='utf-8')) for name in ('grid','pulse')]
           for report in (grid, pulse):
               assert report['runtime_environment'] == 'windows' and report['status'] == 'passed'
+          large = json.loads(Path('large-pulse.json').read_text(encoding='utf-8'))
+          assert large['runtime_environment'] == 'windows' and large['status'] == 'passed'
+          assert large['case'] == 'large_pulse' and large['large_pulse_verified']
+          native = [s for s in large['samples'] if s['threads'] >= 2]
+          assert len(native) >= 3
+          for s in native:
+              assert s['nodes'] == 869664 and s['nnz'] == 6013702
+              assert s['native']['min_observed_threads'] == s['threads'] and not s.get('fallback')
+              assert s['native']['short_samples'] == 1 and s['native']['amg_samples'] == 5
           for row in grid['samples']:
               if row['route'] == 'direct':
                   assert row['backend'] == 'MKL-Pardiso' and row['mkl_pool_limit'] == row['threads']
@@ -171,6 +184,8 @@ jobs:
             grid.json
             grid.txt
             pulse.json
+            large-pulse.json
+            large-pulse.txt
             frozen.json
             frozen.txt
             pardiso-memory.json

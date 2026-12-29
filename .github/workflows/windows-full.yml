@@ -148,6 +148,22 @@ jobs:
           foreach ($row in $native) {
             if ($row.backend -ne 'amgcl' -or $row.fallback -or $row.native.threads -ne $row.threads) { throw 'Frozen AMGCL check failed' }
           }
+      - name: Verify the packaged large-pulse self-check on a known solution
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          Remove-Item Env:PCB_THERMAL_AMGCL_ROOT, Env:PYPARDISO_MKL_RT -ErrorAction SilentlyContinue
+          $exe = (Resolve-Path windows-full/release/BLDC_PCB_Thermal_v1.0.exe).Path
+          $run = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path -Wait -PassThru -ArgumentList '--cpu-check --large-pulse --repeats 3 --report windows-full/evidence/large-pulse.json --summary-file windows-full/evidence/large-pulse.txt'
+          if ($run.ExitCode -ne 0) { exit $run.ExitCode }
+          Get-Content windows-full/evidence/large-pulse.txt
+          $report = Get-Content -Raw windows-full/evidence/large-pulse.json | ConvertFrom-Json
+          if ($report.runtime_environment -ne 'windows' -or $report.status -ne 'passed' -or $report.large_pulse_verified -ne $true) { throw 'Unverified large-pulse self-check' }
+          $native = @($report.samples | Where-Object threads -ge 2)
+          if ($native.Count -lt 3) { throw 'Missing native large-pulse samples' }
+          foreach ($row in $native) {
+            if ($row.native.min_observed_threads -ne $row.threads -or $row.fallback) { throw 'Native thread evidence is incomplete' }
+          }
       - name: Start the packaged native window in WebView2
         timeout-minutes: 8
         shell: pwsh
