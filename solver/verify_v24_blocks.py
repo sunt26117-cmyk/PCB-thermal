@@ -61,8 +61,70 @@ def marks(coarse, fine, *, high=2., low=.8, joule=.001, density=False):
     return labels, info
 
 
-def rectangle_grid(labels, kind):
-    """Tile by integer thermal pixels with neither overlaps nor cut pixels."""
+
+def refine_regions(labels, fields, *, threshold=.8, halo=2):
+    """Select 50 um volumes by native coarse vs four-child temperature error.
+
+    The previous pair is an indicator only. Both new trials are independent
+    cold solves. All cells, including the selected ones, have four children.
+    """
+    delta, _, _, _ = nested_delta(fields['coarse'], fields['fine'])
+    require(np.isfinite(threshold) and threshold > 0 and isinstance(halo, int) and halo >= 0
+            and labels.max() <= 5, 'Expected the first A/B/C pair')
+    error = abs(delta).max(axis=0)
+    hit = error > threshold
+    parent = fields['coarse']['parent']
+    selected = hit & (labels.ravel()[parent] == 5)
+    boxes = fields['coarse']['bounds'][selected]
+    # Sparse union of selected 50 um volumes, never a 12.5 um board raster.
+    ny, nx = np.asarray(labels.shape)*10
+    cells = set()
+    for x0, y0, x1, y1 in boxes:
+        for y in range(max(0, y0//2-halo), min(ny, (y1+1)//2+halo)):
+            cells.update((x, y) for x in range(max(0, x0//2-halo), min(nx, (x1+1)//2+halo)))
+    split = np.array(sorted(cells), dtype=np.int32).reshape(-1, 2)
+    levels = labels.copy()
+    levels.ravel()[parent[hit]] = 5
+    # One ring of unsplit 50 um neighbours precedes the coarser A/B/C collars.
+    for dx, dy in np.ndindex((3, 3)):
+        x, y = (split+[dx-1, dy-1]).T
+        good = (x >= 0) & (x < nx) & (y >= 0) & (y < ny)
+        levels[y[good]//10, x[good]//10] = 10
+    for high, low in ((10, 5), (5, 3), (3, 2)):
+        ring = ndimage.binary_dilation(levels >= high, np.ones((3, 3), bool))
+        levels[ring] = np.maximum(levels[ring], low)
+    # Retain the old physical samples only for an independent comparison
+    # after both solutions. They never enter an initial condition.
+    layer, sample = np.where(abs(delta) > threshold)
+    targets = (layer, fields['coarse']['bounds'][sample], delta[layer, sample])
+    return levels, split, targets, dict(
+        threshold_K=threshold, halo_50um=halo, previous_maximum_K=float(error.max()),
+        hit_xy=int(hit.sum()), hit_A_xy=len(boxes), split_50um=len(split),
+        split_sha256=v24.fingerprint(split.ravel()), mask_sha256=v24.fingerprint(levels),
+        regions={name: int((levels == code).sum()) for name, code in REGIONS.items()})
+
+
+def shared_intervals(bounds, extent):
+    """Sweep common sides without allocating a 2x2 expanded owner lattice."""
+    out = []
+    for axis in (0, 1):
+        def edges(side):
+            coord = bounds[:, axis+side]
+            ids = np.flatnonzero((coord > 0) & (coord < extent[axis])).astype(np.int32)
+            key = coord[ids]*(extent[1-axis]+1)+bounds[ids, 1-axis]
+            order = np.argsort(key)
+            return key[order], ids[order]
+        a, i = edges(2)
+        b, j = edges(0)
+        cuts = np.union1d(a, b)
+        left = i[np.searchsorted(a, cuts, side='right')-1]
+        right = j[np.searchsorted(b, cuts, side='right')-1]
+        out.append(np.column_stack((left, right, np.full_like(left, axis))))
+    return np.vstack(out)
+
+
+def rectangle_grid(labels, kind, split=None):
+    """Tile by integer pixels or half pixels. Keep the raw 25 um owner map."""
     require(labels.ndim == 2 and labels.size > 0 and np.isin(labels, list(REGIONS.values())).all(),
             'Expected a rectangular array of block levels')
     h = STEPS[kind]
@@ -79,13 +141,13 @@ def rectangle_grid(labels, kind):
         iy, ix = np.nonzero(layout == len(w))
         # The outer 6-8-6 transition divides into 3-3-4 and 4-3-3.
         # This nests every subcell, including across the 0.25 mm boundary.
-        split = len(w) == 3 and h == 10
-        for py, px in np.ndindex((2, 2) if split else (1, 1)):
-            sel = ((iy % 2 == py) & (ix % 2 == px)) if split else slice(None)
+        transition = len(w) == 3 and h == 10
+        for py, px in np.ndindex((2, 2) if transition else (1, 1)):
+            sel = ((iy % 2 == py) & (ix % 2 == px)) if transition else slice(None)
             y, x = iy[sel], ix[sel]
             if not len(x):
                 continue
-            wx, wy = (([4, 3, 3] if phase else [3, 3, 4]) for phase in (px, py)) if split else (w, w)
+            wx, wy = (([4, 3, 3] if phase else [3, 3, 4]) for phase in (px, py)) if transition else (w, w)
             x0, y0 = np.r_[0, np.cumsum(wx)], np.r_[0, np.cumsum(wy)]
             count = len(w)**2
             indices = np.arange(offset, offset+count*len(x), dtype=np.int32).reshape(-1, count)
@@ -99,21 +161,58 @@ def rectangle_grid(labels, kind):
             offset += indices.size
     require(offset == n, 'Invalid block label')
     owner = owner.reshape(ny*h, nx*h)
+
+    # Selected 50 um control volumes split into four 25 um volumes in
+    # the coarse run. The four fine cells split at the same physical
+    # boundaries one half raster pixel apart. Only keep one raw-pixel map.
+    scale = 1
+    quartered = None
+    if split is not None and len(split):
+        require(split.ndim == 2 and split.shape[1] == 2 and split.dtype.kind in 'iu'
+                and np.all(split >= 0) and np.all(split < np.asarray(owner.shape[::-1])//2),
+                'Invalid 50 um cell coordinates')
+        if kind == 'fine':
+            scale = 2
+        x, y = (split*2).T
+        ids = (owner[y, x] if scale == 1 else np.concatenate(
+            [owner[y+dy, x+dx] for dy, dx in np.ndindex((2, 2))]))
+        bounds *= scale
+        sub = bounds[ids]
+        require(len(np.unique(ids)) == len(ids) and np.all(sub[:, 2:]-sub[:, :2] == 2),
+                'Edge split outside the A+ band')
+        children = np.empty((4, len(ids), 4), dtype=np.int32)
+        for pos, corner in enumerate(np.ndindex((2, 2))):
+            children[pos, :, :2] = sub[:, :2]+corner
+            children[pos, :, 2:] = children[pos, :, :2]+1
+        bounds[ids] = children[0]
+        bounds = np.vstack((bounds, children[1:].reshape(-1, 4)))
+        parent = np.r_[parent, np.tile(parent[ids], 3)]
+        child_ids = np.vstack((ids, np.arange(n, len(bounds), dtype=np.int32).reshape(3, -1)))
+        if scale == 1:
+            for pos, (dx, dy) in enumerate(np.ndindex((2, 2))):
+                owner[y+dy, x+dx] = child_ids[pos]
+        else:
+            quartered = child_ids
+        n = len(parent)
+    extent = np.array(owner.shape[::-1])*scale
     delta = bounds[:, 2:]-bounds[:, :2]
     sizes = np.prod(delta, axis=1)
-    require(sizes.sum() == owner.size and int(sizes.min()) > 0, 'Incomplete area')
-    faces = []
-    for axis, cells in enumerate((owner, owner.T)):
-        left, right = cells[:, :-1], cells[:, 1:]
-        for start in range(0, len(left), 256):
-            a, b = left[start:start+256], right[start:start+256]
-            changed = a != b
-            j = max(start, 1)
-            changed[j-start:] &= ((a[j-start:] != left[j-1:start+len(a)-1]) |
-                                   (b[j-start:] != right[j-1:start+len(a)-1]))
-            i, j = a[changed], b[changed]
-            faces.append(np.column_stack((i, j, np.full_like(i, axis))))
-    faces = np.vstack(faces)
+    require(sizes.sum() == owner.size*scale**2 and int(sizes.min()) > 0, 'Incomplete area')
+    if scale == 2:
+        faces = shared_intervals(bounds, extent)
+    else:
+        faces = []
+        for axis, cells in enumerate((owner, owner.T)):
+            left, right = cells[:, :-1], cells[:, 1:]
+            for start in range(0, len(left), 256):
+                a, b = left[start:start+256], right[start:start+256]
+                changed = a != b
+                j = max(start, 1)
+                changed[j-start:] &= ((a[j-start:] != left[j-1:start+len(a)-1]) |
+                                       (b[j-start:] != right[j-1:start+len(a)-1]))
+                i, j = a[changed], b[changed]
+                faces.append(np.column_stack((i, j, np.full_like(i, axis))))
+        faces = np.vstack(faces)
     i, j, axis = faces.T
     tangent = 1-axis
     require((bounds[i, axis+2] == bounds[j, axis]).all(), 'Non-adjacent face')
@@ -122,10 +221,11 @@ def rectangle_grid(labels, kind):
     require((hi > lo).all(), 'Empty face')
     ratio = np.maximum(delta[i], delta[j]) / np.minimum(delta[i], delta[j])
     require(float(ratio.max()) <= 2., 'Unbalanced rectangular blocks')
-    exposed = ((bounds[:, :2] == 0).astype(int)+(bounds[:, 2:] == owner.shape[::-1]).astype(int))
+    exposed = ((bounds[:, :2] == 0).astype(int)+(bounds[:, 2:] == extent).astype(int))
     closed = np.bincount(np.r_[i, j], np.tile(hi-lo, 2), minlength=n)
     require(np.array_equal(closed+(exposed*delta[:, ::-1]).sum(axis=1), 2*delta.sum(axis=1)), 'Face gap')
-    return NS(owner=owner, parent=parent, bounds=bounds, area=sizes*UM**2, delta=delta,
+    return NS(owner=owner, parent=parent, bounds=bounds, area=sizes*(UM/scale)**2,
+              scale=scale, quartered=quartered, pitch=UM/scale, delta=delta,
               centers=(bounds[:, :2]+bounds[:, 2:])*.5, faces=faces, width=hi-lo, exposed=exposed,
               tangent_center=.5*(hi+lo), shape=layout.shape, n=n, h=h, max_ratio=float(ratio.max()))
 
@@ -140,6 +240,12 @@ def copper_fill(mesh, src, layers):
             ids = mesh.owner[j:j+128].ravel()
             coverage[k] += np.bincount(ids, weights=mask[j:j+128].ravel(), minlength=n)
         require(coverage[k].sum() == mask.sum(dtype=np.uint64), 'Lost copper area')
+    if mesh.quartered is not None:
+        # Each quarter has its parent pixel's coverage; all other volumes
+        # contribute four equal quarters per raw pixel.
+        coverage *= 4.
+        coverage[:, mesh.quartered] = coverage[:, mesh.quartered[0, None]]*.25
+        require(np.all(coverage <= 255*mesh.delta.prod(axis=1)), 'Invalid area-weighted copper')
     return coverage / (255*mesh.delta.prod(axis=1))
 
 
@@ -176,7 +282,7 @@ def laminate_stack(problem, mesh, fill, *, pitch_m=UM):
     ground = np.zeros_like(capacity)
     for axis in range(2):
         for sign in range(2):
-            side = np.flatnonzero(mesh.bounds[:, axis+sign*2] == sign*mesh.owner.shape[1-axis])
+            side = np.flatnonzero(mesh.bounds[:, axis+sign*2] == sign*mesh.owner.shape[1-axis]*getattr(mesh, 'scale', 1))
             dist = .5*mesh.delta[side, axis]*pitch_m
             ground[:, side] += (film[:, side]*(mesh.delta[side, 1-axis]*pitch_m) /
                                 (1+dist*film[:, side]/sheet[:, side]))
@@ -209,9 +315,17 @@ def wells(problem, mesh, stack):
                              *grid.shape[::-1], 0., point_map=False, records=records)
     require(len(parts) == len(records) == len(problem.vias), 'A via footprint missed the board')
     blocks = []
+    if mesh.quartered is not None:
+        child = np.full(mesh.n, -1, dtype=np.int32)
+        child[mesh.quartered[0]] = np.arange(mesh.quartered.shape[1])
     for key, (r, c, weights, G) in zip(records, parts):
         ids, inverse = np.unique(mesh.owner[r, c], return_inverse=True)
         weights = np.bincount(inverse, weights)
+        if mesh.quartered is not None:
+            divided = child[ids] >= 0
+            weights[divided] *= .25
+            weights = np.r_[weights, np.tile(weights[divided], 3)]
+            ids = np.r_[ids, mesh.quartered[1:, child[ids[divided]]].ravel()]
         require(abs(weights.sum()-1.) < 1.e-12, 'Via footprint transfer failed')
         blocks.append((ids, np.zeros_like(ids), weights, G))
         records[key] = ((ids, None, weights), *records[key][1:])
@@ -243,7 +357,7 @@ def lateral_links(mesh, stack, fill, src, report):
             require(np.ptp(bare) < 1.e-15, 'Unexpected variable retained laminate thickness')
             bare.fill(bare.mean())
             details.append({})
-            stack.foil[k] = conductance(src.raster(k), mesh.bounds*2, mesh.faces,
+            stack.foil[k] = conductance(src.raster(k), mesh.bounds*(2//mesh.scale), mesh.faces,
                                         bare, stack.added[k], report=details[-1])
         else:
             stack.foil[k] = 2.*mesh.width / (mesh.delta[i, axis]/sheet[i] + mesh.delta[j, axis]/sheet[j])
@@ -279,7 +393,11 @@ def deferred_flux(mesh, conductance):
 
 def assemble(problem, mesh, src, report):
     fill = copper_fill(mesh, src, problem.board.layers)
-    stack = laminate_stack(problem, mesh, fill)
+    area = fill @ mesh.area
+    expected = np.array([src.raster(k).sum(dtype=np.uint64) for k in range(len(fill))])*UM**2/255
+    area_error = float(np.max(abs(area-expected))/mesh.area.sum())
+    require(area_error <= 1.e-12, 'Copper area differs from the 25 um source image')
+    stack = laminate_stack(problem, mesh, fill, pitch_m=mesh.pitch)
     via, records = wells(problem, mesh, stack)
     lateral_links(mesh, stack, fill, src, report)
     correction = deferred_flux(mesh, stack.foil)
@@ -292,7 +410,7 @@ def assemble(problem, mesh, src, report):
     del via
     matrix.sort_indices()
     report.update(capacity_J_K=float(stack.capacity.sum()), n_vias=len(records),
-                  copper_area_mm2=(fill @ mesh.area*1.e6).tolist(),
+                  copper_area_mm2=(area*1.e6).tolist(), copper_area_error_fraction=area_error,
                   rows=int(matrix.shape[0]), nnz=int(matrix.nnz))
     # The XY/Z graph is SPD by the assembly anchor check. Each extra barrel
     # term g uu^T is positive semidefinite and has zero net flux.
@@ -325,6 +443,14 @@ def map_electrical(circuit, problem, mesh, net, report):
         for dy, dx in np.ndindex(2, 2):
             ids = mesh.owner[2*y+dy, 2*x+dx]
             block += sparse.csr_matrix((.25/counts[col], (ids, col)), shape=block.shape)
+        if mesh.quartered is not None:
+            # Deliver one quarter of the pixel share to each child.
+            a = mesh.quartered
+            owner = np.arange(mesh.n, dtype=np.int32)
+            owner[a[1:]] = a[0]
+            weights = np.ones((mesh.n, 1))
+            weights[a] = .25
+            block = block[owner].multiply(weights).tocsr()
         pieces.append(block)
     require(cursor == len(circuit.pixel_node), 'DC occupancy mismatch')
     if net.nl > net.n_board:
@@ -349,7 +475,7 @@ def map_electrical(circuit, problem, mesh, net, report):
 
 def ports(mesh, net, rows):
     entries = []
-    low, high = mesh.bounds[:, :2]*UM*1000, mesh.bounds[:, 2:]*UM*1000
+    low, high = mesh.bounds[:, :2]*mesh.pitch*1000, mesh.bounds[:, 2:]*mesh.pitch*1000
     for name, layer, x, y, w, h, *_ in rows:
         length = np.minimum(high, [x+w/2, y+h/2])-np.maximum(low, [x-w/2, y-h/2])
         ids = np.flatnonzero(length.min(axis=1) > 1.e-12)
@@ -379,23 +505,29 @@ def board_and_circuit(d, report):
     return p, src, circuit
 
 
-def solve_trial(d, circuit, mesh, net, report):
-    """Cold-start Picard on the entire board, with guarded correction and load feedback."""
-    from verify_v24_block_cg import BlockCG
-    ambient = d['ambient']
-    current = d['electrical']['current_A']
-    cfg = d['nonlinear']
+def fixed_inputs(d, mesh, net):
     powers = np.array([row[-1] for row in d['sources']])
     source = ports(mesh, net, d['sources']) @ powers
     probes = ports(mesh, net, d['probes'])
     require(abs(source.sum()-powers.sum()) < GATES['projection_W'], 'Incorrect MOS input')
     owner = (np.arange(net.nl, dtype=np.int32)[:, None]*int(np.prod(mesh.shape)) + mesh.parent).ravel()
-    cg = report['linear'] = {}
+    return NS(powers=powers, source=source, probes=probes, owner=owner)
+
+
+def cold_trial(d, circuit, mesh, net, report, fixed, solver, current, *, endpoint=None):
+    """Cold-start Picard on the entire board, with guarded correction and load feedback."""
+    ambient = d['ambient']
+    cfg = d['nonlinear']
+    powers, source, probes = fixed.powers, fixed.source, fixed.probes
     report.update(max_projection_error_W=0., projections=0, max_unbalanced_flux_W=0.)
     gs = net.ground
 
-    def heat(state):
-        q, watts = circuit.load(current, state, ambient)
+    def heat(state, *, accepted=False):
+        if accepted and endpoint is not None:
+            endpoint.capture(state, None, {}, powered=True)
+            q, watts = endpoint.heat, endpoint.last_power
+        else:
+            q, watts = circuit.load(current, state, ambient)
         error = abs(float(q.sum()-watts))
         require(error <= GATES['projection_W'], 'Joule heat projection failed')
         report['max_projection_error_W'] = max(error, report['max_projection_error_W'])
@@ -414,7 +546,7 @@ def solve_trial(d, circuit, mesh, net, report):
         require(residual <= 1.e-10*(1.+np.linalg.norm(rhs)), 'Invalid linear trial')
         if mesh.n > 50000:
             print(f"  {iteration}: {watts:.9f} W, peak {candidate.max()+ambient:.6f} C, "
-                  f"max change {abs(state-candidate).max():.3g} K, CG {cg['iterations']}", flush=True)
+                  f"max change {abs(state-candidate).max():.3g} K, CG {solver.report['iterations']}", flush=True)
         return dict(theta_new=candidate, powers=np.r_[powers, watts], deferred=flux)
 
     def converged(state, power, dt, dp, info):
@@ -423,13 +555,10 @@ def solve_trial(d, circuit, mesh, net, report):
         return (abs(gs @ state-power.sum()) <= GATES['balance_W'] and
                 abs(net.correction(state)-info['deferred']).max() <= GATES['balance_W'])
 
-    gc.collect()
-    report['rss_before_cg_bytes'] = memory.process_rss_bytes()
-    with closing(BlockCG(net.K, owner, report=cg)) as solver:
-        result = solve_steady_picard(np.zeros_like(gs), np.r_[powers, 0.], cfg, ambient, iterate, converged)
+    result = solve_steady_picard(np.zeros_like(gs), np.r_[powers, 0.], cfg, ambient, iterate, converged)
     require(result['converged'], f"Picard did not converge: {result['status']}")
     theta = result['theta']
-    q, watts = heat(theta)
+    q, watts = heat(theta, accepted=True)
     final_flux = net.correction(theta)
     delta = abs(final_flux-result['info']['deferred']).max()
     residual = abs(net.K @ theta-source-q-final_flux).max()
@@ -437,7 +566,7 @@ def solve_trial(d, circuit, mesh, net, report):
     require(max(balance, residual, delta) <= GATES['balance_W'], 'Final heat balance or deferred residual failed')
     raw = theta.reshape(net.nl, -1)[:net.n_board]
     layer, cell = np.unravel_index(raw.argmax(), raw.shape)
-    location = mesh.centers[cell]*UM*1000
+    location = mesh.centers[cell]*mesh.pitch*1000
     report.update(iterations=result['iterations'], max_dT_K=result['max_dT_K'], rel_dP=result['rel_dP'],
                   current_A=current, status=result['status'], limit_C=cfg['tLimitC'], peak_C=float(raw.max()+ambient),
                   hot=dict(layer=int(layer+1), x_mm=float(location[0]), y_mm=float(location[1])),
@@ -445,7 +574,18 @@ def solve_trial(d, circuit, mesh, net, report):
                   balance_W=float(balance), residual_W=float(residual), deferred_change_W=float(delta),
                   layers=[dict(index=k+1, mos_W=float(a.sum()), joule_W=float(b.sum()), ambient_W=float(c.sum()))
                           for k, (a, b, c) in enumerate(zip(*(u.reshape(net.nl, -1) for u in (source, q, gs*theta))))])
-    return raw.copy(), q.reshape(net.nl, -1)[:net.n_board].copy()
+    return theta, q
+
+
+def solve_trial(d, circuit, mesh, net, report):
+    from verify_v24_block_cg import BlockCG
+    fixed = fixed_inputs(d, mesh, net)
+    cg = report['linear'] = {}
+    gc.collect()
+    report['rss_before_cg_bytes'] = memory.process_rss_bytes()
+    with closing(BlockCG(net.K, fixed.owner, report=cg)) as solver:
+        state, watts = cold_trial(d, circuit, mesh, net, report, fixed, solver, d['electrical']['current_A'])
+    return tuple(a.reshape(net.nl, -1)[:net.n_board].copy() for a in (state, watts))
 
 
 def pilot(directory, tiny=False, **thresholds):
@@ -470,8 +610,21 @@ def pilot(directory, tiny=False, **thresholds):
     return labels, rows, meta
 
 
-def one_level(labels, baseline, kind, tiny=False):
-    d = request(kind, rated=True, tiny=tiny)
+def grid_size(labels, kind, split=None):
+    added = 3*len(split) if split is not None else 0
+    count = (int((labels**2).sum())+added)*(20//STEPS[kind])**2
+    return count, (2 if kind == 'fine' and added else 1)
+
+
+def prepare_level(labels, baseline, kind, tiny=False, split=None, *, search=False):
+    d = request(kind, rated=not search, tiny=tiny)
+    if search:
+        # Only the requested operation may differ from the physical pilot.
+        rated = request(kind, rated=True, tiny=tiny)
+        control = dict(d, electrical=dict(d['electrical'], action='coupled'))
+        require(v24.conditions(rated) == baseline['conditions'] and v24.request_digest(control) == v24.request_digest(rated),
+                'The search and rated fixtures differ')
+        baseline = dict(baseline, conditions=v24.conditions(d))
     start = time.perf_counter()
     report = dict(level=kind, macro_mm=STEPS[kind]*.025, requested_mesh=kind,
                   cell_mm=[STEPS[kind]*.025]*2)
@@ -479,10 +632,12 @@ def one_level(labels, baseline, kind, tiny=False):
     for key in ('conditions', 'dc_sha256', 'thermal_sha256', 'thermal_topology', 'sources_W'):
         require(report[key] == baseline[key], f'Changed input {key}')
     report['import_s'] = time.perf_counter()-start
-    count = int((labels**2).sum())*(20//STEPS[kind])**2
+    count, scale = grid_size(labels, kind, split)
     report['assembly_budget'] = v24.check_room('v24_block_assembly', count*7*850+128*1024**2)
-    mesh = rectangle_grid(labels, kind)
-    report.update(control_volumes=mesh.n, max_neighbor_ratio=mesh.max_ratio)
+    mesh = rectangle_grid(labels, kind, split)
+    require(mesh.n == count and mesh.scale == scale, 'Unexpected block count or units')
+    report.update(control_volumes=mesh.n, max_neighbor_ratio=mesh.max_ratio,
+                  bounds_unit_mm=.025/scale, minimum_spacing_mm=float(mesh.delta.min()*.025/scale))
     print(kind, 'import', round(report['import_s'], 2), 's, assembling', mesh.n, 'cells', flush=True)
     net = assemble(p, mesh, src, report)
     require(abs(report['capacity_J_K']/baseline['capacity_J_K']-1.) < GATES['capacity_relative'],
@@ -491,6 +646,12 @@ def one_level(labels, baseline, kind, tiny=False):
     del src, p, mesh.owner, mesh.faces, mesh.tangent_center, mesh.width, mesh.delta, mesh.exposed
     report['assembly_s'] = time.perf_counter()-start-report['import_s']
     print(kind, report['rows'], 'rows,', report['nnz'], 'nnz', flush=True)
+    return d, circuit, mesh, net, report
+
+
+def one_level(labels, baseline, kind, tiny=False, split=None):
+    start = time.perf_counter()
+    d, circuit, mesh, net, report = prepare_level(labels, baseline, kind, tiny, split)
     state, watts = solve_trial(d, circuit, mesh, net, report)
     report.update(seconds=time.perf_counter()-start, peak_rss_bytes=memory.peak_rss_bytes())
     return dict(bounds=mesh.bounds, parent=mesh.parent, rise_K=state, joule_W=watts), report
@@ -508,9 +669,13 @@ def aligned(values, shape):
                      for plane in values['rise_K']])
 
 
-def nested_metrics(labels, coarse, fine):
+def nested_delta(coarse, fine):
     # Check nesting by matching the four expected child rectangles, including B.
     a, b = coarse['bounds'], fine['bounds']
+    scale = 2 if b[:, 2].max() == 2*a[:, 2].max() else 1
+    if scale == 2:
+        a = a*2
+    require(np.all((a[:, 2:]-a[:, :2])%2 == 0), 'Mismatched coarse/fine length units')
     middle = (a[:, :2]+a[:, 2:])//2
     expected = np.empty((4, len(a), 4), dtype=np.int32)
     for i, corner in enumerate(np.ndindex((2, 2))):
@@ -524,21 +689,66 @@ def nested_metrics(labels, coarse, fine):
     ids[order1] = order2
     field = coarse['rise_K']
     delta = field-fine['rise_K'][:, ids].reshape(len(field), 4, len(a)).mean(axis=1)
+    return delta, middle, (a[:, 2:]-a[:, :2]), .025/scale
+
+
+def nested_metrics(labels, coarse, fine):
+    delta, middle, widths, unit_mm = nested_delta(coarse, fine)
     magnitude = abs(delta)
     k, cell = np.unravel_index(magnitude.argmax(), magnitude.shape)
-    widths = (a[:, 2:]-a[:, :2])
-    weights = np.tile(widths.prod(axis=1), len(field))
+    weights = np.tile(widths.prod(axis=1), len(delta))
     order = magnitude.ravel().argsort()
     idx = np.searchsorted(weights[order].cumsum(), .95*weights.sum())
     report = dict(samples=magnitude.size, maximum_K=float(magnitude.max()), signed_K=float(delta[k, cell]),
-                  worst_at=dict(layer=int(k+1), x_mm=float(middle[cell, 0]*.025),
-                                y_mm=float(middle[cell, 1]*.025), size_mm=(widths[cell]*.025).tolist()),
+                  worst_at=dict(layer=int(k+1), x_mm=float(middle[cell, 0]*unit_mm),
+                                y_mm=float(middle[cell, 1]*unit_mm), size_mm=(widths[cell]*unit_mm).tolist()),
+                  outside_gate=int((magnitude > GATES['maximum_K']).sum()),
+                  outside_gate_xy=int((magnitude.max(axis=0) > GATES['maximum_K']).sum()),
                   area_p95_K=float(magnitude.ravel()[order[idx]]), regions={})
     for name, code in REGIONS.items():
         local = magnitude[:, labels.ravel()[coarse['parent']] == code]
         report['regions'][name] = dict(samples=local.size, maximum_K=float(local.max(initial=0)),
                                        outside_gate=int((local > GATES['maximum_K']).sum()))
+    if unit_mm < .025:
+        subpixel = np.all(widths == 2, axis=1)
+        local = magnitude[:, subpixel]
+        report['split_25um'] = dict(samples=local.size, maximum_K=float(local.max(initial=0)),
+                                     outside_gate=int((local > GATES['maximum_K']).sum()))
     return report
+
+
+def follow_up(targets, values, shape):
+    """Re-integrate both new fields over each earlier high-error physical area."""
+    layer, boxes, old = targets
+    if not len(old):
+        return dict(samples=0)
+    owner = boxes[:, 0]//20+(boxes[:, 1]//20)*shape[1]
+    temperatures = []
+    for kind in STEPS:
+        fields = values[kind]
+        bounds = fields['bounds']
+        scale = 2 if bounds[:, 2].max() == 40*shape[1] else 1
+        extent = 20*scale
+        group = bounds[:, 0]//extent+(bounds[:, 1]//extent)*shape[1]
+        order = group.argsort()
+        offset = np.r_[0, np.bincount(group).cumsum()]
+        means = np.empty(len(layer))
+        for n, (plane, box, macro) in enumerate(zip(layer, boxes*scale, owner)):
+            ids = order[offset[macro]:offset[macro+1]]
+            volume = bounds[ids]
+            width = np.minimum(box[2:], volume[:, 2:])-np.maximum(box[:2], volume[:, :2])
+            area = np.maximum(width, 0).prod(axis=1)
+            require(area.sum() == (box[2:]-box[:2]).prod(), 'Incomplete previous control volume')
+            means[n] = fields['rise_K'][plane, ids] @ area/area.sum()
+        temperatures.append(means)
+    new = temperatures[0]-temperatures[1]
+    i = int(abs(old).argmax())
+    center = (boxes[i, :2]+boxes[i, 2:])*.0125
+    return dict(samples=len(old), maximum_K=float(abs(new).max()), p95_K=float(np.percentile(abs(new), 95)),
+                previous_outside_gate=int((abs(old) > GATES['maximum_K']).sum()),
+                outside_gate=int((abs(new) > GATES['maximum_K']).sum()),
+                previous_worst=dict(layer=int(layer[i]+1), x_mm=float(center[0]), y_mm=float(center[1]),
+                                    old_signed_K=float(old[i]), new_signed_K=float(new[i])))
 
 
 def compare(labels, cases, values):
@@ -556,7 +766,7 @@ def compare(labels, cases, values):
                 and nested['maximum_K'] <= GATES['maximum_K'])
 
 
-def checked_stage(path, labels, expected, d):
+def checked_stage(path, labels, expected, d, split=None):
     with np.load(path, allow_pickle=False) as data:
         fields = {k: data[k] for k in ('rise_K', 'joule_W', 'bounds', 'parent')}
         metadata = data['metadata']
@@ -564,12 +774,17 @@ def checked_stage(path, labels, expected, d):
         require(v24.fingerprint(metadata, *(fields[k] for k in sorted(fields))) == data['digest'].item(),
                 'Damaged block checkpoint')
     kind = expected['kind']
-    count = int((labels**2).sum())*(20//STEPS[kind])**2
+    count, scale = grid_size(labels, kind, split)
     require(row['identity'] == expected and row['level'] == kind and row['status'] == 'converged'
             and row['conditions'] == v24.conditions(d) and row['current_A'] == 10.
             and row['limit_C'] == d['nonlinear']['tLimitC'] and row['peak_C'] < row['limit_C'],
             'Stale or failed nested-block trial')
     require(fields['bounds'].shape == (count, 4) and fields['parent'].shape == (count,)
+            and fields['bounds'].dtype == fields['parent'].dtype == np.int32
+            and row['control_volumes'] == count and row.get('bounds_unit_mm', .025) == .025/scale
+            and fields['parent'].min() == 0 and fields['parent'].max()+1 == labels.size*(20//STEPS[kind])**2
+            and np.all(fields['bounds'][:, :2] >= 0) and np.all(fields['bounds'][:, 2:] > fields['bounds'][:, :2])
+            and np.array_equal(fields['bounds'][:, 2:].max(axis=0), np.array(labels.shape[::-1])*20*scale)
             and all(fields[k].shape == (len(d['cu']), count) and fields[k].dtype == np.float64
                     and np.isfinite(fields[k]).all() for k in ('rise_K', 'joule_W'))
             and row['peak_C'] == float(fields['rise_K'].max()+d['ambient'])
@@ -585,42 +800,76 @@ def checked_stage(path, labels, expected, d):
     return fields, row
 
 
-def study(folder, uniform, report, *, grid=None, tiny=False, **thresholds):
+def check_fixture(row, base):
+    require(all(row[key] == base[key] for key in
+                ('thermal_sha256', 'thermal_topology', 'dc_sha256', 'dc_topology', 'sources_W'))
+            and abs(row['capacity_J_K']/base['capacity_J_K']-1.) <= GATES['capacity_relative'],
+            'Checkpoint geometry, loads or heat capacity differ from the uniform pilot')
+
+
+def refinement(directory, labels, baseline, info, tiny, threshold):
+    """Read two previous complete 10 A solves solely to define geometry."""
+    from verify_v24_reference import identity
+    digests = set()
+    fields = {}
+    for kind in STEPS:
+        path = directory / ('blocks-'+kind+'.npz')
+        d = request(kind, tiny=tiny, rated=True)
+        with np.load(path, allow_pickle=False) as file:
+            digest = json.loads(file['metadata'].tobytes())['identity']['solver_sha256']
+        digests.add(digest)
+        expected = dict(identity(kind, d, digest), mask_sha256=info['mask_sha256'],
+                        pilot_solver_sha256=info['pilot_solver_sha256'])
+        fields[kind], row = checked_stage(path, labels, expected, d)
+        check_fixture(row, baseline[kind])
+    require(len(digests) == 1, 'First block pair came from different solvers')
+    levels, split, targets, detail = refine_regions(labels, fields, threshold=threshold)
+    detail.update(first_solver_sha256=digest, first_mask_sha256=info['mask_sha256'])
+    return levels, split, targets, detail
+
+
+def study(folder, uniform, report, *, grid=None, tiny=False, refine_from=None, threshold=.8, **thresholds):
     from verify_v24_reference import identity, write_case
     import tempfile
     digest = v24.solver_digest()
     labels, baseline, info = pilot(uniform, tiny=tiny, **thresholds)
     report.update(status='unverified', formal_pass=False, solver_sha256=digest, pilot=info,
                   method='Nested rectangular blocks. Research-only 10 A diagnostic.', levels={})
+    split = None
+    geometry = dict(mask_sha256=info['mask_sha256'], pilot_solver_sha256=info['pilot_solver_sha256'])
+    if refine_from is not None:
+        require(not info['density'] and folder.resolve() != refine_from.resolve(),
+                'Refinement needs an A/B/C first pair and a separate output directory')
+        labels, split, targets, detail = refinement(refine_from, labels, baseline, info, tiny, threshold)
+        report['refinement'] = detail
+        geometry.update(mask_sha256=detail['mask_sha256'], refinement=detail)
     folder.mkdir(parents=True, exist_ok=True)
     values = {}
     for kind in ((grid,) if grid else STEPS):
         report['stage'] = kind
         path = folder / ('blocks-'+kind+'.npz')
         d = request(kind, tiny=tiny, rated=True)
-        expected = dict(identity(kind, d, digest), mask_sha256=info['mask_sha256'],
-                        pilot_solver_sha256=info['pilot_solver_sha256'])
+        expected = dict(identity(kind, d, digest), **geometry)
         existing = path.is_file()
         if not existing:
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 candidate = Path(tmp) / path.name
-                fields, row = one_level(labels, baseline[kind], kind, tiny)
+                fields, row = one_level(labels, baseline[kind], kind, tiny, split)
                 require(v24.solver_digest() == digest, 'Solver changed during trial')
                 row.update(identity=expected)
                 write_case(candidate, row, fields)
                 del fields
-                checked_stage(candidate, labels, expected, d)
+                checked_stage(candidate, labels, expected, d, split)
                 require(not path.exists(), 'Checkpoint appeared during trial')
                 candidate.rename(path)
-        values[kind], row = checked_stage(path, labels, expected, d)
-        require(all(row[key] == baseline[kind][key] for key in
-                    ('thermal_sha256', 'thermal_topology', 'dc_sha256', 'dc_topology', 'sources_W'))
-                and abs(row['capacity_J_K']/baseline[kind]['capacity_J_K']-1.) <= GATES['capacity_relative'],
-                'Checkpoint geometry, loads or heat capacity differ from the uniform pilot')
+        values[kind], row = checked_stage(path, labels, expected, d, split)
+        check_fixture(row, baseline[kind])
         report['levels'][kind] = dict(row, resumed=existing)
         gc.collect()
     if not grid:
         report['comparison'] = compare(labels, report['levels'], values)
+        if refine_from is not None:
+            report['comparison']['first_pass_cells'] = follow_up(targets, values, labels.shape)
     require(v24.solver_digest() == digest, 'Solver changed during block study')
     report.update(status='diagnostic_only', stage='complete')
 
@@ -631,7 +880,8 @@ def check_flux():
     widths = np.array([1, 2, 3, 5, 10, 10, 5, 3, 2, 1], dtype=np.int32)
     labels = np.minimum(widths[:, None], widths[None, :])
     for kind in STEPS:
-        mesh = rectangle_grid(labels, kind)
+        # Includes 25 um coarse and 12.5 um fine control volumes.
+        mesh = rectangle_grid(labels, kind, np.array([[45, 46], [42, 42]], dtype=np.int32))
         i, j, axis = mesh.faces.T
         g = 2.*mesh.width/(mesh.delta[i, axis]+mesh.delta[j, axis])
         correction = deferred_flux(mesh, g[None, :])
@@ -639,7 +889,7 @@ def check_flux():
                               shape=(mesh.n, mesh.n))
         for a in range(2):
             field = mesh.centers[:, a]
-            positive = mesh.bounds[:, a+2] == mesh.owner.shape[1-a]
+            positive = mesh.bounds[:, a+2] == mesh.owner.shape[1-a]*mesh.scale
             negative = mesh.bounds[:, a] == 0
             expected = mesh.delta[:, 1-a]*(positive.astype(int)-negative.astype(int))
             np.testing.assert_allclose(K @ field-correction(field), expected, atol=1.e-11, rtol=0.)
@@ -658,11 +908,43 @@ def check_flux():
         np.testing.assert_allclose(original.C.sum(), report['capacity_J_K'], rtol=1.e-12, atol=0.)
 
 
+def check_split():
+    """A two-via strip with exactly four selected 50 um volumes at one barrel."""
+    d = request('fine', rated=True, tiny=True)
+    row = {}
+    problem, src, circuit = board_and_circuit(d, row)
+    labels = np.full((8, 16), 5, dtype=np.int32)
+    labels[3:5, 3:5] = 10
+    split = np.array(list(np.ndindex((2, 2))), dtype=np.int32)+39
+    fields = {}
+    for k in STEPS:
+        mesh = rectangle_grid(labels, k, split)
+        fields[k] = dict(bounds=mesh.bounds, parent=mesh.parent,
+                         rise_K=(mesh.centers*mesh.pitch).T)
+    # An affine sampling discrepancy here would indicate mismatched units
+    # or ordering of the four fine cells.
+    np.testing.assert_allclose(nested_delta(**fields)[0], 0., atol=1.e-17)
+    require(mesh.scale == 2 and mesh.quartered.shape == (4, 16), 'Expected all selected quarters')
+    fill = copper_fill(mesh, src, problem.board.layers)
+    mask = src.raster(0)
+    np.testing.assert_allclose(fill[0] @ mesh.area, mask.sum()/255.*UM**2, rtol=1.e-13)
+    stack = laminate_stack(problem, mesh, fill, pitch_m=mesh.pitch)
+    _, records = wells(problem, mesh, stack)
+    net = NS(records=records, nl=len(stack.capacity), n_board=problem.board.layers)
+    map_electrical(circuit, problem, mesh, net, row)
+    delivered = circuit.mapping @ np.ones(circuit.size)
+    local = delivered[:mesh.n][mesh.quartered]
+    require(local.max() > 0 and np.allclose(local, local[0], rtol=0., atol=1.e-15) and row['mapping_error'] < 1.e-12,
+            'Barrel or foil power did not split equally between quarters')
+    require(abs(delivered.sum()-circuit.size) <= 1.e-10, 'Lost DC input on the refined strip')
+
+
 def self_test():
     import tempfile
     from verify_v24_ampacity import solve
     from verify_v24_reference import identity, write_case
     check_flux()
+    check_split()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for kind in STEPS:
@@ -689,6 +971,25 @@ def self_test():
             require('Stale' in str(exc), 'Unexpected checkpoint failure')
         else:
             raise AssertionError('Changed block map accepted old trial')
+        # The small board lacks the full-board thermal gradients. Scale only
+        # the marking threshold so the worst A cell exercises the second pair.
+        threshold = .999*out['comparison']['nested']['regions']['A']['maximum_K']
+        new = {}
+        study(root/'refined', root, new, tiny=True, refine_from=root, threshold=threshold)
+        require(new['refinement']['split_50um'] > 0 and new['comparison']['first_pass_cells']['samples'] > 0
+                and new['levels']['fine']['minimum_spacing_mm'] == .0125
+                and new['levels']['coarse']['minimum_spacing_mm'] == .025
+                and new['levels']['coarse']['control_volumes']*4 == new['levels']['fine']['control_volumes']
+                and new['comparison']['macro']['capacity_relative'] <= GATES['capacity_relative']
+                and not new['formal_pass'], 'Invalid second pair on the two-via strip')
+        study(root/'refined', root, new, tiny=True, refine_from=root, threshold=threshold)
+        require(all(row['resumed'] for row in new['levels'].values()), 'No refined stage reuse')
+        try:
+            study(root/'refined', root, {}, tiny=True, refine_from=root, threshold=threshold*.9)
+        except v24.Unverified as exc:
+            require('Stale' in str(exc), 'Unexpected refinement checkpoint failure')
+        else:
+            raise AssertionError('Changed refinement criterion accepted old trial')
         print('Tiny coupled nested-block pair and stage protection passed', flush=True)
 
 
@@ -697,7 +998,9 @@ if __name__ == '__main__':
     parser.add_argument('--pilot', type=Path, help='Audited uniform 10 A checkpoints from verify_v24_ampacity.py')
     parser.add_argument('--stages', type=Path, help='Store or reuse audited block trials in this directory')
     parser.add_argument('--grid', choices=STEPS)
-    parser.add_argument('--density', action='store_true', help='Extra split on selected source and high-error blocks')
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument('--density', action='store_true', help='Extra split on selected source and high-error blocks')
+    options.add_argument('--refine-from', type=Path, help='First A/B/C block pair used to mark the second pair')
     parser.add_argument('--report', type=Path)
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
@@ -709,7 +1012,7 @@ if __name__ == '__main__':
         out = {}
         with args.report.open('x', encoding='utf-8') as stream:
             try:
-                study(args.stages, args.pilot, out, grid=args.grid, density=args.density)
+                study(args.stages, args.pilot, out, grid=args.grid, density=args.density, refine_from=args.refine_from)
             except (v24.Unverified, memory.MemoryGuardError, MemoryError) as exc:
                 out.update(status='unverified', formal_pass=False,
                            budget_refused=isinstance(exc, (memory.MemoryGuardError, MemoryError)),
