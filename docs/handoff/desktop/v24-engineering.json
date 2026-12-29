@@ -1,0 +1,413 @@
+{
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "inputs": {
+    "board": "BLDC 100 mm",
+    "limit_C": 150.0,
+    "per_MOS_W": 1.0,
+    "VIN_A": 10.0,
+    "ambient_C": 25.0
+  },
+  "runs": {
+    "coarse": {
+      "run": 52575401923,
+      "commit": "2d4c6d2b4290370b715f9181b7efbfece7ab96bd",
+      "artifact_sha256": "81c53878304ae6cc6aa38768dc92cf1fe82d8bfaf7ebead455285a1e1f05f3ad",
+      "json_sha256": "59a35a6ae171c78abe4c7268dddb19430984367059afacbbe5fdfc14ac0c458a",
+      "peak_rss_bytes": 1388331008.0,
+      "cases": {
+        "coarse": {
+          "thermal_rows": 280000,
+          "thermal_pixel_mm": 0.025,
+          "dc_pixel_mm": 0.05,
+          "peak_C": 96.0101978148921,
+          "capacity_J_K": 34.10939239667913,
+          "drop_mV": 32.21400640844308,
+          "copper_W": 0.32214006408048174,
+          "seconds": 342.938,
+          "search_trials": 16,
+          "max_projection_error_W": 1.7763568394002505e-15,
+          "mapping_error": 2.220446049250313e-16,
+          "dc_sha256": "dec29de4b41d845d740caede6d0b37fdb945185c0f55343ec8d192129e39a6f3",
+          "thermal_sha256": "486545790fa0bedc4618bbea344eea99f9eda54a43dfca9794accf27141479ce",
+          "ampacity": {
+            "lower_A": 35.621347369038546,
+            "upper_A": 35.626378067520584,
+            "lower_C": 149.98030450907092,
+            "upper_C": 150.00137441949212,
+            "width_A": 0.005030698482038076
+          },
+          "max_picard_power_change_W": 1.1339828631662385e-08,
+          "max_abs_balance_W": 1.1067774252637719e-08,
+          "max_abs_residual_W": 2.04642941481481e-10,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 27.75,
+            "y_mm": 88.75
+          }
+        }
+      }
+    },
+    "fine": {
+      "run": 52575401923,
+      "commit": "2d4c6d2b4290370b715f9181b7efbfece7ab96bd",
+      "artifact_sha256": "228fa6c545b0388c23099f67a5b111086024e3d7d3c0e215b3a080e9739e3fb3",
+      "json_sha256": "c864e52c13c76c8e0e3485b673f34769120986f20700f643f1d42691ccf837ab",
+      "peak_rss_bytes": 2307387392.0,
+      "cases": {
+        "fine": {
+          "thermal_rows": 1120000,
+          "thermal_pixel_mm": 0.025,
+          "dc_pixel_mm": 0.05,
+          "peak_C": 99.1877065277728,
+          "capacity_J_K": 34.109392396457366,
+          "drop_mV": 32.23532493160423,
+          "copper_W": 0.32235324931527987,
+          "seconds": 804.0469999999999,
+          "search_trials": 15,
+          "max_projection_error_W": 3.552713678800501e-15,
+          "mapping_error": 5.551115123125783e-16,
+          "dc_sha256": "dec29de4b41d845d740caede6d0b37fdb945185c0f55343ec8d192129e39a6f3",
+          "thermal_sha256": "486545790fa0bedc4618bbea344eea99f9eda54a43dfca9794accf27141479ce",
+          "ampacity": {
+            "lower_A": 35.48827812617856,
+            "upper_A": 35.497580417465485,
+            "lower_C": 149.98880510488797,
+            "upper_C": 150.0280972042506,
+            "width_A": 0.009302291286928721
+          },
+          "max_picard_power_change_W": 6.2325469230017916e-09,
+          "max_abs_balance_W": 1.0986685339275937e-08,
+          "max_abs_residual_W": 1.3199513704265087e-10,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 27.875,
+            "y_mm": 88.625
+          }
+        }
+      }
+    },
+    "edge": {
+      "run": 52575401923,
+      "commit": "2d4c6d2b4290370b715f9181b7efbfece7ab96bd",
+      "artifact_sha256": "839f3f5396ebaf66035aef6efe2e2a9e37ef13bf6a20e8e50437d10fc4ceb063",
+      "json_sha256": "776b523bc9dca0dcde23f41d7906fff07d56a05dbc7d2645ce9ba58bb58e29ea",
+      "peak_rss_bytes": 1193627648.0,
+      "cases": {
+        "edge": {
+          "thermal_rows": 1101436,
+          "thermal_pixel_mm": 0.1,
+          "dc_pixel_mm": 0.1,
+          "peak_C": 95.58898663008114,
+          "capacity_J_K": 34.110594895381965,
+          "drop_mV": 32.6383968580369,
+          "copper_W": 0.3263839685803704,
+          "seconds": 546.734,
+          "search_trials": 16,
+          "max_projection_error_W": 3.552713678800501e-15,
+          "mapping_error": 1.7763568394002505e-15,
+          "dc_sha256": "4c8a21c89300f60cd090a57e319d97e0930929e7896db676a1dc2277f2ed1eff",
+          "thermal_sha256": "9d57de78533793eef61d6cd83266bf6c00d6a80d251cb946f32983c80c6bb745",
+          "ampacity": {
+            "lower_A": 35.25079230283711,
+            "upper_A": 35.25634314748491,
+            "lower_C": 149.97733175670038,
+            "upper_C": 150.00109340341453,
+            "width_A": 0.005550844647800091
+          },
+          "max_picard_power_change_W": 1.0186251842014826e-08,
+          "max_abs_balance_W": 9.759181907043057e-09,
+          "max_abs_residual_W": 2.4330688045900994e-09,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 28.049999999999997,
+            "y_mm": 88.55000000000001
+          },
+          "dof_ratio": 0.18936388776421578,
+          "refined_coverage": 0.836224,
+          "min_leaf_mm": [
+            0.1,
+            0.1
+          ],
+          "max_leaf_mm": [
+            0.8,
+            0.8
+          ]
+        }
+      }
+    },
+    "patch": {
+      "run": 52575401923,
+      "commit": "2d4c6d2b4290370b715f9181b7efbfece7ab96bd",
+      "artifact_sha256": "9d6db6452de99e07f0e60d2dee662a96367abdbbe5b5498ec88e385d6c5408de",
+      "json_sha256": "7da81258d2fb1b584d75b7dbef2a2efdf28c47322c9bfb61ea0f56c128ac07b6",
+      "peak_rss_bytes": 1860673536.0,
+      "cases": {
+        "patch": {
+          "thermal_rows": 1814848,
+          "thermal_pixel_mm": 0.025,
+          "dc_pixel_mm": 0.1,
+          "peak_C": 96.56722486912054,
+          "capacity_J_K": 34.11056254334128,
+          "drop_mV": 32.64780571382022,
+          "copper_W": 0.32647805713855316,
+          "seconds": 1149.156,
+          "search_trials": 16,
+          "max_projection_error_W": 3.552713678800501e-15,
+          "mapping_error": 9.992007221626409e-15,
+          "dc_sha256": "4c8a21c89300f60cd090a57e319d97e0930929e7896db676a1dc2277f2ed1eff",
+          "thermal_sha256": "355ca877e61ce30b012ef6dc9fc80589728e2ebeb03d52bd376850d109215694",
+          "ampacity": {
+            "lower_A": 35.04078164351209,
+            "upper_A": 35.04627183900507,
+            "lower_C": 149.98890509888113,
+            "upper_C": 150.01228941563153,
+            "width_A": 0.0054901954929817975
+          },
+          "max_picard_power_change_W": 7.95050070223624e-09,
+          "max_abs_balance_W": 9.1304386273805e-09,
+          "max_abs_residual_W": 2.4347178225348626e-09,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 27.925,
+            "y_mm": 88.625
+          },
+          "dof_ratio": 0.3120065177861189,
+          "refined_coverage": 0.838592,
+          "min_leaf_mm": [
+            0.025,
+            0.025
+          ],
+          "max_leaf_mm": [
+            0.8,
+            0.8
+          ]
+        }
+      }
+    },
+    "paired-edge": {
+      "run": 52577909781,
+      "commit": "c67ee75751c5115f707bd016ae347bfe31e09775",
+      "artifact_sha256": "bfabc231d61fe25cfc3ad5fbc596a685d67438d19ba9683e0ff51dbcea9b9a6a",
+      "json_sha256": "2e058fea9596436331898722176e8b306f8a447f165ba47058dc0ce8f254f507",
+      "peak_rss_bytes": 1190662144.0,
+      "cases": {
+        "baseline": {
+          "thermal_rows": 988771,
+          "thermal_pixel_mm": 0.1,
+          "dc_pixel_mm": 0.1,
+          "peak_C": 101.2900376951844,
+          "capacity_J_K": 34.110594895381965,
+          "drop_mV": 32.64448127611801,
+          "copper_W": 0.32644481276062,
+          "seconds": 638.234,
+          "search_trials": 15,
+          "max_projection_error_W": 1.7763568394002505e-15,
+          "mapping_error": 1.7763568394002505e-15,
+          "dc_sha256": "4c8a21c89300f60cd090a57e319d97e0930929e7896db676a1dc2277f2ed1eff",
+          "thermal_sha256": "9d57de78533793eef61d6cd83266bf6c00d6a80d251cb946f32983c80c6bb745",
+          "ampacity": {
+            "lower_A": 35.15357462307235,
+            "upper_A": 35.16251017356012,
+            "lower_C": 149.96249602263893,
+            "upper_C": 150.00085667416658,
+            "width_A": 0.008935550487770172
+          },
+          "max_picard_power_change_W": 9.305960446681638e-09,
+          "max_abs_balance_W": 9.476888607196088e-09,
+          "max_abs_residual_W": 2.4326759909872736e-09,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 28.1,
+            "y_mm": 88.50000000000001
+          },
+          "dof_ratio": 0.16999400842946064,
+          "refined_coverage": 0.8359679999999999,
+          "min_leaf_mm": [
+            0.1,
+            0.1
+          ],
+          "max_leaf_mm": [
+            0.8,
+            0.8
+          ]
+        },
+        "smart": {
+          "thermal_rows": 1101436,
+          "thermal_pixel_mm": 0.1,
+          "dc_pixel_mm": 0.1,
+          "peak_C": 95.58898663008114,
+          "capacity_J_K": 34.110594895381965,
+          "drop_mV": 32.6383968580369,
+          "copper_W": 0.3263839685803704,
+          "seconds": 803.391,
+          "search_trials": 16,
+          "max_projection_error_W": 3.552713678800501e-15,
+          "mapping_error": 1.7763568394002505e-15,
+          "dc_sha256": "4c8a21c89300f60cd090a57e319d97e0930929e7896db676a1dc2277f2ed1eff",
+          "thermal_sha256": "9d57de78533793eef61d6cd83266bf6c00d6a80d251cb946f32983c80c6bb745",
+          "ampacity": {
+            "lower_A": 35.25079230283711,
+            "upper_A": 35.25634314748491,
+            "lower_C": 149.97733175670038,
+            "upper_C": 150.00109340341453,
+            "width_A": 0.005550844647800091
+          },
+          "max_picard_power_change_W": 1.0186251842014826e-08,
+          "max_abs_balance_W": 9.759181907043057e-09,
+          "max_abs_residual_W": 2.4330688045900994e-09,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 28.049999999999997,
+            "y_mm": 88.55000000000001
+          },
+          "dof_ratio": 0.18936388776421578,
+          "refined_coverage": 0.836224,
+          "min_leaf_mm": [
+            0.1,
+            0.1
+          ],
+          "max_leaf_mm": [
+            0.8,
+            0.8
+          ]
+        }
+      },
+      "delta": {
+        "samples": 4000000,
+        "comparison_cell_mm": 0.1,
+        "maximum_K": 14.727440750738687,
+        "signed_K": -14.727440750738687,
+        "p95_K": 0.07226554243694983,
+        "worst_at": {
+          "layer": 1,
+          "x_mm": 45.150000000000006,
+          "y_mm": 49.25
+        },
+        "native_peak_K": 5.7010510651032575,
+        "probe_max_K": 0.9058820454834517,
+        "capacity_relative": 0.0,
+        "copper_relative": 0.0001863842765185142,
+        "drop_relative": 0.00018638427823813863,
+        "current_worst_relative": 0.0029234160541133924
+      },
+      "engineering_pass": false,
+      "repeated_max_difference": {
+        "A": 0.0,
+        "C": 0.0
+      }
+    },
+    "paired-patch": {
+      "run": 52577903393,
+      "commit": "c67ee75751c5115f707bd016ae347bfe31e09775",
+      "artifact_sha256": "7ebe1f1aacf6835d93e6a5b3f630adc51f21583f29d14117a72e8baa3120a484",
+      "json_sha256": "46b802f064262f2a2dbe1793779abc4dd9106ca17d8874d95b1de27704f6a6b5",
+      "peak_rss_bytes": 2289647616.0,
+      "cases": {
+        "baseline": {
+          "thermal_rows": 2279011,
+          "thermal_pixel_mm": 0.025,
+          "dc_pixel_mm": 0.1,
+          "peak_C": 96.5653445416161,
+          "capacity_J_K": 34.11056254334128,
+          "drop_mV": 32.647297106303235,
+          "copper_W": 0.32647297106287104,
+          "seconds": 1900.5629999999999,
+          "search_trials": 16,
+          "max_projection_error_W": 3.552713678800501e-15,
+          "mapping_error": 1.2212453270876722e-14,
+          "dc_sha256": "4c8a21c89300f60cd090a57e319d97e0930929e7896db676a1dc2277f2ed1eff",
+          "thermal_sha256": "355ca877e61ce30b012ef6dc9fc80589728e2ebeb03d52bd376850d109215694",
+          "ampacity": {
+            "lower_A": 35.052371867371406,
+            "upper_A": 35.05786219651175,
+            "lower_C": 149.9923134771297,
+            "upper_C": 150.01570193989238,
+            "width_A": 0.00549032914034342
+          },
+          "max_picard_power_change_W": 7.864803919233054e-09,
+          "max_abs_balance_W": 9.117261612345828e-09,
+          "max_abs_residual_W": 2.436416514720041e-09,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 27.925,
+            "y_mm": 88.625
+          },
+          "dof_ratio": 0.3918048707694863,
+          "refined_coverage": 0.8387839999999999,
+          "min_leaf_mm": [
+            0.025,
+            0.025
+          ],
+          "max_leaf_mm": [
+            0.8,
+            0.8
+          ]
+        },
+        "smart": {
+          "thermal_rows": 1814848,
+          "thermal_pixel_mm": 0.025,
+          "dc_pixel_mm": 0.1,
+          "peak_C": 96.56722486913006,
+          "capacity_J_K": 34.11056254334128,
+          "drop_mV": 32.64780571380244,
+          "copper_W": 0.3264780571381841,
+          "seconds": 1532.25,
+          "search_trials": 16,
+          "max_projection_error_W": 1.7763568394002505e-15,
+          "mapping_error": 9.992007221626409e-15,
+          "dc_sha256": "4c8a21c89300f60cd090a57e319d97e0930929e7896db676a1dc2277f2ed1eff",
+          "thermal_sha256": "355ca877e61ce30b012ef6dc9fc80589728e2ebeb03d52bd376850d109215694",
+          "ampacity": {
+            "lower_A": 35.040781643426186,
+            "upper_A": 35.046271838919154,
+            "lower_C": 149.9889050983769,
+            "upper_C": 150.01228941499815,
+            "width_A": 0.005490195492967587
+          },
+          "max_picard_power_change_W": 7.948983693495393e-09,
+          "max_abs_balance_W": 9.136130074693938e-09,
+          "max_abs_residual_W": 2.434716783652341e-09,
+          "upper_hotspot": {
+            "layer": 1,
+            "x_mm": 27.925,
+            "y_mm": 88.625
+          },
+          "dof_ratio": 0.3120065177861189,
+          "refined_coverage": 0.838592,
+          "min_leaf_mm": [
+            0.025,
+            0.025
+          ],
+          "max_leaf_mm": [
+            0.8,
+            0.8
+          ]
+        }
+      },
+      "delta": {
+        "samples": 4000000,
+        "comparison_cell_mm": 0.1,
+        "maximum_K": 0.059983895970383116,
+        "signed_K": -0.059983895970383116,
+        "p95_K": 0.0011136135177192581,
+        "worst_at": {
+          "layer": 1,
+          "x_mm": 32.75,
+          "y_mm": 90.35000000000001
+        },
+        "native_peak_K": 0.001880327513958946,
+        "probe_max_K": 0.025700361521920456,
+        "capacity_relative": 0.0,
+        "copper_relative": 1.5578855721232188e-05,
+        "drop_relative": 1.5578854738018677e-05,
+        "current_worst_relative": 0.0004872103435691333
+      },
+      "engineering_pass": true,
+      "repeated_max_difference": {
+        "A": 8.591882760811131e-11,
+        "C": 6.333777946565533e-10
+      }
+    }
+  }
+}
