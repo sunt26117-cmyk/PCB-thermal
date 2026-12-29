@@ -2,7 +2,7 @@
 
 **接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。本轮基于 49ffa34，包含桌面交互、四叉树局部重采样、GPU 与 CPU 热矩阵复用和验证脚本。[Windows K 版说明](win64k-pulse.md)列出操作、实测和复现命令。
 
-**优先任务**　先解决 V24 的规则参考网格收敛和六颗 MOS 附近的局部误差，再验收 150 °C 板温下的载流反推。**整板 V24 尚未通过，35.16 A 只能作为历史试算值。** 真机性能与模型精度分别验收。
+**接手时先看[第 6 节](#6-给下一位本地模型的首条指令)**　K 版已完成六窗局部重采样和同机 GPU 对照。当前 GPU 开发缺口是桌面端的 AMGX 运行库发现、选择和部署。精度工作还需解决 V24 规则参考网格收敛，再验收 150 °C 板温下的载流反推。**整板 V24 尚未通过，35.16 A 只能作为历史试算值。**
 
 **本轮范围**　Windows x64 本地完整版已构建，内置 MKL、AMGCL、cuDSS 和 CAD。可选 AMGX 运行库单独构建。EXE、构建缓存和大型场数据留在本机。请勿依赖旧版 `public/BLDC_PCB_Thermal_Windows_EXE_Kit.zip` 还原最新源码。旧版 [Light J 记录](HANDOFF-2026-12-29.md) 仅供追溯。
 
@@ -76,7 +76,9 @@ node --import tsx --test --test-isolation=none $tests
 
 上述前四份是既有桌面诊断的归档。正式 [V24 比较脚本](../solver/verify_v24_accuracy.py) 使用 **50 µm 电铜图、25 µm 热铜图**，与 100 µm 共用铜图的工程试算分开比较。[规则网格历史对照](v24-q3.md) 用 0.50 和 0.25 mm 热步长，10 A 下最大温差 8.5736 K、P95 0.3927 K、峰温差 3.1775 K。参考解本身尚有明显网格敏感性。按 [预算预检](v24-mesh-cost.md)，双栅格默认四叉树约 594 万热节点，估算 10.818 GB。请先在本机预检。
 
-## 4. 按顺序交给本地模型的任务
+## 4. 历史任务清单与验收要求
+
+下列清单保留原始验收要求，勾选状态早于 K 版。请先对照第 6 节的实测结果，仅推进尚未覆盖的部分。
 
 ### P0-A　规则参考收敛、局部细化与整板反馈
 
@@ -155,4 +157,33 @@ foreach ($suite in 'adaptive','boundaries','enclosure','tree_balance','geometry_
 
 ## 6. 给下一位本地模型的首条指令
 
-> 先读本文件、[六窗对照](v24-transfer.md)、[稳态载流记录](desktop-steady-check.md) 和 [构树实现](raster-tree.md)。核对当前 main 与工作树，保留本机已有改动。先执行小板自检、双栅格预算预检和 10 A 规则参考对照，定位 Q3、Q5 最大误差。第一阶段提交可复现的网格检查和受控的局部细化，保持功耗、热容及拓扑守恒。之后做整板双向反馈和 150 °C 载流验收。分别给出实测结果、假设和未通过项目。暂不打包或提交 EXE。
+> 从 main 继续。先检查分支、未提交改动和远端版本，保留工作区和 stash。确认当前历史包含 K 版开发提交 `d86e53f`。读完本文件、[实测基线](win64k-pulse.md)、[AMGX 构建说明](amgx-build.md)和[局部重采样](v24-source-patch.md)。先复用已验证的后端，优先补齐桌面 AMGX 接入。向用户分开报告源码测试、成品测试与未验证项。
+
+### 可复用的工作
+
+- K 完整版位于原开发机 `desktop/dist/win64k/full/BLDC_PCB_Thermal_v1.0.exe`。已内置 cuDSS、AMGCL、MKL 和 STEP 支持。左栏共享几何与 P(T) 入口、单行热源和双列测点已完成。前端 182 项、后端 22 次回归通过。
+- AMGX 2.5.0 FP64 已在 RTX 5060 Laptop 上实测。入口为 `solver/electrical/transient_backend.py` 和 `solver/electrical/amgx_backend.py`，实验请求使用 `electrical.quadtree_amgx=true` 与 `amgx_reuse="resetup"`。需显式选择扩展四叉树 GPU。不要同时开启 cuDSS 专用的 `cudss_refine_reuse`。前端已能显示实际后端，尚无 AMGX 选择入口，K 版未内置 AMGX DLL。
+- 以 [637,882 节点重建输入的配对记录](handoff/desktop/pulse-reuse-win64.json) 为起点。源码单次计时为原 cuDSS 193.92 s、优化 cuDSS 96.95 s、AMGX 100.52 s。K 版 EXE 经本机 API 实测 cuDSS 94.43 s。该输入与原始约 65.6 万节点慢算例有区别，不能外推为其他显卡或大板的通用提速比。
+
+### 建议接续开发
+
+1. 先在原机器验证 AMGX 自检。仅在已配置的可信目录发现兼容运行库时允许桌面端选择。检查 `desktop/app_desktop.py`、`public/web/electrical-utils.js`、`public/web/solver-choice.js` 和打包脚本。建议先支持独立可选运行库，处理同名 CUDA DLL 冲突，避免旧工程自动切换后端。
+2. 同一张卡串行复测，使用相同网格和接受步序。比较多次端到端中位数、显存、主存、全场、越限、压降、铜损与平衡。覆盖缺库、不收敛、预算拒绝和同一步 CPU 回退。保留 FP64 真实残差检查和原保护阈值。超过 70 万节点尚未验收，不直接扩围。
+3. V24 六窗相对冻结局部参考的最差逐点误差已从 23.31 K 降至 0.90 K 以内。局部重采样已进入整板迭代。优先解决正式参考网格的内存需求及独立收敛验证，随后再跑 150 °C 正式载流搜索。该工作与 GPU 性能测试分开验收。
+
+### 原开发机的快速自检
+
+以下目录为本机已验证路径，不写入产品默认配置。其他电脑按构建说明准备对应架构的运行库。仓库不含本机 EXE、外部 DLL 或未压缩的场数据。
+
+```powershell
+Set-Location D:\Codex\PCB-Thermal
+$py = (Resolve-Path desktop/.venv/Scripts/python.exe).Path
+$env:PYTHONUTF8 = '1'
+$env:PCB_THERMAL_NATIVE_64BIT = '1'
+$env:PCB_THERMAL_AMGX_ROOT = 'D:\Codex\pcb-accel-lab\amgx-build\cuda\bin'
+$env:PCB_THERMAL_CUDA_ROOT = 'D:\Codex\pcb-gpu-lab-1228\lib'
+$env:PCB_THERMAL_AMGCL_ROOT = 'D:\Codex\v24-49ffa34\hw\current-amg'
+$env:PCB_THERMAL_CAD_ROOT = 'D:\Codex\pcb-5s-69f74dc\si-product\ecu\vendor'
+& $py -B solver/verify_amgx_backend.py --native
+if ($LASTEXITCODE) { throw 'AMGX 自检未通过，请核对运行库和设备' }
+```
