@@ -383,7 +383,7 @@ def check_backend(report):
     return bool(report['runs'])
 
 
-def actual_backend(runs):
+def actual_backend(runs, *, comparison_platform=''):
     """Compare which paths ran while allowing changes in iteration counts."""
     paths = []
     for run in runs:
@@ -392,11 +392,18 @@ def actual_backend(runs):
             accel = trial.get('acceleration') or {}
             native = trial.get('native_amg') or {}
             steady = native.get('steady_calls', 0)
+            fallback = native.get('fallback')
+            # The DLL loader now accepts non-frozen Windows processes. On Linux
+            # both exact diagnostics describe the same unavailable CPU backend.
+            # Keep the original text in measurements, normalise only for pairing.
+            if (comparison_platform.startswith('Linux-') and not steady
+                    and native.get('calls') == 0 and fallback == 'native Windows x64 EXE required'):
+                fallback = 'native Windows x64 required'
             trials.append(dict(requested=accel.get('requested'), actual=accel.get('actual'),
                                gpu=bool(accel.get('gpu_calls')), cpu=bool(accel.get('cpu_calls')),
                                native_steady=bool(steady), native_transient=native.get('calls', 0) > steady,
                                native_diagonal=bool(native.get('diagonal_calls')),
-                               native_fallback=native.get('fallback'),
+                               native_fallback=fallback,
                                native_paused=bool(native.get('memory_pauses'))))
         raster = {key: value.get('threads') if isinstance(value, dict) else value
                   for key, value in run['raster_cpu'].items()}
@@ -478,7 +485,8 @@ def compare(before, after, before_path, after_path):
     a, b = before['metrics'], after['metrics']
     if a['thermal_mesh'] != b['thermal_mesh']:
         issues.append('Different thermal mesh modes')
-    if actual_backend(before['runs']) != actual_backend(after['runs']):
+    if (actual_backend(before['runs'], comparison_platform=before['platform'])
+            != actual_backend(after['runs'], comparison_platform=after['platform'])):
         issues.append('Different actual CPU, native AMG or raster backends')
     if 'steady_preconditioner' in before and 'steady_preconditioner' in after:
         def preconditioner_path(measurement):

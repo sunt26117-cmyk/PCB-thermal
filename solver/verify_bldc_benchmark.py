@@ -24,6 +24,25 @@ def verify(folder):
         if reason:
             assert any(reason in issue for issue in result['issues']), result
 
+    # Compare old and new diagnostics without rewriting the measured logs.
+    old, new = deepcopy(baseline), deepcopy(baseline)
+    old['platform'] = new['platform'] = 'Linux-test'
+    old_text = 'native Windows x64 EXE required'
+    new_text = 'native Windows x64 required'
+    for data, text in ((old, old_text), (new, new_text)):
+        data['runs'][0]['trials'][0]['native_amg'] = dict(calls=0, fallback=text)
+    assert bench.compare(old, new, report, path)['passed']
+    assert bench.actual_backend(old['runs'])[0]['trials'][0]['native_fallback'] == old_text
+    rejected = bench.compare(old, {**new, 'status': 'unverified'}, report, path)
+    assert rejected['status'] == 'incompatible' and 'measured status' in rejected['issues'][0]
+    for system, calls, text in (('Windows-test', 0, new_text), ('Linux-test', 1, new_text),
+                                ('Linux-test', 0, new_text + ' (unknown)')):
+        old['platform'] = new['platform'] = system
+        old['runs'][0]['trials'][0]['native_amg']['calls'] = calls
+        new['runs'][0]['trials'][0]['native_amg'].update(calls=calls, fallback=text)
+        rejected = bench.compare(old, new, report, path)
+        assert rejected['status'] == 'incompatible' and 'backends' in rejected['issues'][0], rejected
+
     for key in ('topology_sha256', 'solver'):
         changed = deepcopy(baseline)
         changed['meshes'][0][key] = 'different'

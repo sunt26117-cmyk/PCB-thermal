@@ -191,6 +191,44 @@ def _amgcl_failure(exc):
     return f'AMGCL 回退，运行异常（{type(exc).__name__}）'
 
 
+def _fixed_v_cycle(hierarchy):
+    """Apply exactly one zero-start PyAMG V-cycle as a PCG preconditioner.
+
+    PyAMG 5.4.1's general solve(maxiter=1) measures the finest residual
+    before and after the cycle. Neither can change the number of cycles.
+    Keep the residual used for restriction at *every* level and let outer
+    CG check convergence against the current (possibly updated) operator.
+    """
+    from scipy.sparse.linalg import LinearOperator
+
+    levels = hierarchy.levels
+    fine = levels[0].A
+    if (fine.dtype != np.float64 or len(levels) < 2 or
+            not callable(getattr(hierarchy, 'coarse_solver', None)) or
+            any(not all(hasattr(level, key) for key in ('R', 'P', 'presmoother', 'postsmoother'))
+                for level in levels[:-1])):
+        return hierarchy.aspreconditioner(cycle='V')
+
+    def apply(rhs):
+        # Keep no work vectors between calls: a failed step or a probe
+        # must not change the linear map seen by a subsequent iteration.
+        b = np.asarray(rhs, dtype=np.float64).ravel()
+        stack = []
+        for level in levels[:-1]:
+            x = np.zeros_like(b)
+            level.presmoother(level.A, x, b)
+            stack.append((level, x, b))
+            b = level.R @ (b - level.A @ x)
+        correction = hierarchy.coarse_solver(levels[-1].A, b)
+        for level, x, b in reversed(stack):
+            x += level.P @ correction
+            level.postsmoother(level.A, x, b)
+            correction = x
+        return correction
+
+    return LinearOperator(fine.shape, matvec=apply, dtype=fine.dtype)
+
+
 class FrozenFactor:
     """Use a reference direct factor for defect correction with the current operator."""
     def __init__(self, net, border):
@@ -277,7 +315,7 @@ class FrozenFactor:
             if len(hierarchy.levels) < 2 or hierarchy.operator_complexity() > 4:
                 self.cg_info['fallback'] = 'complexity'
                 return
-            self.preconditioner = hierarchy.aspreconditioner(cycle='V')
+            self.preconditioner = _fixed_v_cycle(hierarchy)
             if self.steady_sweeps:
                 self.cg_info['smoother'] = 'forward_backward'
             self.cg_info['method'] = 'amg'
