@@ -87,6 +87,14 @@ def check_load_focus():
         assert 'load_focus' not in cpu.pulse_input(args, bench)['electrical']['adaptive_mesh']
         args.load_focus = True
         assert cpu.pulse_input(args, bench)['electrical']['adaptive_mesh']['load_focus'] is True
+    args.request, args.load_focus = Path('input.json'), False
+    source = dict(electrical=dict(adaptive_mesh=dict(solver='auto'), large_board_cpu=True,
+                                  pause_after_mesh=True, save_stage_data=True))
+    saved = deepcopy(source)
+    with patch.object(bench, 'read_request', return_value=source):
+        data = cpu.pulse_input(args, bench)
+    assert source == saved
+    assert data['electrical'] == dict(saved['electrical'], pause_after_mesh=False, save_stage_data=False)
 
 
 def check_large_pulse():
@@ -155,17 +163,37 @@ def check_pulse(folder):
     old, new = folder/'0.json', folder/'1.json'
     data = folder/'0.npz'
     np.savez(data, **raw)
-    base = dict(input_sha256='fixed', meshes=[{'nodes': 3}], field_layouts=[{}], runs=[{}],
+    mesh = dict(nodes=3, leaves=3, faces=2, nnz=7, extra_level=0, topology_sha256='a'*64,
+                solver='direct', copper_scale=False)
+    layout = dict(layout=None, labels=None, times_s=None, aux_names=[])
+    base = dict(input_sha256='b'*64, meshes=[mesh], field_layouts=[layout], fields_requested=False,
+                runs=[dict(trials=[{}])],
                 metrics=dict.fromkeys(bench.METRIC_LIMITS, 0.),
                 field_data=dict(file=data.name, sha256=bench.fingerprint(data)))
     base['metrics'].update(substeps_accepted=3, exceeded=False, first_exceeded=None)
     old.write_text(json.dumps(base), encoding='utf8')
     cpu.compare_pulse(bench, base, old, old)
-    assert base['max_error_K'] == 0.
-    for key in ('mesh', 'projection', 'accepted_0', 'powered_0'):
+    assert base['max_error_K'] == 0. and not base['solver_changed']
+    candidate = deepcopy(base)
+    candidate['meshes'][0]['solver'] = 'cg'
+    cpu.compare_pulse(bench, candidate, new, old)
+    assert candidate['solver_changed'] and candidate['meshes'][0]['solver'] == 'cg'
+    assert mesh['solver'] == 'direct' and candidate['reference_mesh_solvers'] == ['direct']
+    check_pulse_evidence(candidate)
+    for key in ('mesh', 'topology', 'missing solver', 'field_layouts', 'projection', 'accepted_0', 'powered_0'):
         candidate = deepcopy(base)
+        candidate['meshes'][0]['solver'] = 'cg'
+        message = key
         if key == 'mesh':
             candidate['meshes'][0]['nodes'] = 4
+        elif key == 'topology':
+            candidate['meshes'][0]['topology_sha256'] = 'c'*64
+            message = 'meshes'
+        elif key == 'missing solver':
+            del candidate['meshes'][0]['solver']
+            message = 'mesh'
+        elif key == 'field_layouts':
+            candidate['field_layouts'][0]['aux_names'] = ['unknown']
         elif key == 'projection':
             candidate['metrics']['projected_W'] = 1.e-8
         else:
@@ -175,9 +203,49 @@ def check_pulse(folder):
         try:
             cpu.compare_pulse(bench, candidate, new, old)
         except RuntimeError as exc:
-            assert key.lower() in str(exc).lower()
+            assert message.lower() in str(exc).lower()
         else:
             raise AssertionError(f'Failed to reject modified {key}')
+    # The initial 1T baseline must also stand on its own.
+    for key in (*mesh, 'display_0'):
+        bad = deepcopy(base)
+        if key == 'display_0':
+            bad.update(fields_requested=True)
+            bad['field_layouts'][0]['layout'] = dict(dtype='float32', layers=1, ny=1, nx=3, cases=1, moments=1)
+        else:
+            del bad['meshes'][0][key]
+        try:
+            cpu.compare_pulse(bench, bad, old, old)
+        except RuntimeError as exc:
+            assert ('display_0' if key == 'display_0' else 'mesh') in str(exc)
+        else:
+            raise AssertionError(f'Missing baseline evidence accepted: {key}')
+
+
+def check_pulse_evidence(candidate):
+    factor = SimpleNamespace(native_stats=dict(short_calls=2), net=SimpleNamespace(iterative=True),
+                             budget_fallback=None, cg_info={'method': 'amgcl'})
+    assert cpu.pulse_method(factor, 1) == 'short_omp'
+    assert cpu.pulse_method(factor, 2) == 'amgcl'
+    stats = dict(team_source='preconditioner', min_observed_threads=1, steady_team_samples=5,
+                 main_min_observed_threads=2, main_team_samples=7)
+    candidate['runs'][0]['trials'][0].update(native_amg=stats)
+    candidate.update(route='pulse', threads=2, wall_s=1., mean_active_cores=1.5, status='passed',
+                     residual_scaled=1.e-12, backend='amgcl+short_omp')
+    table = cpu.summarize([candidate]*2, 2)
+    row = table[0]
+    assert 'speedup' not in row and row['scaling_excluded'] == 'pulse solver changed'
+    assert row['mesh_solvers'] == ['cg'] and row['reference_mesh_solvers'] == ['direct']
+    assert row['main_team_samples'] == 14 and row['main_min_observed_threads'] == 2
+    report = dict(summary=table, profile=dict(threads=2, available_physical=2), case='request',
+                  runtime_environment='windows', status='passed', grid_recommendations={})
+    text = cpu.readout(report)
+    assert '不能当作纯并行加速' in text and '实测最低 2 线程' in text
+    other = deepcopy(candidate)
+    other['runs'][0]['trials'][0]['native_amg']['main_team_samples'] = 0
+    report['summary'] = cpu.summarize([candidate, other], 2)
+    assert report['summary'][0]['main_min_observed_threads'] is None
+    assert '缺少完整的主步' in cpu.readout(report)
 
 
 if __name__ == '__main__':

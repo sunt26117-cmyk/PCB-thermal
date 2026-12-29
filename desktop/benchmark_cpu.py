@@ -267,15 +267,45 @@ def pulse_input(args, bench):
             data = bench.reconstructed()
         if args.load_focus:
             data['electrical']['adaptive_mesh']['load_focus'] = True
-    data['electrical'].update(pause_after_mesh=False, save_stage_data=False)
-    return data
+    # Replay the archived solver choices verbatim, without changing the source
+    # object. Only the UI pause and a second archive write are inappropriate here.
+    return dict(data, electrical=dict(data['electrical'], pause_after_mesh=False, save_stage_data=False))
+
+
+def pulse_topology(sample):
+    """Remove only the backend choice. A pair of incomplete records is not evidence."""
+    runs = sample.get('runs')
+    meshes, layouts = sample.get('meshes'), sample.get('field_layouts')
+    hw.require(sample.get('input_sha256') and type(sample.get('fields_requested')) is bool,
+               'Missing pulse input or fields_requested')
+    hw.require(runs and meshes and layouts and len(runs) == len(layouts) == len(meshes),
+               'Missing pulse mesh or field layout')
+    for mesh in meshes:
+        sha = mesh.get('topology_sha256')
+        hw.require(isinstance(sha, str) and len(sha) == 64 and all(c in '0123456789abcdef' for c in sha)
+                   and mesh.get('solver') in ('direct', 'cg') and type(mesh.get('copper_scale')) is bool
+                   and all(type(mesh.get(k)) is int and mesh[k] >= 0
+                           for k in ('leaves', 'nodes', 'faces', 'nnz', 'extra_level'))
+                   and mesh['nodes'] >= mesh['leaves'] > 0 and mesh['nnz'] >= mesh['nodes'],
+                   'Missing or invalid pulse mesh evidence')
+    for fields in layouts:
+        hw.require({'layout', 'labels', 'times_s', 'aux_names'} <= fields.keys(), 'Missing field layout keys')
+        layout = fields['layout']
+        if layout is not None or sample['fields_requested']:
+            hw.require(layout and layout.get('dtype') == 'float32'
+                       and all(type(layout.get(k)) is int and layout[k] > 0
+                               for k in ('moments', 'cases', 'layers', 'ny', 'nx')), 'Missing display field layout')
+    return [{key: value for key, value in mesh.items() if key != 'solver'} for mesh in meshes]
 
 
 def compare_pulse(bench, row, path, reference):
     """Varying CPU backends are deliberate here. Compare physics on identical meshes."""
     old = row if path == reference else json.loads(reference.read_bytes())
-    for key in ('input_sha256', 'meshes', 'field_layouts'):
+    hw.require(bench.digest(pulse_topology(old)) == bench.digest(pulse_topology(row)), 'Different pulse meshes')
+    for key in ('input_sha256', 'fields_requested', 'field_layouts'):
         hw.require(bench.digest(old[key]) == bench.digest(row[key]), f'Different pulse {key}')
+    row['reference_mesh_solvers'] = [mesh['solver'] for mesh in old['meshes']]
+    row['solver_changed'] = row['reference_mesh_solvers'] != [mesh['solver'] for mesh in row['meshes']]
     a, b = old['metrics'], row['metrics']
     for key in ('substeps_accepted', 'exceeded'):
         hw.require(a[key] == b[key], f'Changed {key}')
@@ -295,9 +325,22 @@ def compare_pulse(bench, row, path, reference):
     issues = []
     differences = bench.compare_fields(old, row, reference, path, issues)
     hw.require(not issues, ', '.join(issues))
+    for i, fields in enumerate(row['field_layouts']):
+        if fields['layout'] is not None:
+            size = math.prod(fields['layout'][k] for k in ('moments', 'cases', 'layers', 'ny', 'nx'))
+            hw.require(differences.get(f'display_{i}', {}).get('samples') == size, f'Invalid display_{i} field')
     row['max_error_K'] = max(d['max_abs'] for k, d in differences.items()
                              if not k.startswith(('time_', 'accepted_')))
     row['field_differences'] = differences
+
+
+def pulse_method(factor, previous_short_calls):
+    # Short OpenMP solves leave cg_info untouched, even when it still
+    # contains a method from a previous, longer time step.
+    if (factor.native_stats or {}).get('short_calls', 0) > previous_short_calls:
+        return 'short_omp'
+    default = 'jacobi' if factor.net.iterative or factor.budget_fallback == 'cg' else 'direct'
+    return factor.cg_info.get('method') or default
 
 
 def pulse_sample(args, row, bench):
@@ -306,6 +349,7 @@ def pulse_sample(args, row, bench):
 
     data = pulse_input(args, bench)
     row['input_sha256'] = bench.digest(data)
+    row['large_board_cpu'] = data['electrical'].get('large_board_cpu')
     methods, direct = Counter(), Counter()
     failures = set()
     raw_solve, raw_lu = FrozenFactor.solve, bench.fvm.lu_factor
@@ -313,10 +357,10 @@ def pulse_sample(args, row, bench):
 
     def observed(self, matrix, rhs, *a, **kw):
         nonlocal residual, extra
+        short = (self.native_stats or {}).get('short_calls', 0)
         solution = raw_solve(self, matrix, rhs, *a, **kw)
         start = perf_counter()
-        default = 'jacobi' if self.net.iterative or self.budget_fallback == 'cg' else 'direct'
-        methods[self.cg_info.get('method') or default] += 1
+        methods[pulse_method(self, short)] += 1
         if self.cg_info.get('fallback'):
             failures.add('preconditioner: ' + self.cg_info['fallback'])
         if self.budget_fallback:
@@ -354,7 +398,7 @@ def pulse_sample(args, row, bench):
             if native.get('memory_pauses'):
                 failures.add('memory_paused')
             hw.require(not (trial.get('acceleration') or {}).get('gpu_calls'), 'Unexpected GPU work')
-    row.update({k: sample[k] for k in ('metrics', 'runs', 'meshes', 'field_data', 'field_layouts',
+    row.update({k: sample[k] for k in ('metrics', 'runs', 'meshes', 'field_data', 'field_layouts', 'fields_requested',
                                        'exclusive_wall_s', 'exclusive_cpu_s', 'calls', 'refinement',
                                        'wall_s', 'cpu_s', 'cg_iterations', 'cg_residual_W')})
     row.update(backend='+'.join(sorted(methods)), thermal_calls=methods, direct_calls=direct,
@@ -470,6 +514,28 @@ def scaling_exclusion(row):
     return None
 
 
+def pulse_evidence(rows):
+    """Exclude the steady prelude, and never infer active teams from thread caps."""
+    samples, observed = 0, []
+    for row in rows:
+        for run in row['runs']:
+            for trial in run['trials']:
+                stats = trial.get('native_amg') or {}
+                count = stats.get('main_team_samples', 0)
+                used = stats.get('main_min_observed_threads')
+                if stats.get('team_source') == 'preconditioner' and count > 0 and used:
+                    samples += count
+                    observed.append(used)
+                else:
+                    observed.append(None)
+    changed = any(r['solver_changed'] for r in rows)
+    return dict(mesh_solvers=[m['solver'] for m in rows[0]['meshes']],
+                reference_mesh_solvers=rows[0]['reference_mesh_solvers'], solver_changed=changed,
+                scaling_excluded='pulse solver changed' if changed else 'mixed pulse workload',
+                main_team_samples=samples, main_unsampled_trials=observed.count(None),
+                main_min_observed_threads=min(observed) if observed and all(observed) else None)
+
+
 def summarize(samples, repeats):
     groups = {}
     for row in samples:
@@ -479,6 +545,7 @@ def summarize(samples, repeats):
     for (route, team), rows in sorted(groups.items()):
         complete = len(rows) == repeats and all(r['status'] == 'passed' for r in rows)
         config = {(r.get('backend'), tuple(sorted(r.get('direct_calls', {}))),
+                   tuple(m.get('solver') for m in r.get('meshes', [])),
                    tuple(sorted(r.get('dll_sha256', {}).items())),
                    tuple(r.get('thread_configuration', {}).get('affinity') or ())) for r in rows}
         stable = complete and len(config) == 1
@@ -495,6 +562,8 @@ def summarize(samples, repeats):
                 entry['max_peak_rss_bytes'] = max(r['peak_rss_bytes'] for r in rows)
             if route == 'large_pulse' and team > 1:
                 entry['min_observed_threads'] = min((r.get('native') or {}).get('min_observed_threads', 0) for r in rows)
+            if route == 'pulse':
+                entry.update(pulse_evidence(rows))
             # Do not attribute backend changes, mixed pulse work or a fallback to scaling.
             if not entry['fallback'] and entry['backend'] in ('MKL-Pardiso', 'amgcl') and route in ('direct', 'iterative'):
                 first = 1 if route == 'direct' else 4
@@ -581,10 +650,17 @@ def readout(report):
                      f"{row['max_error_K']:.3g} K  {row['max_residual_scaled']:.3g}"
                      + (f"  实测最低 {row['min_observed_threads']} 线程" if 'min_observed_threads' in row else '')
                      + ('  有回退' if row['fallback'] else ''))
+        if row['route'] == 'pulse':
+            threads = row['main_min_observed_threads']
+            evidence = (f"主步原生核实测最低 {threads} 线程，{row['main_team_samples']} 次采样"
+                        if threads else "缺少完整的主步原生核线程采样")
+            lines.append("  网格求解器 " + ", ".join(row['mesh_solvers']) + "，" + evidence)
     if report.get('case') == 'large_pulse':
         lines.append('大板脉冲多核验证通过。每轮核验 1 次短步、5 次 AMGCL 求解和 3 次变步长复用。'
                      if report['large_pulse_verified'] else '未通过 Windows 大板多核验证，请检查线程上限、原生库和内存预算。')
         lines.append('单线程使用 SciPy。不同求解器只列耗时。')
+    elif any(r.get('solver_changed') for r in report['summary']):
+        lines.append('相对单线程基准，网格求解器发生切换。耗时差包含算法变化，不能当作纯并行加速。')
     elif report['grid_recommendations']:
         lines.append('10 万节点测试建议，仅供同类问题参考，不自动修改工程或系统设置。')
         for name, pick in report['grid_recommendations'].items():

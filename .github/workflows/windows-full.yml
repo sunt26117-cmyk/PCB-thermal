@@ -169,6 +169,31 @@ jobs:
           foreach ($row in $native) {
             if ($row.native.min_observed_threads -ne $row.threads -or $row.fallback) { throw 'Native thread evidence is incomplete' }
           }
+      - name: Replay a generated CPU request through the packaged CLI
+        shell: python
+        run: |
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('solver').resolve()))
+          import benchmark_bldc_pulse as bench
+
+          root = Path('windows-full')
+          exe = (root/'release/BLDC_PCB_Thermal_v1.0.exe').resolve()
+          request = root/'sample-request.json'
+          report = root/'evidence/archived-pulse.json'
+          text = report.with_suffix('.txt')
+          sample = bench.smoke()
+          request.write_text(json.dumps(sample, allow_nan=False), encoding='utf-8')
+          assert bench.digest(bench.read_request(request)) == bench.digest(sample)
+          subprocess.run([str(exe), '--cpu-check', '--request', str(request), '--repeats', '2',
+                          '--report', str(report), '--summary-file', str(text)], check=True, timeout=600)
+          summary = json.loads(report.read_bytes())
+          assert summary['status'] == 'passed' and summary['runtime_environment'] == 'windows'
+          assert summary['case'] == 'request' and len(summary['samples']) == 2*len(summary['teams'])
+          assert all(row['mesh_solvers'] == ['cg'] and not row['solver_changed'] for row in summary['summary'])
+          print('Frozen CPU request passed', summary['teams'])
       - name: Start the packaged native window in WebView2
         timeout-minutes: 8
         shell: pwsh

@@ -68,6 +68,18 @@ Start-Process .\BLDC-PCB-Thermal-x64-Multicore.exe -Wait -ArgumentList '--cpu-ch
 
 脉冲复用 `benchmark_bldc_pulse`，关闭界面等待和额外归档。全程计时包含建网、前置稳态、瞬态、结果整理和额外线性残差复算。复算耗时见 `residual_check_s`。每次都与首轮单线程对比输入、叶元拓扑、接受步、输出时间、峰温、铜损、压降及温场。临时数组在测试结束时清理，JSON 保留哈希与最大差等统计。报告可能包含机器型号和原生库错误路径，分享前请检查。
 
+### 用完整版复测自己的单次任务
+
+从计算归档中取出 `input.json`。保留同目录的 `manifest.json` 可以核对归档校验值。这里要求智能网格、仅 CPU 的电热耦合脉冲请求。工程库导出的工程文件、Gerber 压缩包要先在界面中生成运行请求。以下示例按本机可用的 1、2、4、8 线程分档，每档三次，输出到工作目录。大板会运行较长时间，报告使用尚不存在的文件名。
+
+```powershell
+Start-Process .\BLDC_PCB_Thermal_v1.0.exe -Wait -ArgumentList '--cpu-check --request .\input.json --repeats 3 --report pulse.json --summary-file pulse.txt'
+```
+
+核对 JSON 中的 `summary`。同样的智能网格，在单线程下可能选择直接法，多线程下选择原生 CG。两次必须具有相同的输入、拓扑指纹、热节点数、非零元数和场布局，还要通过时间步、温度、压降、功率及守恒检查。只允许网格记录中的求解算法标签不同。当 `solver_changed` 为真，`reference_mesh_solvers` 和 `mesh_solvers` 分别给出基准与本档算法。此时总时长同时受算法选择和线程数影响。
+
+查看 `main_min_observed_threads`、`main_team_samples` 和 `main_unsampled_trials` 判断瞬态主步是否确实进入多核预条件器。只要有试算缺少该采样，最低线程数就留空。单线程直接法没有 OpenMP 预条件器采样。前置稳态、单独的越限探测、用户设置的线程上限以及任务管理器的总体占用都不能证明主步执行了几条线程。
+
 ## 解读结果
 
 - 先查 `runtime_environment`。`windows_x64` 只说明使用了 Windows x64 解释器，Wine 中也可为 `true`。脚本检查系统 `ntdll.dll` 的 `wine_get_version` 导出。检测到 Wine 时标为 `wine`，探测失败标为 `unknown`，Linux 等其他平台标为 `portable`。这些环境保留数值与本地耗时，`windows_scaling_measured` 为 `false`。只有主进程及对应子进程都标为 `windows` 时才考虑计算加速比。
