@@ -301,8 +301,11 @@ def measure(data, route, report_path, *, preflight=False, case_conditions=None):
     if not reason and data['electrical'].get('auto_time_step'):
         from adaptive_time import ThermalClock
         clock = report['auto_time_step'] or {}
-        expected = ThermalClock({}, fast=data['electrical'].get('fast_auto_step') is True,
-                                estimate=data['electrical'].get('quick_estimate') is True).target
+        # A restored standard benchmark can import K's engine. Its clock
+        # predates both fast flags, but exposes the same standard target.
+        expected = ThermalClock.target
+        if data['electrical'].get('fast_auto_step') is True:
+            expected = ThermalClock({}, fast=True, estimate=data['electrical'].get('quick_estimate') is True).target
         if not clock.get('steps') or clock.get('target_K') != expected:
             reason = 'requested time-step policy was not used'
     if reason:

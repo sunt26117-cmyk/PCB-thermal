@@ -76,6 +76,12 @@ class RestoredCPU(unittest.TestCase):
             p.meshes = [dict(nodes=pcb.LARGE_ROWS, solver='cg')]
             p.runs = [dict(thermal_mesh='quadtree', raster_cpu={}, trials=[trial])]
             report = pcb.measure(auto, 'cpu-auto', self.board.with_suffix('.json'))
+            # The original K solver accepts no fast/estimate clock keywords.
+            p.runs = [dict(thermal_mesh='quadtree', raster_cpu={}, trials=[{}])]
+            serial = pcb.payload(self.board, solver='auto')
+            with patch('adaptive_time.ThermalClock', SimpleNamespace(target=.01)):
+                baseline = pcb.measure(serial, 'serial', self.board.with_suffix('.baseline.json'))
+                self.assertEqual(baseline['status'], 'measured')
         self.assertEqual(report['status'], 'measured')
         self.assertEqual(report['main_step_cpu'], dict(calls=2, team_samples=2, min_observed_threads=2))
         selection = report['solver_selection']
