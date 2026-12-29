@@ -47,6 +47,82 @@ class DirectInner:
         return result, 1, float(np.linalg.norm(rhs - matrix @ result))
 
 
+class SampledInner(DirectInner):
+    """Simulate the native sample emitted before a full Schur recovery."""
+    def __init__(self, matrix, log):
+        super().__init__(matrix, log)
+        self.log = log
+        self.team = 2
+        self.reject_next = False
+
+    def _solve(self, matrix, rhs, initial):
+        x, _, residual = super()._solve(matrix, rhs, initial)
+        iterations = int(np.any(rhs))
+        used = 1 if self.reject_next else self.team
+        native_amg._observe_team(SimpleNamespace(last_kernel_threads=lambda: used),
+                                 self.log, iterations=iterations)
+        if self.reject_next:
+            x[0] += 1.
+            self.reject_next = False
+        return x, iterations, residual
+
+    def solve_with_image(self, matrix, rhs, initial):
+        x, it, residual = self.solve(matrix, rhs, initial)
+        return x, it, residual, matrix @ x
+
+
+def check_team_samples():
+    for border, columns in ((1, 1), (3, 2)):
+        a = np.eye(3 + border) * 4.
+        for j in range(columns):
+            a[j, 3+j] = a[3+j, j] = -1.
+        matrix = sp.csr_matrix(a)
+        load = np.ones(len(a))
+        log = dict(stats(border), threads=4)
+        with patch.object(bordered_amg, 'FixedAMG', SampledInner):
+            with closing(bordered_amg.FixedBorderedAMG(matrix, log, border)) as steady:
+                assert log['schur_setup_team_samples'] == columns
+                assert 'team_samples' not in log and 'actual_threads' not in log
+                steady.inner.team = 4
+                steady.solve(matrix, load, None)
+                assert log['team_samples'] == log['amg_samples'] == 1
+                assert log['min_observed_threads'] == log['actual_threads'] == 4
+            # The engine retains the accepted steady count across a fresh
+            # transient hierarchy. The new setup must not add any main samples.
+            log.update(steady_team_samples=log['team_samples'], main_team_samples=0)
+            with closing(bordered_amg.FixedBorderedAMG(matrix, log, border)) as pulse:
+                assert log['schur_setup_team_samples'] == 2 * columns
+                assert log['schur_setup_min_observed_threads'] == 2
+                assert log['team_samples'] == 1 and log['main_team_samples'] == 0
+                _, it, _ = pulse.solve(matrix, np.zeros_like(load), None)
+                assert it == 0 and log['zero_iterations'] == 1 and 'actual_threads' not in log
+                assert log['main_team_samples'] == 0 and 'main_amg_threads' not in log
+                pulse.inner.reject_next = True
+                before = log.copy()
+                with np.testing.assert_raises_regex(ValueError, 'residual|balance'):
+                    pulse.solve(matrix, load, None)
+                assert log == before
+                # A failed predicted solve samples one thread. Only the
+                # accepted four-thread retry should be visible to the user.
+                pulse.history = SimpleNamespace(before=lambda q, seed, step: seed.copy())
+                pulse.inner.team = 4
+                pulse.inner.reject_next = True
+                x, _, _ = pulse.solve(matrix, load, np.zeros_like(load), history_step={'stage':'transient'})
+                np.testing.assert_allclose(matrix @ x, load)
+                assert log['krylov_retries'] == 1 and log['schur_calls'] == 3
+                assert log['team_samples'] == log['amg_samples'] == 2
+                assert log['main_amg_samples'] == log['main_team_samples'] == 1
+                assert log['actual_threads'] == log['main_amg_threads'] == 4
+                assert log['min_observed_threads'] == log['main_min_observed_threads'] == 4
+            # Setup may fail after all of its interior solves were successful.
+            bad = matrix.copy()
+            bad[-border, -border] = .125
+            with np.testing.assert_raises(np.linalg.LinAlgError):
+                bordered_amg.FixedBorderedAMG(bad, log, border)
+            assert log['team_samples'] == 2 and log['main_team_samples'] == 1
+            assert log['schur_setup_team_samples'] == 2 * columns
+
+
 def thermal_matrices(border):
     data, cfg = fixture()
     data.update(runMode='pulse', fields=False, height=16., heat=.01, cool=.002,
@@ -140,6 +216,10 @@ def check_numerics(matrix, load, border, library):
                           'residual_W', residual, 'balance_W', float(abs(error.sum())))
                 assert log['schur_calls'] == 2 and log['schur_setups'] == 1
                 assert log.get('chebyshev_setups', 0) == int(smoother), log
+                if hasattr(library, 'last_kernel_threads'):
+                    assert log['schur_setup_team_samples'] == active
+                    assert log['team_samples'] == log['amg_samples'] == log['schur_calls']
+                    assert log['min_observed_threads'] == log['schur_setup_min_observed_threads'] == 1
 
 
 def check_guards():
@@ -372,6 +452,7 @@ if __name__ == '__main__':
     if args.dll:
         library = native_amg._bind(ctypes.CDLL(str(args.dll.resolve(strict=True)), winmode=0x1100))
     with fvm.mkl_threads(1):
+        check_team_samples()
         check_eligibility()
         check_fallback()
         check_border_budget()

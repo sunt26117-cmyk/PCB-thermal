@@ -429,6 +429,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                     block_budget_ok=bool(block_border and block_bytes <= budget),
                     estimated_cg_bytes=(meta or {}).get('estimated_cg_bytes'),
                     auto_reason=(meta or {}).get('auto_reason'),
+                    retained_auto_time_step=bool((meta or {}).get('retained_auto_time_step')),
                     auto_cpu_skip=(meta or {}).get('auto_cpu_skip'),
                     auto_cpu_limit=(meta or {}).get('auto_cpu_limit'),
                     fixed_boundary=not variable, bordered=bool(border), nnz=int(matrix.nnz),

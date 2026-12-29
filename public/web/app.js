@@ -13,7 +13,7 @@ import { createMeshReview, decodeThermalMesh, preparedMeshOverlay, selectThermal
 import './electrical-panel.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, autoTimeStepLabel, fmtResidualW,
   actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver, selectTransientBackend,
-  enclosureUpgradeHint, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings, variableEnclosureBorder } from './solver-choice.js';
+  enclosureUpgradeHint, largeSchurBorder, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings, variableEnclosureBorder } from './solver-choice.js';
 import { validateProjectFile, saveRecovery, readRecovery, componentCategory, largeThermalPad, nextRegionName, fitRegion } from './project-tools.js';
 import { resultCsv, calculationReport, downloadResult } from './result-export.js';
 import { PCBEditor2D } from './canvas2d.js';
@@ -2291,11 +2291,14 @@ function syncSolverRecommendation() {
   const block = variableEnclosureBorder(project, window.__SOLVER_CAPS__);
   const enclosureHint = $('elBorderedAmgHint');
   enclosureHint.dataset.defaultHint ??= enclosureHint.textContent;
-  enclosureHint.textContent = enclosureUpgradeHint(project, window.__SOLVER_CAPS__) || enclosureHint.dataset.defaultHint;
   const schur = project.runMode === 'pulse' && el?.action === 'coupled' && el.thermal_mode === 'smart'
     && el.transient_backend === 'cpu' && el.fast_pulse_cpu === true && schurBorderForProject(project);
-  enclosure.disabled = !window.__NATIVE_DESKTOP__ || !(block || schur);
-  enclosure.checked = !enclosure.disabled && (block
+  const largeSchur = largeSchurBorder(project, window.__SOLVER_CAPS__);
+  enclosureHint.textContent = largeSchur && !schur
+    ? '仅启用大板多核时，固定外壳可在 PCB 本体达到 65 万行后尝试 Schur 补。初算会检查实际节点和内存预算。'
+    : enclosureUpgradeHint(project, window.__SOLVER_CAPS__) || enclosureHint.dataset.defaultHint;
+  enclosure.disabled = !window.__NATIVE_DESKTOP__ || !(block || schur || largeSchur);
+  enclosure.checked = !enclosure.disabled && (block || largeSchur
     ? !el.cpu_opt_out?.includes('bordered_amg_cpu') : el.bordered_amg_cpu === true);
   const history = $('elKrylovHistory');
   history.disabled = !enclosure.checked || el.cpu_chebyshev !== true || schur !== 3;

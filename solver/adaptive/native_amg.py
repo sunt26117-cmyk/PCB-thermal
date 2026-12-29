@@ -23,12 +23,30 @@ def supported_size(matrix, *, large=False):
     return 100_000 <= rows <= 700_000 and 0 < matrix.nnz <= 6_000_000
 
 
-def large_requested(data, matrix):
+def _large_rows_requested(data, rows):
     cfg = data.get('electrical') or {}
     return (cfg.get('large_board_cpu') is True and cfg.get('thermal_mode') == 'smart'
             and cfg.get('action', 'coupled') == 'coupled'
             and 'fast_pulse_cpu' not in (cfg.get('cpu_opt_out') or ())
-            and matrix is not None and matrix.shape[0] >= LARGE_MIN_ROWS)
+            and rows >= LARGE_MIN_ROWS)
+
+
+def large_requested(data, matrix):
+    return matrix is not None and _large_rows_requested(data, matrix.shape[0])
+
+
+def keep_pulse_grid(data, solver, rows, reference_rows):
+    """Protect automatic stepping when a dense smart grid still saves board DOF.
+
+    This is a mesh decision only. The assembled nnz, library and CPU admission
+    checks in prefer_large_pulse must still run before recommending AMGCL.
+    """
+    cfg = data.get('electrical') or {}
+    return (data.get('runMode') == 'pulse' and solver in ('cg', 'auto')
+            and cfg.get('transient_backend', 'cpu') == 'cpu'
+            and cfg.get('auto_time_step') is True and not cfg.get('quadtree_gpu')
+            and _large_rows_requested(data, rows)
+            and rows <= LARGE_MAX_ROWS and rows < reference_rows)
 
 
 def prefer_large_pulse(data, matrix, *, detail=None, block_border=0):

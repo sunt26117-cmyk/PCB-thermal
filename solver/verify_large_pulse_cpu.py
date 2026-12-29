@@ -59,6 +59,20 @@ def auto_selection():
         else:
             raise AssertionError('unpaired local edge accepted')
     data = pulse()
+    # The original 400 x 400 x 4 copper-grid admission check misses two
+    # dielectric rows per XY cell. A switch to regular would lose auto steps.
+    keep = native_amg.keep_pulse_grid
+    for solver in ('auto', 'cg'):
+        assert keep(data, solver, 869664, 960000)
+        assert keep(data, solver, 650000, 700000)
+        assert not keep(data, solver, 649999, 700000)
+        assert not keep(data, solver, 960000, 960000)
+        assert not keep(data, solver, 3000001, 4000000)
+    assert not keep(data, 'direct', 869664, 960000)
+    for extra in (dict(large_board_cpu=False), dict(cpu_opt_out=['fast_pulse_cpu']),
+                  dict(transient_backend='gpu'), dict(auto_time_step=False),
+                  dict(action='ampacity'), dict(thermal_mode='region'), dict(quadtree_gpu=True)):
+        assert not keep(dict(data, electrical=data['electrical'] | extra), 'cg', 869664, 960000)
     candidate = native_amg.prefer_large_pulse
     k = NS(shape=(869664, 869664), nnz=6013702)
     ready = NS(solve_current=True, solve_diagonal_short=True, last_kernel_threads=True)
@@ -91,6 +105,24 @@ def auto_selection():
     # Test the selection on a real small network without allocating 650k rows.
     from electrical.coupling import probe_solver
     from copy import deepcopy
+    # Exercise the real cost test, varying only the large-board entry point
+    # to keep this desktop regression small. All four copper layers and all
+    # three dielectric layers participate in the actual reference row count.
+    dense, settings = coupled_payload(True, 'pulse', layers=4)
+    dense.update(packages={}, sources=[['Q', 1, 10., 5., 8., 9., .03]])
+    settings.update(thermal_mode='smart', transient_backend='cpu', auto_time_step=True,
+                    large_board_cpu=True)
+    base_dense = probe_solver(deepcopy(dense))
+    assert base_dense['mesh'] == 'full_fine' and not base_dense['retained_auto_time_step']
+    with patch.object(native_amg, 'LARGE_MIN_ROWS', 1):
+        probe = probe_solver(deepcopy(dense))
+        assert probe['mesh'] == 'quadtree' and probe['retained_auto_time_step']
+        assert .85 <= probe['board_nodes'] / base_dense['board_nodes'] < 1
+        settings['auto_time_step'] = False
+        assert probe_solver(deepcopy(dense))['mesh'] == 'full_fine'
+        settings['auto_time_step'] = True
+        dense['sources'][0][4] = 14.
+        assert probe_solver(deepcopy(dense))['mesh'] == 'full_fine'
     base, cfg = coupled_payload(True, 'pulse')
     cfg.update(thermal_mode='smart', transient_backend='cpu', auto_time_step=True, large_board_cpu=True)
     cfg['adaptive_mesh']['solver'] = 'auto'
@@ -100,6 +132,14 @@ def auto_selection():
         assert prefer.called
         out = engine.run(deepcopy(base))
         assert out['electrical']['adaptive_mesh']['auto_reason'] == 'large_pulse_amgcl'
+        from verify_boundaries import SINK
+        for block in (dict(SINK, dynamic=False), dict(SINK, pads=[])):
+            prefer.reset_mock()
+            probe = probe_solver(deepcopy(dict(base, heatsinkBlocks=[block])))
+            assert probe['solver'] == 'cg' and prefer.called
+        prefer.reset_mock()
+        assert probe_solver(deepcopy(dict(base, heatsinkBlocks=[SINK])))['solver'] == 'direct'
+        prefer.assert_not_called()
         cfg['adaptive_mesh']['solver'] = 'direct'
         prefer.reset_mock()
         assert engine.run(deepcopy(base))['electrical']['adaptive_mesh']['solver'] == 'direct'

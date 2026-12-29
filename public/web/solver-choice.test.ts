@@ -5,7 +5,7 @@ import { buildElectricalPayload, createDefaultElectrical, serializeElectricalCon
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother, autoTimeStepLabel,
   actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings,
-  enclosureUpgradeHint, variableEnclosureBorder } from './solver-choice.js';
+  enclosureUpgradeHint, largeSchurBorder, variableEnclosureBorder } from './solver-choice.js';
 
 test('actual AMGCL smoothing uses hierarchy results, not the requested option', () => {
   const requested = { calls: 3, chebyshev: true };
@@ -363,6 +363,45 @@ test('Schur results distinguish successful, partial and failed acceleration from
     /部分计算回退.*全矩阵残差/);
 });
 
+test('large Schur recommendations use the full enclosure budget and the board admission count', () => {
+  const dual = { ...caps, cpus:2, large_board_cpu:true, block_border_cpu:false,
+    cpu:{native_threads:0, threads:2, raster_threads:2} };
+  const p = { ...project(), environment:{mode:'metal'} };
+  selectTransientBackend(p, 'cpu', dual);
+  assert.equal(p.electrical.fast_pulse_cpu, false);
+  assert.equal(largeSchurBorder(p, dual), 3);
+  const probe = { ...quadtree, nodes:869667, board_nodes:869664, nnz:7_000_000, bordered:true,
+    schur_border:3, schur_budget_ok:true, schur_required_bytes:2**32, block_border:0 };
+  const plan = recommendSolver(p, probe, dual);
+  assert.match(plan.title, /大板 AMGCL 2 线程.*Schur/);
+  assert.match(plan.reason, /3 个边界节点.*全矩阵残差/);
+  assert.equal(plan.settings.bordered_amg_cpu, true);
+  assert.equal(plan.settings.fast_pulse_cpu, undefined);
+  assert.equal(plan.settings.adaptive_solver, 'cg');
+  const step = { ...p, ecu:{enabled:true} };
+  assert.match(recommendSolver(step, {...probe,nodes:1_100_000,schur_border:1}, dual).reason, /STEP/);
+  assert.match(recommendSolver(p, {...probe,nodes:650003,board_nodes:650000}, dual).title, /大板.*Schur/);
+  assert.match(recommendSolver(p, {...probe,schur_budget_ok:false,budget_bytes:2**31}, dual).reason,
+    /Schur 补内存不足.*4.00 GiB.*2.00 GiB/);
+  for (const override of [{solver:'direct'}, {board_nodes:649999}, {board_nodes:undefined},
+    {board_nodes:869665}, {nodes:3_000_001}, {nnz:24_000_001}, {schur_border:1},
+    {block_border:3}, {bordered:false}, {fixed_boundary:false}, {copper_variable:true},
+    {amgcl_budget_ok:false}, {schur_budget_ok:undefined}, {schur_required_bytes:undefined},
+    {schur_required_bytes:0}, {schur_required_bytes:2**32+1}]) {
+    const rejected = recommendSolver(p, {...probe,...override}, dual);
+    assert.doesNotMatch(rejected.title, /大板 AMGCL/);
+    assert.notEqual(rejected.settings.bordered_amg_cpu, true);
+  }
+  const octa = {...caps,large_board_cpu:true};
+  const overlap = {...probe,nodes:660003,board_nodes:660000,nnz:5_000_000};
+  assert.match(recommendSolver(p, overlap, octa).title, /大板 AMGCL 8 线程.*Schur/);
+  assert.doesNotMatch(recommendSolver(p, {...overlap,schur_required_bytes:2**32+1}, octa).title, /AMGCL/);
+  assert.equal(largeSchurBorder({...p,heatsinkBlocks:[{dynamic:true,pads:[[1]]}]}, dual), 0);
+  setCpuOption(p.electrical, 'bordered_amg_cpu', false);
+  assert.equal(largeSchurBorder(p, dual), 3);
+  assert.deepEqual(recommendSolver(p, probe, dual).settings, {});
+});
+
 test('variable enclosures use an independent block probe on large CPU pulses only', () => {
   const hw = { ...caps, cpus:2, large_board_cpu:true, block_border_cpu:true,
     cpu:{native_threads:0, threads:2, raster_threads:2} };
@@ -448,7 +487,7 @@ test('a DLL without the block export still supports bare boards and fixed Schur'
     assert.notEqual(plan.settings.bordered_amg_cpu, true);
     assert.equal(enclosureUpgradeHint(fixed, hw), '');
     assert.match(recommendSolver(fixed, schur, hw).title, /Schur 补/);
-    assert.match(recommendSolver(project(), {...quadtree, nodes:869664, nnz:6_013_702}, hw).title, /大板 AMGCL/);
+    assert.match(recommendSolver(project(), {...quadtree, nodes:869664, board_nodes:869664, nnz:6_013_702}, hw).title, /大板 AMGCL/);
   }
 });
 
@@ -561,9 +600,12 @@ test('initial estimates and actual execution use independent reported values', (
   assert.equal(isSolverProbe(probe), true);
   assert.equal(isSolverProbe({ ...probe, nodes: 0 }), false);
   assert.match(formatSolverProbe(probe), /655,627 节点.*内存 1.02 GiB.*可用 2.00 GiB.*0.2701 W.*9.24 秒/);
+  assert.match(formatSolverProbe({...probe,mesh:'quadtree',retained_auto_time_step:true}), /保留自动时间步/);
+  assert.match(formatSolverProbe({...probe,mesh:'full_fine',reason:'dense_refinement'}), /分段时间步/);
   const withRuns = (...trials: unknown[]) => ({ performance: { trials: trials.map(acceleration => ({ acceleration })) } });
   assert.equal(actualTransientBackend(withRuns({ requested: 'gpu', actual: 'gpu', gpu_calls: 0, gpu_seconds: 99 })), '');
   assert.equal(actualTransientBackend(withRuns({ cpu_calls: 3, gpu_calls: 0, fallback: 'bordered_matrix' })), 'CPU（带边界扩展矩阵）');
+  assert.equal(actualTransientBackend(withRuns({cpu_calls:1,gpu_calls:0,fallback:'no visible CUDA device (CUDA_VISIBLE_DEVICES)'})), 'CPU（系统已隐藏 CUDA 设备）');
   assert.equal(actualTransientBackend(withRuns({ cpu_calls: 3 }, { gpu_calls: 1 })), 'GPU（cuDSS）+ CPU');
   const extended = { experimental_extended:true, variable_copper:true, main:{ refactors:26 } };
   assert.match(actualTransientBackend(withRuns({ ...extended, gpu_calls:28 })), /分层温变铜.*重分解 26 次/);
@@ -648,8 +690,8 @@ test('large-board explanations begin at 650k and retain legacy acceleration in t
   const dual = { ...caps, cpus:2, large_board_cpu:true, cpu:{native_threads:0, threads:2, raster_threads:2} };
   const old = { ...caps, large_board_cpu:false, amgcl_status:'legacy' };
   assert.doesNotMatch(recommendSolver(p, {...quadtree,nodes:649999}, dual).title, /大板/);
-  for (const nodes of [650000, 700000, 700001, 1500000, 3000000]) {
-    const probe = { ...quadtree, nodes, nnz:nodes * 7 };
+  for (const nodes of [650000, 700000, 700001, 1100000, 1500000, 3000000]) {
+    const probe = { ...quadtree, nodes, board_nodes:nodes, nnz:nodes * 7 };
     assert.match(recommendSolver(p, probe, dual).title, /大板 AMGCL 2 线程/);
     assert.match(recommendSolver(p, {...probe, amgcl_budget_ok:false}, dual).reason, /内存不足/);
     assert.match(recommendSolver(p, {...probe, solver:'direct'}, dual).reason, /需要 CG/);
@@ -657,6 +699,15 @@ test('large-board explanations begin at 650k and retain legacy acceleration in t
     if (nodes <= 700000) assert.match(recommendSolver(p, probe, old).title, /AMGCL 8 线程/);
   }
   assert.match(recommendSolver(p, {...quadtree,nodes:3000001}, dual).reason, /超出大板/);
+  // Three Cauer stages are part of the final sparse operator but cannot
+  // satisfy the board-only 650k admission test.
+  const cauer = {...quadtree,nodes:650001,board_nodes:649998};
+  assert.match(recommendSolver(p, cauer, dual).reason, /PCB 本体至少 65 万行/);
+  assert.match(recommendSolver(p, {...cauer,board_nodes:650000}, dual).title, /大板 AMGCL 2 线程/);
+  for (const board_nodes of [649998,650002,650000.5,undefined]) {
+    assert.doesNotMatch(recommendSolver(p, {...cauer,board_nodes}, dual).title, /AMGCL/);
+  }
+  assert.match(recommendSolver(p, cauer, {...caps,large_board_cpu:true}).title, /AMGCL 8 线程.*初值复用/);
   const dense = recommendSolver(p, {...board,mesh:'full_fine',reason:'dense_refinement'}, caps);
   assert.equal(dense.settings.transient_backend, 'cpu');
   assert.match(dense.reason, /保留「仅 CPU」/);
@@ -738,7 +789,7 @@ test('variable thermal coefficients and an enclosure explain ordinary CPU select
 });
 
 test('869664 rows and 6013702 nonzeros can use the new guarded CPU route only', () => {
-  const probe = { ...quadtree, nodes:869664, nnz:6013702 };
+  const probe = { ...quadtree, nodes:869664, board_nodes:869664, nnz:6013702 };
   const project = { runMode:'pulse', electrical:{
     ...createDefaultElectrical(), enabled:true, action:'coupled', thermal_mode:'smart',
     transient_backend:'cpu', auto_time_step:true

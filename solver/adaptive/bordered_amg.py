@@ -78,7 +78,15 @@ class FixedBorderedAMG:
         self.stats = stats
         setup_iterations = 0
         try:
-            self.inner = FixedAMG(self.a, stats)
+            # FixedAMG records team samples at the end of each interior
+            # solve. Its log stays private until the full solve is accepted.
+            self._inner_stats = stats.copy()
+            try:
+                self.inner = FixedAMG(self.a, self._inner_stats)
+            finally:
+                # Preserve hierarchy setup, smoother choice and diagnostics.
+                stats.update(self._inner_stats)
+            self._inner_stats.clear()
             for j in range(len(self.active)):
                 if np.any(self.b[:, j]):
                     col, it, _ = self.inner.solve(self.a, self.b[:, j], None)
@@ -99,6 +107,15 @@ class FixedBorderedAMG:
         stats['schur_setups'] = stats.get('schur_setups', 0) + 1
         stats['schur_setup_iterations'] = stats.get('schur_setup_iterations', 0) + setup_iterations
         stats['schur_setup_s'] = stats.get('schur_setup_s', 0.) + self.setup_s
+        # A^-1 B may take several solves at every new dt. These are setup
+        # columns and cannot establish a steady or main-step thread count.
+        for key in ('team_samples', 'zero_iterations'):
+            name = 'schur_setup_' + key
+            stats[name] = stats.get(name, 0) + self._inner_stats.get(key, 0)
+        if self._inner_stats.get('team_samples'):
+            used = self._inner_stats['min_observed_threads']
+            name = 'schur_setup_min_observed_threads'
+            stats[name] = min(used, stats.get(name, used))
 
         if (border == 3 and stats.get('krylov_history') and stats.get('chebyshev')
                 and not stats.get('chebyshev_fallback') and 'krylov_disabled' not in stats):
@@ -117,6 +134,24 @@ class FixedBorderedAMG:
     def _disable_history(self, exc):
         self.history = None
         self.stats['krylov_disabled'] = type(exc).__name__
+
+    def _physical_solve(self, matrix, q, seed, *, image=False):
+        # A rejected prediction may retry immediately with the original seed.
+        # Always start from committed counters and discard the failed attempt.
+        pending = self._inner_stats
+        pending.clear()
+        pending.update(self.stats)
+        if image:
+            u, iterations, _, ax = self.inner.solve_with_image(self.a, q[:self.n], seed)
+        else:
+            u, iterations, _ = self.inner.solve(self.a, q[:self.n], seed)
+            ax = None
+        outcome = self._recover(matrix, q, u)
+        # _observe_team clears the most recent sample for a zero-iteration
+        # solve or a library without measurement support. Preserve that removal.
+        self.stats.pop('actual_threads', None)
+        self.stats.update(pending)
+        return outcome, iterations, u, ax
 
     def solve(self, matrix, rhs, initial, *, history_step=None):
         if (self.inner is None or matrix is not self.matrix or matrix.shape != self.saved.shape
@@ -152,8 +187,7 @@ class FixedBorderedAMG:
         outcome = None
         if history is not None:
             try:
-                u, iterations, _, ax = self.inner.solve_with_image(self.a, q[:n], prediction)
-                outcome = self._recover(matrix, q, u)
+                outcome, iterations, u, ax = self._physical_solve(matrix, q, prediction, image=True)
             except (ArithmeticError, RuntimeError, ValueError, MemoryError, np.linalg.LinAlgError) as exc:
                 if prediction is seed:
                     raise
@@ -169,8 +203,7 @@ class FixedBorderedAMG:
         if outcome is None:
             # This is also the original default path. Its failures still
             # propagate to FrozenFactor for normal CPU fallback.
-            u, iterations, _ = self.inner.solve(self.a, q[:n], seed)
-            outcome = self._recover(matrix, q, u)
+            outcome, iterations, _, _ = self._physical_solve(matrix, q, seed)
         solution, residual, balance = outcome
         stats = self.stats
         stats['schur_calls'] = stats.get('schur_calls', 0) + 1

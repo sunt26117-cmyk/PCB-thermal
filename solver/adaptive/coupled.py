@@ -594,7 +594,8 @@ def prepare(problem, d, circuit, info, artwork):
     via_cells = memory.via_cells(problem, float(mesh.pitch.min()*1000))
     direct = memory.estimate_bytes('fvm', n+path_count, cells, factor=factor,
                                    via_footprint_cells=via_cells) + overhead + n*per_node
-    direct += 24*n*(3*enclosed + len({owner for owner, *_ in pads if owner is not None}))
+    dynamic_blocks = len({owner for owner, *_ in pads if owner is not None})
+    direct += 24*n*(3*enclosed + dynamic_blocks)
     # The regular Network stores dense node layers; only the unused laminate
     # rows are dropped at factorisation time.  Budget the dense arrays that are
     # built first, exactly as the non-adaptive engine does after Network.__init__.
@@ -609,24 +610,31 @@ def prepare(problem, d, circuit, info, artwork):
     # Guard 2: pre-full-fine fallback memory check + calibrated 0.85 / 0.70 threshold.
     ok_full, info_full = memory.check_desktop_budget('pre_full_fine', baseline)
     budget_checks.append(info_full)
+    solver = cfg.get('solver', 'auto')
+    if solver not in ('auto', 'cg', 'direct'):
+        raise ValueError('未知自适应线性求解器')
+    cg_est = memory.baseline_bytes()+overhead+(n+path_count)*per_node+1024*cells
     # A locally resampled thermal mosaic has no equivalent regular raster.
     # Its original, coarser reference is useful for cost reporting only.
     # Retain all admission, assembly and factorisation memory checks.
     if (ok_full and not hasattr(mesh, 'patch_scale')
             and ref_dof['nx']*ref_dof['ny']*board.layers < 650000 and
             (ratio >= .85 or (coverage >= .70 and ratio >= .70 and direct >= baseline))):
-        meta.update(reason='dense_refinement', budget_checks=budget_checks)
-        for feature in ('load_focus', 'source_edge_detail', 'source_patch_detail', 'protect_high_loss'):
-            if meta.get(feature, {}).get('active'):
-                meta[feature].update(active=False, reason='加密区域过密，已回退至整板细网格')
-        return None, meta
-    solver = cfg.get('solver', 'auto')
-    if solver not in ('auto', 'cg', 'direct'):
-        raise ValueError('未知自适应线性求解器')
+        # The regular solver's 650k limit counts XY copper cells, not all
+        # thermal rows. A fallback can cost more DOF and discard auto stepping.
+        from .native_amg import keep_pulse_grid
+        if cg_est < limit and keep_pulse_grid(d, solver, n, ref_nodes):
+            meta['retained_auto_time_step'] = True
+            info.setdefault('notes', []).append('大板智能网格热节点少于规则细网格，保留自动时间步')
+        else:
+            meta.update(reason='dense_refinement', budget_checks=budget_checks)
+            for feature in ('load_focus', 'source_edge_detail', 'source_patch_detail', 'protect_high_loss'):
+                if meta.get(feature, {}).get('active'):
+                    meta[feature].update(active=False, reason='加密区域过密，已回退至整板细网格')
+            return None, meta
     # Guard 3: pre-direct-factorization memory check; auto-fallback to CG on pressure.
     ok_dir, info_dir = memory.check_desktop_budget('pre_direct_factor', direct)
     budget_checks.append(info_dir)
-    cg_est = memory.baseline_bytes()+overhead+(n+path_count)*per_node+1024*cells
     iterative = solver == 'cg' or not ok_dir
     budget_fallback = 'cg' if (not ok_dir and solver != 'cg' and cg_est < limit) else None
     estimate = cg_est if iterative else direct
@@ -649,7 +657,7 @@ def prepare(problem, d, circuit, info, artwork):
         if not net.aggregate_steady:
             meta['aggregation_reason'] = 'requires_fixed_bare_steady_cg'
     if (not iterative and solver == 'auto' and cg_est < limit and el.get('large_board_cpu') is True
-            and not enclosed and not path_count and not d.get('heatsinkBlocks')):
+            and not enclosed and not path_count and not dynamic_blocks):
         # Restored CPU projects need not have the older fast_pulse_cpu switch
         # set. Prefer the reusable native hierarchy only after the real matrix
         # and its memory budget are known. The solver probe uses this path too.

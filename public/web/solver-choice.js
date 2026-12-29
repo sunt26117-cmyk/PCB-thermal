@@ -35,14 +35,22 @@ function largeBoardThreads(caps) {
     (caps.cpus >= 2 && caps.cpu?.threads >= 2 && caps.cpu.raster_threads === 2 ? 2 : 0);
 }
 
-// Form eligibility only. Keep a manually cleared enclosure option editable.
-// The assembled matrix and the dedicated block budget are checked at probe time.
-function variableEnclosureCandidate(project, caps) {
+// Form eligibility only. Leave a manually cleared enclosure option editable.
+// The probe checks the assembled matrix and the budget for each method.
+function largeCpuPulse(project, caps) {
   const el = project.electrical;
-  if (!el?.enabled || el.action !== 'coupled' || el.thermal_mode !== 'smart'
-      || project.runMode !== 'pulse' || el.transient_backend !== 'cpu' || el.quadtree_gpu
-      || el.large_board_cpu === false || el.cpu_opt_out?.includes('fast_pulse_cpu')
-      || !largeBoardThreads(caps) || fixedTreeCoefficients(project)
+  return el?.enabled && el.action === 'coupled' && el.thermal_mode === 'smart'
+    && project.runMode === 'pulse' && el.transient_backend === 'cpu' && !el.quadtree_gpu
+    && el.large_board_cpu !== false && !el.cpu_opt_out?.includes('fast_pulse_cpu')
+    && largeBoardThreads(caps) > 0;
+}
+
+export function largeSchurBorder(project, caps) {
+  return largeCpuPulse(project, caps) ? schurBorderForProject(project) : 0;
+}
+
+function variableEnclosureCandidate(project, caps) {
+  if (!largeCpuPulse(project, caps) || fixedTreeCoefficients(project)
       || project.heatsinkBlocks?.some(block => block.dynamic && block.pads?.length)) return 0;
   if (project.ecu?.enabled === true) return 1;
   return ['metal', 'plastic'].includes(project.environment?.mode) ? 3 : 0;
@@ -205,11 +213,15 @@ export function recommendSolver(project, probe, caps = {}) {
   if (tree) {
     const cpu = cpuOptionsForProject(project, caps);
     const largeRows = mode === 'smart' && el.action === 'coupled' && !manualOff && probe.nodes >= 650_000;
-    const large = largeRows
+    // large_requested() checks the board before thermal_ports.extend adds
+    // Cauer junctions and STEP walls. The upper bounds apply to the full CSR.
+    const boardRows = probe.board_nodes;
+    const measuredBoard = Number.isSafeInteger(boardRows) && boardRows > 0 && boardRows <= probe.nodes;
+    const large = largeRows && measuredBoard && boardRows >= 650_000
       && !el.cpu_opt_out?.includes('fast_pulse_cpu') && el.large_board_cpu !== false
       && largeBoardThreads(caps)
-      && probe.nodes <= 3_000_000
-      && probe.nnz >= probe.nodes && probe.nnz <= 24_000_000;
+      && Number.isSafeInteger(probe.nodes) && probe.nodes <= 3_000_000
+      && Number.isSafeInteger(probe.nnz) && probe.nnz >= probe.nodes && probe.nnz <= 24_000_000;
     const legacySize = probe.nodes >= 100_000 && probe.nodes <= 700_000 && probe.nnz > 0 && probe.nnz <= 6_000_000;
     const canUseAmg = cpu.fast_pulse_cpu && fixed && probe.fixed_boundary === true && probe.copper_variable === false
       && probe.estimated_cg_bytes > 0 && probe.estimated_cg_bytes < probe.budget_bytes && legacySize;
@@ -218,10 +230,14 @@ export function recommendSolver(project, probe, caps = {}) {
     const canUseBare = canUseAmg && !bordered && probe.bordered === false;
     const block = variableEnclosureBorder(project, caps);
     const upgrade = enclosureUpgradeHint(project, caps);
-    // Cauer and distributed wall nodes may also be present in the full matrix.
-    const boardRows = probe.board_nodes;
-    const canUseBlock = large && block && Number.isInteger(boardRows)
-      && boardRows >= 650_000 && boardRows + block <= probe.nodes
+    // An automatic backend may adopt the CPU recommendation below. GPU
+    // requests were preserved before entering this branch.
+    const schur = smartPulse && el.enabled && schurBorderForProject(project);
+    const largeSchur = large && schur && boardRows + schur <= probe.nodes
+      && probe.fixed_boundary === true && probe.copper_variable === false
+      && probe.bordered === true && probe.solver === 'cg'
+      && probe.schur_border === schur && !probe.block_border;
+    const canUseBlock = large && block && boardRows + block <= probe.nodes
       && !fixed && probe.bordered === true && probe.solver === 'cg'
       && probe.block_border === block && !probe.schur_border && probe.block_budget_ok === true
       && probe.block_required_bytes > 0 && probe.block_required_bytes <= probe.budget_bytes
@@ -236,14 +252,23 @@ export function recommendSolver(project, probe, caps = {}) {
       reason = `PCG 求解当前完整热矩阵。PCB 部分用 AMGCL，${block === 1 ? 'STEP 外壳的空气节点' : '外壳的 3 个边界节点'}单独分解作为预条件。`
         + '初算通过分块内存检查，求解时复核实际内存和全矩阵残差。';
       settings.bordered_amg_cpu = true;
-    } else if (large && !bordered && (smartPulse || (steady && fixed)) && probe.solver === 'cg'
+    } else if (largeSchur && probe.schur_budget_ok === true && probe.amgcl_budget_ok === true
+        && Number.isSafeInteger(probe.schur_required_bytes) && probe.schur_required_bytes > 0
+        && Number.isSafeInteger(probe.budget_bytes) && probe.schur_required_bytes <= probe.budget_bytes) {
+      title = `仅 CPU · 大板 AMGCL ${largeBoardThreads(caps)} 线程 · Schur 补`;
+      reason = `热矩阵固定，${schur === 1 ? 'STEP 外壳的空气节点' : '外壳的 3 个边界节点'}可用 Schur 补单独求解。`
+        + '初算通过外壳内存检查，求解时复查预算和全矩阵残差。';
+      Object.assign(settings, cpu, { bordered_amg_cpu: true });
+    } else if (large && !bordered && probe.bordered === false && !probe.schur_border && !probe.block_border
+        && (smartPulse || (steady && fixed)) && probe.solver === 'cg'
         && probe.amgcl_budget_ok === true) {
       title = `CPU · 大板 AMGCL ${largeBoardThreads(caps)} 线程`;
       reason = `${probe.nodes.toLocaleString('zh-CN')} 个热节点，${probe.nnz.toLocaleString('zh-CN')} 个非零元，初算通过多核建层预算。`;
       if (smartPulse && fixed && el.auto_time_step) reason += '自动时间步按步长变化决定是否复用多重网格层级。';
       reason += '求解时复查实际内存与残差，结果中显示实际线程数和回退原因。';
       if (smartPulse) Object.assign(settings, cpu);
-    } else if (largeRows && (!legacySize || (caps.large_board_cpu !== undefined && !canUseBare && !canUseSchur))) {
+    } else if (largeRows && (!legacySize || (large && bordered)
+        || (caps.large_board_cpu !== undefined && !canUseBare && !canUseSchur))) {
       // Between 650k and 700k, a valid legacy recommendation still takes
       // precedence over a rejection of the optional large-board path.
       if (el.large_board_cpu === false || el.cpu_opt_out?.includes('fast_pulse_cpu')) {
@@ -254,12 +279,18 @@ export function recommendSolver(project, probe, caps = {}) {
         reason += caps.large_board_cpu ? '当前运行库或线程预算不支持大板多核。' : largeCpuHint(caps);
       } else if (probe.solver !== 'cg') {
         reason += (largeCpuSkip(probe) || '大板 AMGCL 需要 CG 迭代法') + '。';
+      } else if (!measuredBoard) {
+        reason += '初算未提供有效的 PCB 本体行数，无法判定大板多核条件。';
+      } else if (boardRows < 650_000) {
+        reason += '大板多核要求 PCB 本体至少 65 万行，附加热节点不计入此门槛。';
       } else if (steady && (!fixed || bordered)) {
         reason += '大板稳态多核要求固定热矩阵且无附加边界节点。';
       } else if (upgrade) {
         reason += upgrade;
-      } else if (block && boardRows < 650_000) {
-        reason += '外壳分块求解要求 PCB 本体至少 65 万行。';
+      } else if (largeSchur && probe.schur_budget_ok === false) {
+        const size = probe.schur_required_bytes > 0 && probe.budget_bytes > 0
+          ? `（预计 ${formatBytes(probe.schur_required_bytes)}，预算 ${formatBytes(probe.budget_bytes)}）` : '';
+        reason = `外壳 Schur 补内存不足${size}。求解时复查预算，必要时回退常规 CPU。`;
       } else if (block && probe.block_border === block && probe.block_budget_ok === false) {
         const size = probe.block_required_bytes > 0 && probe.budget_bytes > 0
           ? `（预计 ${formatBytes(probe.block_required_bytes)}，预算 ${formatBytes(probe.budget_bytes)}）` : '';
@@ -374,6 +405,11 @@ function formatBytes(value) {
 
 export function formatSolverProbe(probe) {
   const details = [`${meshLabels[probe.mesh]} · 热矩阵 ${probe.nodes.toLocaleString('zh-CN')} 节点`];
+  if (probe.mesh === 'quadtree' && probe.retained_auto_time_step === true) {
+    details.push('智能网格仍节省热节点，保留自动时间步');
+  } else if (probe.mesh === 'full_fine' && probe.reason === 'dense_refinement') {
+    details.push('加密过密，已回退到整板细网格，瞬态使用分段时间步');
+  }
   if (Number.isFinite(probe.estimated_bytes)) {
     const path = probe.mesh === 'quadtree' ? `（初算${adaptiveLabels[probe.solver]}）` : '';
     details.push(`估算内存 ${formatBytes(probe.estimated_bytes)}${path}`);
@@ -388,6 +424,7 @@ const fallbackLabels = {
   adaptive_or_variable_matrix: '四叉树或动态热矩阵',
   native_windows_x64_required: '仅支持 Windows 原生 64 位',
   disabled_by_environment: '已禁用 GPU',
+  'no visible CUDA device (CUDA_VISIBLE_DEVICES)': '系统已隐藏 CUDA 设备',
   bordered_matrix: '带边界扩展矩阵',
   quadtree_host_budget: '四叉树主存预算不足',
   quadtree_ineligible: '当前四叉树热矩阵不支持 GPU',
