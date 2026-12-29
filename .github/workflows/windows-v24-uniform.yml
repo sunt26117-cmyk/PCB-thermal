@@ -1,0 +1,87 @@
+name: Windows V24 fixed-raster uniform grids
+
+# Offline convergence diagnostics for the public BLDC Gerber only.
+# Neither fixed-current evaluation nor spatial comparisons certify ampacity.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PCB_THERMAL_NATIVE_64BIT: '1'
+  PCB_THERMAL_DISABLE_GPU: '1'
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+
+jobs:
+  solve:
+    runs-on: windows-2022
+    timeout-minutes: 270
+    strategy:
+      fail-fast: false
+      matrix:
+        pitch: [250, 125, 100]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - run: python -m pip check
+      - run: python -B solver/verify_v24_uniform.py --self-test
+      - name: Cold 0 A, 10 A and 35 A solves on one uniform grid
+        run: python -B solver/verify_v24_uniform.py --pitch-um ${{ matrix.pitch }} --current-A 35 --out measurement
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v24-uniform-${{ matrix.pitch }}
+          path: |
+            measurement/*.json
+            measurement/fields.npz
+            measurement/SHA256SUMS.txt
+          retention-days: 7
+          compression-level: 1
+          if-no-files-found: warn
+
+  compare:
+    runs-on: windows-2022
+    needs: solve
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          path: grids
+          pattern: v24-uniform-*
+      - run: python -B solver/verify_v24_uniform_compare.py --self-test
+      - name: Compare copper-layer control volumes on the same physical area
+        run: >-
+          python -B solver/verify_v24_uniform_compare.py
+          --uniform-250 grids/v24-uniform-250
+          --uniform-125 grids/v24-uniform-125
+          --uniform-100 grids/v24-uniform-100
+          --report uniform-comparison.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v24-uniform-comparison
+          path: |
+            uniform-comparison.json
+            grids/*/*.json
+            grids/*/SHA256SUMS.txt
+          if-no-files-found: error
