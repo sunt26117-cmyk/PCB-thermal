@@ -267,9 +267,11 @@ class FixedAMG:
         self.handle = None
         n = matrix.shape[0]
         self.large = stats.get('large_board') is True
+        fixed_block = stats.get('fixed_block') is True and stats.get('step_reuse') is True
         if border and (border not in (1, 3) or not self.large or n <= border or
                        stats.get('block_border') != border or
-                       not (stats.get('variable_copper') is True or stats.get('changing_boundary') is True)):
+                       not (fixed_block or stats.get('variable_copper') is True
+                            or stats.get('changing_boundary') is True)):
             raise ValueError('invalid enclosure block')
         self.border = border
         if n >= LARGE_MIN_ROWS and not supported_size(matrix, large=self.large):
@@ -292,7 +294,7 @@ class FixedAMG:
             raise OSError('AMGCL enclosure operator unavailable')
         self.changing = (stats.get('variable_copper') is True or stats.get('changing_boundary') is True
                          or stats.get('step_reuse') is True)
-        if self.changing and not hasattr(self.lib, 'solve_current') and (
+        if self.changing and not border and not hasattr(self.lib, 'solve_current') and (
                 stats.get('step_reuse') and not stats.get('variable_copper') and not stats.get('changing_boundary')):
             # Older installations can still use a fresh fixed operator each step.
             stats['step_reuse'] = self.changing = False

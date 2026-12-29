@@ -402,6 +402,32 @@ test('large Schur recommendations use the full enclosure budget and the board ad
   assert.deepEqual(recommendSolver(p, probe, dual).settings, {});
 });
 
+test('fixed large enclosures advertise the transient block option only with an eligible CPU pulse', () => {
+  const hw = {...caps, large_board_cpu:true, block_border_cpu:true};
+  const p = { ...project(), environment:{mode:'metal'} };
+  Object.assign(p.electrical, {transient_backend:'cpu', auto_time_step:true});
+  const probe = { ...quadtree, nodes:869667, board_nodes:869664, nnz:7_000_000, bordered:true,
+    schur_border:3, schur_budget_ok:true, schur_required_bytes:2**32, block_border:0 };
+  const hint = /稳态参考.*Schur 补.*固定外壳可在瞬态切到分块预条件 PCG/;
+  const plan = recommendSolver(p, probe, hw);
+  assert.match(plan.reason, hint);
+  assert.match(recommendSolver({...p, ecu:{enabled:true}}, {...probe, schur_border:1}, hw).reason, hint);
+  assert.match(recommendSolver({...p, electrical:{...p.electrical, krylov_history:true}}, probe, hw).reason, hint);
+  for (const block_border_cpu of [undefined, false, 'true']) {
+    const legacy = recommendSolver(p, probe, {...hw, block_border_cpu});
+    assert.doesNotMatch(legacy.reason, /分块/);
+    assert.deepEqual(legacy.settings, plan.settings);
+  }
+  for (const change of [{auto_time_step:false}, {reject_over_target:true}, {fast_pulse_reference:true},
+    {transient_backend:'auto'}, {transient_backend:'gpu'}, {quadtree_gpu:true}, {large_board_cpu:false},
+    {cpu_opt_out:['bordered_amg_cpu']}, {cpu_opt_out:['fast_pulse_cpu']}]) {
+    assert.doesNotMatch(recommendSolver({...p,electrical:{...p.electrical,...change}}, probe, hw).reason, hint);
+  }
+  for (const change of [{solver:'direct'}, {schur_budget_ok:false}, {board_nodes:649999}, {schur_border:1}]) {
+    assert.doesNotMatch(recommendSolver(p, {...probe,...change}, hw).reason, hint);
+  }
+});
+
 test('variable enclosures use an independent block probe on large CPU pulses only', () => {
   const hw = { ...caps, cpus:2, large_board_cpu:true, block_border_cpu:true,
     cpu:{native_threads:0, threads:2, raster_threads:2} };
@@ -506,6 +532,29 @@ test('block results use accepted calls and independent main-step samples', () =>
   const failure = {block_border:1, calls:0, fallback:'enclosure block or operator size unsupported'};
   assert.match(actualAmgRoute([failure]), /分块预条件 PCG 回退常规 CPU.*外壳节点数/);
   assert.match(actualAmgRoute([{...run,fallback:'AMGCL solve rejected (-6)'}]), /部分计算回退.*真实残差/);
+});
+
+test('fixed enclosures separate steady Schur from transient block counts and sampled threads', () => {
+  const run = {fixed_block:true, steady_schur_border:3, block_border:3,
+    calls:19, steady_calls:16, schur_calls:16, block_calls:3, threads:8,
+    steady_team_samples:16, steady_min_observed_threads:4,
+    main_team_samples:3, main_min_observed_threads:2, main_amg_threads:2};
+  for (const [border, count] of [[1, 3], [3, 324]]) {
+    const native_amg = {...run, block_border:border, steady_schur_border:border, calls:16+count,
+      block_calls:count, main_team_samples:count};
+    const label = adaptiveResultSolver({performance:{ trials:[{native_amg}] }});
+    assert.match(label, /稳态参考 AMGCL Schur 补 16 次.*最低 4 线程.*主瞬态.*最低 2 线程/);
+    assert.ok(label.includes(`AMGCL 2 线程 · 分块预条件 PCG ${count} 次`), label);
+    assert.doesNotMatch(label, /稳态参考 AMGCL 分块|主瞬态.*Schur|其中/);
+  }
+  const failed = {...run, calls:16, block_calls:0, main_team_samples:0, fallback:'AMGCL hierarchy rejected'};
+  assert.match(actualAmgRoute([failed]), /稳态参考 AMGCL Schur 补 16 次.*主瞬态.*未测到线程样本.*分块预条件 PCG 回退/);
+  for (const change of [{fixed_block:false}, {steady_schur_border:1}, {block_border:2}, {schur_border:3},
+    {schur_calls:15}, {block_calls:4}, {block_calls:'3'}, {block_calls:undefined}]) {
+    assert.doesNotMatch(actualAmgRoute([{...run,...change}]), /Schur 补|分块预条件/);
+  }
+  const schur = {calls:19, steady_calls:16, schur_calls:19, schur_border:3};
+  assert.match(actualAmgRoute([schur]), /稳态参考 AMGCL 16 次.*主瞬态.*Schur 补 3 次/);
 });
 
 test('recommender reports hierarchy memory pressure without promising acceleration', () => {
@@ -644,6 +693,20 @@ test('desktop worker CPU limits and selected GPU flow through recommendations an
     { ...card, gpu_calls, cpu_calls: 1 } }] } });
   assert.match(actualTransientBackend(result(2)), /Test Card \[CUDA 1\]/);
   assert.equal(actualTransientBackend(result(0)), 'CPU');
+});
+
+test('event CPU team samples are distinct from main and steady calls, including short probes', () => {
+  const describe = (...runs: object[]) => actualTransientBackend({ performance: { trials: runs.map(run => ({
+    native_amg:{main_min_observed_threads:8}, acceleration:{cpu_calls:3, ...run},
+  })) } });
+  const fast = {cpu_probe_native_calls:3, cpu_probe_short_calls:3, cpu_probe_team_samples:2, cpu_probe_min_threads:4};
+  const full = {cpu_probe_native_calls:5, cpu_probe_team_samples:5, cpu_probe_min_threads:2};
+  assert.equal(describe(fast, full), 'CPU · 越限探测原生求解 8 次（采样 7 次，最低 2 线程）');
+  assert.equal(describe({cpu_probe_native_calls:2, threads:8}), 'CPU · 越限探测原生求解 2 次（未记录线程数）');
+  assert.doesNotMatch(describe({...fast, cpu_probe_team_samples:4}), /4 线程/);
+  assert.match(describe({cpu_probe_fallback:'budget'}), /越限探测.*内存预算不足/);
+  assert.match(describe({probe_cache_limited:true}), /限制越限探测缓存/);
+  assert.equal(describe({cpu_probe_hits:2}), 'CPU');
 });
 
 test('old smart CPU pulse projects use large-board defaults on the first solve and retain opt-outs', () => {

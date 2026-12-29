@@ -10,6 +10,7 @@ Examples (in a Windows x64 desktop shell, PCB_THERMAL_NATIVE_64BIT=1):
   --board PCB2.zip --route multicore --report native.json
   --compare base.json native.json --report pair.json
   --board PCB2.zip --route cpu-auto --report restored.json
+  --board PCB2.zip --route cpu-auto --cool-s 0 --quick-estimate --metal-event-check --report event.json
   --board PCB2.zip --route multicore --solver auto --report current.json
   --compare current.json restored.json --report restoration.json
 
@@ -57,7 +58,8 @@ def require(condition, message):
 def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm=None,
             current_A=8., mos_W=1., heat_s=2., cool_s=2., steps=12, load_focus=True,
             auto_time_step=True, max_level=2, max_extra_level=2, electrical_cell_mm=.2,
-            history=False, balanced_focus=False, solver=None, protect_high_loss=False, quick_estimate=False):
+            history=False, balanced_focus=False, solver=None, protect_high_loss=False, quick_estimate=False,
+            metal_event_check=False):
     """Build a fresh production request. No DLL paths or saved worker settings."""
     require(route in ROUTES and mode in ('pulse', 'steady'), 'Invalid route or mode')
     if solver is None:
@@ -140,12 +142,22 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
     if route == 'amgx':
         cfg.update(transient_backend='gpu', quadtree_gpu=True, quadtree_gpu_extended=True,
                    quadtree_amgx=True, large_board_amgx=True, amgx_reuse='resetup')
+    if metal_event_check:
+        require(route == 'cpu-auto', 'The fixed enclosure event check requires --route cpu-auto')
+        # Exercise the voltage midpoints without narrowing the temperature limit.
+        data['environment'] = dict(mode='metal', length=70., width=90., height=15., wall=1.,
+                                   density=2700., specific=900., conductivity=200., inside=8., outside=15.)
+        cfg.update(drop_limit_mV=100., event_locator='high')
     return data
 
 
 def conditions(data):
     cfg = data['electrical']
-    return dict(unmeasured=True, assumed_load='one P2 to Q2 drain path, six fixed pad loads',
+    addition = {}
+    if (data.get('environment') or {}).get('mode') == 'metal':
+        addition = dict(enclosure=data['environment'], drop_limit_mV=cfg.get('drop_limit_mV'),
+                        event_locator=cfg.get('event_locator'))
+    return dict(**addition, unmeasured=True, assumed_load='one P2 to Q2 drain path, six fixed pad loads',
                 mode=data['runMode'], power_net=POWER_NET, current_A=cfg['current_A'],
                 heat_s=data['heat'], cool_s=data['cool'], steps=data['steps'],
                 auto_time_step=cfg.get('auto_time_step', False), snapshot_step_s=data.get('snapshotStep'),
@@ -192,6 +204,25 @@ def check_cpu_auto(report):
 
 def main_calls(cpu):
     return cpu.get('calls', 0) + cpu.get('short_calls', 0) - cpu.get('steady_calls', 0)
+
+
+def check_fixed_probes(trials):
+    """Main-step teams alone do not qualify an enclosure event benchmark."""
+    if not trials:
+        return 'missing enclosure trials'
+    for trial in trials:
+        acc = trial.get('acceleration') or {}
+        cpu = trial.get('native_amg') or {}
+        calls = acc.get('cpu_probe_native_calls', 0)
+        samples = acc.get('cpu_probe_team_samples', 0)
+        fixed_block = (cpu.get('fixed_block') is True and cpu.get('block_border') == 3
+                       and cpu.get('steady_schur_border') == 3 and not cpu.get('schur_border')
+                       and cpu.get('block_calls', 0) == cpu.get('calls', 0) - cpu.get('steady_calls', 0) > 0)
+        schur = (cpu.get('schur_border') == 3 and not cpu.get('fixed_block') and not cpu.get('block_border'))
+        if (not (fixed_block or schur) or not trial.get('event_probes')
+                or acc.get('cpu_probe_fallback') or not 0 < samples <= calls
+                or acc.get('cpu_probe_min_threads', 0) < 2):
+            return 'missing verified multicore fixed-enclosure event probes'
 
 
 def check_backend(route, mode, trials):
@@ -294,6 +325,8 @@ def measure(data, route, report_path, *, preflight=False, case_conditions=None):
                                        min_observed_threads=min((cpu.get('main_min_observed_threads', 0)
                                                                  for cpu in stats), default=0))
         reason = reason or check_cpu_auto(report)
+        if report['conditions'].get('enclosure'):
+            reason = reason or check_fixed_probes(trials)
     if data['electrical']['adaptive_mesh'].get('protect_high_loss'):
         loss = report['refinement']['protect_high_loss'] = grid.get('protect_high_loss') or {}
         if loss.get('active') is not True:
@@ -349,6 +382,9 @@ def compare(left, right, *, protect_high_loss=False):
             if r['route'] == 'cpu-auto':
                 reason = check_cpu_auto(r)
                 require(not reason, reason)
+                if r['conditions'].get('enclosure'):
+                    reason = check_fixed_probes(trials)
+                    require(not reason, reason)
             fields = path.with_suffix('.fields.npz')
             require(fields.name == r['field_data']['file'] and fingerprint(fields) == r['field_data']['sha256'],
                     'Missing or changed companion field data')
@@ -419,6 +455,8 @@ def main():
     parser.add_argument('--auto-time-step', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--quick-estimate', action='store_true',
                         help='Opt in to a 0.075 K time indicator with --route fast or cpu-auto')
+    parser.add_argument('--metal-event-check', action='store_true',
+                        help='With cpu-auto, exercise a fixed metal enclosure and 100 mV voltage limit')
     parser.add_argument('--load-focus', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--history', action='store_true')
     parser.add_argument('--balanced-focus', action='store_true')

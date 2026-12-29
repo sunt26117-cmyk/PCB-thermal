@@ -535,11 +535,16 @@ class FrozenFactor:
         stats = self.native_stats
         bordered = bool(self.border and stats and stats.get('schur_border') == self.border)
         block = bool(self.border and stats and stats.get('block_border') == self.border)
-        if (self.short_step and not self.border and stats and stats.get('large_board')
+        if (self.short_step and stats and stats.get('large_board')
+                and (not self.border or (block and stats.get('fixed_block')))
                 and not stats.get('short_unavailable') and not stats.get('fallback')):
             result = self._short_parallel(matrix, rhs, initial, stats)
             if result is not None:
                 return result
+        if self.short_step and self.border:
+            # The old DLL may lack the bounded full-matrix kernel. A
+            # generic short SciPy trial would bypass the block solver.
+            self.short_step = False
         candidate = stats is not None and not self.short_step and (bordered or block or not self.border)
         if candidate:
             from .native_amg import supported_size as native_size

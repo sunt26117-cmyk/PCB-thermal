@@ -1,7 +1,7 @@
 """Validate the bordered PCG ABI, changing thermal matrices and event probes.
 
-Run with --dll PATH to a locally built amg_cpu library. Add --coupled for two
-small enclosure pulses and --large for a high-degree 650,003-row operator.
+Run with --dll PATH to a locally built amg_cpu library. Add --coupled for
+fixed and changing enclosure pulses, --large for a 650,003-row operator.
 """
 import argparse
 import ctypes as ct
@@ -256,6 +256,24 @@ def check_storage_guards(library):
             assert np.linalg.norm(rhs-a@x) < 1.e-10*(1.+np.linalg.norm(rhs))
 
 
+def enclosure_pulse(border):
+    """The same PCB, thermal contact and electrical ports for both CPU routes."""
+    from verify_bordered_amg import fixture, housing
+    from verify_enclosure import PLASTIC
+
+    data, cfg = fixture()
+    data.update(runMode='pulse', fields=True, height=16., heat=.02, cool=.01,
+                pads=[[1, 9.25, 5., 3., 3., 300.]], probes=[['P', 1, 10., 5., 1., 1.]])
+    if border == 1:
+        data.update(environment=dict(mode='ecu'), ecu=dict(housing(), offset_mm=[0., 3., 0.]))
+    else:
+        data.update(environment=dict(PLASTIC, width=22.))
+    cfg.update(action='coupled', alpha_per_K=.00393, current_A=2., thermal_mode='smart',
+               adaptive_mesh=dict(solver='cg', max_level=1), transient_backend='cpu',
+               fast_pulse_cpu=False, large_board_cpu=False, auto_time_step=True)
+    return data, cfg
+
+
 def check_pulses(library):
     """Exercise real pulse and event routes on small one- and three-node enclosures."""
     from copy import deepcopy
@@ -265,8 +283,7 @@ def check_pulses(library):
     import engine
     from adaptive import native_amg, bordered_amg
     from electrical.coupling import probe_solver
-    from verify_bordered_amg import fixture, housing
-    from verify_enclosure import PLASTIC, COPPER, NONLINEAR
+    from verify_enclosure import COPPER, NONLINEAR
     from nonlinear_step import PicardStepper
     from pcbthermal import memory
 
@@ -294,17 +311,8 @@ def check_pulses(library):
         return x
 
     for border in (1, 3):
-        data, cfg = fixture()
-        data.update(runMode='pulse', fields=True, height=16., heat=.02, cool=.01,
-                    nonlinear=dict(NONLINEAR, copperK=dict(COPPER, level=2)),
-                    pads=[[1, 9.25, 5., 3., 3., 300.]], probes=[['P', 1, 10., 5., 1., 1.]])
-        if border == 1:
-            data.update(environment=dict(mode='ecu'), ecu=dict(housing(), offset_mm=[0., 3., 0.]))
-        else:
-            data.update(environment=dict(PLASTIC, width=22.))
-        cfg.update(action='coupled', alpha_per_K=.00393, current_A=2., thermal_mode='smart',
-                   adaptive_mesh=dict(solver='cg', max_level=1), transient_backend='cpu',
-                   fast_pulse_cpu=False, large_board_cpu=False, auto_time_step=True)
+        data, cfg = enclosure_pulse(border)
+        data['nonlinear'] = dict(NONLINEAR, copperK=dict(COPPER, level=2))
         ref = engine.run(deepcopy(data))
         cfg['large_board_cpu'] = True
         cfg['adaptive_mesh']['solver'] = 'auto'
@@ -356,6 +364,124 @@ def check_pulses(library):
               'peak difference K', error, 'balance W', log['max_balance_W'])
 
 
+def check_fixed_pulses(library):
+    """Verify steady Schur, main block PCG and isolated event block PCG separately."""
+    from collections import Counter
+    from copy import deepcopy
+    from unittest.mock import patch
+    import engine
+    from adaptive import native_amg, bordered_amg
+    from adaptive.boundaries import FrozenFactor
+    from nonlinear_step import PicardStepper
+
+    cpu, solve, probe = engine._native_cpu_stats, FrozenFactor.solve, PicardStepper.probe_step
+
+    def two_threads(*args, **kw):
+        stats = cpu(*args, **kw)
+        assert stats['threads'] >= 2, stats
+        stats['threads'] = 2
+        return stats
+
+    def observe(factor, matrix, rhs, *args, **kw):
+        nonlocal cooling_solves
+        stats = factor.native_stats
+        prior, short = stats.get('team_samples', 0), stats.get('short_calls', 0)
+        x = solve(factor, matrix, rhs, *args, **kw)
+        assert factor.border == border and not stats.get('fallback'), (factor.border, border, stats)
+        assert np.linalg.norm(rhs - matrix @ x) <= 1.e-10*(1.+np.linalg.norm(rhs))
+        if 'steady_calls' not in stats and owner is None:
+            phase = 'steady'
+            assert stats['schur_border'] == border and factor.cg_info['method'] == 'amgcl+schur'
+        else:
+            phase = 'main' if owner is None else 'probe'
+            assert stats['fixed_block'] and stats['step_reuse'] and stats['block_border'] == border
+            assert not stats.get('schur_border')
+            if stats.get('short_calls', 0) == short+1:
+                phase += '_short'
+                assert factor.short_step and 0 < factor.mass_reference <= 5.e-4
+                # These cooling midpoints have no usable AMG coarsening. All
+                # six physical solves per enclosure must stay on native PCG.
+                if owner is not None and abs(factor.mass_reference*4800.-1.) < 1.e-12:
+                    assert np.all(2*matrix.diagonal() > abs(matrix).sum(axis=1).A1)
+                    assert stats['team_samples'] == prior+1
+                    cooling_solves += 1
+            else:
+                assert factor.cg_info['method'] == 'amgcl+block'
+                assert factor.native is not None and (owner is None or factor.native is not owner.native)
+            if owner is not None:
+                assert factor is not owner and stats is not owner.native_stats
+        calls[phase] += 1
+        if stats.get('team_samples', 0) > prior:
+            assert stats['team_samples'] == prior+1 and stats['actual_threads'] == 2
+            check_team(library, 2)
+            samples[phase] += 1
+        return x
+
+    def isolated(self, before, start, dt, scale, weight=.5, **kw):
+        nonlocal owner
+        if abs(dt*weight*4800.-1.) < 1.e-12:
+            assert start >= data['heat']-1.e-12 and not np.any(scale) and kw.get('midpoint_end') is not None
+        owner = self.factor
+        stage, warm, seen = self._stage, self._warm, deepcopy(self.log['native_amg'])
+        try:
+            x = probe(self, before, start, dt, scale, weight, **kw)
+            assert self.factor is owner and self._stage is stage and self._warm is warm
+            assert self.log['native_amg'] == seen and self._probe_cpu is None
+            return x
+        finally:
+            owner = None
+
+    for border in (1, 3):
+        data, cfg = enclosure_pulse(border)
+        # A finite voltage limit forces midpoint checks during powered steps.
+        cfg.update(event_locator='high', drop_limit_mV=1000.)
+        ref = engine.run(deepcopy(data))
+        fields = np.frombuffer(engine.LAST_FIELD_BYTES, dtype='<f4').copy()
+        cfg['large_board_cpu'] = True
+        calls, samples, owner, cooling_solves = Counter(), Counter(), None, 0
+        # Bypass only the minimum board size. Use the production thread check,
+        # memory admission and actual native kernels on both transient routes.
+        with patch.object(native_amg, 'LARGE_MIN_ROWS', 1), \
+                patch.object(bordered_amg, 'supported_size', return_value=True), \
+                patch.object(native_amg, '_load_library', return_value=native_amg._bind(library)), \
+                patch.object(engine, '_native_cpu_stats', two_threads), \
+                patch.object(FrozenFactor, 'solve', observe), patch.object(PicardStepper, 'probe_step', isolated):
+            result = engine.run(deepcopy(data))
+        log = result['nonlinear_log']['transient']
+        stats, accel = log['native_amg'], log['acceleration']
+        assert stats['steady_schur_border'] == stats['block_border'] == border
+        assert stats['steady_calls'] == stats['schur_calls'] == calls['steady'] > 0
+        assert stats['block_calls'] == stats['calls'] - stats['steady_calls'] == calls['main'] > 0
+        assert stats['short_calls'] == calls['main_short'] > 0 and cooling_solves == 6
+        assert stats['steady_team_samples'] == samples['steady'] > 0
+        assert stats['main_amg_samples'] == samples['main'] > 0
+        assert stats['main_short_samples'] == samples['main_short'] > 0
+        assert stats['main_team_samples'] == samples['main'] + samples['main_short']
+        assert stats['team_samples'] == samples['steady'] + stats['main_team_samples']
+        assert stats['main_min_observed_threads'] == accel['cpu_probe_min_threads'] == 2
+        assert samples['probe'] > 0 and samples['probe_short'] > 0
+        assert accel['cpu_probe_team_samples'] == samples['probe'] + samples['probe_short']
+        assert accel['cpu_probe_short_calls'] == calls['probe_short'] > 0
+        assert accel['cpu_probe_native_calls'] == calls['probe'] + calls['probe_short']
+        assert not accel.get('cpu_probe_fallback') and not stats.get('fallback') and not accel.get('gpu_calls')
+        assert log['matrix_reuses'] > 0 and abs(log['max_balance_W']) < 1.e-8
+        assert ref['electrical']['resolved'] and result['electrical']['resolved']
+        for key in ('substeps_accepted', 'exceeded', 'first_exceeded'):
+            assert result['electrical'][key] == ref['electrical'][key]
+        np.testing.assert_array_equal(result['t'], ref['t'])
+        for key in ('z', 'aux', 'transient_board_peak_C'):
+            np.testing.assert_allclose(result[key], ref[key], rtol=0., atol=1.e-7)
+        assert fields.size and result['fields_meta'] == ref['fields_meta']
+        np.testing.assert_allclose(np.frombuffer(engine.LAST_FIELD_BYTES, dtype='<f4'), fields,
+                                   rtol=0., atol=1.e-6)
+        for key in ('copper_W', 'projected_W', 'max_drop_mV', 'peak_C'):
+            np.testing.assert_allclose(result['electrical'][key], ref['electrical'][key], rtol=0., atol=1.e-7)
+        print('Fixed pulse', border, 'calls', dict(calls), '2-thread samples', dict(samples),
+              'short cooling midpoint solves', cooling_solves,
+              'peak difference K', abs(result['transient_board_peak_C']-ref['transient_board_peak_C']),
+              'balance W', log['max_balance_W'])
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dll', required=True, type=Path)
@@ -369,5 +495,6 @@ if __name__ == '__main__':
     if args.coupled:
         check_storage_guards(library)
         check_pulses(library)
+        check_fixed_pulses(library)
     if args.large:
         large_operator(library)

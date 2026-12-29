@@ -418,6 +418,28 @@ def stage_roundoff():
         assert len(steps) == 2 and abs(steps[-1] - .00001) < 1.e-14
 
 
+def probe_counts():
+    """Short and low-memory probe solves can have a team even without AMG calls."""
+    from nonlinear_step import _probe_counts, _record_probe_cpu
+    info = dict(cpu_probe_factors=0)
+    stats = dict(threads=8, calls=3, setups=1, short_calls=4, team_samples=7, min_observed_threads=4)
+    before = _probe_counts(stats)
+    stats.update(short_calls=5, team_samples=8)
+    _record_probe_cpu(info, stats, before)
+    assert info == dict(cpu_probe_factors=0, cpu_probe_native_calls=1, cpu_probe_short_calls=1,
+                        cpu_probe_min_threads=4, cpu_probe_team_samples=1)
+    before = _probe_counts(stats)
+    stats.update(diagonal_calls=2, min_observed_threads=2, team_samples=9, fallback=True, fallback_code='budget')
+    _record_probe_cpu(info, stats, before)
+    assert info['cpu_probe_team_samples'] == 2 and info['cpu_probe_min_threads'] == 2
+    assert info['cpu_probe_native_calls'] == 3 and info['cpu_probe_diagonal_calls'] == 2
+    assert info['cpu_probe_fallback'] == 'budget'
+    # Rejected native tries and old DLLs must not create thread samples.
+    fresh = dict(cpu_probe_factors=0)
+    _record_probe_cpu(fresh, dict(setups=1, calls=1, threads=8, short_retries=2), _probe_counts({}))
+    assert fresh == dict(cpu_probe_factors=1, cpu_probe_native_calls=1)
+
+
 def event_cache():
     """An event probe owns its slot and must never poison the accepted DC state."""
     n = 64
@@ -647,6 +669,7 @@ if __name__ == '__main__':
         projection_safety()
         prediction_guards()
         changing_operators()
+        probe_counts()
         event_cache()
         if args.dll:
             lib = native_amg._bind(ct.CDLL(str(args.dll.resolve(strict=True)), winmode=0x1100))

@@ -288,6 +288,34 @@ def _midpoint_seed(matrix, rhs, before, after):
     return None
 
 
+def _probe_counts(stats):
+    """One probe may reuse a private factor with counters from earlier probes."""
+    return {k: stats.get(k, 0) for k in (
+        'setups', 'calls', 'short_calls', 'diagonal_calls', 'team_samples',
+    )}
+
+
+def _record_probe_cpu(info, stats, before):
+    # AMG, the short Jacobi trial and low-memory Jacobi have disjoint
+    # acceptance counters. A rejected trial does not increment any of them.
+    delta = {k: stats.get(k, 0) - old for k, old in before.items()}
+    info['cpu_probe_factors'] += delta['setups']
+    calls = delta['calls'] + delta['short_calls'] + delta['diagonal_calls']
+    info['cpu_probe_native_calls'] = info.get('cpu_probe_native_calls', 0) + calls
+    for key in ('short_calls', 'diagonal_calls'):
+        if delta[key]:
+            name = 'cpu_probe_' + key
+            info[name] = info.get(name, 0) + delta[key]
+    if delta['team_samples']:
+        # Inner Schur setup columns, rejected solves and exact initial
+        # guesses do not provide evidence for a physical Krylov solve.
+        used = stats['min_observed_threads']
+        info['cpu_probe_min_threads'] = min(info.get('cpu_probe_min_threads', used), used)
+        info['cpu_probe_team_samples'] = info.get('cpu_probe_team_samples', 0) + delta['team_samples']
+    if stats.get('fallback'):
+        info['cpu_probe_fallback'] = stats.get('fallback_code', 'cpu')
+
+
 class PicardStepper:
     """One instance per transient pass. Internal retries preserve requested output times."""
 
@@ -337,7 +365,8 @@ class PicardStepper:
         self._copper_history = ()
         self._fixed_history = ()
         self._probe_slot = None
-        # Only a fixed, unbordered system may cache a complete probe matrix.
+        # Only a fixed system may cache a complete probe matrix. Enclosures
+        # must pass their own block or Schur admission checks.
         # A changing system may keep a separate native preconditioner only.
         self._tree_probe_cache = (large_cpu and self._warm_enabled
                                   and el.get('transient_backend', 'cpu') == 'cpu')
@@ -473,14 +502,14 @@ class PicardStepper:
             fvm._close_factor(self._probe_slot[2])
             self._probe_slot = None
 
-    def _keep_tree_probe(self, matrix, work_bytes=0):
+    def _keep_tree_probe(self, matrix, work_bytes=0, *, border=0):
         import os
         if os.environ.get('PCB_THERMAL_DISABLE_PROBE_CACHE') == '1':
             return False
         # Both hierarchies are already resident. Allow one new stage CSR,
         # residual/iteration vectors and current-operator validation scratch.
         if matrix is not None:
-            work_bytes = 40*matrix.nnz + 144*matrix.shape[0]
+            work_bytes = 40*matrix.nnz + (144 + 16*border)*matrix.shape[0]
         if work_bytes <= 0:
             return False
         required = memory.process_rss_bytes() + work_bytes
@@ -495,6 +524,8 @@ class PicardStepper:
                 self._drop_probe()
             return
         changing = main.get('variable_copper') or main.get('changing_boundary')
+        border = 0
+        block = main.get('fixed_block') is True
         if changing:
             cfg = self.data.get('electrical') or {}
             if (self.interior is not None or not self._owns_accelerator
@@ -502,12 +533,30 @@ class PicardStepper:
                     or cfg.get('reject_over_target') or main.get('memory_pauses')):
                 self._drop_probe()
                 return
-        elif not self._tree_probe_cache or not self.system or self.system[4]:
+        elif not self._tree_probe_cache or not self.system:
             return
+        elif self.system[4]:
+            border = self.system[4]
+            # Admit only after a verified physical main solve. Steady calls
+            # and Schur setup columns do not qualify an enclosure probe.
+            if block:
+                active = (main.get('block_border') == border
+                          and main.get('block_calls', 0) + main.get('short_calls', 0) > 0)
+            else:
+                active = (main.get('schur_border') == border
+                          and main.get('schur_calls', 0) > main.get('steady_calls', 0))
+            if (border not in (1, 3) or not active or main.get('memory_pauses')
+                    or not self._owns_accelerator):
+                self._drop_probe()
+                return
         slot = self._probe_slot
         if slot is not None:
-            if (slot[0] == key and bool(changing) == (slot[1] is None)
-                    and self._keep_tree_probe(slot[1], slot[2].native_stats.get('probe_work_bytes', 0))):
+            saved = slot[2].native_stats
+            matches = (slot[0] == key and bool(changing) == (slot[1] is None)
+                       and bool(saved.get('fixed_block')) == block
+                       and saved.get('block_border' if block else 'schur_border', 0) == border)
+            if matches and self._keep_tree_probe(
+                    slot[1], saved.get('probe_work_bytes', 0), border=border):
                 self._probe_slot = None
                 self.factor_scale, matrix, self.factor = slot
                 if matrix is not None:
@@ -516,9 +565,16 @@ class PicardStepper:
                 self._accelerator.stats['cpu_probe_hits'] += 1
                 return
             self._drop_probe()
+            if border and matches:
+                # Reuse was denied. Do not attempt an even larger fresh setup.
+                return
         # Use a fresh stats object even when a probe misses or retries in SciPy.
         self._probe_cpu = dict(large_board=True, threads=main['threads'], calls=0,
                                setups=0, chebyshev=bool(main.get('chebyshev')))
+        if block and border:
+            self._probe_cpu.update(fixed_block=True, block_border=border, block_calls=0, step_reuse=True)
+        elif border:
+            self._probe_cpu['schur_border'] = border
         if changing:
             for option in ('variable_copper', 'changing_boundary', 'block_border'):
                 if option in main:
@@ -592,16 +648,22 @@ class PicardStepper:
                 dt, weight = factor_scale
                 scale = dt * weight
                 stats = self.log.get('native_amg') if not self._probing else self._probe_cpu
-                short = (self._cache_adaptive_matrix and (not self._probing or self._probe_cpu) and not border
-                         and matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
-                         and 0 < scale <= 5e-4)
+                # A large C/dt can leave no AMG coarse level. The bounded
+                # trial checks strict diagonal dominance of the entire CSR,
+                # including every enclosure row, before doing any Jacobi work.
+                fixed_block = bool(border and stats and stats.get('fixed_block')
+                                   and stats.get('block_border') == border and not stats.get('fallback'))
+                short = (self._cache_adaptive_matrix and (not self._probing or self._probe_cpu is not None)
+                         and (fixed_block or (not border and matrix.shape[0] >= 100000))
+                         and np.dtype(np.intp).itemsize == 8 and 0 < scale <= 5e-4)
                 factor = self.factor
                 # Up to an irrelevant scalar, A = C + (dt*weight) K. For
                 # fixed C,K >= 0 and ratios in [1/2,2], the relative spread
                 # versus the original operator is bounded by 2. Keep just
                 # its SPD preconditioner. solve_current always sees today's A.
                 reference = getattr(factor, 'mass_reference', 0.)
-                reuse = (stats and stats.get('step_reuse') and not short and not border
+                reuse = (stats and stats.get('step_reuse') and not short
+                         and (not border or (stats.get('fixed_block') and stats.get('block_border') == border))
                          and self._cache_adaptive_matrix and factor is not None
                          and factor.native_stats is stats and getattr(factor.native, 'changing', False)
                          and reference > 0 and reference*.5 <= scale <= reference*2.
@@ -730,8 +792,7 @@ class PicardStepper:
             self._probe_cpu = None
             if not saved_probing:
                 self._start_tree_probe(saved_log.get('native_amg'), (dt, weight))
-            setups = self._probe_cpu['setups'] if self._probe_cpu is not None else 0
-            calls = self._probe_cpu['calls'] if self._probe_cpu is not None else 0
+            counters = _probe_counts(self._probe_cpu) if self._probe_cpu is not None else None
             options = {}
             if (self._probe_cpu is not None and midpoint_end is not None and weight == .5
                     and boundary_at is None and forced is None
@@ -745,11 +806,7 @@ class PicardStepper:
                 info['cpu_probe_iterations'] = info.get('cpu_probe_iterations', 0) + self.log.get('cg_iterations', 0)
                 if options and self.log.get('warm_starts') and not self.log.get('warm_retries'):
                     info['cpu_probe_predictions'] = info.get('cpu_probe_predictions', 0) + 1
-                info['cpu_probe_factors'] += self._probe_cpu['setups'] - setups
-                info['cpu_probe_native_calls'] = (info.get('cpu_probe_native_calls', 0)
-                                                   + self._probe_cpu['calls'] - calls)
-                if self._probe_cpu.get('fallback'):
-                    info['cpu_probe_fallback'] = self._probe_cpu.get('fallback_code', 'cpu')
+                _record_probe_cpu(info, self._probe_cpu, counters)
                 if (self._probe_cpu.get('variable_copper') or self._probe_cpu.get('changing_boundary')):
                     # No CSR values, load, state or main-step vector survive a
                     # changing probe. Only the SPD preconditioner is reusable.
@@ -764,7 +821,7 @@ class PicardStepper:
                         and self.factor_scale == self._stage[0] == (dt, weight)
                         and self.factor.native_stats is self._probe_cpu
                         and not self._probe_cpu.get('fallback') and not self.log['subdivisions']
-                        and self._keep_tree_probe(self._stage[1])):
+                        and self._keep_tree_probe(self._stage[1], border=self.factor.border)):
                     self._drop_probe()
                     self._probe_slot = self.factor_scale, self._stage[1], self.factor
             if (self._cache_stage and self.interior is None and self._stage is not None
@@ -900,20 +957,35 @@ class PicardStepper:
             else:
                 self._stage = None
                 adaptive_cache = self._cache_adaptive_matrix and (not self._probing or self._probe_cpu is not None)
+                cpu = (self._probe_cpu if self._probing else self.log.get('native_amg')) or {}
                 if (adaptive_cache and border and self.factor_scale != key
-                        and (self.log.get('native_amg') or {}).get('schur_border') == border
+                        and cpu.get('schur_border') == border
                         and getattr(self.factor, 'native', None) is not None):
                     # The old hierarchy, two snapshots and Schur columns are
                     # invalid for the new step. Release before allocating it.
                     old, self.factor, self.factor_scale = self.factor, None, None
                     old.close()
                     del old
+                if adaptive_cache and self._probing and border:
+                    # The main hierarchy remains resident. Reserve stage
+                    # assembly and full-system work in addition to a complete
+                    # probe hierarchy, including subdivisions after a retry.
+                    if cpu.get('fixed_block'):
+                        from adaptive.native_amg import block_required_bytes
+                        required, budget_key = block_required_bytes(K), 'block_probe_setup'
+                    else:
+                        from adaptive.bordered_amg import required_bytes
+                        required, budget_key = required_bytes(K, border), 'schur_probe_setup'
+                    reserve = required + 40*K.nnz + (144 + 16*border)*K.shape[0]
+                    if not memory.check_desktop_budget(budget_key, reserve)[0]:
+                        self._accelerator.stats['probe_cache_limited'] = True
+                        cpu.update(fallback='enclosure probe budget', fallback_code='budget')
+                        adaptive_cache = False
                 # Only the sparsity pattern can persist for K(T). Build fresh
                 # numerical values even at the same dt and Picard weight.
                 accel = self._accelerator
                 gpu_copper = (not self._probing and not border and getattr(accel, 'extended', False)
                               and accel.enabled and accel.stats.get('variable_copper'))
-                cpu = (self._probe_cpu if self._probing else self.log.get('native_amg')) or {}
                 current_csr = gpu_copper or cpu.get('variable_copper') or cpu.get('changing_boundary')
                 matrix = None
                 if self._pattern is not None and not self._probing:
@@ -953,11 +1025,12 @@ class PicardStepper:
                                            dt=dt, weight=weight, scale=scale,
                                            reset=iteration == 1 and seed is None)
                                       if eligible and iteration <= 2 else None)
-            if iteration == 1 and midpoint_end is not None and self._probe_cpu is not None and not border:
+            if (iteration == 1 and midpoint_end is not None and self._probe_cpu is not None
+                    and (not border or self._probe_cpu.get('fixed_block'))):
                 # This hint is local to a single midpoint, never a Brent trial.
                 # It does not replace the intermediate Picard solve or state.
                 seed = _midpoint_seed(matrix, rhs, before, midpoint_end)
-            elif predict and history and iteration <= 2 and not border:
+            elif predict and history and iteration <= 2 and (not border or stats.get('fixed_block')):
                 initial = seed if iteration == 1 else guess[idx]-before[idx]
                 proposed = _fixed_seed(matrix, rhs, initial, history, iteration)
                 if proposed is not None:
@@ -971,7 +1044,8 @@ class PicardStepper:
                     history = ()
             elif iteration == 2 and history:
                 seed = self._copper_seed(matrix, rhs, history, iteration, guess[idx]-before[idx])
-            if seed is not None and (not border or getattr(self.factor, 'native', None) is not None):
+            if seed is not None and (not border or getattr(self.factor, 'native', None) is not None
+                                     or (self._probe_cpu or {}).get('fixed_block')):
                 from adaptive.coupled import CGNotConverged
                 if iteration == 1:
                     self.log['warm_starts'] = self.log.get('warm_starts', 0) + 1

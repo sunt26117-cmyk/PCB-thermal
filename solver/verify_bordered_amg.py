@@ -444,6 +444,131 @@ def check_warm_start():
         assert not seeds[0].any() and stepper.log['warm_starts'] == 1
 
 
+def check_fixed_dispatch(border):
+    """Require a valid handover and an actual full block entry point."""
+    ready = SimpleNamespace(solve_current=True, solve_border_current=True)
+    matrix = SimpleNamespace(shape=(870000, 870000), nnz=6000010)
+    base = dict(large_board=True, schur_border=border, steady_calls=5, schur_calls=5, calls=5)
+    cfg = dict(transient_backend='cpu', auto_time_step=True)
+    start = bordered_amg.begin_fixed_pulse
+    for edits in (dict(auto_time_step=False), dict(transient_backend='gpu'),
+                  dict(cpu_opt_out=['bordered_amg_cpu']), dict(reject_over_target=True),
+                  dict(fast_pulse_reference=True)):
+        attempted = base.copy()
+        with patch.object(native_amg, '_load_library', return_value=ready) as load:
+            start(dict(electrical=cfg | edits), matrix, border, attempted)
+            assert not load.called and attempted == base
+    for edits, lib in (({}, SimpleNamespace(solve_current=True)), ({'calls': 6}, ready),
+                       ({'large_board': False}, ready), ({'fallback': 'memory'}, ready),
+                       ({'changing_boundary': True}, ready), ({'schur_calls': 4}, ready)):
+        attempted = base | edits
+        with patch.object(native_amg, '_load_library', return_value=lib):
+            start(dict(electrical=cfg), matrix, border, attempted)
+            assert attempted == base | edits
+    with patch.object(native_amg, '_load_library', side_effect=OSError):
+        original = base.copy()
+        start(dict(electrical=cfg), matrix, border, original)
+        assert original == base
+    for disabled in (False, True):
+        with patch.object(native_amg, '_load_library', return_value=ready):
+            data = dict(electrical=cfg | dict(predict_increment=not disabled))
+            pulse = base.copy()
+            start(data, matrix, border, pulse)
+            assert pulse['fixed_block'] and pulse['step_reuse'] and 'schur_border' not in pulse
+            assert pulse['steady_schur_border'] == pulse['block_border'] == border
+            assert pulse['block_calls'] == 0 and pulse['schur_calls'] == pulse['steady_calls']
+            assert bool(pulse.get('predict_increment')) != disabled
+            pulse['block_calls'] = 1
+            start(data, matrix, border, pulse)
+            assert pulse['block_calls'] == 1
+
+
+def check_schur_probe(border):
+    """Drive real main/probe Picard loops on a tiny fixed enclosure."""
+    n = border + 4
+    k = sp.diags([-.25, 2., -.25], [-1, 0, 1], shape=(n, n), format='csr')
+    capacity, power = np.arange(1., n+1), np.linspace(1., 2., n)
+    ground = np.asarray(k.sum(axis=1)).ravel()
+    net = SimpleNamespace(mesh=True, iterative=True, K=k[:-border, :-border],
+                          boundary=SimpleNamespace(variable=False, law=None),
+                          correction_rhs=lambda x, _: np.zeros_like(x))
+    data = dict(runMode='pulse', ambient=25., nonlinear=dict(maxIter=2),
+                electrical=dict(thermal_mode='smart', transient_backend='cpu', large_board_cpu=True,
+                                auto_time_step=True))
+    main = dict(stats(border), large_board=True, threads=2, steady_calls=2, calls=2, schur_calls=2)
+    denied = set()
+    checks = []
+
+    def budget(stage, size):
+        checks.append((stage, size))
+        return stage not in denied, {}
+
+    def assemble(state, scale, forced):
+        return k, capacity, power*scale, ground, border, power*scale, None, None, None, None
+
+    with patch.dict('os.environ', PCB_THERMAL_DISABLE_PROBE_CACHE='0'), \
+            patch.object(native_amg, 'LARGE_MIN_ROWS', 1), patch.object(bordered_amg, 'supported_size', return_value=True), \
+            patch.object(bordered_amg, 'FixedAMG', SampledInner), patch.object(memory, 'process_rss_bytes', return_value=1234), \
+            patch.object(memory, 'check_desktop_budget', side_effect=budget), \
+            PicardStepper(net, None, data, None, {}, joule=object(), allow_warm_start=True) as stepper:
+        stepper._assemble = assemble
+        stepper.system = k, capacity, None, ground, border, None
+        stepper.log['native_amg'] = main
+        acc = stepper.log['acceleration']
+        # The steady prelude alone must not admit the second hierarchy.
+        stepper._start_tree_probe(main, (.5, .5))
+        assert stepper._probe_cpu is None
+        before, _, _ = stepper.advance(np.zeros(n), 0., 1., 1.)
+        owner, stage, warm, saved = stepper.factor, stepper._stage, stepper._warm, main.copy()
+        assert owner.native is not None and main['schur_calls'] > main['steady_calls']
+
+        def probe(dt=.5, weight=.5, scale=1.):
+            try:
+                result = stepper.probe_step(before, 1., dt, scale, weight)
+                target = before + np.linalg.solve(weight*k.toarray()+np.diag(capacity/dt), scale*power-k@before)
+                np.testing.assert_allclose(result, target, rtol=0., atol=1e-11)
+            finally:
+                assert stepper.factor is owner and owner.native is not None and stepper._stage is stage
+                assert stepper._warm is warm and stepper._probe_cpu is None and main == saved
+
+        checks.clear()
+        probe()
+        first = stepper._probe_slot[2]
+        assert first is not owner and first.native is not owner.native and first.native_stats is not main
+        assert first.native_stats['schur_border'] == border and stepper._probe_slot[1] is not stage[1]
+        assert checks[0][0] == 'schur_probe_setup' and checks[0][1] > bordered_amg.required_bytes(k, border)
+        checks.clear()
+        probe(scale=1.5)
+        assert checks[0][0] == 'tree_probe_cache' and not any(s == 'schur_probe_setup' for s, _ in checks)
+        assert stepper._probe_slot[2] is first and acc['cpu_probe_hits'] == acc['cpu_probe_factors'] == 1
+        assert acc['cpu_probe_min_threads'] == 2
+        assert acc['cpu_probe_team_samples'] == acc['cpu_probe_native_calls'] == first.native_stats['schur_calls']
+        probe(weight=1.)
+        assert first.native is None and acc['cpu_probe_factors'] == 2
+        second = stepper._probe_slot[2]
+        probe(dt=.25, weight=1.)
+        assert second.native is None and acc['cpu_probe_factors'] == 3
+        borrowed = stepper._probe_slot[2]
+        calls = acc['cpu_probe_native_calls']
+        denied.add('tree_probe_cache')
+        probe(dt=.25, weight=1.)
+        assert borrowed.native is None and stepper._probe_slot is None and acc['probe_cache_limited']
+        denied.clear()
+        denied.add('schur_probe_setup')
+        probe()
+        assert stepper._probe_slot is None and acc['cpu_probe_fallback'] == 'budget'
+        assert acc['cpu_probe_native_calls'] == calls and acc['cpu_probe_factors'] == 3
+        denied.clear()
+        probe()
+        rejected = stepper._probe_slot[2]
+        rejected.native.inner.reject_next = True
+        probe()
+        assert rejected.native is None and stepper._probe_slot is None and 'fallback' not in main
+        probe()
+        last = stepper._probe_slot[2]
+    assert owner.native is last.native is None
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dll', type=Path)
@@ -459,6 +584,8 @@ if __name__ == '__main__':
         check_guards()
         check_warm_start()
         for count in (1, 3):
+            check_fixed_dispatch(count)
+            check_schur_probe(count)
             for system, source in thermal_matrices(count):
                 check_numerics(system, source, count, library)
     print('Bordered AMG verification passed')

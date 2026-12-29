@@ -44,6 +44,37 @@ def required_bytes(matrix, border):
                + 40*matrix.nnz + (96 + 16*border)*n)
 
 
+def begin_fixed_pulse(data, matrix, border, stats):
+    """Keep the steady Schur solve, then precondition the complete transient SPD system."""
+    from . import native_amg
+    cfg = data.get('electrical') or {}
+    if (stats.get('large_board') is not True or stats.get('schur_border') != border
+            or stats.get('fallback') or stats.get('memory_pauses') or stats.get('fixed_block')
+            or stats.get('variable_copper') or stats.get('changing_boundary')
+            or not supported_size(matrix, border, large=True)
+            or cfg.get('transient_backend', 'cpu') != 'cpu' or cfg.get('quadtree_gpu')
+            or cfg.get('auto_time_step') is not True or cfg.get('reject_over_target')
+            or cfg.get('bordered_amg_cpu') is False or cfg.get('fast_pulse_reference')
+            or 'bordered_amg_cpu' in (cfg.get('cpu_opt_out') or ())):
+        return
+    # This call is made once, after the reference has been released. A
+    # second transition would corrupt the steady/physical sample split.
+    steady = stats.get('steady_calls', 0)
+    if stats.get('calls', 0) != steady or stats.get('schur_calls', 0) != steady:
+        return
+    try:
+        lib = native_amg._load_library()
+        if not all(hasattr(lib, name) for name in ('solve_border_current', 'solve_current')):
+            return
+    except (ImportError, OSError, AttributeError, RuntimeError, ValueError, MemoryError):
+        return  # Older native libraries retain the original Schur route.
+    stats.update(fixed_block=True, steady_schur_border=stats.pop('schur_border'),
+                 block_border=border, block_calls=0, step_reuse=True)
+    if (cfg.get('predict_increment') is not False and not cfg.get('krylov_history')
+            and not {'predict_increment', 'krylov_history'}.intersection(cfg.get('cpu_opt_out') or ())):
+        stats['predict_increment'] = True
+
+
 class FixedBorderedAMG:
     """Solve [[A,B],[B.T,D]] without putting high-degree air nodes into AMG.
 

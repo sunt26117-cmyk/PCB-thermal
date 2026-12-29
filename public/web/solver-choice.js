@@ -258,6 +258,10 @@ export function recommendSolver(project, probe, caps = {}) {
       title = `仅 CPU · 大板 AMGCL ${largeBoardThreads(caps)} 线程 · Schur 补`;
       reason = `热矩阵固定，${schur === 1 ? 'STEP 外壳的空气节点' : '外壳的 3 个边界节点'}可用 Schur 补单独求解。`
         + '初算通过外壳内存检查，求解时复查预算和全矩阵残差。';
+      if (caps.block_border_cpu === true && largeCpuPulse(project, caps) && el.auto_time_step === true
+          && !el.reject_over_target && !el.fast_pulse_reference) {
+        reason += '稳态参考采用 Schur 补，固定外壳可在瞬态切到分块预条件 PCG。';
+      }
       Object.assign(settings, cpu, { bordered_amg_cpu: true });
     } else if (large && !bordered && probe.bordered === false && !probe.schur_border && !probe.block_border
         && (smartPulse || (steady && fixed)) && probe.solver === 'cg'
@@ -536,12 +540,21 @@ export function actualAmgRoute(runs) {
       || !(run.calls || run.short_calls || run.diagonal_calls)) return describeNativeRuns(runs);
 
   const sampled = run.main_team_samples > 0;
-  const blocks = acceptedBlockCalls(run);
+  // After a fixed enclosure switches methods, only calls is cumulative:
+  // schur_calls belongs to the reference and block_calls to the pulse.
+  const mainCalls = run.calls - run.steady_calls;
+  const split = run.fixed_block === true || run.steady_schur_border != null;
+  const fixedBlock = run.fixed_block === true && [1, 3].includes(run.block_border)
+    && run.steady_schur_border === run.block_border && run.schur_border == null
+    && (run.schur_calls ?? 0) === run.steady_calls && Number.isSafeInteger(run.block_calls)
+    && run.block_calls >= 0 && run.block_calls <= mainCalls;
+  // An inconsistent split in an archived result cannot establish either method.
+  const blocks = split && !fixedBlock ? 0 : acceptedBlockCalls(run);
   const main = {
     ...run,
-    calls: run.calls - run.steady_calls,
-    schur_calls: Math.max(0, (run.schur_calls || 0) - run.steady_calls),
-    block_calls: Math.max(0, blocks - run.steady_calls),
+    calls: mainCalls,
+    schur_calls: split ? 0 : Math.max(0, (run.schur_calls || 0) - run.steady_calls),
+    block_calls: fixedBlock ? blocks : Math.max(0, blocks - run.steady_calls),
     team_samples: run.main_team_samples,
     min_observed_threads: sampled && run.main_min_observed_threads,
     actual_threads: undefined,
@@ -556,7 +569,7 @@ export function actualAmgRoute(runs) {
     const request = valid && Number.isInteger(run.threads) && minimum < run.threads ? `，请求 ${run.threads} 线程` : '';
     return `线程采样 ${count} 次${request}` + (valid ? `，最低 ${minimum} 线程` : '');
   };
-  const steadyMethod = blocks >= run.steady_calls ? ' 分块预条件 PCG' : '';
+  const steadyMethod = fixedBlock ? ' Schur 补' : blocks >= run.steady_calls ? ' 分块预条件 PCG' : '';
   const steady = run.steady_calls > 0
     ? `稳态参考 AMGCL${steadyMethod} ${run.steady_calls} 次（${sampleLabel(run.steady_team_samples, run.steady_min_observed_threads)}）` : '';
   return [steady, `主瞬态（${sampleLabel(main.team_samples, main.min_observed_threads)}）`,
@@ -658,6 +671,34 @@ function describeNativeRuns(runs) {
   return parts.filter(Boolean).join(' · ');
 }
 
+function describeProbeTeams(runs) {
+  // A cached event factor has its own counters. Never infer its team from
+  // the main time step, the requested thread count, or the steady reference.
+  const probes = runs.filter(run => Number.isSafeInteger(run.cpu_probe_native_calls)
+    && run.cpu_probe_native_calls > 0);
+  const calls = probes.reduce((n, run) => n + run.cpu_probe_native_calls, 0);
+  const measured = probes.filter(run => Number.isInteger(run.cpu_probe_team_samples)
+    && run.cpu_probe_team_samples > 0 && run.cpu_probe_team_samples <= run.cpu_probe_native_calls
+    && Number.isInteger(run.cpu_probe_min_threads) && run.cpu_probe_min_threads >= 1
+    && run.cpu_probe_min_threads <= 64);
+  const samples = measured.reduce((n, run) => n + run.cpu_probe_team_samples, 0);
+  const parts = [];
+  if (calls) {
+    const label = samples
+      ? `采样 ${samples} 次，最低 ${Math.min(...measured.map(r => r.cpu_probe_min_threads))} 线程`
+      : '未记录线程数';
+    parts.push(`越限探测原生求解 ${calls} 次（${label}）`);
+  }
+  const failure = runs.find(run => run.cpu_probe_fallback)?.cpu_probe_fallback;
+  if (failure) {
+    const why = failure === 'budget' ? '内存预算不足' : nativeFallbackReason({ fallback_code: failure });
+    parts.push(`越限探测触发 CPU 回退${why ? '（' + why + '）' : ''}`);
+  } else if (runs.some(r => r.probe_cache_limited === true)) {
+    parts.push('内存预算限制越限探测缓存');
+  }
+  return parts;
+}
+
 export function actualTransientBackend(electrical) {
   const runs = (electrical?.performance?.trials || []).map(trial => trial.acceleration).filter(Boolean);
   const gpu = runs.filter(run => run.gpu_calls > 0);
@@ -669,7 +710,7 @@ export function actualTransientBackend(electrical) {
   const backend = gpu.length ? (cpu ? `GPU（${solvers}）+ CPU` : `GPU · ${solvers}`)
     + (devices.length ? ' · ' + devices.join('、') : '') : 'CPU';
   const extended = gpu.filter(r => r.experimental_extended);
-  const parts = [backend];
+  const parts = [backend, ...describeProbeTeams(runs)];
   if (extended.length) {
     const refactors = extended.filter(r => r.gpu_solver !== 'amgx').reduce((count, r) => count + (r.main?.refactors || 0), 0);
     const resetups = extended.filter(r => r.gpu_solver === 'amgx').reduce((count, r) => count + (r.main?.resetups || 0), 0);

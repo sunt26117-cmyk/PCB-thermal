@@ -43,6 +43,27 @@ class RestoredCPU(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 pcb.payload(self.board, route='cpu-auto', **changes)
 
+    def test_enclosure_event_threads(self):
+        data = pcb.payload(self.board, route='cpu-auto', metal_event_check=True, cool_s=0)
+        cfg = pcb.conditions(data)
+        self.assertEqual((cfg['enclosure']['mode'], cfg['drop_limit_mV'], cfg['event_locator']),
+                         ('metal', 100., 'high'))
+        self.assertNotIn('enclosure', pcb.conditions(pcb.payload(self.board)))
+        with self.assertRaises(ValueError):
+            pcb.payload(self.board, metal_event_check=True)
+        acc = dict(cpu_probe_native_calls=4, cpu_probe_team_samples=3, cpu_probe_min_threads=2)
+        trial = dict(native_amg=dict(schur_border=3, main_min_observed_threads=4),
+                     event_probes=2, acceleration=acc)
+        self.assertIsNone(pcb.check_fixed_probes([trial]))
+        block = dict(fixed_block=True, block_border=3, steady_schur_border=3,
+                     calls=11, steady_calls=1, block_calls=10)
+        self.assertIsNone(pcb.check_fixed_probes([dict(trial, native_amg=block)]))
+        self.assertTrue(pcb.check_fixed_probes([dict(trial, native_amg=block | {'block_calls': 9})]))
+        self.assertTrue(pcb.check_fixed_probes([dict(trial, event_probes=0)]))
+        for bad in (dict(cpu_probe_team_samples=0), dict(cpu_probe_team_samples=5),
+                    dict(cpu_probe_fallback='budget'), dict(cpu_probe_min_threads=1)):
+            self.assertTrue(pcb.check_fixed_probes([trial, dict(trial, acceleration=acc | bad)]))
+
     def test_cli(self):
         dest = self.board.with_suffix('.json')
         args = ['verify', '--route', 'cpu-auto', '--report', str(dest), '--preflight']

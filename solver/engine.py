@@ -1654,6 +1654,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 # Same fixed extend() as the reference solve. Q itself includes
                 # the last Picard load; only the unit columns may be reused.
                 stepper.system = base_matrix, C, Q_ext_unit, base_ground, border, None
+                if auto_time and stepper._tree_probe_cache:
+                    from adaptive.bordered_amg import begin_fixed_pulse
+                    begin_fixed_pulse(d, base_matrix, border, native_stats)
         nl_log['transient'] = stepper.log
         if (joule is not None and run_mode == 'pulse' and not auto_time
                 and (d.get('electrical') or {}).get('auto_time_step') is True):
