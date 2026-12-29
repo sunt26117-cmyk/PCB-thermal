@@ -41,21 +41,51 @@ def measure(cell):
     active, layers, nx, ny = fvm.unknowns(problem, cell)
     dense = int(layers) * nx * ny
     cells = nx * ny
-    estimate = memory.estimate_bytes('fvm', dense, cells) + memory.copper_run_bytes(problem)
+    network_estimate = memory.estimate_bytes('fvm', dense, cells)
+    copper = memory.copper_run_bytes(problem)
+    estimate = network_estimate + copper
+    process = psutil.Process()
+    before_network = process.memory_info()
     net = fvm.Network(problem, nx, ny)
     assert net.K.shape[0] == dense, (net.K.shape, dense)
     rhs = np.linspace(0.2, 2.0, dense)
+    before_factor = process.memory_info()
     factor = fvm.lu_factor(net.K)
     solution = factor.solve(rhs)
     residual = float(np.linalg.norm(net.K @ solution - rhs) / max(np.linalg.norm(rhs), 1e-300))
     peak = memory.peak_rss_bytes()
-    peak_psutil = float(psutil.Process().memory_info().peak_wset)
+    peak_psutil = float(process.memory_info().peak_wset)
     kind = type(factor).__name__
+    # MKL's one-based IPARM(15:17) are symbolic peak, retained symbolic
+    # and numeric factorization memory in KiB. Read them before phase -1.
+    iparm = getattr(getattr(factor, '_solver', None), 'iparm', ())
+    pardiso_kib = [int(value) for value in iparm[14:17]]
     factor.close()
+
+    # Keep optional package and thread-pool discovery outside the measured peak.
+    from importlib import metadata
+    versions = {}
+    for package in ('numpy', 'scipy', 'shapely', 'pypardiso', 'mkl', 'intel-openmp', 'psutil'):
+        try:
+            versions[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            versions[package] = None
+    base = memory.baseline_bytes()
+    # engine.check_budget also charges a via multiplier. Report it for
+    # comparisons with whole-engine peaks without changing this FVM-only run.
+    spacing = 1000 * min(problem.board.width / nx, problem.board.height / ny)
+    footprint = memory.via_cells(problem, spacing)
     report('MemoryMeasurement', cell_mm=cell, active_unknowns=int(active),
-           dense_unknowns=dense, cells=cells,
+           dense_unknowns=dense, cells=cells, nnz=int(net.K.nnz),
+           base_bytes=int(base), copper_bytes=int(copper),
+           growth_bytes=int(network_estimate - base), law=memory._fvm_law(dense),
+           via_footprint_cells=footprint, engine_via_gain=memory.via_gain('fvm', footprint),
+           pre_network_rss_bytes=before_network.rss, pre_network_peak_bytes=before_network.peak_wset,
+           pre_factor_rss_bytes=before_factor.rss, pre_factor_peak_bytes=before_factor.peak_wset,
            estimate_bytes=int(estimate), peak_bytes=int(peak) if peak is not None else None,
            peak_psutil_bytes=int(peak_psutil), factor=kind,
+           pardiso_iparm_15_17_kib=pardiso_kib, mkl_thread_limit=fvm.current_mkl_threads(),
+           logical_cpus=psutil.cpu_count(), python=sys.version.split()[0], packages=versions,
            use_pardiso=bool(fvm.USE_PARDISO), residual=residual)
 
 
@@ -93,6 +123,8 @@ def main():
         prefix = 'MemoryMeasurement '
         assert last_line.startswith(prefix), last_line
         row = json.loads(last_line[len(prefix):])
+        # Keep raw calibration evidence in CI even if a later assertion fails.
+        report('MemoryMeasurement', **row)
         assert row['factor'] == '_PardisoFactor', row
         assert row['use_pardiso'] and row['dense_unknowns'] == dense_expected, row
         assert row['cells'] == cells_expected, row

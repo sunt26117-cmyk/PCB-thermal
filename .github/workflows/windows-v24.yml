@@ -9,7 +9,7 @@ on:
         description: Grid to run
         default: all
         type: choice
-        options: [all, coarse, fine, edge, patch]
+        options: [all, coarse, fine, edge, patch, paired-patch, paired-edge]
 
 permissions:
   contents: read
@@ -45,7 +45,11 @@ jobs:
         run: |
           python -B solver/verify_v24_ampacity.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B solver/verify_v24_ampacity.py --engineering-grid $env:GRID --report "v24-$env:GRID.json"
+          if ($env:GRID.StartsWith('paired-')) {
+            python -B solver/verify_v24_ampacity.py --engineering --candidate ($env:GRID.Substring(7)) --report "v24-$env:GRID.json"
+          } else {
+            python -B solver/verify_v24_ampacity.py --engineering-grid $env:GRID --report "v24-$env:GRID.json"
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Require a bounded interval with audited load and thermal balance
         shell: python
@@ -55,14 +59,18 @@ jobs:
           grid = os.environ['GRID']
           report = json.loads(Path(f'v24-{grid}.json').read_bytes())
           assert report['status'] == 'diagnostic_only' and report['formal_pass'] is False
-          row = report['cases'][grid]
-          bounds = row['ampacity']
-          assert row['status'] == 'complete' and row['search_trials'] == len(row['trials'])
-          assert bounds['limit_C'] == 150. and bounds['lower_C'] <= 150. < bounds['upper_C']
-          assert 0 < bounds['width_A'] <= .01 and row['max_projection_error_W'] <= 1.e-12
-          assert any(t['current_A'] == 0 and abs(t['input_W'] - 6) <= 1.e-12 for t in row['trials'])
-          assert all(abs(t['residual_W']) <= 1.e-6 for t in row['trials'])
-          print(grid, bounds, 'RSS', report['peak_rss_bytes'])
+          paired = grid.startswith('paired-')
+          assert set(report['cases']) == ({'baseline','smart'} if paired else {grid})
+          for name, row in report['cases'].items():
+              bounds = row['ampacity']
+              assert row['status'] == 'complete' and row['search_trials'] == len(row['trials'])
+              assert bounds['limit_C'] == 150. and bounds['lower_C'] <= 150. < bounds['upper_C']
+              assert 0 < bounds['width_A'] <= .01 and row['max_projection_error_W'] <= 1.e-12
+              assert any(t['current_A'] == 0 and abs(t['input_W'] - 6) <= 1.e-12 for t in row['trials'])
+              assert all(abs(t['residual_W']) <= 1.e-6 for t in row['trials'])
+              print(name, bounds, 'RSS', report['peak_rss_bytes'])
+          if paired:
+              print('Paired engineering criteria', report['engineering_pass'], report['candidate_vs_baseline'])
       - uses: actions/upload-artifact@v4
         if: always()
         with:

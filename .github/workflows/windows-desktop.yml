@@ -125,7 +125,7 @@ jobs:
           assert runtime_environment() == 'windows'
           suites = ['power_table', 'thermal_inputs', 'scheduled_power', 'electrical',
                     'excellon', 'slot_thermal', 'slot_electrical', 'si_slots', 'raster_tree',
-                    'steady_recycle', 'core', 'submodel']
+                    'steady_recycle', 'adaptive_memory', 'adaptive', 'core', 'submodel']
           failed = []
           for suite in suites:
               start = time.monotonic()

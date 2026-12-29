@@ -7,6 +7,9 @@ on:
     paths:
       - .github/workflows/windows-cpu.yml
       - solver/pcbthermal/cpu_policy.py
+      - solver/adaptive/native_amg.py
+      - solver/verify_large_pulse_cpu.py
+      - desktop/amgcl/**
       - desktop/benchmark_cpu.py
 
 permissions:
@@ -34,6 +37,29 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: python -m pip install -r desktop/requirements.txt
+      - name: Measure fresh Pardiso working sets across CPU limits
+        shell: python
+        run: |
+          import json, os, subprocess, sys
+          from pathlib import Path
+          results = []
+          for requested, sizes in [(None, [2, 1, .5]), (1, [.5]), (2, [.5]), (4, [.5])]:
+              env = os.environ.copy()
+              if requested:
+                  for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
+                      env[key] = str(requested)
+              for cell in sizes:
+                  data = subprocess.check_output(
+                      [sys.executable, '-B', 'solver/verify_memory_pardiso.py', '--child', str(cell)],
+                      text=True, encoding='utf-8', env=env, timeout=240)
+                  last = data.strip().splitlines()[-1]
+                  assert last.startswith('MemoryMeasurement ')
+                  row = json.loads(last.removeprefix('MemoryMeasurement '))
+                  assert row['use_pardiso'] and row['residual'] < 1e-8
+                  row.update(requested=requested, ratio=row['estimate_bytes']/row['peak_bytes'])
+                  print(json.dumps(row))
+                  results.append(row)
+                  Path('pardiso-memory.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
       # Never certify a prebuilt ZIP from another revision.
       - run: npm run build:desktop
       - run: npm run check:desktop-kit
@@ -52,6 +78,7 @@ jobs:
       - run: python -B solver/verify_cpu_policy.py
       - run: python -B solver/verify_large_steady_cpu.py --dll desktop/amgcl/amg_cpu.dll --threads 2
       - run: python -B solver/verify_large_pulse_cpu.py --dll desktop/amgcl/amg_cpu.dll
+      - run: python -B solver/verify_amg_kernel.py --dll desktop/amgcl/amg_cpu.dll
       - run: python -B desktop/verify_cpu_benchmark.py
       - run: python -B desktop/verify_runtime.py
       - name: Check actual process affinity on Windows
@@ -146,3 +173,4 @@ jobs:
             pulse.json
             frozen.json
             frozen.txt
+            pardiso-memory.json

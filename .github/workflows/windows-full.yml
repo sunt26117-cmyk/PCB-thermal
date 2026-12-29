@@ -191,10 +191,10 @@ jobs:
             windows-full/release/check_multicore.cmd
             windows-full/release/SHA256SUMS.txt
             windows-full/evidence/
-      - name: Upload failure diagnostics
-        if: failure()
+      - name: Upload validation evidence separately
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-x64-full-diagnostics
+          name: windows-x64-full-evidence
           if-no-files-found: ignore
           path: windows-full/evidence/
