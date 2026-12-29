@@ -1,0 +1,252 @@
+{
+  "status": "diagnostic_only",
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "reference_stable": null,
+  "method": "Coarse minus area-mean fine, piecewise constant per cell. No grid is ground truth.",
+  "percentile": "Linear P95 of absolute differences over all equal-area target copper samples.",
+  "scope": "Uniform grids only. Older block studies may use different heater and via contacts.",
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "solver_sha256": "e7ecc799b221f6cb9e433abbaf837b5366aa6841d23af4ee6910dd13162e9e3e",
+  "request_sha256": "48f87efb99a1efd115a7a8ee6021616cfc83da764810e8d4d5687bb70a1a4193",
+  "thermal_sha256": "486545790fa0bedc4618bbea344eea99f9eda54a43dfca9794accf27141479ce",
+  "dc_sha256": "dec29de4b41d845d740caede6d0b37fdb945185c0f55343ec8d192129e39a6f3",
+  "via_geometry_sha256": "2c4d155fbd06eab1bfc42cfb913bfd91bee135aed42bf34a543acef58bde7148",
+  "via_rim_sha256": "b5a54efe246f8f0ddcd8f6a04cdc2ba9923ef17026618d43a55c8a0eb1591789",
+  "heater_rim_changes": 1,
+  "artifact_sha256": {
+    "100": {
+      "report.json": "6bf62750a7167128e11356e5b3e1eb314f1be50b81129b7c2dc127567ba371a5",
+      "fields.npz": "90e66d35d9dac2b61f56632c04b86be13c16909596af50121aea6e710ad233c9",
+      "SHA256SUMS.txt": "64d6f7cc0c096d2f0902741744bae298b0487856e05d23f52a0ec25a841e1ef4"
+    },
+    "50": {
+      "report.json": "00e31801221cafb4e1c2e9b3fcaece59ed14cd0894b82edc27b91a524c05369e",
+      "fields.npz": "df09534490a40e7d3380cb9f060b602a0fd1dfdc67b1d1740b9209d61af94cc3",
+      "SHA256SUMS.txt": "7ba14511aaa4bb8229465226dec90a76ae743dbc650182a33f6e977a474dbff5"
+    }
+  },
+  "run": 52598887450,
+  "commit": "8fc1fa39cd9179dc852fda014e8342e5ca388389",
+  "archive_sha256": "a846f41d67270cdd36d9e7c37b42952997ad04b44ccff1da5357a417fc26a4ff",
+  "grids": {
+    "100": {
+      "rows": 7000000,
+      "nnz": 51220498,
+      "peak_rss_bytes": 2947088384.0,
+      "seconds": 891.5056635999999,
+      "import_s": 74.17425049999997,
+      "assembly_s": 20.763890500000002,
+      "symmetry": 3.057561356696614e-17,
+      "constant_defect_W": 4.5883404175851026e-17,
+      "capacity_J_K": 34.109392395755954,
+      "mapping_error": 4.218847493575595e-15,
+      "copper_area_error_fraction": 6.071532165918824e-15,
+      "aggregation": "2x2",
+      "trials": [
+        {
+          "current_A": 0.0,
+          "peak_C": 95.12531725683581,
+          "hot": {
+            "layer": 1,
+            "x_mm": 10.35,
+            "y_mm": 30.35
+          },
+          "drop_mV": 0.0,
+          "copper_W": 0.0,
+          "max_projection_error_W": 0.0,
+          "endpoint_projection_W": 0.0,
+          "balance_W": 4.874678438682167e-09,
+          "residual_W": 7.313073757675426e-13,
+          "iterations": 13,
+          "linear_iterations": 347,
+          "seconds": 235.16454679999998
+        },
+        {
+          "current_A": 10.0,
+          "peak_C": 96.93204576942273,
+          "hot": {
+            "layer": 1,
+            "x_mm": 10.35,
+            "y_mm": 30.35
+          },
+          "drop_mV": 32.23472737050666,
+          "copper_W": 0.3223472737055507,
+          "max_projection_error_W": 5.551115123125783e-17,
+          "endpoint_projection_W": 5.551115123125783e-17,
+          "balance_W": 7.974846893965548e-09,
+          "residual_W": 6.707942469715011e-12,
+          "iterations": 13,
+          "linear_iterations": 352,
+          "seconds": 239.0028823
+        },
+        {
+          "current_A": 35.0,
+          "peak_C": 147.9562242391243,
+          "hot": {
+            "layer": 1,
+            "x_mm": 27.85,
+            "y_mm": 88.65
+          },
+          "drop_mV": 128.088303476042,
+          "copper_W": 4.4830906216546165,
+          "max_projection_error_W": 8.881784197001252e-16,
+          "endpoint_projection_W": 0.0,
+          "balance_W": 1.536085214581817e-08,
+          "residual_W": 3.973342661833801e-11,
+          "iterations": 17,
+          "linear_iterations": 466,
+          "seconds": 317.14542559999995
+        }
+      ]
+    },
+    "50": {
+      "rows": 28000000,
+      "nnz": 188062800,
+      "peak_rss_bytes": 6223339520.0,
+      "seconds": 4961.6196575,
+      "import_s": 58.195059899999706,
+      "assembly_s": 22.93224330000021,
+      "symmetry": 0.0,
+      "constant_defect_W": 1.5614205349685772e-17,
+      "capacity_J_K": 34.10939239575595,
+      "mapping_error": 3.452793606584237e-14,
+      "copper_area_error_fraction": 6.938893903907228e-16,
+      "aggregation": "5x5",
+      "base_nnz": 187944000,
+      "barrel_nnz": 118800,
+      "barrel_rows": 540,
+      "barrel_columns": 61484,
+      "expanded_barrel_terms": 71772472,
+      "nnz_definition": "stored entries in XY/Z CSR plus compressed barrel factors",
+      "trials": [
+        {
+          "current_A": 0.0,
+          "peak_C": 94.82401559683592,
+          "hot": {
+            "layer": 1,
+            "x_mm": 10.375,
+            "y_mm": 30.325000000000003
+          },
+          "drop_mV": 0.0,
+          "copper_W": 0.0,
+          "max_projection_error_W": 0.0,
+          "endpoint_projection_W": 0.0,
+          "balance_W": 5.030099003988653e-09,
+          "residual_W": 5.448371517401823e-13,
+          "iterations": 13,
+          "linear_iterations": 947,
+          "seconds": 1451.8324828
+        },
+        {
+          "current_A": 10.0,
+          "peak_C": 96.62183946361286,
+          "hot": {
+            "layer": 1,
+            "x_mm": 10.375,
+            "y_mm": 30.325000000000003
+          },
+          "drop_mV": 32.23662577267865,
+          "copper_W": 0.32236625772625505,
+          "max_projection_error_W": 5.551115123125783e-17,
+          "endpoint_projection_W": 0.0,
+          "balance_W": 8.14452316699743e-09,
+          "residual_W": 1.7634600648231552e-12,
+          "iterations": 13,
+          "linear_iterations": 963,
+          "seconds": 1471.219748
+        },
+        {
+          "current_A": 35.0,
+          "peak_C": 148.09087376082783,
+          "hot": {
+            "layer": 1,
+            "x_mm": 27.825000000000003,
+            "y_mm": 88.62500000000001
+          },
+          "drop_mV": 128.10239655740838,
+          "copper_W": 4.4835838795115,
+          "max_projection_error_W": 8.881784197001252e-16,
+          "endpoint_projection_W": 8.881784197001252e-16,
+          "balance_W": 1.5648176976412742e-08,
+          "residual_W": 9.982681348219558e-12,
+          "iterations": 17,
+          "linear_iterations": 1277,
+          "seconds": 1950.2478488999996
+        }
+      ]
+    }
+  },
+  "comparisons": [
+    {
+      "coarse_um": 100,
+      "fine_um": 50,
+      "current_A": 0,
+      "samples": 4000000,
+      "maximum_K": 3.1020547865101946,
+      "p95_K": 0.02867246972076103,
+      "native_peak_K": 0.30130165999989345,
+      "above_1K": 169,
+      "worst_at": {
+        "layer": 1,
+        "x_mm": 29.35,
+        "y_mm": 89.05
+      },
+      "capacity_relative": 2.220446049250313e-16,
+      "copper_delta_W": 0.0,
+      "drop_delta_mV": 0.0
+    },
+    {
+      "coarse_um": 100,
+      "fine_um": 50,
+      "current_A": 10,
+      "samples": 4000000,
+      "maximum_K": 3.2455547409161767,
+      "p95_K": 0.029579822978494617,
+      "native_peak_K": 0.31020630580987074,
+      "above_1K": 170,
+      "worst_at": {
+        "layer": 1,
+        "x_mm": 29.35,
+        "y_mm": 89.05
+      },
+      "capacity_relative": 2.220446049250313e-16,
+      "copper_delta_W": -1.898402070432681e-05,
+      "drop_delta_mV": -0.0018984021719887778
+    },
+    {
+      "coarse_um": 100,
+      "fine_um": 50,
+      "current_A": 35,
+      "samples": 4000000,
+      "maximum_K": 5.167396277570234,
+      "p95_K": 0.04115531779508359,
+      "native_peak_K": 0.13464952170352262,
+      "above_1K": 456,
+      "worst_at": {
+        "layer": 1,
+        "x_mm": 29.35,
+        "y_mm": 89.05
+      },
+      "capacity_relative": 2.220446049250313e-16,
+      "copper_delta_W": -0.0004932578568839219,
+      "drop_delta_mV": -0.014093081366382876
+    }
+  ],
+  "versions": {
+    "numpy": "2.6.0",
+    "scipy": "1.18.1",
+    "pyamg": "5.4.1",
+    "pypardiso": "0.4.7",
+    "mkl": "2025.3.1"
+  },
+  "gates": {
+    "maximum_K": 1.0,
+    "native_peak_K": 1.0,
+    "current_worst_relative": 0.02,
+    "capacity_relative": 1e-10,
+    "projection_W": 1e-12,
+    "balance_W": 1e-06,
+    "current_width_A": 0.01
+  }
+}

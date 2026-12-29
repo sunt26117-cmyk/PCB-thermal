@@ -1,0 +1,209 @@
+{
+  "status": "diagnostic_only",
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "reference_stable": null,
+  "run": 52598887450,
+  "commit": "8fc1fa39cd9179dc852fda014e8342e5ca388389",
+  "solver_sha256": "e7ecc799b221f6cb9e433abbaf837b5366aa6841d23af4ee6910dd13162e9e3e",
+  "manifest_sha256": {
+    "100": "64d6f7cc0c096d2f0902741744bae298b0487856e05d23f52a0ec25a841e1ef4",
+    "50": "7ba14511aaa4bb8229465226dec90a76ae743dbc650182a33f6e977a474dbff5"
+  },
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "thermal_sha256": "486545790fa0bedc4618bbea344eea99f9eda54a43dfca9794accf27141479ce",
+  "layer": 1,
+  "bounds_xyxy_um": [
+    29300,
+    89000,
+    29400,
+    89100
+  ],
+  "Q5": {
+    "window_sha256": "ef4ddeea7e9d3ac4cb27a3aff3f01a362a64d95e0f8fd2588ef72700341ae79b",
+    "top_edge_mm": 89.0570776,
+    "raw_25um_uint8": [
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        112,
+        0,
+        0,
+        0
+      ],
+      [
+        255,
+        207,
+        16,
+        0
+      ]
+    ],
+    "coarse_fraction": 0.14460784313725492,
+    "fine_fraction": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.5627450980392157,
+        0.01568627450980392
+      ]
+    ]
+  },
+  "mos_W": {
+    "coarse": 0.00031709777777768933,
+    "fine": [
+      [
+        0.00013888888888883362,
+        0.0001388888888888435
+      ],
+      [
+        1.9660000000005406e-05,
+        1.96600000000068e-05
+      ]
+    ],
+    "fine_sum": 0.00031709777777768933,
+    "signed": 0.0
+  },
+  "trials": [
+    {
+      "maximum_K": 3.1020547865101946,
+      "signed_K": -3.1020547865101946,
+      "coarse_C": 69.61294862346261,
+      "fine_mean_C": 72.71500340997281,
+      "worst_at": {
+        "layer": 1,
+        "x_mm": 29.35,
+        "y_mm": 89.05
+      },
+      "current_A": 0,
+      "fine_C": [
+        [
+          74.91328922253713,
+          76.85552583713496
+        ],
+        [
+          69.36101847264041,
+          69.73018010757873
+        ]
+      ],
+      "joule_W": {
+        "coarse": 0.0,
+        "fine": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0
+          ]
+        ],
+        "fine_sum": 0.0,
+        "signed": 0.0
+      }
+    },
+    {
+      "maximum_K": 3.2455547409161767,
+      "signed_K": -3.2455547409161767,
+      "coarse_C": 72.51713671713705,
+      "fine_mean_C": 75.76269145805323,
+      "worst_at": {
+        "layer": 1,
+        "x_mm": 29.35,
+        "y_mm": 89.05
+      },
+      "current_A": 10,
+      "fine_C": [
+        [
+          78.0409131434808,
+          80.10566655111776
+        ],
+        [
+          72.25660600741128,
+          72.64758013020308
+        ]
+      ],
+      "joule_W": {
+        "coarse": 0.0,
+        "fine": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0
+          ]
+        ],
+        "fine_sum": 0.0,
+        "signed": 0.0
+      }
+    },
+    {
+      "maximum_K": 5.167396277570234,
+      "signed_K": -5.167396277570234,
+      "coarse_C": 110.54520163047442,
+      "fine_mean_C": 115.71259790804466,
+      "worst_at": {
+        "layer": 1,
+        "x_mm": 29.35,
+        "y_mm": 89.05
+      },
+      "current_A": 35,
+      "fine_C": [
+        [
+          119.05943743108237,
+          122.76271639078719
+        ],
+        [
+          110.17278287046227,
+          110.85545493984671
+        ]
+      ],
+      "joule_W": {
+        "coarse": 0.0,
+        "fine": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0
+          ]
+        ],
+        "fine_sum": 0.0,
+        "signed": 0.0
+      }
+    }
+  ],
+  "change_35A_minus_0A": {
+    "coarse_K": 40.93225300701181,
+    "fine_K": [
+      [
+        44.14614820854524,
+        45.90719055365223
+      ],
+      [
+        40.81176439782186,
+        41.125274832267976
+      ]
+    ],
+    "fine_mean_K": 42.99759449807182,
+    "signed_gap_K": -2.065341491060039,
+    "absolute_gap_K": 2.065341491060039
+  },
+  "order": "Rows increase in y from bottom, columns in x from left. Coverage bytes range from 0 to 255.",
+  "scope": "L1 coarse minus four-child mean for K and sum for W. Current changes include thermal feedback and do not isolate a cause. No window temperatures enter this comparison."
+}
