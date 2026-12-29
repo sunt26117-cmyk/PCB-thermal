@@ -1,0 +1,150 @@
+{
+  "peak_C": 149.56220204809833,
+  "max_drop_mV": 130.75207126143258,
+  "cg_iterations": 281,
+  "cg_preconditioner": {
+    "method": "amg",
+    "budget": {
+      "stage": "amg_setup",
+      "required_bytes": 2073289664,
+      "budget_bytes": 4713526067,
+      "rss_bytes": 637898752,
+      "available_bytes": 5891907584
+    },
+    "smoother": "forward_backward",
+    "setup_s": 3.558990502002416,
+    "setup_peak_bytes": 997298176.0,
+    "k_max_bytes": 88114880,
+    "k_steady_seed_spmv": 17,
+    "k_steady_no_gain": 1,
+    "k_steady_used": 16,
+    "k_steady_dirs": 56,
+    "k_steady_est_ratio_sum": 0.13916220416509448,
+    "k_steady_truncated": 2
+  },
+  "cg_max_residual_W": 3.6175482004211325e-12,
+  "power_error_W": 2.8833824217144866e-11,
+  "kcl_error_A": 4.817906074094935e-10,
+  "copper_W": 4.596402694407067,
+  "performance": {
+    "total_s": 94.01640034499724,
+    "mesh_wait_s": 0.0,
+    "board_topology_s": 7.333831442003429,
+    "circuit_s": 0.4456571479968261,
+    "thermal_setup_s": 4.90953747399908,
+    "prepare_seconds": {
+      "hotspots": 0.04548982699634507,
+      "tree": 0.4439560850005364,
+      "reference_dof": 0.41338818600343075,
+      "budget": 0.26152293600171106,
+      "assembly": 2.565915204999328,
+      "ports": 0.47826647499459796,
+      "joule_mapping": 0.6420879819997936
+    },
+    "raster_cpu": {},
+    "trial_count": 1,
+    "trials": [
+      {
+        "current_A": 35.153574624847764,
+        "report": true,
+        "solve_s": 81.12594107499899,
+        "load_s": 2.7455276120017515,
+        "load_calls": 20,
+        "event_probes": 0,
+        "steady_iterations": 18,
+        "accepted_steps": 0,
+        "transient_iterations": 0,
+        "matrix_builds": 0,
+        "matrix_reuses": 0,
+        "report_s": 0.2009783539979253
+      }
+    ],
+    "requested_cell_mm": 2.0,
+    "requested_mode": "smart",
+    "thermal_mesh": "quadtree",
+    "thermal_cell_mm": 0.1,
+    "thermal_nodes": 1101436
+  },
+  "sources": [
+    {
+      "role": "source",
+      "name": "Q1",
+      "layer": 1,
+      "area_mm2": 18.0,
+      "power_W": 1.0,
+      "cells": 946,
+      "fill": 0.9444008714596952,
+      "raw": 0.9444008714596952,
+      "copperOnly": false,
+      "warnings": [],
+      "via_count": 2
+    },
+    {
+      "role": "source",
+      "name": "Q2",
+      "layer": 1,
+      "area_mm2": 18.0,
+      "power_W": 1.0,
+      "cells": 1058,
+      "fill": 0.9007037033477124,
+      "raw": 0.9007037033477124,
+      "copperOnly": false,
+      "warnings": [],
+      "via_count": 0
+    },
+    {
+      "role": "source",
+      "name": "Q3",
+      "layer": 1,
+      "area_mm2": 18.0,
+      "power_W": 1.0,
+      "cells": 886,
+      "fill": 0.9096799598518482,
+      "raw": 0.9096799598518482,
+      "copperOnly": false,
+      "warnings": [],
+      "via_count": 0
+    },
+    {
+      "role": "source",
+      "name": "Q4",
+      "layer": 1,
+      "area_mm2": 18.0,
+      "power_W": 1.0,
+      "cells": 1727,
+      "fill": 0.9444008714596949,
+      "raw": 0.9444008714596949,
+      "copperOnly": false,
+      "warnings": [],
+      "via_count": 4
+    },
+    {
+      "role": "source",
+      "name": "Q5",
+      "layer": 1,
+      "area_mm2": 18.0,
+      "power_W": 1.0,
+      "cells": 1596,
+      "fill": 0.9036726676427017,
+      "raw": 0.9036726676427017,
+      "copperOnly": false,
+      "warnings": [],
+      "via_count": 4
+    },
+    {
+      "role": "source",
+      "name": "Q6",
+      "layer": 1,
+      "area_mm2": 18.0,
+      "power_W": 1.0,
+      "cells": 1182,
+      "fill": 0.9444880174291937,
+      "raw": 0.9444880174291937,
+      "copperOnly": false,
+      "warnings": [],
+      "via_count": 2
+    }
+  ],
+  "peak_rss_bytes": 1116020736.0,
+  "formal_v24": false
+}

@@ -1,0 +1,154 @@
+# PCB Thermal 桌面版 · 本地开发交接清单
+
+**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)，上次通过 Windows 专项的源码为 [ce3a437](https://github.com/sunt26117-cmyk/PCB-thermal/commit/ce3a437905563991779b8a95e665bc37a7b01007)。本次交接只增补文档和已有测试数据。取最新版源码直接开发，无需还原云端临时目录或套用旧补丁。
+
+**优先任务**　先解决 V24 的规则参考网格收敛和六颗 MOS 附近的局部误差，再验收 150 °C 板温下的载流反推。**整板 V24 尚未通过，35.16 A 只能作为历史试算值。** 真机性能与模型精度分别验收。
+
+**本轮范围**　Windows x64 桌面源码优先。暂缓打包与上传 EXE，保留旧套件和冻结的浏览器产物。请勿依赖 `public/BLDC_PCB_Thermal_Windows_EXE_Kit.zip` 还原最新源码。旧版 [Light J 记录](HANDOFF-2026-12-29.md) 仅供追溯。
+
+## 1. 在本地开始
+
+在 Windows PowerShell 中使用 Git、Python 3.12 x64、Node.js 24 和 Bun。新目录执行以下命令。已有仓库先查看 `git status -sb`，在干净的 main 上执行 `git pull --ff-only origin main`，保留已有本地改动。
+
+```powershell
+git clone --branch main --single-branch https://github.com/sunt26117-cmyk/PCB-thermal.git
+Set-Location PCB-thermal
+git log -4 --oneline
+py -3.12 -m venv desktop/.venv
+$py = (Resolve-Path .\desktop\.venv\Scripts\python.exe).Path
+$env:PYTHONUTF8 = '1'
+$env:PCB_THERMAL_NATIVE_64BIT = '1'
+& $py -m pip install -r desktop/requirements.txt
+bun install --frozen-lockfile
+& $py -B desktop/app_desktop.py
+```
+
+关闭应用后再执行后续测试。新开终端时需在仓库根目录重新设置 `$py` 和两个环境变量。WebView2 不可用时可给启动命令增加 `--browser`。STEP、NVIDIA 运行库及原生 AMGCL 分别参阅 [CAD 依赖](../desktop/requirements-cad.txt)、[GPU 依赖](../desktop/requirements-gpu.txt) 和 [AMGCL 构建](../desktop/amgcl/README.md)，基础 CPU 回归无需 GPU。
+
+### 先验证开发环境
+
+```powershell
+$out = Join-Path $env:TEMP ("PCB-validation-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $out | Out-Null
+& $py -B solver/verify_v24_transfer.py --self-test
+& $py -B solver/verify_raster_tree.py
+& $py -B solver/verify_v24_accuracy.py --self-test
+& $py -B desktop/verify_project_library.py
+& $py -B desktop/verify_runtime.py
+npm.cmd run lint
+$tests = (Get-ChildItem public/web/*.test.ts).FullName
+node --import tsx --test --test-isolation=none $tests
+```
+
+前三项已在交接时于 Linux 复跑通过，包括 54 组有序四叉树对照和小板双栅格自检。以上小算例不覆盖真实大板精度。输出文件使用新路径，尤其是 V24 的 `--report` 和 `--capture`，避免覆盖结果。以下命令均在同一 PowerShell 会话运行。
+
+## 2. 已完成的功能与验证范围
+
+| 状态 | 内容 | 源码或说明 |
+|---|---|---|
+| 已实现 | Xpedition 模态 G02/G03、A/R 与 I/J、往返槽、PTH/NPTH、孔径统计、镀铜槽的电导和热容。孔铜厚度仍由工艺单提供 | [钻孔与网格](desktop-excellon-steady.md) · [镀铜槽](plated-slots.md) |
+| 已实现 | 共享 XY 四叉树、2:1 平衡、金字塔构树、热源铜边与工况分区、稳态迭代初值复用 | [构树](raster-tree.md) · [稳态实测](desktop-steady-check.md) |
+| 已实现 | 固定负载下逐颗元件 P(T) 插值与反馈。查表温度可取焊盘或结温，表外取端点并提示。单张表不能识别不同负载下各管的基准损耗 | [使用说明](device-power-table.md) · [CSV](device-power-example.csv) |
+| 已实现 | 本地工程分类、检索、预览、复制、回收站、恢复及 JSON 迁移。大型温度场和完整波形按需重算 | [工程库](project-library.md) · [后端](../desktop/project_library.py) · [界面](../public/web/project-library-ui.js) |
+| 已实现，待实测 | 多路异频 PWM、互感和互容、共地与接收端滤波。带金属化槽的信号分析仍有限制 | [PWM 与滤波](si-mixed-pwm.md) · [回流敏感性](si-loop-sensitivity.md) |
+
+最近三次源码提交依次为 `44443f2`（钻铣、网格及稳态）、`3e33dae`（工程库和 P(T)）、`ce3a437`（独立 Windows 验证）。工程库默认位于 `%LOCALAPPDATA%\PCB-Thermal\projects.sqlite3`。迁移用户工程可导出 JSON，整库备份须先关闭程序。仓库不包含个人工程库。
+
+[Windows 专项运行 52534485580](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52534485580) 的两个任务均通过。环境为 Windows Server 2022 x64、Python 3.12.10，GPU 禁用。工程库 7/7，工作台 166/166，求解器 11 组通过。无头 Edge 实测桌面服务重启、中文路径、功耗表、PWM 参数及工程恢复。演示板 Q1_UH 焊盘 92.499 °C、查表 0.85624 W。该结果与下文 BLDC 真板工况分开记录。
+
+[旧综合流程](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52534485558) 在 Linux 与 Windows 都因 `public/thermal.zip` 与当前求解器不同步而失败。桌面源码验证看 [windows-desktop.yml](../.github/workflows/windows-desktop.yml)。只改文档不会触发此专项。保留浏览器冻结决策，后续单独处理打包策略。
+
+## 3. V24 基准和五份交接数据
+
+实板夹具为 [Gerber_无刷驱动_2026-12-25.zip](../fixtures/gerber/Gerber_无刷驱动_2026-12-25.zip)，100 × 100 mm、四层、307 个金属化孔。SHA-256 为 `cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d`。板材厚 1.6 mm，各层铜厚 35 µm，环境 25 °C，顶、底、侧换热系数 12、10、8 W/(m²·K)。Q1–Q6 位于顶层，各按 4.5 × 4 mm 矩形均匀注入 1 W，VIN 稳态 10 A。**PCB 最高温度限制 150 °C 由用户指定**。厚度、注热面积、功耗和换热系数为对照假设，未用制造数据和实测温度校准。
+
+| 历史数据 | 用途和限制 |
+|---|---|
+| [六窗逐点数据](handoff/desktop/v24-transfer.json) | 100 µm 电、热铜图的整板解与各自 25 µm 窗口参考对照。铜边加密后热节点 988,771 → 1,101,436，最差逐点温差 23.309 → 9.830 K，最差峰温差 5.480 → 1.043 K。更新后最差窗口为 Q5。固定边界和焦耳热的局部细化可到 0.718 K，未回写整板。 |
+| [150 °C 载流搜索](handoff/desktop/ampacity-150C.json) | 100 µm 共用铜图，未开热源铜边及工况分区，15 次试算得到 35.153575–35.162510 A。记录了所有试算端点和计时。 |
+| [开启铜边的单点复核](handoff/desktop/ampacity-edge-check.json) | 同一 35.153575 A 下峰温 149.96250 → 149.56220 °C，变化 0.40030 K。加密后的上下限尚需重新搜索。 |
+| [仅在铜上注热](handoff/desktop/copper-only.json) | 10 A 时峰温 101.29004 → 95.13735 °C，相差 6.15269 K。工程默认与基准的注热方式可能不同，固定 `copperOnly` 后再比较网格。 |
+| [Windows 多核摘要](handoff/desktop/windows-grid-summary.json) | 来自上述 Actions 的 grid.json。10 万节点、2 个物理核，MKL-Pardiso 1T 0.3545 s、2T 0.3240 s，约 1.09 倍。AMG 迭代路径有回退。未验证用户电脑或实体 GPU。 |
+
+上述前四份是既有桌面诊断的归档。正式 [V24 比较脚本](../solver/verify_v24_accuracy.py) 使用 **50 µm 电铜图、25 µm 热铜图**，与 100 µm 共用铜图的工程试算分开比较。[规则网格历史对照](v24-q3.md) 用 0.50 和 0.25 mm 热步长，10 A 下最大温差 8.5736 K、P95 0.3927 K、峰温差 3.1775 K。参考解本身尚有明显网格敏感性。按 [预算预检](v24-mesh-cost.md)，双栅格默认四叉树约 594 万热节点，估算 10.818 GB。请先在本机预检。
+
+## 4. 按顺序交给本地模型的任务
+
+### P0-A　规则参考收敛、局部细化与整板反馈
+
+- [ ] 先复现 [六窗对照](v24-transfer.md) 和规则参考差异。记录同一位置的温度、原生峰温、P95、热点位置和每层热量。Q3 用于追溯规则网格差异，Q5 是开启热源铜边后的主要误差点。核对六颗 MOS 的真实散热焊盘、网络归属及热源投影，几何与网格试验分开做。
+- [ ] 为每颗 MOS 输出实际叶格分布图，标出铜边、FR-4 缝、孔、热源和热流集中区。分档统计 25/50/100 µm 及更粗叶格的覆盖面积。比较前后是否把关键区域细化，检查所有共面层级差 ≤1。
+- [ ] 评估从 Gerber 局部重采样到 25 µm，外部保留较粗网格。云端已做读图探针，在每个 6 mm 窗口外扩 0.8 mm，以 4 倍超采样生成四层 304 × 304 栅格。去掉四周各 32 像素后，与 [六窗夹具](../fixtures/gerber/v24-windows.npz) 的原始覆盖字节差异均为 0。只验证了这块板的取样。窗口位置按夹具中的 `Qn_box` 读取，Q6 有特殊偏移。
+- [ ] 处理窗口重叠、边界截断、Y 轴方向、跨窗过孔、同一铜岛判定和分辨率交界。严格按四邻域共享边导通，保留 1–2 圈 Halo 和 2:1 平衡，跨缝铜通道为零。校验覆盖面积、热容、面热流守恒、主矩阵 SPD、散热锚点与延迟修正收敛。超预算要记录原因，避免整板最细分辨率浮点辅助阵列。
+- [ ] 把细化区域接入整板方程和电热 Picard，重新计算功耗与温度反馈。投影每列归一，功耗 `q = M h`，电温回传 `T = T_amb + Mᵀ θ`。固定窗口温度只能用于诊断。优先保持原工况可复现，并补充明确的启用状态、回退原因及关闭开关时的等价回归。
+
+改动入口为 [构树](../solver/adaptive/quadtree.py)、[拓扑](../solver/pcbthermal/raster_topology.py)、[面热导](../solver/adaptive/interfaces.py)、[投影与热容积分](../solver/adaptive/projection.py)、[装配与预算](../solver/adaptive/coupled.py)、[电热外循环](../solver/electrical/coupling.py)。当前 `verify_v24_transfer.py` 中的 `Parent` 固定为 1000 × 1000、100 µm，窗口固定放大 4 倍。扩展时要根据物理坐标与 pitch 转换并保留旧 NPZ 兼容性。
+
+### P0-B　150 °C 载流反推
+
+- [ ] 用相同的板域、电网络、功率、铜图、换热边界和板温约束分别搜索参考网格及候选四叉树。每次试算都核对收敛、功率平衡和实际热点。保持 0 A 下六颗 MOS 仍合计发热 6 W。
+- [ ] 复用 [搜索逻辑](../solver/electrical/ampacity.py) 与 `verify_v24_accuracy.py` 的 `interval`、`current_error`。通过端和超限端必须跨越 150 °C，各区间宽度 ≤0.01 A，按两组区间交叉端点计算最坏相对差 ≤2%。单点复核和未收敛的区间不能代替搜索。
+- [ ] 正式门槛还包括最大温差和原生峰温差各 ≤1 K、热容相对差 ≤1e-10、功率投影误差 ≤1e-12 W、稳态热平衡残差 ≤1e-6 W。规则参考稳定且全套报告 `status=pass`、`formal_pass=true` 后再关单。若预算或参考精度不足，保留原因和未验证状态。
+
+### P0-C　Windows 实机适配，可与精度工作并行
+
+- [ ] Windows 10/11 x64 上做 4/8/16 核分档，记录实际后端、使用核数、内存、耗时中位数和相同输入的温差。10 万节点测试与大板端到端测试分列。按 [CPU 基准说明](windows-cpu-benchmark.md) 运行。
+- [ ] 对照 [8 A、5 s 脉冲](desktop-pulse-v24.md)。仓库重建案例约 63.8 万行，原约 65.6 万节点慢算例未保存完整输入。取得原请求后用 `--request` 复测。分段记录建网、装配、预条件、求解、结果输出及峰值 RSS。
+- [ ] 配有 NVIDIA 的 Windows 机器按 [cuDSS 说明](gpu-extended.md) 做真机对照，比较场、峰温、压降、功耗、越限和显存。无 GPU、驱动缺失、显存不足时另测 CPU 回退。GPU 任务发生回退时仅报告回退结果。
+- [ ] 以后获准打包时，再测完整版 EXE 在干净系统中的 WebView2、STEP、DLL 加载和历史“序数 380”启动问题。源码与 Edge 测试不能代替成品验收。
+
+### P1　信号、标定和发布
+
+- [ ] 按 [信号回路复核](si-loop-sensitivity.md) 核对真实回流路径和连接器，采集滤波前后波形，验证 PWM 串扰极性、峰值与采样时刻。补齐金属化槽信号几何支持。
+- [ ] 根据 [工况审查](thermal-input-review.md) 核对成品铜厚、孔铜、实际叠层、封装热阻与接触面积。负载变化时如需逐管损耗随支路电流同步更新，需要额外的器件负载数据。
+- [ ] 将浏览器包冻结与通用 CI 的一致性检查分开决策，未经确认不重建浏览器或安装套件。
+
+**停工点**　已存在 `source_edge_detail` 和 `load_focus`。新想法 `source_patch_detail`、六窗网格可视化脚本、独立载流区间脚本和 Windows CPU/GPU 一键联测脚本都还没有实现。现有脚本如下。
+
+## 5. 复现命令
+
+先跑预检和两套 100 µm 工程基准。下面的捕获会实际运行两次整板耦合并生成 NPZ。若只需看历史数据，直接阅读第 3 节的 JSON。
+
+```powershell
+& $py -B solver/verify_v24_accuracy.py --suite full --preflight --reference-solver cg --limit-C 150 --max-A 100 --report "$out/preflight.json"
+& $py -B solver/verify_v24_transfer.py --capture --board "$out/base.npz" --other-board "$out/detail.npz"
+& $py -B solver/verify_v24_transfer.py --board "$out/base.npz" --other-board "$out/detail.npz" --report "$out/windows.json"
+& $py -B solver/verify_steady_recycle.py --bldc ampacity
+& $py -B solver/verify_steady_recycle.py --bldc steady --current-A 35.153574624847764 --source-edge-detail
+```
+
+正式比较耗时较长，分别检查报告。预检只检查细网参考的预算和拓扑。仅当资源足够且参考结果具备收敛性时再进行完整比较。
+
+```powershell
+& $py -B solver/verify_v24_accuracy.py --suite full --reference-solver cg --rated-only --report "$out/rated.json"
+& $py -B solver/verify_v24_accuracy.py --suite full --reference-solver cg --limit-C 150 --max-A 100 --report "$out/full.json"
+```
+
+Windows 真机可分开执行以下命令。CPU 测试在桌面目录查找虚拟环境，GPU 两行仅适用于已安装可信 CUDA/cuDSS 运行库和驱动的 NVIDIA 机器。
+
+```powershell
+.\desktop\benchmark_cpu.bat --repeats 3 --report "$out/grid.json"
+.\desktop\benchmark_cpu.bat --pulse --repeats 3 --report "$out/pulse.json"
+& $py -B solver/verify_gpu_extended.py --native
+& $py -B solver/verify_gpu_extended.py --native --board
+```
+
+复跑 Windows 专项的求解器部分和工程库联调。界面测试额外使用 Playwright 与本机 Edge，并在临时工程目录中启动两次桌面服务。涉及热网格和边界改动时，还应跑最后一组回归。
+
+```powershell
+$suites = 'power_table','thermal_inputs','scheduled_power','electrical','excellon','slot_thermal','slot_electrical','raster_tree','steady_recycle','core','submodel'
+foreach ($suite in $suites) {
+    & $py -B "solver/verify_$suite.py"
+    if ($LASTEXITCODE) { throw $suite }
+}
+& $py -m pip install playwright
+& $py -B desktop/verify_project_ui.py --out "$out/ui"
+foreach ($suite in 'adaptive','boundaries','enclosure','tree_balance','geometry_4d1') {
+    & $py -B "solver/verify_$suite.py"
+    if ($LASTEXITCODE) { throw $suite }
+}
+```
+
+## 6. 给下一位本地模型的首条指令
+
+> 先读本文件、[六窗对照](v24-transfer.md)、[稳态载流记录](desktop-steady-check.md) 和 [构树实现](raster-tree.md)。核对当前 main 与工作树，保留本机已有改动。先执行小板自检、双栅格预算预检和 10 A 规则参考对照，定位 Q3、Q5 最大误差。第一阶段提交可复现的网格检查和受控的局部细化，保持功耗、热容及拓扑守恒。之后做整板双向反馈和 150 °C 载流验收。分别给出实测结果、假设和未通过项目。暂不打包或提交 EXE。

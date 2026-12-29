@@ -1,0 +1,1375 @@
+{
+  "status": "one_way_diagnostic_only",
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "parent_matches_windows": false,
+  "local_detail_matches_windows": true,
+  "updated": {
+    "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+    "leaves": 157348,
+    "rows": 1101436,
+    "peak_C": 95.58898663007623,
+    "current_A": 10.0,
+    "ambient_C": 25.0,
+    "copper_W": 0.3263839685806046,
+    "source_W": 6.0,
+    "source_edge_detail": true,
+    "leaves_by_um": {
+      "100": 53340,
+      "200": 70025,
+      "400": 31424,
+      "800": 2559
+    },
+    "power_error_W": 0.0,
+    "state_sha256": "fc4cdf6a603d411578ad668b2e616b0a7f11dd7de6ac9d48bd15b2c25e75ed16"
+  },
+  "updated_matches_windows": false,
+  "parent": {
+    "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+    "leaves": 141253,
+    "rows": 988771,
+    "peak_C": 101.29003769504823,
+    "current_A": 10.0,
+    "ambient_C": 25.0,
+    "copper_W": 0.3264448127610507,
+    "source_W": 6.0,
+    "source_edge_detail": false,
+    "leaves_by_um": {
+      "100": 36048,
+      "200": 70196,
+      "400": 32446,
+      "800": 2563
+    },
+    "power_error_W": 5.551115123125783e-17,
+    "state_sha256": "667a0ce5e00b94a8c18ea2311e86e558ea0bedffac42116e63f95a4cc99d31ea"
+  },
+  "fixture_sha256": "ef4ddeea7e9d3ac4cb27a3aff3f01a362a64d95e0f8fd2588ef72700341ae79b",
+  "cases": {
+    "Q1": {
+      "bounds_mm": [
+        29.0,
+        28.5,
+        35.0,
+        34.5
+      ],
+      "vias": 2,
+      "reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.1241336274096116,
+        "peak_C": 91.23408944346247,
+        "residual_W": 7.506661958700533e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 3.6229287370006205,
+        "rim_export_W": 0.9981780763664585,
+        "ambient_W": 0.04026510433799317,
+        "balance_W": 1.826427897810845e-11,
+        "load_W": 1.0384431806861874,
+        "joule_W": 0.038443180686187586
+      },
+      "parent": {
+        "pixel_max_K": 4.064309380955052,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 30.5875,
+          "y_mm": 29.5875,
+          "copper": false,
+          "heated_mm2": 0.0,
+          "copper_centre_distance_um": 125.0
+        },
+        "pixel_p95_K": 0.4258074057302857,
+        "max_250um_K": 0.5851748692266484,
+        "max_clipped_parent_leaf_K": 1.1537826972650693,
+        "max_inner_4mm_K": 4.064309380955052,
+        "peak_delta_K": 0.01974853389761222,
+        "peak_C": 91.25383797736008,
+        "area_by_um": {
+          "100": 0.06666666666666667,
+          "200": 0.21777777777777776,
+          "400": 0.7155555555555555
+        },
+        "pad_by_um": {
+          "100": 0.08888888888888867,
+          "200": 0.3111123164444457,
+          "400": 0.599998794666669
+        },
+        "pad_max_K": 3.9330948251951767
+      },
+      "joule_by_layer_W": [
+        0.02568005753921511,
+        4.717724658995322e-30,
+        0.012763123146972479,
+        5.330880294598127e-30,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "updated": {
+        "pixel_max_K": 4.108415913854039,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 30.5875,
+          "y_mm": 29.5875,
+          "copper": false,
+          "heated_mm2": 0.0,
+          "copper_centre_distance_um": 125.0
+        },
+        "pixel_p95_K": 0.373997096845948,
+        "max_250um_K": 0.5847806567250712,
+        "max_clipped_parent_leaf_K": 1.184848112015377,
+        "max_inner_4mm_K": 4.108415913854039,
+        "peak_delta_K": 0.025922585969240686,
+        "peak_C": 91.18347104220072,
+        "area_by_um": {
+          "100": 0.32666666666666666,
+          "200": 0.23444444444444446,
+          "400": 0.4388888888888889
+        },
+        "pad_by_um": {
+          "100": 0.42666907733333453,
+          "200": 0.14444069333333362,
+          "400": 0.4288902293333352
+        },
+        "pad_max_K": 3.9838249756315136
+      },
+      "updated_reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.1241336274096116,
+        "peak_C": 91.20939362816996,
+        "residual_W": 7.505773780280833e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 3.940263202006463,
+        "rim_export_W": 0.998204214321484,
+        "ambient_W": 0.04023533167103775,
+        "balance_W": 1.8282264591107378e-11,
+        "load_W": 1.0384395459742395,
+        "joule_W": 0.03843954597423947
+      },
+      "at_parent_worst": {
+        "actual_C": 79.41760135631215,
+        "reference_C": 83.4819107372672,
+        "updated_C": 79.2609031635871,
+        "updated_reference_C": 83.36931907744115,
+        "updated_error_K": 4.108415913854039,
+        "updated_frozen_error_K": 4.22100757368009
+      },
+      "updated_projection_error_W": 1.6826817716975029e-15,
+      "updated_frozen": {
+        "pixel_max_K": 4.22100757368009,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 30.5875,
+          "y_mm": 29.5875
+        },
+        "pixel_p95_K": 0.41054742548025375,
+        "max_250um_K": 0.6728963031475287,
+        "max_clipped_parent_leaf_K": 1.3150396266108393,
+        "max_inner_4mm_K": 4.22100757368009,
+        "peak_delta_K": 0.050618401261743884
+      },
+      "updated_joule_by_layer_W": [
+        0.025678323751258586,
+        3.934356504138392e-30,
+        0.012761222222980883,
+        3.1696282695167565e-30,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_change_K": 0.5020709889215311,
+      "baseline": {
+        "base_mm": 0.1,
+        "rows": 57561,
+        "capacity_J_K": 0.12413362740900002,
+        "peak_C": 92.565242420302,
+        "residual_W": 3.200649814627532e-12,
+        "source_error_W": 0.0,
+        "corrections": 14,
+        "seconds": 3.491820635004842,
+        "rim_export_W": 0.9981708328270815,
+        "ambient_W": 0.04027234785695444,
+        "balance_W": 2.1516122217235534e-12,
+        "load_W": 1.0384431806861876,
+        "joule_W": 0.03844318068618759,
+        "leaves": 8223,
+        "hanging_faces": 2500,
+        "min_mm": 0.025,
+        "contact_stripes": 424,
+        "pixel_max_K": 4.470816913097551,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 30.5125,
+          "y_mm": 30.2125,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 50.0
+        },
+        "pixel_p95_K": 0.12856710695335777,
+        "max_250um_K": 1.2418475098026684,
+        "max_clipped_parent_leaf_K": 1.861580491039192,
+        "max_inner_4mm_K": 4.470816913097551,
+        "peak_delta_K": 1.3311529768395332,
+        "capacity_relative": 4.926836716379057e-12
+      },
+      "detail": {
+        "base_mm": 0.1,
+        "rows": 106197,
+        "capacity_J_K": 0.12413362740900002,
+        "peak_C": 91.25634194399868,
+        "residual_W": 8.57428093369722e-12,
+        "source_error_W": 2.220446049250313e-16,
+        "corrections": 13,
+        "seconds": 8.614360104002117,
+        "rim_export_W": 0.998175998289142,
+        "ambient_W": 0.04026718239015656,
+        "balance_W": 6.889155912404021e-12,
+        "load_W": 1.0384431806861878,
+        "joule_W": 0.038443180686187586,
+        "leaves": 15171,
+        "hanging_faces": 2884,
+        "min_mm": 0.025,
+        "contact_stripes": 1568,
+        "detail": {
+          "active": true,
+          "windows": 1,
+          "pad_mm": 1.5999999999999999,
+          "native_mm": 0.025,
+          "halo": 2,
+          "selected_cells": 490,
+          "isolated_cells": 0,
+          "promoted_cells": 482,
+          "uniform_quadrants": 56,
+          "corner_pixels": 192,
+          "straight_pixels": 342
+        },
+        "mesh_signature": "6da2ae5af9330f66b7455af00b7914117b3c9f8976f7fb70a0a5efeee3981d3e",
+        "channel_signature": "81eb726c1db3a429d59e741af4234391393a0146a36e812f316707f575a1f1ef",
+        "pixel_max_K": 0.4166521155875387,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 33.8125,
+          "y_mm": 29.2875,
+          "copper": true,
+          "heated_mm2": 0.0,
+          "copper_centre_distance_um": 0.0
+        },
+        "pixel_p95_K": 0.09696584124750765,
+        "max_250um_K": 0.05497649979618089,
+        "max_clipped_parent_leaf_K": 0.08514419930412354,
+        "max_inner_4mm_K": 0.35988229019502427,
+        "peak_delta_K": 0.022252500536211528,
+        "capacity_relative": 4.926836716379057e-12
+      },
+      "projection_error_W": 2.409530908131785e-15,
+      "source_non_copper_fraction": 0.05555555555555524
+    },
+    "Q2": {
+      "bounds_mm": [
+        8.5,
+        28.0,
+        14.5,
+        34.0
+      ],
+      "vias": 0,
+      "reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12381117901296336,
+        "peak_C": 96.77298820635424,
+        "residual_W": 3.331459674099646e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 5.341626481000276,
+        "rim_export_W": 0.9587734848526928,
+        "ambient_W": 0.04147186417417889,
+        "balance_W": 3.6674885350862496e-11,
+        "load_W": 1.0002453489901968,
+        "joule_W": 0.0002453489901967043
+      },
+      "parent": {
+        "pixel_max_K": 10.997185088927623,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 12.9875,
+          "y_mm": 30.3875,
+          "copper": false,
+          "heated_mm2": 0.0006250000000000066,
+          "copper_centre_distance_um": 25.0
+        },
+        "pixel_p95_K": 0.6616054706183804,
+        "max_250um_K": 4.180224988495534,
+        "max_clipped_parent_leaf_K": 6.945290087550101,
+        "max_inner_4mm_K": 10.997185088927623,
+        "peak_delta_K": 1.8504816492453955,
+        "peak_C": 98.62346985559964,
+        "area_by_um": {
+          "100": 0.06222222222222222,
+          "200": 0.25222222222222224,
+          "400": 0.6855555555555556
+        },
+        "pad_by_um": {
+          "100": 0.08000000000000022,
+          "200": 0.27777741466666694,
+          "400": 0.6422225853333358
+        },
+        "pad_max_K": 10.997185088927623
+      },
+      "joule_by_layer_W": [
+        0.0,
+        0.0,
+        0.00024534899019670425,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "updated": {
+        "pixel_max_K": 6.011817910813107,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 9.8875,
+          "y_mm": 30.2875,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 134.6291201783626
+        },
+        "pixel_p95_K": 0.4437205356069967,
+        "max_250um_K": 1.8640427026626067,
+        "max_clipped_parent_leaf_K": 3.2025603443500748,
+        "max_inner_4mm_K": 6.011817910813107,
+        "peak_delta_K": 0.9671329715987582,
+        "peak_C": 95.58898663007623,
+        "area_by_um": {
+          "100": 0.44333333333333336,
+          "200": 0.26555555555555554,
+          "400": 0.2911111111111111
+        },
+        "pad_by_um": {
+          "100": 0.47000126938422276,
+          "200": 0.24888627677777808,
+          "400": 0.2811124538380021
+        },
+        "pad_max_K": 6.011817910813107
+      },
+      "updated_reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12381117901296336,
+        "peak_C": 96.556119601675,
+        "residual_W": 3.3299205881294307e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 6.297772511999938,
+        "rim_export_W": 0.9588867478061199,
+        "ambient_W": 0.04135855552349656,
+        "balance_W": 3.6971425920739875e-11,
+        "load_W": 1.000245303292645,
+        "joule_W": 0.00024530329264514276
+      },
+      "at_parent_worst": {
+        "actual_C": 98.62346985559964,
+        "reference_C": 87.62628476667201,
+        "updated_C": 91.07379882526125,
+        "updated_reference_C": 87.64570156360728,
+        "updated_error_K": 3.428097261653974,
+        "updated_frozen_error_K": 3.4475140585892348
+      },
+      "updated_projection_error_W": 4.3855977877038654e-17,
+      "updated_frozen": {
+        "pixel_max_K": 6.416233597904025,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 9.7875,
+          "y_mm": 30.2875
+        },
+        "pixel_p95_K": 0.689173277605257,
+        "max_250um_K": 2.155879678858665,
+        "max_clipped_parent_leaf_K": 3.527572563223985,
+        "max_inner_4mm_K": 6.416233597904025,
+        "peak_delta_K": 1.184001576278007
+      },
+      "updated_joule_by_layer_W": [
+        0.0,
+        0.0,
+        0.00024530329264514287,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_change_K": 3.2472615282331603,
+      "baseline": {
+        "base_mm": 0.1,
+        "rows": 56910,
+        "capacity_J_K": 0.12381117901236767,
+        "peak_C": 97.42751151935838,
+        "residual_W": 6.457247930802268e-12,
+        "source_error_W": 1.1102230246251565e-16,
+        "corrections": 14,
+        "seconds": 4.811812633997761,
+        "rim_export_W": 0.9587494806666143,
+        "ambient_W": 0.04149586832173746,
+        "balance_W": 1.8448576000196226e-12,
+        "load_W": 1.0002453489901966,
+        "joule_W": 0.0002453489901967043,
+        "leaves": 8130,
+        "hanging_faces": 2128,
+        "min_mm": 0.025,
+        "contact_stripes": 590,
+        "pixel_max_K": 5.913113201179762,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 9.7125,
+          "y_mm": 30.3125,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 35.35533905932738
+        },
+        "pixel_p95_K": 0.1674085013331409,
+        "max_250um_K": 1.406146989937513,
+        "max_clipped_parent_leaf_K": 3.134218018965453,
+        "max_inner_4mm_K": 5.913113201179762,
+        "peak_delta_K": 0.6545233130041339,
+        "capacity_relative": 4.811262499515578e-12
+      },
+      "detail": {
+        "base_mm": 0.1,
+        "rows": 127743,
+        "capacity_J_K": 0.12381117901236766,
+        "peak_C": 96.79480695587525,
+        "residual_W": 7.827911279248423e-12,
+        "source_error_W": 2.220446049250313e-16,
+        "corrections": 13,
+        "seconds": 11.208094730995072,
+        "rim_export_W": 0.9587710913373296,
+        "ambient_W": 0.041474257644001505,
+        "balance_W": 8.865908007749113e-12,
+        "load_W": 1.000245348990197,
+        "joule_W": 0.0002453489901967043,
+        "leaves": 18249,
+        "hanging_faces": 2908,
+        "min_mm": 0.025,
+        "contact_stripes": 1755,
+        "detail": {
+          "active": true,
+          "windows": 1,
+          "pad_mm": 1.5999999999999999,
+          "native_mm": 0.025,
+          "halo": 2,
+          "selected_cells": 761,
+          "isolated_cells": 0,
+          "promoted_cells": 703,
+          "uniform_quadrants": 193,
+          "corner_pixels": 55,
+          "straight_pixels": 255
+        },
+        "mesh_signature": "8ce3fe002114391e04abd70cc092d64fbe14eb4f35644b8e9370f6a5e67817f6",
+        "channel_signature": "503a5e1535d130be4cd03d8f2500e53fe1ced44db78ef36bbffbaa9f60625099",
+        "pixel_max_K": 0.5801237995526094,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 9.8375,
+          "y_mm": 30.1875,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 35.35533905932738
+        },
+        "pixel_p95_K": 0.10859723731568913,
+        "max_250um_K": 0.08454784315740341,
+        "max_clipped_parent_leaf_K": 0.11230122120339026,
+        "max_inner_4mm_K": 0.5801237995526094,
+        "peak_delta_K": 0.021818749521003156,
+        "capacity_relative": 4.811373521818041e-12
+      },
+      "projection_error_W": 2.927345865710862e-18,
+      "source_non_copper_fraction": 0.099270833333333
+    },
+    "Q3": {
+      "bounds_mm": [
+        40.5,
+        46.5,
+        46.5,
+        52.5
+      ],
+      "vias": 0,
+      "reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12420355793495982,
+        "peak_C": 94.84411361221191,
+        "residual_W": 3.333111564529645e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 3.268832700996427,
+        "rim_export_W": 0.9619568181279494,
+        "ambient_W": 0.03842275123368864,
+        "balance_W": 7.07445213521396e-12,
+        "load_W": 1.0003795693545636,
+        "joule_W": 0.0003795693545635028
+      },
+      "parent": {
+        "pixel_max_K": 23.309284670726008,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 45.1875,
+          "y_mm": 49.2125,
+          "copper": false,
+          "heated_mm2": 0.0006250000000000066,
+          "copper_centre_distance_um": 25.0
+        },
+        "pixel_p95_K": 0.5336532296060361,
+        "max_250um_K": 9.775471318548716,
+        "max_clipped_parent_leaf_K": 12.302604489976417,
+        "max_inner_4mm_K": 23.309284670726008,
+        "peak_delta_K": 3.2526181965442476,
+        "peak_C": 98.09673180875616,
+        "area_by_um": {
+          "100": 0.015555555555555555,
+          "200": 0.13805555555555554,
+          "400": 0.8463888888888889
+        },
+        "pad_by_um": {
+          "100": 0.02666666666666675,
+          "200": 0.16421872888888966,
+          "400": 0.8091146044444455
+        },
+        "pad_max_K": 23.309284670726008
+      },
+      "joule_by_layer_W": [
+        1.1580309679442156e-07,
+        1.1300485155244245e-31,
+        0.0003794535514667085,
+        8.301609154940664e-32,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "updated": {
+        "pixel_max_K": 7.986458355966526,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 43.0125,
+          "y_mm": 50.2125,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 70.71067811865476
+        },
+        "pixel_p95_K": 0.44436830726376003,
+        "max_250um_K": 2.809046028801794,
+        "max_clipped_parent_leaf_K": 4.135350342291881,
+        "max_inner_4mm_K": 7.986458355966526,
+        "peak_delta_K": 0.5328985782545743,
+        "peak_C": 93.77078840266721,
+        "area_by_um": {
+          "100": 0.3441666666666667,
+          "200": 0.31777777777777777,
+          "400": 0.33805555555555555
+        },
+        "pad_by_um": {
+          "100": 0.3908853955555576,
+          "200": 0.25359627625222014,
+          "400": 0.35551832819222423
+        },
+        "pad_max_K": 7.986458355966526
+      },
+      "updated_reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12420355793495982,
+        "peak_C": 94.30368698092178,
+        "residual_W": 3.3566482926516983e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 2.9373312699972303,
+        "rim_export_W": 0.9620265470348488,
+        "ambient_W": 0.038353055210505194,
+        "balance_W": 8.868239476100825e-12,
+        "load_W": 1.0003796022364857,
+        "joule_W": 0.00037960223648604856
+      },
+      "at_parent_worst": {
+        "actual_C": 98.01782619386712,
+        "reference_C": 74.70854152314112,
+        "updated_C": 82.11767967431857,
+        "updated_reference_C": 75.06114357536038,
+        "updated_error_K": 7.0565360989581905,
+        "updated_frozen_error_K": 7.409138151177444
+      },
+      "updated_projection_error_W": 1.6288840622394221e-18,
+      "updated_frozen": {
+        "pixel_max_K": 7.9260494347894905,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 43.0125,
+          "y_mm": 50.2125
+        },
+        "pixel_p95_K": 0.9928919928778674,
+        "max_250um_K": 2.9517174760148754,
+        "max_clipped_parent_leaf_K": 4.17920918847081,
+        "max_inner_4mm_K": 7.9260494347894905,
+        "peak_delta_K": 1.0733252095447057
+      },
+      "updated_joule_by_layer_W": [
+        1.138055767766378e-07,
+        0.0,
+        0.00037948843090927195,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_change_K": 5.4526044668479585,
+      "baseline": {
+        "base_mm": 0.1,
+        "rows": 56133,
+        "capacity_J_K": 0.12420355793463483,
+        "peak_C": 95.27019923032604,
+        "residual_W": 7.856236061004607e-12,
+        "source_error_W": 0.0,
+        "corrections": 13,
+        "seconds": 3.3202644030025112,
+        "rim_export_W": 0.9619401609536268,
+        "ambient_W": 0.038439408399138064,
+        "balance_W": 1.7985612998927536e-12,
+        "load_W": 1.0003795693545634,
+        "joule_W": 0.0003795693545635028,
+        "leaves": 8019,
+        "hanging_faces": 2072,
+        "min_mm": 0.025,
+        "contact_stripes": 372,
+        "pixel_max_K": 8.197634162787459,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 42.9875,
+          "y_mm": 50.2875,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 35.35533905932738
+        },
+        "pixel_p95_K": 0.13212948307424738,
+        "max_250um_K": 1.0597098891418026,
+        "max_clipped_parent_leaf_K": 1.4554174631372532,
+        "max_inner_4mm_K": 8.197634162787459,
+        "peak_delta_K": 0.42608561811412926,
+        "capacity_relative": 2.616573624436569e-12
+      },
+      "detail": {
+        "base_mm": 0.1,
+        "rows": 101640,
+        "capacity_J_K": 0.12420355793463483,
+        "peak_C": 94.85706243069455,
+        "residual_W": 2.66507020445228e-12,
+        "source_error_W": 2.220446049250313e-16,
+        "corrections": 14,
+        "seconds": 10.294047652998415,
+        "rim_export_W": 0.9619567736070072,
+        "ambient_W": 0.0384227957414541,
+        "balance_W": 6.102340854852173e-12,
+        "load_W": 1.0003795693545636,
+        "joule_W": 0.0003795693545635028,
+        "leaves": 14520,
+        "hanging_faces": 2688,
+        "min_mm": 0.025,
+        "contact_stripes": 962,
+        "detail": {
+          "active": true,
+          "windows": 1,
+          "pad_mm": 1.5999999999999999,
+          "native_mm": 0.025,
+          "halo": 2,
+          "selected_cells": 484,
+          "isolated_cells": 1,
+          "promoted_cells": 461,
+          "uniform_quadrants": 161,
+          "corner_pixels": 96,
+          "straight_pixels": 83
+        },
+        "mesh_signature": "227be9084d77e4a1eba658f5b70d46a20aaf7cfea94f2ea542cbb4e3d299a903",
+        "channel_signature": "9fce7a01b4d8fbfba9cb90d046fbd21f80d66547ff7ef0c164124d990ec609eb",
+        "pixel_max_K": 0.5160610605725395,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 41.4875,
+          "y_mm": 51.7125,
+          "copper": true,
+          "heated_mm2": 0.0,
+          "copper_centre_distance_um": 0.0
+        },
+        "pixel_p95_K": 0.11153778461169778,
+        "max_250um_K": 0.08367907018404494,
+        "max_clipped_parent_leaf_K": 0.09477486172067895,
+        "max_inner_4mm_K": 0.3580222607352397,
+        "peak_delta_K": 0.0129488184826414,
+        "capacity_relative": 2.616573624436569e-12
+      },
+      "projection_error_W": 1.0294658446427475e-16,
+      "source_non_copper_fraction": 0.09034722222222251
+    },
+    "Q4": {
+      "bounds_mm": [
+        20.5,
+        48.5,
+        26.5,
+        54.5
+      ],
+      "vias": 4,
+      "reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.1238326561084784,
+        "peak_C": 93.21576156994287,
+        "residual_W": 9.730203960806906e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 3.935223088003113,
+        "rim_export_W": 0.9585993260098651,
+        "ambient_W": 0.043612586541185064,
+        "balance_W": 1.2009282457370318e-12,
+        "load_W": 1.002211912552251,
+        "joule_W": 0.0022119125522509844
+      },
+      "parent": {
+        "pixel_max_K": 13.654851737965409,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 21.6125,
+          "y_mm": 51.9875,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 50.0
+        },
+        "pixel_p95_K": 0.5744147302570359,
+        "max_250um_K": 4.947129797002066,
+        "max_clipped_parent_leaf_K": 8.022792541790043,
+        "max_inner_4mm_K": 13.654851737965409,
+        "peak_delta_K": 5.480137272497188,
+        "peak_C": 98.69589884244006,
+        "area_by_um": {
+          "100": 0.09666666666666666,
+          "200": 0.31222222222222223,
+          "400": 0.5911111111111111
+        },
+        "pad_by_um": {
+          "100": 0.1525051151608531,
+          "200": 0.4589594185058165,
+          "400": 0.3885354663333329
+        },
+        "pad_max_K": 13.654851737965409
+      },
+      "joule_by_layer_W": [
+        0.0,
+        0.0,
+        0.002211912552250984,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "updated": {
+        "pixel_max_K": 4.263897867298411,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 21.6875,
+          "y_mm": 51.8125,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 125.0
+        },
+        "pixel_p95_K": 0.46710066147908436,
+        "max_250um_K": 0.9429650534869445,
+        "max_clipped_parent_leaf_K": 1.469273175988695,
+        "max_inner_4mm_K": 4.263897867298411,
+        "peak_delta_K": 0.8023490023531537,
+        "peak_C": 92.33631650411579,
+        "area_by_um": {
+          "100": 0.6172222222222222,
+          "200": 0.24166666666666667,
+          "400": 0.1411111111111111
+        },
+        "pad_by_um": {
+          "100": 0.8907974035555589,
+          "200": 0.10920259644444376,
+          "400": 0.0
+        },
+        "pad_max_K": 4.263897867298411
+      },
+      "updated_reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.1238326561084784,
+        "peak_C": 93.13866550646894,
+        "residual_W": 9.674104006480826e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 4.778535675002786,
+        "rim_export_W": 0.9586885869362226,
+        "ambient_W": 0.04352316749661096,
+        "balance_W": 9.625633623500107e-14,
+        "load_W": 1.0022117544329299,
+        "joule_W": 0.0022117544329298246
+      },
+      "at_parent_worst": {
+        "actual_C": 98.62463284593123,
+        "reference_C": 84.96978110796582,
+        "updated_C": 87.10592264293759,
+        "updated_reference_C": 85.25914655091347,
+        "updated_error_K": 1.8467760920241076,
+        "updated_frozen_error_K": 2.136141534971763
+      },
+      "updated_projection_error_W": 4.614364446098307e-16,
+      "updated_frozen": {
+        "pixel_max_K": 4.161432119398569,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 21.6875,
+          "y_mm": 51.8125
+        },
+        "pixel_p95_K": 0.562123294273533,
+        "max_250um_K": 1.0247654479038397,
+        "max_clipped_parent_leaf_K": 1.9041286736993337,
+        "max_inner_4mm_K": 4.161432119398569,
+        "peak_delta_K": 0.8794450658270847
+      },
+      "updated_joule_by_layer_W": [
+        0.0,
+        0.0,
+        0.002211754432929825,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_change_K": 3.3164757459355982,
+      "baseline": {
+        "base_mm": 0.1,
+        "rows": 63357,
+        "capacity_J_K": 0.12383265610752453,
+        "peak_C": 93.72709332282164,
+        "residual_W": 2.297103479653728e-12,
+        "source_error_W": 0.0,
+        "corrections": 14,
+        "seconds": 5.666349184000865,
+        "rim_export_W": 0.958594847785406,
+        "ambient_W": 0.04361706476436836,
+        "balance_W": 2.4766855233337992e-12,
+        "load_W": 1.002211912552251,
+        "joule_W": 0.002211912552250984,
+        "leaves": 9051,
+        "hanging_faces": 3516,
+        "min_mm": 0.025,
+        "contact_stripes": 937,
+        "pixel_max_K": 4.310237535860878,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 21.6125,
+          "y_mm": 51.8875,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 50.0
+        },
+        "pixel_p95_K": 0.20255391709493242,
+        "max_250um_K": 0.36908036992429916,
+        "max_clipped_parent_leaf_K": 0.8788104170966279,
+        "max_inner_4mm_K": 4.310237535860878,
+        "peak_delta_K": 0.5113317528787746,
+        "capacity_relative": 7.702949389454261e-12
+      },
+      "detail": {
+        "base_mm": 0.1,
+        "rows": 185136,
+        "capacity_J_K": 0.12383265610752453,
+        "peak_C": 93.20143482499553,
+        "residual_W": 7.379906256411994e-12,
+        "source_error_W": 1.1102230246251565e-16,
+        "corrections": 13,
+        "seconds": 9.343273714999668,
+        "rim_export_W": 0.958600556813579,
+        "ambient_W": 0.043611355721574686,
+        "balance_W": 1.7097101512320023e-11,
+        "load_W": 1.0022119125522508,
+        "joule_W": 0.0022119125522509844,
+        "leaves": 26448,
+        "hanging_faces": 3944,
+        "min_mm": 0.025,
+        "contact_stripes": 3690,
+        "detail": {
+          "active": true,
+          "windows": 1,
+          "pad_mm": 1.5999999999999999,
+          "native_mm": 0.025,
+          "halo": 2,
+          "selected_cells": 1249,
+          "isolated_cells": 2,
+          "promoted_cells": 1232,
+          "uniform_quadrants": 221,
+          "corner_pixels": 474,
+          "straight_pixels": 135
+        },
+        "mesh_signature": "05efaecfafd5389b7e29fcac9fa2d66963b9c6dd554e2b163e7e44dbcda6b1d2",
+        "channel_signature": "7298e06544b3cd3a5f0c928870a070156cbb8875c00bf8461e68ee347f0d480f",
+        "pixel_max_K": 0.47853366301675493,
+        "pixel_worst_at": {
+          "layer": 2,
+          "x_mm": 23.1625,
+          "y_mm": 52.8375,
+          "copper": false,
+          "heated_mm2": 0.0,
+          "copper_centre_distance_um": 50.0
+        },
+        "pixel_p95_K": 0.0638590042518423,
+        "max_250um_K": 0.14940993156660645,
+        "max_clipped_parent_leaf_K": 0.28772513605024574,
+        "max_inner_4mm_K": 0.47853366301675493,
+        "peak_delta_K": 0.014326744947339876,
+        "capacity_relative": 7.702949389454261e-12
+      },
+      "projection_error_W": 3.7860339863193815e-16,
+      "source_non_copper_fraction": 0.05555555555555531
+    },
+    "Q5": {
+      "bounds_mm": [
+        25.0,
+        84.0,
+        31.0,
+        90.0
+      ],
+      "vias": 4,
+      "reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12380093181368346,
+        "peak_C": 92.94128601625634,
+        "residual_W": 5.842659689392349e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 2.0029520289972425,
+        "rim_export_W": 1.0413662651379127,
+        "ambient_W": 0.041221355503746594,
+        "balance_W": 1.9909185411393082e-11,
+        "load_W": 1.0825876206217502,
+        "joule_W": 0.08258762062175029
+      },
+      "parent": {
+        "pixel_max_K": 12.56498153062443,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 26.2125,
+          "y_mm": 88.3875,
+          "copper": false,
+          "heated_mm2": 0.0006250000000000066,
+          "copper_centre_distance_um": 25.0
+        },
+        "pixel_p95_K": 0.5753526674136779,
+        "max_250um_K": 3.875612941604601,
+        "max_clipped_parent_leaf_K": 5.11107209348918,
+        "max_inner_4mm_K": 12.56498153062443,
+        "peak_delta_K": 0.7041752903067646,
+        "peak_C": 92.23711072594958,
+        "area_by_um": {
+          "100": 0.07111111111111111,
+          "200": 0.39555555555555555,
+          "400": 0.5333333333333333
+        },
+        "pad_by_um": {
+          "100": 0.1422222222222212,
+          "200": 0.5834804622222238,
+          "400": 0.2742973155555571
+        },
+        "pad_max_K": 12.56498153062443
+      },
+      "joule_by_layer_W": [
+        0.053323756245130215,
+        7.854591388597829e-31,
+        0.029263864376620072,
+        7.477324597725235e-31,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "updated": {
+        "pixel_max_K": 9.830458150084894,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 29.3875,
+          "y_mm": 89.0125,
+          "copper": false,
+          "heated_mm2": 0.0006250000000000178,
+          "copper_centre_distance_um": 90.13878188659973
+        },
+        "pixel_p95_K": 0.6079186168263804,
+        "max_250um_K": 2.779084917031528,
+        "max_clipped_parent_leaf_K": 4.415889703395819,
+        "max_inner_4mm_K": 7.963764639609948,
+        "peak_delta_K": 1.04260346152806,
+        "peak_C": 91.86202536743141,
+        "area_by_um": {
+          "100": 0.6188888888888889,
+          "200": 0.25,
+          "400": 0.13111111111111112
+        },
+        "pad_by_um": {
+          "100": 0.8259928093333342,
+          "200": 0.11204135447466163,
+          "400": 0.06196583619200624
+        },
+        "pad_max_K": 9.830458150084894
+      },
+      "updated_reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12380093181368346,
+        "peak_C": 92.90462882895947,
+        "residual_W": 5.8298921246091595e-12,
+        "source_error_W": 0.0,
+        "corrections": 0,
+        "seconds": 2.1867624529986642,
+        "rim_export_W": 1.0413542351443865,
+        "ambient_W": 0.04119633536705124,
+        "balance_W": 1.9656942740198247e-11,
+        "load_W": 1.0825505704917808,
+        "joule_W": 0.08255057049178097
+      },
+      "at_parent_worst": {
+        "actual_C": 91.98175986333003,
+        "reference_C": 79.4167783327056,
+        "updated_C": 85.09477035396498,
+        "updated_reference_C": 79.49896836843794,
+        "updated_error_K": 5.595801985527032,
+        "updated_frozen_error_K": 5.677992021259385
+      },
+      "updated_projection_error_W": 3.0808688933348094e-15,
+      "updated_frozen": {
+        "pixel_max_K": 9.847395317878608,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 29.3875,
+          "y_mm": 89.0125
+        },
+        "pixel_p95_K": 0.6662598769099718,
+        "max_250um_K": 2.7938767387594474,
+        "max_clipped_parent_leaf_K": 4.454967734370591,
+        "max_inner_4mm_K": 7.974053909550996,
+        "peak_delta_K": 1.0792606488249277
+      },
+      "updated_joule_by_layer_W": [
+        0.0532984708929365,
+        7.020472084230999e-31,
+        0.029252099598844464,
+        7.328187180465555e-31,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_change_K": 3.1862915654946917,
+      "baseline": {
+        "base_mm": 0.1,
+        "rows": 62937,
+        "capacity_J_K": 0.12380093181292404,
+        "peak_C": 93.26704409152113,
+        "residual_W": 2.4675296528275936e-12,
+        "source_error_W": 0.0,
+        "corrections": 15,
+        "seconds": 2.288118709999253,
+        "rim_export_W": 1.0413477169643421,
+        "ambient_W": 0.041239903655029594,
+        "balance_W": 2.3785418079569354e-12,
+        "load_W": 1.0825876206217502,
+        "joule_W": 0.08258762062175028,
+        "leaves": 8991,
+        "hanging_faces": 3252,
+        "min_mm": 0.025,
+        "contact_stripes": 1236,
+        "pixel_max_K": 7.36847551914137,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 26.2125,
+          "y_mm": 88.6125,
+          "copper": false,
+          "heated_mm2": 0.0006250000000000066,
+          "copper_centre_distance_um": 25.0
+        },
+        "pixel_p95_K": 0.20309697085047823,
+        "max_250um_K": 0.9423119848844493,
+        "max_clipped_parent_leaf_K": 1.4011567932592435,
+        "max_inner_4mm_K": 7.36847551914137,
+        "peak_delta_K": 0.32575807526478684,
+        "capacity_relative": 6.134204255658915e-12
+      },
+      "detail": {
+        "base_mm": 0.1,
+        "rows": 199689,
+        "capacity_J_K": 0.12380093181292405,
+        "peak_C": 92.9422643012422,
+        "residual_W": 5.702537400620322e-12,
+        "source_error_W": 2.220446049250313e-16,
+        "corrections": 13,
+        "seconds": 11.152582520997385,
+        "rim_export_W": 1.0413639560749175,
+        "ambient_W": 0.041223664528468346,
+        "balance_W": 1.836442109492964e-11,
+        "load_W": 1.0825876206217502,
+        "joule_W": 0.08258762062175028,
+        "leaves": 28527,
+        "hanging_faces": 3408,
+        "min_mm": 0.025,
+        "contact_stripes": 3442,
+        "detail": {
+          "active": true,
+          "windows": 1,
+          "pad_mm": 1.5999999999999999,
+          "native_mm": 0.025,
+          "halo": 2,
+          "selected_cells": 1447,
+          "isolated_cells": 2,
+          "promoted_cells": 1397,
+          "uniform_quadrants": 292,
+          "corner_pixels": 403,
+          "straight_pixels": 165
+        },
+        "mesh_signature": "61c6fa72e9da9ce727c74c36e60ece49dffac3faec49adeada88c6eaef9c63aa",
+        "channel_signature": "cfb411f8608ffa7a701cc1eab238ad553a4b924638915265faa084b6568411b8",
+        "pixel_max_K": 0.7183460259817736,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 29.3375,
+          "y_mm": 84.1625,
+          "copper": false,
+          "heated_mm2": 0.0,
+          "copper_centre_distance_um": 50.0
+        },
+        "pixel_p95_K": 0.07465222829482626,
+        "max_250um_K": 0.1029853329096575,
+        "max_clipped_parent_leaf_K": 0.10238001354377202,
+        "max_inner_4mm_K": 0.35433639499816394,
+        "peak_delta_K": 0.0009782849858623877,
+        "capacity_relative": 6.134093233356452e-12
+      },
+      "projection_error_W": 1.1868978022633314e-14,
+      "source_non_copper_fraction": 0.09996004555555582
+    },
+    "Q6": {
+      "bounds_mm": [
+        7.5,
+        76.5,
+        13.5,
+        82.5
+      ],
+      "vias": 2,
+      "reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12254372884258169,
+        "peak_C": 95.85685693839336,
+        "residual_W": 5.449640738675043e-12,
+        "source_error_W": 2.220446049250313e-16,
+        "corrections": 0,
+        "seconds": 2.134422014001757,
+        "rim_export_W": 0.9552903018013259,
+        "ambient_W": 0.04486426485258614,
+        "balance_W": 9.399148126476575e-13,
+        "load_W": 1.000154566652972,
+        "joule_W": 0.00015456665297195908
+      },
+      "parent": {
+        "pixel_max_K": 11.486613764596257,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 8.8125,
+          "y_mm": 79.5875,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 75.0
+        },
+        "pixel_p95_K": 0.4879146813775132,
+        "max_250um_K": 5.028570538847869,
+        "max_clipped_parent_leaf_K": 7.240557201876714,
+        "max_inner_4mm_K": 11.486613764596257,
+        "peak_delta_K": 5.433180756654863,
+        "peak_C": 101.29003769504823,
+        "area_by_um": {
+          "100": 0.024444444444444446,
+          "200": 0.32472222222222225,
+          "400": 0.6508333333333334
+        },
+        "pad_by_um": {
+          "100": 0.04444444444444495,
+          "200": 0.2614344582222239,
+          "400": 0.6941210973333347
+        },
+        "pad_max_K": 11.486613764596257
+      },
+      "joule_by_layer_W": [
+        0.0,
+        0.0,
+        0.00015456665297195908,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "updated": {
+        "pixel_max_K": 5.454388966973653,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 8.8875,
+          "y_mm": 79.5125,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 125.0
+        },
+        "pixel_p95_K": 0.32628599233259825,
+        "max_250um_K": 2.208817219040606,
+        "max_clipped_parent_leaf_K": 3.311287716970222,
+        "max_inner_4mm_K": 5.454388966973653,
+        "peak_delta_K": 0.8897516132893202,
+        "peak_C": 95.08084622746962,
+        "area_by_um": {
+          "100": 0.6086111111111111,
+          "200": 0.225,
+          "400": 0.1663888888888889
+        },
+        "pad_by_um": {
+          "100": 0.5606815136384294,
+          "200": 0.23123177933333425,
+          "400": 0.20808670702823998
+        },
+        "pad_max_K": 5.454388966973653
+      },
+      "updated_reference": {
+        "base_mm": 0.025,
+        "rows": 403200,
+        "capacity_J_K": 0.12254372884258169,
+        "peak_C": 95.97059784075894,
+        "residual_W": 5.473843600611872e-12,
+        "source_error_W": 2.220446049250313e-16,
+        "corrections": 0,
+        "seconds": 2.226565603996278,
+        "rim_export_W": 0.9552809824685105,
+        "ambient_W": 0.04487268953097373,
+        "balance_W": 4.0123460109953157e-13,
+        "load_W": 1.000153671999083,
+        "joule_W": 0.00015367199908268765
+      },
+      "at_parent_worst": {
+        "actual_C": 101.24450706296574,
+        "reference_C": 89.75789329836948,
+        "updated_C": 89.70998268057238,
+        "updated_reference_C": 90.37861407513007,
+        "updated_error_K": 0.6686313945576927,
+        "updated_frozen_error_K": 0.047910617797100485
+      },
+      "updated_projection_error_W": 6.478107980600889e-18,
+      "updated_frozen": {
+        "pixel_max_K": 5.13933636482912,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 8.8875,
+          "y_mm": 79.4125
+        },
+        "pixel_p95_K": 0.8336554962364258,
+        "max_250um_K": 1.8375235634114653,
+        "max_clipped_parent_leaf_K": 2.845883961625394,
+        "max_inner_4mm_K": 5.13933636482912,
+        "peak_delta_K": 0.7760107109237424
+      },
+      "updated_joule_by_layer_W": [
+        0.0,
+        0.0,
+        0.00015367199908268765,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_change_K": 2.344820949103095,
+      "baseline": {
+        "base_mm": 0.1,
+        "rows": 59094,
+        "capacity_J_K": 0.12254372884214462,
+        "peak_C": 96.60979151655968,
+        "residual_W": 7.736866486016125e-12,
+        "source_error_W": 1.1102230246251565e-16,
+        "corrections": 16,
+        "seconds": 1.8779899239962106,
+        "rim_export_W": 0.955279301423718,
+        "ambient_W": 0.044875265227562314,
+        "balance_W": 1.6915358003188885e-12,
+        "load_W": 1.0001545666529719,
+        "joule_W": 0.00015456665297195908,
+        "leaves": 8442,
+        "hanging_faces": 2416,
+        "min_mm": 0.025,
+        "contact_stripes": 666,
+        "pixel_max_K": 3.9714752194748115,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 8.8125,
+          "y_mm": 77.8125,
+          "copper": false,
+          "heated_mm2": 0.0006249999999999956,
+          "copper_centre_distance_um": 75.0
+        },
+        "pixel_p95_K": 0.13977723892158395,
+        "max_250um_K": 0.9816611090237685,
+        "max_clipped_parent_leaf_K": 1.1586358672243258,
+        "max_inner_4mm_K": 3.9714752194748115,
+        "peak_delta_K": 0.7529345781663181,
+        "capacity_relative": 3.5665914666083154e-12
+      },
+      "detail": {
+        "base_mm": 0.1,
+        "rows": 143073,
+        "capacity_J_K": 0.12254372884214462,
+        "peak_C": 95.85834693483122,
+        "residual_W": 7.830209354173223e-12,
+        "source_error_W": 1.1102230246251565e-16,
+        "corrections": 13,
+        "seconds": 7.997480099002132,
+        "rim_export_W": 0.9552896389891851,
+        "ambient_W": 0.04486492765327742,
+        "balance_W": 1.0509371151101732e-11,
+        "load_W": 1.0001545666529719,
+        "joule_W": 0.00015456665297195908,
+        "leaves": 20439,
+        "hanging_faces": 3944,
+        "min_mm": 0.025,
+        "contact_stripes": 1864,
+        "detail": {
+          "active": true,
+          "windows": 1,
+          "pad_mm": 1.5999999999999999,
+          "native_mm": 0.025,
+          "halo": 2,
+          "selected_cells": 966,
+          "isolated_cells": 0,
+          "promoted_cells": 917,
+          "uniform_quadrants": 552,
+          "corner_pixels": 210,
+          "straight_pixels": 74
+        },
+        "mesh_signature": "32ca830a8df7043ad9501b40c94dd27eada815dc4edd20df3fb3edc9699174fb",
+        "channel_signature": "d82adfc6111c06aac29fd69f1471403c97cfc435d5437fbc29f175f13f94ee57",
+        "pixel_max_K": 0.40537269740654835,
+        "pixel_worst_at": {
+          "layer": 1,
+          "x_mm": 12.1125,
+          "y_mm": 77.4875,
+          "copper": true,
+          "heated_mm2": 0.0,
+          "copper_centre_distance_um": 0.0
+        },
+        "pixel_p95_K": 0.09045288405521379,
+        "max_250um_K": 0.06593869514798179,
+        "max_clipped_parent_leaf_K": 0.053865622514147615,
+        "max_inner_4mm_K": 0.31521212647491836,
+        "peak_delta_K": 0.0014899964378543018,
+        "capacity_relative": 3.5665914666083154e-12
+      },
+      "projection_error_W": 4.662069341687669e-18,
+      "source_non_copper_fraction": 0.05555555555555527
+    }
+  }
+}

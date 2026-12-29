@@ -1,0 +1,149 @@
+{
+  "case": "grid",
+  "utc": "2026-12-29T13:51:34.877774+00:00",
+  "runtime_environment": "windows",
+  "platform": "Windows-2022Server-10.0.20348-SP0",
+  "python": "3.12.10",
+  "libraries": {
+    "numpy": {
+      "version": "2.6.0",
+      "module_found": true
+    },
+    "scipy": {
+      "version": "1.18.1",
+      "module_found": true
+    },
+    "shapely": {
+      "version": "2.2.0",
+      "module_found": true
+    },
+    "psutil": {
+      "version": "7.2.2",
+      "module_found": true
+    },
+    "threadpoolctl": {
+      "version": "3.8.0",
+      "module_found": true
+    },
+    "pyamg": {
+      "version": "5.4.1",
+      "module_found": true
+    },
+    "pypardiso": {
+      "version": "0.4.7",
+      "module_found": true
+    },
+    "mkl": {
+      "version": "2025.3.1",
+      "module_found": null
+    }
+  },
+  "profile": {
+    "logical": 4,
+    "physical": 2,
+    "available": 4,
+    "available_physical": 2,
+    "threads": 2,
+    "native_threads": 0,
+    "raster_threads": 2,
+    "reason": "physical",
+    "limits": {
+      "OMP_NUM_THREADS": 2,
+      "MKL_NUM_THREADS": 2,
+      "OPENBLAS_NUM_THREADS": 2,
+      "BLIS_NUM_THREADS": 2
+    },
+    "cpu_set_threads": 4,
+    "cpu_set_cores": 2,
+    "efficiency_classes": {
+      "0": 2
+    },
+    "cpu_set_restricted": false,
+    "processor_group": 0
+  },
+  "repeats": 2,
+  "teams": [
+    1,
+    2
+  ],
+  "tested_threads": {
+    "direct": [
+      1,
+      2
+    ],
+    "iterative": [
+      1,
+      2
+    ]
+  },
+  "status": "passed",
+  "summary": [
+    {
+      "route": "direct",
+      "threads": 1,
+      "backend": "MKL-Pardiso",
+      "status": "passed",
+      "samples": 2,
+      "median_s": 0.35445754999999224,
+      "min_s": 0.3524287999999842,
+      "max_s": 0.35648630000000026,
+      "max_error_K": 3.552713678800501e-14,
+      "max_residual_scaled": 4.24364371872294e-15,
+      "mean_active_cores_median": 1.0139063848299905,
+      "fallback": []
+    },
+    {
+      "route": "direct",
+      "threads": 2,
+      "backend": "MKL-Pardiso",
+      "status": "passed",
+      "samples": 2,
+      "median_s": 0.32403705000000116,
+      "min_s": 0.3217798999999957,
+      "max_s": 0.32629420000000664,
+      "max_error_K": 3.552713678800501e-14,
+      "max_residual_scaled": 4.244381084308955e-15,
+      "mean_active_cores_median": 1.639552570104267,
+      "fallback": [],
+      "reference_threads": 1,
+      "speedup": 1.0938796967815594
+    },
+    {
+      "route": "iterative",
+      "threads": 1,
+      "backend": "amg",
+      "status": "passed",
+      "samples": 2,
+      "median_s": 0.16286039999998536,
+      "min_s": 0.15876159999999118,
+      "max_s": 0.16695919999997955,
+      "max_error_K": 2.9692870384678827e-10,
+      "max_residual_scaled": 8.807942794197526e-12,
+      "mean_active_cores_median": 1.0092277210488994,
+      "fallback": [
+        "cpu_thread_limit"
+      ]
+    },
+    {
+      "route": "iterative",
+      "threads": 2,
+      "backend": "amg",
+      "status": "passed",
+      "samples": 2,
+      "median_s": 0.16123400000000743,
+      "min_s": 0.15625080000000935,
+      "max_s": 0.1662172000000055,
+      "max_error_K": 2.9692870384678827e-10,
+      "max_residual_scaled": 8.80794165846841e-12,
+      "mean_active_cores_median": 1.0170167376549406,
+      "fallback": [
+        "cpu_thread_limit"
+      ]
+    }
+  ],
+  "windows_scaling_measured": true,
+  "commit": "ce3a437905563991779b8a95e665bc37a7b01007",
+  "run_url": "https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52534485580",
+  "job_id": 162536108993,
+  "artifact_id": 18150157830
+}
