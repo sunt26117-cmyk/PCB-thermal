@@ -9,6 +9,12 @@ Examples (in a Windows x64 desktop shell, PCB_THERMAL_NATIVE_64BIT=1):
   --board PCB2.zip --route serial --report base.json
   --board PCB2.zip --route multicore --report native.json
   --compare base.json native.json --report pair.json
+  --board PCB2.zip --route cpu-auto --report restored.json
+  --board PCB2.zip --route multicore --solver auto --report current.json
+  --compare current.json restored.json --report restoration.json
+
+cpu-auto reproduces a restored CPU-only smart pulse with large_board_cpu
+and no fast_pulse_cpu key. Both the solver and the time step are automatic.
 
 Keep .fields.npz files beside each solve report in private storage. A report
 with status fallback, failed, unresolved or outside_scope is not a speed test.
@@ -27,7 +33,8 @@ from pcbthermal.gerber.outline import read_outline
 from verify_submodel import _base_payload
 
 
-ROUTES = ('serial', 'multicore', 'fast', 'amgx')
+MULTICORE_ROUTES = ('multicore', 'cpu-auto', 'fast')
+ROUTES = ('serial', *MULTICORE_ROUTES, 'amgx')
 POWER_NET = 'VCC_IN'
 MOS_NETS = dict(Q2=POWER_NET, Q3=POWER_NET, Q4=POWER_NET, Q5='A_OUT', Q6='B_OUT', Q7='C_OUT')
 LARGE_ROWS = 650_000
@@ -50,10 +57,16 @@ def require(condition, message):
 def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm=None,
             current_A=8., mos_W=1., heat_s=2., cool_s=2., steps=12, load_focus=True,
             auto_time_step=True, max_level=2, max_extra_level=2, electrical_cell_mm=.2,
-            history=False, balanced_focus=False, solver='cg', protect_high_loss=False, quick_estimate=False):
+            history=False, balanced_focus=False, solver=None, protect_high_loss=False, quick_estimate=False):
     """Build a fresh production request. No DLL paths or saved worker settings."""
     require(route in ROUTES and mode in ('pulse', 'steady'), 'Invalid route or mode')
+    if solver is None:
+        solver = 'auto' if route == 'cpu-auto' else 'cg'
     require(solver in ('auto', 'cg'), 'Invalid solver')
+    if route == 'cpu-auto':
+        require(mode == 'pulse' and auto_time_step is True and solver == 'auto',
+                'cpu-auto requires --mode pulse, --auto-time-step and --solver auto')
+        require(not history, 'cpu-auto does not enable --history')
     require(route != 'amgx' or mode == 'pulse', 'AMGX is a pulse route')
     require(not quick_estimate or route == 'fast', 'Use --quick-estimate with --route fast')
     require(not protect_high_loss or route != 'amgx', 'High copper loss protection requires CPU')
@@ -104,7 +117,10 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
     if mode == 'pulse':
         data.update(snapshotStep=snapshot_step(heat_s+cool_s), snapshotMaxFrames=120)
         cfg['auto_time_step'] = auto_time_step
-    if route in ('multicore', 'fast'):
+    if route == 'cpu-auto':
+        # Absence is part of the restored request. Do not send False either.
+        cfg['large_board_cpu'] = True
+    elif route in ('multicore', 'fast'):
         cfg.update(large_board_cpu=True, fast_pulse_cpu=mode == 'pulse')
     if history:
         require(route in ('multicore', 'fast') and mode == 'pulse' and auto_time_step,
@@ -140,8 +156,41 @@ def conditions(data):
                 thermal_cell_mm=data['cell'], mesh_request=cfg['adaptive_mesh'])
 
 
+def cpu_auto_request(data):
+    cfg = data['electrical']
+    return dict(mode=data['runMode'], action=cfg['action'], thermal_mode=cfg['thermal_mode'],
+                transient_backend=cfg['transient_backend'], auto_time_step=cfg.get('auto_time_step'),
+                solver=cfg['adaptive_mesh']['solver'], large_board_cpu=cfg.get('large_board_cpu'),
+                fast_pulse_cpu_present='fast_pulse_cpu' in cfg,
+                extra_flags=sorted(cfg.keys() & {'fast_auto_step', 'quick_estimate', 'krylov_history',
+                                                'quadtree_gpu', 'large_board_amgx', 'cpu_opt_out'}))
+
+
+def check_cpu_auto(report):
+    request = report.get('cpu_auto_request') or {}
+    if request != dict(mode='pulse', action='coupled', thermal_mode='smart', transient_backend='cpu',
+                       auto_time_step=True, solver='auto', large_board_cpu=True,
+                       fast_pulse_cpu_present=False, extra_flags=[]):
+        return 'missing or conflicting restored CPU request'
+    conditions = report['conditions']
+    if (conditions['mode'] != 'pulse' or conditions['auto_time_step'] is not True
+            or conditions['mesh_request']['solver'] != 'auto' or report.get('history_requested')):
+        return 'conflicting automatic CPU pulse conditions'
+    selection = report.get('solver_selection') or {}
+    if (selection.get('requested') != 'auto' or selection.get('selected') != 'cg'
+            or selection.get('auto_cpu_skip') or not (
+                selection.get('auto_reason') == 'large_pulse_amgcl' or selection.get('budget_fallback') == 'cg')):
+        return 'automatic solver did not select large-board CG'
+
+
+def main_calls(cpu):
+    return cpu.get('calls', 0) + cpu.get('short_calls', 0) - cpu.get('steady_calls', 0)
+
+
 def check_backend(route, mode, trials):
     """Count native calls on the requested phase, not the raster or steady warm-up."""
+    if route not in ROUTES or (route == 'cpu-auto' and mode != 'pulse'):
+        return 'invalid benchmark route or phase'
     if not trials:
         return 'missing solver telemetry'
     for trial in trials:
@@ -152,14 +201,16 @@ def check_backend(route, mode, trials):
         if route == 'serial':
             if native_calls or cpu.get('short_calls') or cpu.get('diagonal_calls') or gpu_calls:
                 return 'serial run used an accelerator'
-        elif route in ('multicore', 'fast'):
+        elif route in MULTICORE_ROUTES:
             if cpu.get('fallback') or cpu.get('memory_pauses'):
                 return cpu.get('fallback') or 'native memory pause'
             if mode == 'pulse':
-                native_calls += cpu.get('short_calls', 0) - cpu.get('steady_calls', 0)
+                native_calls = main_calls(cpu)
                 if (not cpu.get('main_team_samples') or cpu.get('team_samples', 0) !=
                         cpu.get('steady_team_samples', 0) + cpu.get('main_team_samples', 0)):
                     return 'no independent main-step kernel measurement'
+                if route == 'cpu-auto' and cpu.get('main_min_observed_threads', 0) <= 1:
+                    return 'no measured multicore CPU main step'
             if (cpu.get('large_board') is not True or cpu.get('threads', 0) <= 1 or gpu_calls
                     or cpu.get('team_source') != 'preconditioner' or cpu.get('min_observed_threads', 0) <= 1
                     or not cpu.get('team_samples') or native_calls <= 0):
@@ -181,6 +232,8 @@ def measure(data, route, report_path, *, preflight=False):
     report = dict(route=route, conditions=conditions(data), cpu=bench.cpu_model(),
                   history_requested=bool(data['electrical'].get('krylov_history')),
                   threads=bench.thread_configuration(), platform=sys.platform, pid=os.getpid())
+    if route == 'cpu-auto':
+        report['cpu_auto_request'] = cpu_auto_request(data)
     np.random.seed(0)
     if preflight:
         start = perf_counter()
@@ -225,6 +278,13 @@ def measure(data, route, report_path, *, preflight=False):
                   exclusive_wall_s=dict(profile.wall))
     report['large'] = bool(profile.meshes) and all(m['nodes'] >= LARGE_ROWS for m in profile.meshes)
     reason = check_backend(route, data['runMode'], trials)
+    if route == 'cpu-auto':
+        stats = [trial.get('native_amg') or {} for trial in trials]
+        report['main_step_cpu'] = dict(calls=sum(main_calls(cpu) for cpu in stats),
+                                       team_samples=sum(cpu.get('main_team_samples', 0) for cpu in stats),
+                                       min_observed_threads=min((cpu.get('main_min_observed_threads', 0)
+                                                                 for cpu in stats), default=0))
+        reason = reason or check_cpu_auto(report)
     if data['electrical']['adaptive_mesh'].get('protect_high_loss'):
         loss = report['refinement']['protect_high_loss'] = grid.get('protect_high_loss') or {}
         if loss.get('active') is not True:
@@ -274,6 +334,9 @@ def compare(left, right, *, protect_high_loss=False):
             trials = [t for run in r['runs'] for t in run['trials']]
             require(not check_backend(r['route'], r['conditions']['mode'], trials),
                     'Unverified acceleration or fallback')
+            if r['route'] == 'cpu-auto':
+                reason = check_cpu_auto(r)
+                require(not reason, reason)
             fields = path.with_suffix('.fields.npz')
             require(fields.name == r['field_data']['file'] and fingerprint(fields) == r['field_data']['sha256'],
                     'Missing or changed companion field data')
@@ -326,9 +389,10 @@ def main():
     source.add_argument('--compare', type=Path, nargs=2, metavar=('BASE', 'CANDIDATE'))
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--preflight', '--probe', action='store_true')
-    parser.add_argument('--route', choices=ROUTES, default='serial')
-    parser.add_argument('--solver', choices=('cg', 'auto'), default='cg',
-                        help='Use auto to check desktop routing. Both inputs to --compare must match.')
+    parser.add_argument('--route', choices=ROUTES, action='append',
+                        help='Default serial. cpu-auto simulates a restored CPU-only automatic pulse.')
+    parser.add_argument('--solver', choices=('cg', 'auto'),
+                        help='Default cg. cpu-auto requires auto. Both inputs to --compare must match.')
     parser.add_argument('--mode', choices=('steady', 'pulse'), default='pulse')
     parser.add_argument('--pixel-mm', type=float, default=.1)
     parser.add_argument('--thermal-cell-mm', type=float)
@@ -349,6 +413,10 @@ def main():
     args = vars(parser.parse_args())
     board, dest, preflight = args.pop('board'), args.pop('report'), args.pop('preflight')
     pair = args.pop('compare')
+    routes = args.pop('route') or []
+    if len(routes) > 1 or (pair and routes):
+        parser.error('Use one --route with --board only')
+    args['route'] = routes[0] if routes else 'serial'
     if pair and preflight:
         parser.error('Choose either --compare or --preflight')
     if dest.exists() or not pair and not preflight and dest.with_suffix('.fields.npz').exists():

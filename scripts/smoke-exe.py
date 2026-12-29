@@ -72,7 +72,8 @@ def bldc_si(base, headers):
 
 def large_cpu_payload(archive):
     # Public 100 mm BLDC fixture. Retain the full VIN path and automatic
-    # stepping, with no GPU, external accelerator or customer files.
+    # stepping, with no GPU, external accelerator or customer files. Omit
+    # fast_pulse_cpu like a restored job relying on the automatic CPU route.
     ports = [dict(name=name, layer=1, x_mm=x, y_mm=y, w_mm=.8, h_mm=.8)
              for name, x, y in [('VIN_A', 37.49, 31.60), ('VIN_B', 33.22, 87.06)]]
     data = dict(PAYLOAD, width=100., height=100., cu=[35]*4, cell=1.8, layers=4,
@@ -82,7 +83,7 @@ def large_cpu_payload(archive):
     data.update(archive)
     data['electrical'] = dict(enabled=True, action='coupled', thermal_mode='smart',
                               current_A=8., pixel_mm=.15, cell_mm=2., ports=ports, maps=True,
-                              alpha_per_K=.00393, transient_backend='cpu', fast_pulse_cpu=True,
+                              alpha_per_K=.00393, transient_backend='cpu',
                               large_board_cpu=True, auto_time_step=True,
                               adaptive_mesh=dict(solver='auto', max_level=1, max_extra_level=2))
     return data
@@ -97,6 +98,8 @@ def large_cpu(base, headers, info, destination):
         raise RuntimeError('Frozen launcher did not detect the AMGCL solve_border_current entry point')
     archive, _ = solve(base, headers, 'archive', board.read_bytes(), 90)
     payload = large_cpu_payload(archive)
+    requested = payload['electrical']
+    assert 'fast_pulse_cpu' not in requested and requested['adaptive_mesh']['solver'] == 'auto'
     start = time.monotonic()
     result, fields = solve(base, headers, 'run', payload, 1800)
     elapsed = time.monotonic()-start
@@ -107,6 +110,9 @@ def large_cpu(base, headers, info, destination):
     mesh = electrical['adaptive_mesh']
     summary = dict(case='BLDC 100 mm VIN 8 A', heat_s=payload['heat'], wall_s=elapsed,
                    large_board_cpu=caps['large_board_cpu'], block_border_cpu=caps['block_border_cpu'],
+                   request=dict(solver=requested['adaptive_mesh']['solver'], step_auto=requested['auto_time_step'],
+                                backend=requested['transient_backend'], grid=requested['thermal_mode'],
+                                fast_pulse_cpu_present='fast_pulse_cpu' in requested),
                    selection={k: mesh.get(k) for k in ('solver', 'auto_reason', 'budget_fallback',
                                                         'auto_cpu_skip', 'auto_cpu_limit')},
                    native_amg=stats, acceleration=acceleration, clock=log['auto_time_step'],
