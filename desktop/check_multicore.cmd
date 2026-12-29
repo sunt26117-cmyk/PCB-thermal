@@ -1,8 +1,8 @@
 @echo off
 setlocal
 chcp 65001 >nul
-set "APP=%~dp0BLDC-PCB-Thermal-x64-Multicore.exe"
-if not exist "%APP%" set "APP=%~dp0BLDC_PCB_Thermal_v1.0.exe"
+set "APP=%~dp0BLDC_PCB_Thermal_v1.0.exe"
+if not exist "%APP%" set "APP=%~dp0BLDC-PCB-Thermal-x64-Multicore.exe"
 if not exist "%APP%" (
     echo 请把此脚本和新版多核 EXE 放在同一个文件夹。
     pause

@@ -15,6 +15,8 @@
     "test:solver": "python -B solver/verify_submodel.py",
     "build:solver": "node scripts/build-solver.mjs",
     "check:solver-bundle": "node scripts/build-solver.mjs --check",
+    "check:frozen-browser": "node scripts/build-solver.mjs --check-frozen",
+    "check:desktop-kit": "node scripts/build-solver.mjs --check-kit",
     "build:release": "npm run build:html && npm run build:desktop",
     "test:core": "python -B solver/verify_core.py",
     "test:geometry4d1": "python -B solver/verify_geometry_4d1.py",

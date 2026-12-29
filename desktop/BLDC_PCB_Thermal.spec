@@ -68,7 +68,7 @@ from importlib.metadata import distribution
 from PyInstaller.utils.hooks import copy_metadata
 
 hiddenimports.append("pypardiso")
-hiddenimports.extend(["electrical.transient_backend", "electrical.cudss_backend"])
+hiddenimports.extend(["electrical.transient_backend", "electrical.cudss_backend", "electrical.amgx_backend"])
 # pyamg.__init__ calls importlib.metadata.version("pyamg"). Without the
 # dist-info directory the frozen EXE raises PackageNotFoundError and silently
 # falls back from AMG to Jacobi.
@@ -145,6 +145,10 @@ a = Analysis(
 
 # Local test runs can leave stale interpreter caches in the data tree.
 a.datas = [item for item in a.datas if '__pycache__' not in Path(item[0]).parts]
+
+# Only the Python adapter belongs in this build. AMGX ships separately.
+if any(Path(item[0]).name.lower() == "amgxsh.dll" for item in a.binaries + a.datas):
+    raise RuntimeError("External AMGX runtime must not be bundled")
 
 if bundle_cudss:
     # Analysis also collects cuBLASLt as a dependency of cuBLAS. The backend

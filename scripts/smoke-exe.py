@@ -2,6 +2,7 @@
 import argparse
 import gzip
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -68,7 +69,53 @@ def bldc_si(base, headers):
     print('BLDC W -> W_AD (nH)', loop['mutual_nH'], 'range', min(values), max(values), flush=True)
 
 
-def run(exe, gpu_test=None, cuda_root=None, check_si=False):
+def large_cpu_payload(archive):
+    # Public 100 mm BLDC fixture. Retain the full VIN path and automatic
+    # stepping, with no GPU, external accelerator or customer files.
+    ports = [dict(name=name, layer=1, x_mm=x, y_mm=y, w_mm=.8, h_mm=.8)
+             for name, x, y in [('VIN_A', 37.49, 31.60), ('VIN_B', 33.22, 87.06)]]
+    data = dict(PAYLOAD, width=100., height=100., cu=[35]*4, cell=1.8, layers=4,
+                runMode='pulse', heat=2., cool=0., steps=4, fields=True, probes=[], sources=[],
+                rasterMM=.15, environment=dict(mode='bare'), nonlinear=dict(enabled=False),
+                snapshotStep=.2, snapshotMaxFrames=120, copperOnly=False)
+    data.update(archive)
+    data['electrical'] = dict(enabled=True, action='coupled', thermal_mode='smart',
+                              current_A=8., pixel_mm=.15, cell_mm=2., ports=ports, maps=True,
+                              alpha_per_K=.00393, transient_backend='cpu', fast_pulse_cpu=True,
+                              large_board_cpu=True, auto_time_step=True,
+                              adaptive_mesh=dict(solver='cg', max_level=1, max_extra_level=2))
+    return data
+
+
+def large_cpu(base, headers, info, destination):
+    board = Path(__file__).resolve().parents[1] / 'fixtures/gerber/Gerber_无刷驱动_2026-12-25.zip'
+    assert info['capabilities']['large_board_cpu'], 'No multi-threaded native CPU team available'
+    archive, _ = solve(base, headers, 'archive', board.read_bytes(), 90)
+    payload = large_cpu_payload(archive)
+    start = time.monotonic()
+    result, fields = solve(base, headers, 'run', payload, 1800)
+    elapsed = time.monotonic()-start
+    electrical = result['electrical']
+    log = result['nonlinear_log']['transient']
+    stats = log.get('native_amg') or {}
+    acceleration = log['acceleration']
+    summary = dict(case='BLDC 100 mm VIN 8 A', heat_s=payload['heat'], wall_s=elapsed,
+                   native_amg=stats, acceleration=acceleration, clock=log['auto_time_step'],
+                   resolved=electrical['resolved'], steps=electrical['substeps_accepted'],
+                   peak_C=electrical['board_peak_C'], drop_mV=electrical['max_drop_mV'],
+                   copper_W=electrical['copper_W'], projected_W=electrical['projected_W'],
+                   max_step_balance_W=log['max_balance_W'], field_output=fields)
+    destination.write_text(json.dumps(summary, allow_nan=False, indent=2)+'\n', encoding='utf-8')
+    print(json.dumps(summary, ensure_ascii=False), flush=True)
+    assert fields and summary['resolved'] and summary['steps'] > 1 and math.isfinite(summary['peak_C'])
+    assert abs(summary['projected_W']-summary['copper_W']) <= 1.e-10 and abs(summary['max_step_balance_W']) <= 1.e-6
+    assert stats.get('large_board') and stats['rows'] >= 650000 and not stats.get('fallback')
+    assert stats['min_observed_threads'] >= 2 and stats['team_samples'] > stats['steady_calls']
+    assert stats['calls'] > stats['steady_calls'] and not stats.get('memory_pauses')
+    assert acceleration['actual'] == 'cpu' and not acceleration['gpu_calls']
+
+
+def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
@@ -106,6 +153,8 @@ def run(exe, gpu_test=None, cuda_root=None, check_si=False):
         print(f'Windows EXE solved the small board. Available backend: {info["backend"]}. Process memory is available.')
         if check_si:
             bldc_si(base, headers)
+        if cpu_report:
+            large_cpu(base, headers, info, cpu_report)
         if gpu_test:
             result, _ = solve(base, headers, 'run', gpu_payload(), 180)
             electrical = result['electrical']
@@ -129,10 +178,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('exe', type=Path)
     parser.add_argument('--bldc-si', action='store_true', help='Run the repository BLDC mutual-inductance case')
+    parser.add_argument('--large-cpu', type=Path, metavar='REPORT', help='Check bundled multicore on a 2 s BLDC pulse')
     parser.add_argument('--gpu', choices=('available', 'missing'))
     parser.add_argument('--cuda-root', type=Path, help='External runtime to use with --gpu available')
     args = parser.parse_args()
     if args.cuda_root is not None and args.gpu != 'available':
         parser.error('--cuda-root requires --gpu available')
     root = args.cuda_root.resolve(strict=True) if args.cuda_root is not None else None
-    run(args.exe.resolve(strict=True), args.gpu, root, args.bldc_si)
+    run(args.exe.resolve(strict=True), args.gpu, root, args.bldc_si, args.large_cpu)

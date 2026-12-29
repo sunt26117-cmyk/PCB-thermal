@@ -205,11 +205,18 @@ def case(kind, cell, require_amg=False):
                 else:
                     raise AssertionError('0.25 mm should exceed constrained budget')
         r = engine.run(d)
-        assert r['nodes'] == 7*round(100/cell)**2 and abs(r['balance']) < 1e-6 and r['power_W'] == [6.]
+        assert r['nodes'] == 7*round(100/cell)**2, (cell, r['nodes'])
+        assert abs(r['balance']) < 1e-6, (cell, r['balance'])
+        # Normalized fractional pad overlaps need not sum to bit-exact 6 W.
+        # Keep the single load case and check its absolute power independently.
+        assert len(r['power_W']) == 1, r['power_W']
+        injected, = r['power_W']
+        assert math.isclose(injected, 6., rel_tol=0., abs_tol=1e-12), (cell, injected)
         probes = [25+v for v in r['steady'][0]]
         assert len(probes) == 6 and all(75 < v < 100 for v in probes)
         assert math.isclose(r['pixel_um'], 50., abs_tol=.01)
-        return dict(probes=probes, pixel_um=r['pixel_um'], balance=r['balance'], nodes=r['nodes'], estimate=r['estimated_bytes'])
+        return dict(probes=probes, pixel_um=r['pixel_um'], balance=r['balance'], nodes=r['nodes'],
+                    power_W=injected, power_error_W=abs(injected-6.), estimate=r['estimated_bytes'])
     d.update(cell=1. if kind == 'q3' else 2., rasterMM=.1)
     return windows(d, cell, kind == 'q3')
 

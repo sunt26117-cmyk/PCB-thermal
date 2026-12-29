@@ -34,7 +34,11 @@ status 和 executed。skipped 表示未执行该项，整体 passed 允许可选
 双击 benchmark_cpu.bat 按可用线程运行 10 万节点的多核基准，结果写入 cpu-benchmark-*.json。
 对比时请检查实际后端、线程预算和回退记录。完整板脉冲的参数见 docs/windows-cpu-benchmark.md。
 
-可用线程少于 4 个时走常规 CPU，4 到 7 个可用线程选择 4 线程 AMGCL，8 个及以上选择 8 线程。
+10 万节点基准使用常规 CPU 或 4、8 线程 AMGCL。65 万行起的智能电热大板还支持双核。
+大板多核按物理核心、进程亲和性、作业和线程限制选择 2、4 或 8 线程，须通过内存检查。
+结果显示实际采样线程数。缺少 VCOMP140.DLL 时，请从微软安装 Visual C++ x64 可再发行组件。
+https://aka.ms/vs/17/release/vc_redist.x64.exe
+将 check_multicore.cmd 与 BLDC_PCB_Thermal_v1.0.exe 放在同一目录，可直接运行成品 CPU 自检。
 原生栅格计算按预算选择 1、2、4 或 8 线程。应用同时遵守 OMP、MKL 和 OpenBLAS 的线程上限。
 本源码包不带编译好的原生库。需要 AMGCL 时，参考 amgcl/README.md 构建两个 DLL，
 并在启动前于 PowerShell 指定自己信任的本地目录。可用以下命令验证后启动。
@@ -44,6 +48,8 @@ $env:PCB_THERMAL_AMGCL_ROOT = (Resolve-Path .\amgcl).Path
 .\run_native.bat
 
 GPU 可选。需 Windows x64、支持 CUDA 的 NVIDIA 驱动及 System32 中的 NVML。
+完整版随附 cuDSS。AMGX 2.5.0 为可选外置运行库，须在启动前设置 PCB_THERMAL_AMGX_ROOT。
+详见 docs/amgx-build.md。只有独立进程的自检通过后，界面才能选用 AMGX。
 无 NVIDIA 卡、仅有 Intel/AMD 显卡、缺少 CUDA 运行库或显存不足时使用 CPU。
 在需要 GPU 的机器上，可用已有 .venv 和独立目录安装指定版本，再从同一 PowerShell 启动。
 

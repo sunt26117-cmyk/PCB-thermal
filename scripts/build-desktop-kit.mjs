@@ -41,17 +41,20 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
     desktop_dir = root / 'desktop'
     # Reports can contain machine identifiers and local paths. Ship only sources.
     for name in ('BLDC_PCB_Thermal.spec', 'CAD-NOTICES.md', 'README_WINDOWS_EXE.txt',
-                 'app_desktop.py', 'runtime_status.py', 'project_library.py', 'build_exe.bat', 'run_native.bat',
+                 'app_desktop.py', 'amgx_runtime.py', 'runtime_status.py', 'project_library.py', 'build_exe.bat', 'run_native.bat',
                  'requirements.txt', 'requirements-cad.txt', 'requirements-gpu.txt',
                  'check_multicore.cmd', 'benchmark_cpu.bat', 'benchmark_cpu.py', 'verify_cpu_benchmark.py',
                  'check_hardware.bat', 'verify_hardware.py', 'verify_manifest.py',
-                 'verify_mesh_ipc.py', 'verify_runtime.py', 'verify_project_library.py'):
+                 'verify_mesh_ipc.py', 'verify_runtime.py', 'verify_desktop_amgx.py',
+                 'verify_acceleration_ui.py', 'verify_layer_ui.py', 'verify_project_library.py'):
         zf.write(desktop_dir / name, prefix + name)
-    for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'si-loop-sensitivity.md',
-                 'electrothermal-acceleration.md', 'desktop-pulse-v24.md',
+    for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'amgx-build.md', 'si-loop-sensitivity.md',
+                 'electrothermal-acceleration.md', 'desktop-pulse-v24.md', 'win64l-large-board.md',
+                 'amgx-large-board.md', 'amgx-benchmark.md', 'si-plated-slots.md',
                  'v24-q3.md', 'v24-source-edges.md', 'v24-mesh-cost.md', 'mesh-performance.md', 'si-mixed-pwm.md'):
         zf.write(root / 'docs' / name, prefix + 'docs/' + name)
-    zf.write(root / 'scripts' / 'package-windows.py', prefix + 'scripts/package-windows.py')
+    for name in ('package-windows.py', 'verify_windows_amgx.py', 'test_verify_windows_amgx.py'):
+        zf.write(root / 'scripts' / name, prefix + 'scripts/' + name)
     # Explicit source allowlist. Never ship locally compiled DLLs or the build checkout.
     for name in ('LICENSE.md', 'NOTICES.txt', 'README.md', 'build.cmd', 'amg_cpu.h',
                  'amg_cpu.cpp', 'raster_cpu.cpp', 'smoke.py'):

@@ -114,6 +114,8 @@ def build(variant, output, amgcl_root, cuda_root, cad_root=None):
     env = dict(os.environ, PCB_THERMAL_BUNDLE_AMGCL='1', PCB_THERMAL_AMGCL_ROOT=str(amgcl_root),
                PCB_THERMAL_BUNDLE_CUDSS='1' if nvidia else '0', PYINSTALLER_CONFIG_DIR=str(work / 'cache'))
     env.pop('PCB_THERMAL_CUDA_ROOT', None)
+    # AMGX is an optional external installation on the target machine.
+    env.pop('PCB_THERMAL_AMGX_ROOT', None)
     env.pop('PCB_THERMAL_CAD_ROOT', None)
     if cad_root:
         env['PCB_THERMAL_CAD_ROOT'] = str(cad_root)
