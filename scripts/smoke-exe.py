@@ -84,7 +84,7 @@ def large_cpu_payload(archive):
                               current_A=8., pixel_mm=.15, cell_mm=2., ports=ports, maps=True,
                               alpha_per_K=.00393, transient_backend='cpu', fast_pulse_cpu=True,
                               large_board_cpu=True, auto_time_step=True,
-                              adaptive_mesh=dict(solver='cg', max_level=1, max_extra_level=2))
+                              adaptive_mesh=dict(solver='auto', max_level=1, max_extra_level=2))
     return data
 
 
@@ -100,7 +100,10 @@ def large_cpu(base, headers, info, destination):
     log = result['nonlinear_log']['transient']
     stats = log.get('native_amg') or {}
     acceleration = log['acceleration']
+    mesh = electrical['adaptive_mesh']
     summary = dict(case='BLDC 100 mm VIN 8 A', heat_s=payload['heat'], wall_s=elapsed,
+                   selection={k: mesh.get(k) for k in ('solver', 'auto_reason', 'budget_fallback',
+                                                        'auto_cpu_skip', 'auto_cpu_limit')},
                    native_amg=stats, acceleration=acceleration, clock=log['auto_time_step'],
                    resolved=electrical['resolved'], steps=electrical['substeps_accepted'],
                    peak_C=electrical['board_peak_C'], drop_mV=electrical['max_drop_mV'],
@@ -111,9 +114,11 @@ def large_cpu(base, headers, info, destination):
     assert fields and summary['resolved'] and summary['steps'] > 1 and math.isfinite(summary['peak_C'])
     assert abs(summary['projected_W']-summary['copper_W']) <= 1.e-10 and abs(summary['max_step_balance_W']) <= 1.e-6
     assert stats.get('large_board') and stats['rows'] >= 650000 and not stats.get('fallback')
+    assert mesh.get('solver') == 'cg' and (mesh.get('auto_reason') == 'large_pulse_amgcl'
+                                          or mesh.get('budget_fallback') == 'cg')
     assert stats['min_observed_threads'] >= 2 and stats['team_source'] == 'preconditioner'
     assert stats['team_samples'] == stats['steady_team_samples'] + stats['main_team_samples']
-    assert stats['main_team_samples'] > 0
+    assert stats['main_team_samples'] > 0 and stats['main_min_observed_threads'] >= 2
     assert stats['calls'] > stats['steady_calls'] and not stats.get('memory_pauses')
     assert acceleration['actual'] == 'cpu' and not acceleration['gpu_calls']
 
