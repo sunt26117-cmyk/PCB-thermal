@@ -502,7 +502,7 @@ class PicardStepper:
             fvm._close_factor(self._probe_slot[2])
             self._probe_slot = None
 
-    def _keep_tree_probe(self, matrix, work_bytes=0, *, border=0):
+    def _keep_tree_probe(self, matrix, work_bytes=0, *, border=0, reusing=False):
         import os
         if os.environ.get('PCB_THERMAL_DISABLE_PROBE_CACHE') == '1':
             return False
@@ -515,10 +515,21 @@ class PicardStepper:
         required = memory.process_rss_bytes() + work_bytes
         if not memory.check_desktop_budget('tree_probe_cache', required)[0]:
             self._accelerator.stats['probe_cache_limited'] = True
+            # Declining to retain an already successful solve is not a
+            # fallback. A refusal before solving this probe is.
+            if reusing:
+                self._accelerator.stats['cpu_probe_fallback'] = 'budget'
             return False
         return True
 
     def _start_tree_probe(self, main, key):
+        # The pause count is lifetime telemetry, not the current state.
+        # After a successful main recovery the probe still has to pass all
+        # its own headroom checks, including a second hierarchy if needed.
+        if main and main.get('large_board') and (main.get('memory_paused') or main.get('memory_retry')):
+            self._drop_probe()
+            self._accelerator.stats['cpu_probe_fallback'] = 'budget'
+            return
         if not main or not main.get('large_board') or main.get('fallback'):
             if self._probe_slot is not None and not self._cache_stage:
                 self._drop_probe()
@@ -530,7 +541,7 @@ class PicardStepper:
             cfg = self.data.get('electrical') or {}
             if (self.interior is not None or not self._owns_accelerator
                     or cfg.get('transient_backend') != 'cpu' or not main.get('calls')
-                    or cfg.get('reject_over_target') or main.get('memory_pauses')):
+                    or cfg.get('reject_over_target')):
                 self._drop_probe()
                 return
         elif not self._tree_probe_cache or not self.system:
@@ -545,8 +556,7 @@ class PicardStepper:
             else:
                 active = (main.get('schur_border') == border
                           and main.get('schur_calls', 0) > main.get('steady_calls', 0))
-            if (border not in (1, 3) or not active or main.get('memory_pauses')
-                    or not self._owns_accelerator):
+            if border not in (1, 3) or not active or not self._owns_accelerator:
                 self._drop_probe()
                 return
         slot = self._probe_slot
@@ -556,7 +566,7 @@ class PicardStepper:
                        and bool(saved.get('fixed_block')) == block
                        and saved.get('block_border' if block else 'schur_border', 0) == border)
             if matches and self._keep_tree_probe(
-                    slot[1], saved.get('probe_work_bytes', 0), border=border):
+                    slot[1], saved.get('probe_work_bytes', 0), border=border, reusing=True):
                 self._probe_slot = None
                 self.factor_scale, matrix, self.factor = slot
                 if matrix is not None:
@@ -565,7 +575,7 @@ class PicardStepper:
                 self._accelerator.stats['cpu_probe_hits'] += 1
                 return
             self._drop_probe()
-            if border and matches:
+            if matches:
                 # Reuse was denied. Do not attempt an even larger fresh setup.
                 return
         # Use a fresh stats object even when a probe misses or retries in SciPy.

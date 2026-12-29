@@ -84,6 +84,9 @@ jobs:
           python -B solver/verify_border_block.py --dll desktop/amgcl/amg_cpu.dll --coupled --large 2>&1 |
             Tee-Object -FilePath windows-full/evidence/native-border.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_memory_recovery.py --dll desktop/amgcl/amg_cpu.dll --probe-only 2>&1 |
+            Tee-Object -FilePath windows-full/evidence/probe-recovery.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package the full EXE and verify bundled files
         shell: pwsh
         run: |
