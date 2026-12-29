@@ -325,7 +325,7 @@ def verify_short_step():
     rhs = np.ones(n)
     initial = np.full(n, .1)
     step = SimpleNamespace(net=SimpleNamespace(mesh=True, iterative=True),
-                           _cache_adaptive_matrix=True, _probing=False, factor=None,
+                           _cache_adaptive_matrix=True, _probing=False, _probe_cpu=None, factor=None,
                            log=dict(factorizations=0, factor_retries=0))
 
     def solve(dt):
