@@ -366,21 +366,32 @@ class FrozenFactor:
                     raise memory.MemoryGuardError('聚合与对角 CG 均超出内存预算')
             return
         # Reserve hierarchy, setup workspaces and the retained finest operator.
-        required = memory.process_rss_bytes() + 160*matrix.nnz + 192*matrix.shape[0]
-        ok, check = memory.check_desktop_budget('amg_setup', required)
+        n, nnz = int(matrix.shape[0]), int(matrix.nnz)
+        required = int(memory.process_rss_bytes()) + 160*nnz + 192*n
+        fill = 0
+        if self.border and matrix.format in ('csr', 'csc'):
+            # Several macro rows may induce disjoint fill in PyAMG's R @ A @ P.
+            # Square Python ints, not the CSR/CSC index dtype. Reserve this
+            # workspace alongside the hierarchy, including on isolated probes.
+            degrees = [int(d) for d in np.diff(matrix.indptr[-self.border-1:])]
+            fill = 12 * sum(d*d for d in degrees)
+            self.cg_info.update(border_degree=max(degrees), border_fill_bytes=fill)
+        ok, check = memory.check_desktop_budget('amg_setup', required + fill)
         self.cg_info.update(budget=check)
         if not ok:
-            self.cg_info['fallback'] = 'budget'
+            self.cg_info['fallback'] = ('high_degree_border' if fill and required <= check['budget_bytes']
+                                        else 'budget')
+            if self.border:
+                # JacobiCG keeps a CSR view and FP64 vectors. For CSC it
+                # allocates a second sparse matrix (allow 64-bit indices).
+                convert = 16*nnz + 8*(n+1) if matrix.format == 'csc' else 0
+                safe, check = memory.check_desktop_budget(
+                    'border_jacobi', memory.process_rss_bytes() + 112*n + convert)
+                self.cg_info['jacobi_budget'] = check
+                if not safe:
+                    self.close()
+                    raise memory.MemoryGuardError('附加边界节点的多重网格与对角 CG 均超出内存预算')
             return
-        # A global air row is equally risky on a variable operator, on
-        # fallback, and inside isolated probes that have no native stats.
-        if self.border and matrix.format in ('csr', 'csc'):
-            # Conservative fill risk for a global air row in PyAMG's R @ A @ P.
-            # The actual hierarchy complexity is only known after construction.
-            degree = int(np.diff(matrix.indptr[-self.border-1:]).max())
-            if 12 * degree * degree > check['budget_bytes']:
-                self.cg_info.update(fallback='high_degree_border', border_degree=degree)
-                return
         start = time.perf_counter()
         try:
             from pyamg import ruge_stuben_solver

@@ -260,6 +260,7 @@ def check_pulses(library):
     """Exercise real pulse and event routes on small one- and three-node enclosures."""
     from copy import deepcopy
     import sys
+    from types import SimpleNamespace
     from unittest.mock import patch
     import engine
     from adaptive import native_amg, bordered_amg
@@ -306,7 +307,11 @@ def check_pulses(library):
                    fast_pulse_cpu=False, large_board_cpu=False, auto_time_step=True)
         ref = engine.run(deepcopy(data))
         cfg['large_board_cpu'] = True
+        cfg['adaptive_mesh']['solver'] = 'auto'
+        cfg.pop('fast_pulse_cpu')
+        profile = native_amg.cpu_profile() if sys.platform == 'win32' else dict(threads=2, raster_threads=2)
         with patch.object(native_amg, 'LARGE_MIN_ROWS', 1), \
+                patch.object(native_amg, 'cpu_profile', return_value=profile), \
                 patch.object(bordered_amg, 'supported_size', return_value=True), \
                 patch.object(native_amg, '_load_library', return_value=native_amg._bind(library)), \
                 patch.object(engine, '_native_cpu_stats', cpu), patch.object(PicardStepper, 'probe_step', isolated):
@@ -315,8 +320,26 @@ def check_pulses(library):
             assert meta['solver'] == 'cg' and meta['budget_fallback'] == 'cg'
             assert meta['block_border'] == border and not meta['schur_border']
             assert meta['block_required_bytes'] > meta['amgcl_required_bytes'] and meta['block_budget_ok']
+            # Also cover a PC with enough direct-solver memory. A legacy
+            # library, explicit opt-out or block budget refusal keeps direct.
+            legacy = SimpleNamespace(solve_current=True, solve_diagonal_short=True, last_kernel_threads=True)
+            with patch.object(native_amg, '_load_library', return_value=legacy):
+                old = probe_solver(deepcopy(data))
+                assert old['solver'] == 'direct' and old['auto_cpu_skip'] == 'old_library'
+            with patch.object(native_amg, 'block_required_bytes', return_value=1 << 55):
+                tight = probe_solver(deepcopy(data))
+                assert tight['solver'] == 'direct' and tight['auto_cpu_skip'] == 'memory_budget'
+            cfg['bordered_amg_cpu'] = False
+            assert probe_solver(deepcopy(data))['solver'] == 'direct'
+            cfg.pop('bordered_amg_cpu')
+            auto = probe_solver(deepcopy(data))
+            assert auto['solver'] == 'cg' and auto['block_border'] == border
+            assert auto['auto_reason'] == 'large_pulse_amgcl' and not auto['budget_fallback']
             result = engine.run(deepcopy(data))
         assert ref['electrical']['resolved'] and result['electrical']['resolved']
+        selected = result['electrical']['adaptive_mesh']
+        assert selected['auto_block_border'] == border and selected['solver'] == 'cg'
+        assert selected['auto_reason'] == auto['auto_reason'] and not selected.get('auto_cpu_skip')
         log = result['nonlinear_log']['transient']
         stats, accel = log['native_amg'], log['acceleration']
         assert stats['variable_copper'] and stats['changing_boundary'] and stats['block_border'] == border

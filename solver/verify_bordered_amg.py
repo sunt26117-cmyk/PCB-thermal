@@ -255,7 +255,7 @@ def check_fallback():
     rhs = np.ones((n+1, 1))
     with closing(FrozenFactor(SimpleNamespace(iterative=True), 1)) as factor, \
             patch.object(bordered_amg, 'FixedBorderedAMG', side_effect=OSError('no DLL')), \
-            patch.object(memory, 'check_desktop_budget', return_value=(True, dict(budget_bytes=2**31))):
+            patch.object(memory, 'desktop_budget_bytes', return_value=2**31):
         factor.native_stats = stats(1)
         answer = factor.solve(star, rhs, None)
         assert factor.cg_info['fallback'] == 'high_degree_border'
@@ -263,7 +263,7 @@ def check_fallback():
         assert np.linalg.norm(star @ answer - rhs) < 1e-9
     # No fixed-face cache or main solver stats on a variable event probe.
     with closing(FrozenFactor(SimpleNamespace(iterative=True, _fixed_faces=None), 1)) as probe, \
-            patch.object(memory, 'check_desktop_budget', return_value=(True, dict(budget_bytes=2**31))):
+            patch.object(memory, 'desktop_budget_bytes', return_value=2**31):
         probe._setup_amg(star)
         assert probe.cg_info['fallback'] == 'high_degree_border' and probe.native_stats is None
         probe.cg_info.clear()
@@ -271,6 +271,50 @@ def check_fallback():
             probe._setup_amg(sp.eye(n, format='csr'))
             build.assert_called_once()
             assert probe.cg_info['fallback'] == 'RuntimeError'
+
+
+def check_border_budget():
+    # Disjoint PCB contacts. With the diagonal the three degrees are 5, 4, 3.
+    links = sp.csr_matrix((-np.ones(9), (np.arange(9), np.repeat([0, 1, 2], [4, 3, 2]))))
+    net = SimpleNamespace(iterative=True)
+    rss, fill = 4096, 12*(5**2+4**2+3**2)
+    with patch.object(memory, 'process_rss_bytes', return_value=rss), \
+            patch.object(memory, 'desktop_budget_bytes') as limit, \
+            patch('pyamg.ruge_stuben_solver', side_effect=RuntimeError('setup reached')) as build:
+        for fmt in ('csr', 'csc'):
+            a = sp.bmat([[2*sp.eye(9), links], [links.T, 6*sp.eye(3)]], format=fmt)
+            base = rss + 160*a.nnz + 192*12
+            jacobi = rss + 112*12 + (16*a.nnz + 8*13 if fmt == 'csc' else 0)
+            for budget, reason in ((base+fill-1, 'high_degree_border'), (jacobi, 'budget')):
+                limit.return_value = budget
+                with closing(FrozenFactor(net, 3)) as factor:
+                    factor._setup_amg(a)
+                    info = factor.cg_info
+                    assert info['fallback'] == reason and info['border_degree'] == 5
+                    assert info['border_fill_bytes'] == fill and info['budget']['required_bytes'] == base+fill
+                    assert info['jacobi_budget']['required_bytes'] == jacobi
+            limit.return_value = jacobi-1
+            with closing(FrozenFactor(net, 3)) as factor:
+                with np.testing.assert_raises(memory.MemoryGuardError):
+                    factor._setup_amg(a)
+                assert not factor.cg_info and factor.preconditioner is None
+            build.assert_not_called()
+            limit.return_value = base+fill
+            with closing(FrozenFactor(net, 3)) as factor:
+                factor._setup_amg(a)
+                build.assert_called_once()
+                build.reset_mock()
+
+        # Synthetic metadata only. Never allocate a large sparse operator.
+        degree = 2_000_000_000
+        star = SimpleNamespace(format='csr', shape=(degree, degree), nnz=3*degree-2,
+                               indptr=np.array([2*degree-2, 3*degree-2], dtype=np.int64))
+        limit.return_value = 2**42
+        with closing(FrozenFactor(net, 1)) as factor:
+            factor._setup_amg(star)
+            assert factor.cg_info['fallback'] == 'high_degree_border'
+            assert factor.cg_info['border_fill_bytes'] == 12*degree**2 > 2**63
+        build.assert_not_called()
 
 
 def check_warm_start():
@@ -330,6 +374,7 @@ if __name__ == '__main__':
     with fvm.mkl_threads(1):
         check_eligibility()
         check_fallback()
+        check_border_budget()
         check_guards()
         check_warm_start()
         for count in (1, 3):

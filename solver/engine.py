@@ -923,6 +923,11 @@ def solve_prepared(d, context, observer=None):
     # operators must not use fixed-matrix shortcuts or the reject/retry path.
     cpu_clock = coupled_tree and cpu_only and cfg.get('thermal_mode') == 'smart'
     auto_time = (eligible or cpu_clock) and cfg.get('auto_time_step') is True
+    if (cpu_clock and native_stats is None and getattr(net, 'auto_cpu_skip', None) == 'macro_nodes'
+            and (net.boundary.variable or net.boundary.law is not None)):
+        # Keep the same stats owner through the finally clause. The full
+        # operator (including shell and package rows) is available only later.
+        native_stats = dict(pending_enclosure=True)
     try:
         return _solve_prepared(d, context, observer, backend, auto_time, native_stats)
     finally:
@@ -1057,6 +1062,13 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         return K_sys, C_sys, Q_col, amb_g, aux_idx, bdr, W_sys, Q_sys
 
     K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board)
+    if native_stats and native_stats.pop('pending_enclosure', False):
+        from adaptive.coupled import select_enclosure_cpu
+        if select_enclosure_cpu(d, context, K, border):
+            native_stats.update(_large_pulse_stats(d, context, observer))
+            estimate = info['estimated_bytes'] = context['estimate']
+        else:
+            native_stats = None
     if native_stats and native_stats.get('steady'):
         from adaptive.native_amg import supported_size as native_size
         native_stats.update(rows=K.shape[0], nnz=K.nnz)

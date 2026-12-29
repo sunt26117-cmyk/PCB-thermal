@@ -389,6 +389,9 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
             t0 = np.full((net.problem.board.layers, net.ny, net.nx), float(d['ambient']))
             apply_nonlinear_state(net, ctx['base_state'], t0, d)
         matrix, cap, _, _, _, border = extend(net, d, ctx['Q_unit_board'].copy(), ctx['info'])
+        if border and getattr(net, 'auto_cpu_skip', None) == 'macro_nodes':
+            from adaptive.coupled import select_enclosure_cpu
+            select_enclosure_cpu(d, ctx, matrix, border)
         if hasattr(circuit, 'set_profile_time'):
             circuit.set_profile_time(0.)
         cold, watts = circuit.load(rated, np.zeros(len(cap)), float(d['ambient']))
@@ -425,6 +428,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                     block_border=block_border, block_required_bytes=block_bytes,
                     block_budget_ok=bool(block_border and block_bytes <= budget),
                     estimated_cg_bytes=(meta or {}).get('estimated_cg_bytes'),
+                    auto_reason=(meta or {}).get('auto_reason'),
                     auto_cpu_skip=(meta or {}).get('auto_cpu_skip'),
                     auto_cpu_limit=(meta or {}).get('auto_cpu_limit'),
                     fixed_boundary=not variable, bordered=bool(border), nnz=int(matrix.nnz),

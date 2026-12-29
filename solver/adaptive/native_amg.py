@@ -31,7 +31,7 @@ def large_requested(data, matrix):
             and matrix is not None and matrix.shape[0] >= LARGE_MIN_ROWS)
 
 
-def prefer_large_pulse(data, matrix, *, detail=None):
+def prefer_large_pulse(data, matrix, *, detail=None, block_border=0):
     """Auto mode, after assembly. Never override an explicit solver or device."""
     cfg = data.get('electrical') or {}
     if detail is not None:
@@ -59,11 +59,14 @@ def prefer_large_pulse(data, matrix, *, detail=None):
         if detail is not None:
             detail['auto_cpu_limit'] = cpu.get('reason', 'unknown_topology')
         return skipped('cpu_thread_limit')
-    if not memory.check_desktop_budget('amg_auto', required_bytes(matrix))[0]:
+    estimate = block_required_bytes(matrix) if block_border else required_bytes(matrix)
+    if not memory.check_desktop_budget('amg_auto', estimate)[0]:
         return skipped('memory_budget')
     try:
         lib = _load_library()
         if not all(hasattr(lib, name) for name in ('solve_current', 'solve_diagonal_short', 'last_kernel_threads')):
+            return skipped('old_library')
+        if block_border and not hasattr(lib, 'solve_border_current'):
             return skipped('old_library')
         return True
     except (ImportError, OSError, AttributeError, ValueError):

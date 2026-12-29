@@ -407,6 +407,30 @@ def mesh_costs(problem, d, circuit, info):
     return layers, per_node, path_count, overhead
 
 
+def select_enclosure_cpu(d, context, matrix, border):
+    """Finish an auto decision deferred until enclosure rows have been assembled."""
+    net = context['net']
+    if (getattr(net, 'auto_cpu_skip', None) != 'macro_nodes' or net.iterative
+            or not border or not (net.boundary.variable or net.boundary.law is not None)):
+        return False
+    from .bordered_amg import variable_border, supported_size
+    from .native_amg import prefer_large_pulse
+    if border != variable_border(d, net.K):
+        return False  # Opt out, unsupported dynamic blocks or ambiguous trailing nodes.
+    meta = context['info']['adaptive_mesh']
+    if not supported_size(matrix, border, large=True):
+        meta['auto_cpu_skip'] = net.auto_cpu_skip = 'large_operator_size'
+        return False
+    if not prefer_large_pulse(d, matrix, detail=meta, block_border=border):
+        net.auto_cpu_skip = meta.get('auto_cpu_skip', 'macro_nodes')
+        return False
+    net.iterative, net.factor = True, JacobiCG
+    net.auto_cpu_skip = None
+    context['info']['estimated_bytes'] = context['estimate'] = meta['estimated_cg_bytes']
+    meta.update(solver='cg', auto_reason='large_pulse_amgcl', auto_block_border=int(border))
+    return True
+
+
 def prepare(problem, d, circuit, info, artwork):
     """Return an engine context or a reason for a budget-checked fine solve."""
     cfg = d['adaptive_mesh']
