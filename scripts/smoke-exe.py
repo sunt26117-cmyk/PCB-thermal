@@ -89,7 +89,20 @@ def large_cpu_payload(archive):
     return data
 
 
-def large_cpu(base, headers, info, destination):
+def dense_cpu_payload(archive):
+    """Public test above both legacy limits, including a fractional raster ratio."""
+    data = large_cpu_payload(archive)
+    data['cell'] = 1.5  # 0.375 mm nominal base cell over 0.15 mm copper pixels
+    data['electrical']['adaptive_mesh'].update(max_level=2, halo=2, source_edge_detail=True)
+    for i in range(1, 7):
+        name = f'Q{i}'
+        part = data['parts'][name]
+        data['sources'].append([name, 1, part['x'], part['y'], 4.5, 4., 1.])
+        data['probes'].append(['P_'+name, 1, part['x'], part['y'], 1., 1.])
+    return data
+
+
+def large_cpu(base, headers, info, destination, *, dense=False):
     board = Path(__file__).resolve().parents[1] / 'fixtures/gerber/Gerber_无刷驱动_2026-12-25.zip'
     caps = info['capabilities']
     if caps.get('large_board_cpu') is not True:
@@ -97,7 +110,7 @@ def large_cpu(base, headers, info, destination):
     if caps.get('block_border_cpu') is not True:
         raise RuntimeError('Frozen launcher did not detect the AMGCL solve_border_current entry point')
     archive, _ = solve(base, headers, 'archive', board.read_bytes(), 90)
-    payload = large_cpu_payload(archive)
+    payload = dense_cpu_payload(archive) if dense else large_cpu_payload(archive)
     requested = payload['electrical']
     assert 'fast_pulse_cpu' not in requested and requested['adaptive_mesh']['solver'] == 'auto'
     start = time.monotonic()
@@ -120,6 +133,10 @@ def large_cpu(base, headers, info, destination):
                    peak_C=electrical['board_peak_C'], drop_mV=electrical['max_drop_mV'],
                    copper_W=electrical['copper_W'], projected_W=electrical['projected_W'],
                    max_step_balance_W=log['max_balance_W'], field_output=fields)
+    if dense:
+        summary.update(case='BLDC 100 mm VIN 8 A, six 1 W loads', cell_mm=payload['cell'],
+                       pixel_mm=requested['pixel_mm'], source_edge_detail=mesh.get('source_edge_detail'),
+                       requested_mesh=requested['adaptive_mesh'])
     destination.write_text(json.dumps(summary, allow_nan=False, indent=2)+'\n', encoding='utf-8')
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     assert fields and summary['resolved'] and summary['steps'] > 1 and math.isfinite(summary['peak_C'])
@@ -132,9 +149,18 @@ def large_cpu(base, headers, info, destination):
     assert stats['main_team_samples'] > 0 and stats['main_min_observed_threads'] >= 2
     assert stats['calls'] > stats['steady_calls'] and not stats.get('memory_pauses')
     assert acceleration['actual'] == 'cpu' and not acceleration['gpu_calls']
+    if dense:
+        detail = summary['source_edge_detail']
+        assert detail['active'] and detail['method'] == 'overlap' and detail['promoted_cells'] > 0
+        assert stats['rows'] > 700000 and stats['nnz'] > 6000000
+        assert stats['steady_team_samples'] == stats['steady_calls'] > 0
+        assert stats['steady_min_observed_threads'] >= 2
+        main = stats['calls'] + stats.get('short_calls', 0) + stats.get('diagonal_calls', 0) - stats['steady_calls']
+        assert stats['main_team_samples'] == main and summary['peak_C'] > payload['ambient']
+        assert abs(summary['projected_W']-summary['copper_W']) <= 1.e-12
 
 
-def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None):
+def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None, dense_report=None):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
@@ -176,6 +202,8 @@ def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None):
             bldc_si(base, headers)
         if cpu_report:
             large_cpu(base, headers, info, cpu_report)
+        if dense_report:
+            large_cpu(base, headers, info, dense_report, dense=True)
         if gpu_test:
             result, _ = solve(base, headers, 'run', gpu_payload(), 180)
             electrical = result['electrical']
@@ -218,10 +246,12 @@ if __name__ == '__main__':
     parser.add_argument('exe', type=Path)
     parser.add_argument('--bldc-si', action='store_true', help='Run the repository BLDC mutual-inductance case')
     parser.add_argument('--large-cpu', type=Path, metavar='REPORT', help='Check bundled multicore on a 2 s BLDC pulse')
+    parser.add_argument('--dense-cpu', type=Path, metavar='REPORT',
+                        help='Check auto CPU and source edges beyond the old row and nonzero limits')
     parser.add_argument('--gpu', choices=('available', 'missing', 'hidden'))
     parser.add_argument('--cuda-root', type=Path, help='External runtime to use with --gpu available')
     args = parser.parse_args()
     if args.cuda_root is not None and args.gpu != 'available':
         parser.error('--cuda-root requires --gpu available')
     root = args.cuda_root.resolve(strict=True) if args.cuda_root is not None else None
-    run(args.exe.resolve(strict=True), args.gpu, root, args.bldc_si, args.large_cpu)
+    run(args.exe.resolve(strict=True), args.gpu, root, args.bldc_si, args.large_cpu, args.dense_cpu)

@@ -87,6 +87,9 @@ jobs:
           python -B solver/verify_memory_recovery.py --dll desktop/amgcl/amg_cpu.dll --probe-only 2>&1 |
             Tee-Object -FilePath windows-full/evidence/probe-recovery.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_source_overlap.py 2>&1 |
+            Tee-Object -FilePath windows-full/evidence/source-overlap.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package the full EXE and verify bundled files
         shell: pwsh
         run: |
@@ -137,7 +140,7 @@ jobs:
         shell: pwsh
         run: |
           Remove-Item Env:PCB_THERMAL_AMGX_ROOT, Env:PCB_THERMAL_CUDA_ROOT, Env:PCB_THERMAL_AMGCL_ROOT, Env:PCB_THERMAL_CAD_ROOT, Env:PYPARDISO_MKL_RT -ErrorAction SilentlyContinue
-          python -B scripts/smoke-exe.py windows-full/release/BLDC_PCB_Thermal_v1.0.exe --bldc-si --gpu hidden --large-cpu windows-full/evidence/bldc-pulse.json 2>&1 |
+          python -B scripts/smoke-exe.py windows-full/release/BLDC_PCB_Thermal_v1.0.exe --bldc-si --gpu hidden --large-cpu windows-full/evidence/bldc-pulse.json --dense-cpu windows-full/evidence/bldc-dense.json 2>&1 |
             Tee-Object -FilePath windows-full/evidence/exe-smoke.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise the frozen CPU solvers at eligible thread counts

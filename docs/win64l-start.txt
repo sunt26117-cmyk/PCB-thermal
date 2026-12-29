@@ -1,10 +1,10 @@
-BLDC PCB Thermal 1.0 L2 · Windows x64 完整版
+BLDC PCB Thermal 1.0 L3 · Windows x64 完整版
 
 解压与启动
 
 1. 请将整个 release 文件夹解压到本地可写目录。双击 BLDC_PCB_Thermal_v1.0.exe。
    已内置 Python、MKL、原生多核求解器、STEP 和 cuDSS 运行库。首次解包需要一些时间和磁盘空间。
-   请在窗口标题或页头核对“v1.0 L2 · 完整版”。旧版可执行文件可能与本版同名。
+   请在窗口标题或页头核对“v1.0 L3 · 完整版”。旧版可执行文件可能与本版同名。
 2. Windows 10/11 x64 请使用 Microsoft Edge WebView2 常青运行时。
    https://developer.microsoft.com/microsoft-edge/webview2/
 3. 多核计算需要 Visual C++ x64 运行库。缺少 VCOMP140.DLL 或提示 OpenMP 不可用时，
@@ -23,6 +23,14 @@ BLDC PCB Thermal 1.0 L2 · Windows x64 完整版
 “保留原智能网格”表示未额外合并冷区，原有的局部加密继续有效。
 双击 check_multicore.cmd，选 2 可单独做约 87 万行的合成矩阵自检。
 报告保存在 %LOCALAPPDATA%\PCB-Thermal\cpu-check。该测试仅用于核对本机后端。
+
+L3 热源附近铜边细化
+
+导入 Gerber 后，在智能加密中勾选“细化热源附近的铜边（实验）”可复核热点。
+例如背景格 1 mm、普通细化 2 级、额外细化 2 级、铜图 0.10 mm。基础热格
+0.25 mm 与铜图之比为 2.5，软件会按交叠面积找出混合格，结果中会标出实际小格尺寸。
+此选项默认关闭，会增加节点数和计算时间。原图无法分辨的铜缝仍需提高铜图分辨率。
+如果只需快速筛选，保留默认设置。对比两次结果时，请保持负载、边界和时间精度不变。
 
 GPU 和 3D
 

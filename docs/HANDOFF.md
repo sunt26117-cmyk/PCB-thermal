@@ -4,6 +4,10 @@
 
 ## L 版交接
 
+**L3 更新**　桌面智能加密增加了[非整数边长比下的热源铜边细化](pcb2-focus.md#l3-热源铜边对照)。沿用实验开关，默认关闭。0.25 mm 基础格与 0.10 mm 铜图配对时，按实际交叠面积识别只覆盖条带或角部的铜，保留 4∶1 对齐时原有的热接触修正。初算和结果记录目标等级、实际小格尺寸与回退原因。参见[启动说明](win64l-start.txt)、[112 万节点性能对照](win64l-large-board.md#112-万热节点的单次冷启动)和[实板对照数据](handoff/desktop/pcb2-source-overlap.json)。
+
+**后续重点**　182.65 万行的 PCB2 压力试验换步长时触发 AMGCL 主存预算保护。核查时分开看预条件器、实际线程采样和迭代数。不要通过绕过内存预算提高速度。公开 BLDC 板的登记网格 R9 在 0、10、35 A 下达到内部温差要求，仍需单独检查留出工况、150 °C 搜索和规则参考收敛。不得据此给出额定载流。
+
 **Windows L2 完整版**　[`613b538` 构建](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624994420) · [完整 ZIP](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624994420/artifacts/18189326898) · [实测与校验值](handoff/desktop/win64l2-exe.json)。Actions 下载有保留期。解压后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，窗口显示 `v1.0 L2 · 完整版`。937,066,011 字节，EXE SHA-256 为 `b96ec8cef82fd500618f1a0e04b4849c7878a0cb4736dca725d38cb987d526c8`。仅完整 ZIP 和分卷合并 ZIP 的压缩格式有差别，核对时优先使用解压后的 EXE 摘要。
 
 本版通过 [Windows 桌面仿真](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624995265)、[多核](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624995301)和[通用检查](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624995264)。在 Windows Server 2022 的两物理核上，成品自动选 CG 的 655,627 节点公开 BLDC 仅通流试验，前置稳态 11/11、主步 70/70 采到双线程，35 个接受步，2 s 工况用时 68.78 s。该试验没有六颗 MOS 的附加损耗。短线性自检三次中位单线程 2.18 s、双线程 2.72 s，初始化成本会影响短任务。实体窗口、L4 切换、项目重启后免重算恢复、回收站还原及 STEP 读取均已核验。
