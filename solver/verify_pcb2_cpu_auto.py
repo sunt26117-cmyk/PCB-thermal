@@ -35,8 +35,11 @@ class RestoredCPU(unittest.TestCase):
         self.assertEqual(current, auto)
         self.assertEqual(pcb.payload(self.board)['electrical']['adaptive_mesh']['solver'], 'cg')
         self.assertTrue(pcb.payload(self.board, route='fast')['electrical']['fast_auto_step'])
-        for changes in (dict(mode='steady'), dict(solver='cg'), dict(auto_time_step=False),
-                        dict(history=True), dict(quick_estimate=True)):
+        estimate = pcb.payload(self.board, route='cpu-auto', quick_estimate=True)
+        self.assertIs(estimate['electrical'].pop('fast_auto_step'), True)
+        self.assertIs(estimate['electrical'].pop('quick_estimate'), True)
+        self.assertEqual(auto, estimate)
+        for changes in (dict(mode='steady'), dict(solver='cg'), dict(auto_time_step=False), dict(history=True)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 pcb.payload(self.board, route='cpu-auto', **changes)
 
@@ -78,6 +81,13 @@ class RestoredCPU(unittest.TestCase):
         selection = report['solver_selection']
         selection.update(auto_reason=None, budget_fallback='cg')
         self.assertIsNone(pcb.check_cpu_auto(report))
+        estimate = pcb.cpu_auto_request(pcb.payload(self.board, route='cpu-auto', quick_estimate=True))
+        quick = dict(report, cpu_auto_request=estimate)
+        self.assertTrue(pcb.check_cpu_auto(quick))
+        quick.update(auto_time_step=dict(steps=2, target_K=.075))
+        self.assertIsNone(pcb.check_cpu_auto(quick))
+        estimate['extra_flags'].pop()
+        self.assertTrue(pcb.check_cpu_auto(quick))
         selection.update(selected='direct')
         self.assertTrue(pcb.check_cpu_auto(report))
         selection.update(selected='cg')

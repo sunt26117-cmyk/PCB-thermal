@@ -24,6 +24,27 @@
 
 2,962 个高铜耗像素覆盖 580 个基础格。加入一圈后共 969 个基础格。复核脚本从成品叶格独立检查该区域及缓冲带。顶层全板仍有 17 个未解析像素，均在选中网络以外。冷态区域保护不保证覆盖其他电流路径或所有温变热点。
 
+### 通电 2 秒、冷却 2 秒的实算对照
+
+两线程快速预估，0.075 K 曲率指标。8 A 和六颗 MOS 各 1 W 均为假设。两次试算都接受了相同的 125 步，均无越限，最大步热平衡误差不超过 2.04×10⁻¹⁰ W。10 个原格分成 40 个子格，改变面积 0.05232%，母子面积差为零，两张网格的相邻边长比最大均为 2。
+
+| 保护开关的影响 | 测量结果 |
+|---|---:|
+| 两次 2 s 原生峰温 | 52.750665 °C |
+| 展开原格后逐行最大温差 / P95 | 0.042127 / 1.95×10⁻⁷ K |
+| 子格按面积聚合到原格后最大温差 | 0.001288 K |
+| 排除独立稳态的瞬态展示帧最大差 | 0.000626 K 以内 |
+| 六点记录最大差 | 5.14×10⁻⁶ K 以内 |
+| 关闭 / 开启时墙钟用时 | 379.91 / 411.80 s |
+
+最大差来自顶层的细分格，说明局部温差会在面积平均后减小。两次测量有不同的后台负载，单次时差不能用来估计开关的固定成本。这项比较只说明细分对本例的影响，仍需独立参考才能估计真实误差。
+
+```sh
+python3 -B solver/verify_pcb2_large.py --board "$BOARD" --route fast --quick-estimate --report "$PRIVATE/off.json"
+python3 -B solver/verify_pcb2_large.py --board "$BOARD" --route fast --quick-estimate --protect-high-loss --report "$PRIVATE/on.json"
+python3 -B solver/verify_pcb2_focus.py --board "$BOARD" --compare-protection "$PRIVATE/off.json" "$PRIVATE/on.json" --report "$PRIVATE/diff.json"
+```
+
 在仓库根目录用后面的命令生成离线报告。输出目录必须是仓库外的新目录。HTML 含板图，JSON 含几何与工况信息，两者均需按原工程保密。可点击各层和器件，放大后查看每格边长。
 
 ```powershell

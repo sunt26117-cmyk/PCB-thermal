@@ -68,7 +68,8 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
                 'cpu-auto requires --mode pulse, --auto-time-step and --solver auto')
         require(not history, 'cpu-auto does not enable --history')
     require(route != 'amgx' or mode == 'pulse', 'AMGX is a pulse route')
-    require(not quick_estimate or route == 'fast', 'Use --quick-estimate with --route fast')
+    require(not quick_estimate or route in ('fast', 'cpu-auto'),
+            'Use --quick-estimate with --route fast or cpu-auto')
     require(not protect_high_loss or route != 'amgx', 'High copper loss protection requires CPU')
     if thermal_cell_mm is None:
         thermal_cell_mm = max(1., 10*pixel_mm)
@@ -131,7 +132,7 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
         cfg['adaptive_mesh']['balanced_focus'] = True
     if protect_high_loss:
         cfg['adaptive_mesh']['protect_high_loss'] = True
-    if route == 'fast':
+    if route == 'fast' or quick_estimate:
         require(mode == 'pulse' and auto_time_step, 'Fast stepping needs automatic pulse timesteps')
         cfg['fast_auto_step'] = True
         if quick_estimate:
@@ -168,10 +169,16 @@ def cpu_auto_request(data):
 
 def check_cpu_auto(report):
     request = report.get('cpu_auto_request') or {}
+    from adaptive_time import ThermalClock
+    estimate = request.get('extra_flags') == ['fast_auto_step', 'quick_estimate']
     if request != dict(mode='pulse', action='coupled', thermal_mode='smart', transient_backend='cpu',
                        auto_time_step=True, solver='auto', large_board_cpu=True,
-                       fast_pulse_cpu_present=False, extra_flags=[]):
+                       fast_pulse_cpu_present=False,
+                       extra_flags=['fast_auto_step', 'quick_estimate'] if estimate else []):
         return 'missing or conflicting restored CPU request'
+    clock = report.get('auto_time_step') or {}
+    if not clock.get('steps') or clock.get('target_K') != ThermalClock({}, fast=estimate, estimate=estimate).target:
+        return 'restored CPU time indicator differs from request'
     conditions = report['conditions']
     if (conditions['mode'] != 'pulse' or conditions['auto_time_step'] is not True
             or conditions['mesh_request']['solver'] != 'auto' or report.get('history_requested')):
@@ -294,7 +301,7 @@ def measure(data, route, report_path, *, preflight=False, case_conditions=None):
     if not reason and data['electrical'].get('auto_time_step'):
         from adaptive_time import ThermalClock
         clock = report['auto_time_step'] or {}
-        expected = ThermalClock({}, fast=route == 'fast',
+        expected = ThermalClock({}, fast=data['electrical'].get('fast_auto_step') is True,
                                 estimate=data['electrical'].get('quick_estimate') is True).target
         if not clock.get('steps') or clock.get('target_K') != expected:
             reason = 'requested time-step policy was not used'
@@ -407,7 +414,8 @@ def main():
     parser.add_argument('--cool-s', type=float, default=2.)
     parser.add_argument('--steps', type=int, default=12)
     parser.add_argument('--auto-time-step', action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument('--quick-estimate', action='store_true', help='Opt in to a 0.075 K time indicator with --route fast')
+    parser.add_argument('--quick-estimate', action='store_true',
+                        help='Opt in to a 0.075 K time indicator with --route fast or cpu-auto')
     parser.add_argument('--load-focus', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--history', action='store_true')
     parser.add_argument('--balanced-focus', action='store_true')
