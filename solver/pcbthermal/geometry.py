@@ -696,6 +696,16 @@ def _part_on_board(poly, outline):
     return [clip_polygon(local, t) for t in tris]
 
 
+def axis_aligned_rectangle(poly):
+    """Four distinct edges alternating between the two coordinate axes."""
+    p = np.asarray(poly)
+    if p.shape != (4, 2):
+        return False
+    changes = p != np.roll(p, 1, axis=0)
+    return bool(np.all(changes[:, 0] ^ changes[:, 1])
+                and np.all(changes[:, 0] != np.roll(changes[:, 0], 1)))
+
+
 def part_weights(poly, outline, nx, ny, dx, dy, samples=BOARD_SAMPLES, cover=None):
     """!
     @brief Weight of every grid cell in the heating of a part: the share of the cell that is inside the part AND on the board.
@@ -711,7 +721,7 @@ def part_weights(poly, outline, nx, ny, dx, dy, samples=BOARD_SAMPLES, cover=Non
              represents the board share of the cell by its own cover, the weight is the share of the cell's board samples that are in the part, times
              that cover. The caller normalises the weights so that the total power is exact.
     @param poly Part polygon vertices (n, 2) in metres.
-    @param outline Board outline vertices (n, 2) in metres, or None for a rectangular board (then the result is coverage_fraction).
+    @param outline Board outline vertices (n, 2) in metres, or None for a rectangular board (axis-aligned parts use exact overlaps).
     @param nx Number of cells along x.
     @param ny Number of cells along y.
     @param dx Cell width in metres.
@@ -722,6 +732,14 @@ def part_weights(poly, outline, nx, ny, dx, dy, samples=BOARD_SAMPLES, cover=Non
     @return Array of shape (ny, nx) with values in [0, 1].
     """
     if outline is None:
+        if axis_aligned_rectangle(poly):
+            # Preserve sub-sample offsets and narrow pads, including a pad
+            # straddling a grid line without hitting either sampling lattice.
+            lo, hi = np.min(poly, axis=0), np.max(poly, axis=0)
+            def fraction(n, d, a, b):
+                x = np.arange(n + 1)*d
+                return np.clip((np.minimum(x[1:], b) - np.maximum(x[:-1], a))/d, 0., 1.)
+            return np.outer(fraction(ny, dy, lo[1], hi[1]), fraction(nx, dx, lo[0], hi[0]))
         return coverage_fraction(poly, nx, ny, dx, dy, samples)
     pieces = _part_on_board(poly, outline)
     if pieces is not None:

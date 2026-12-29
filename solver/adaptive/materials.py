@@ -3,7 +3,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from physics_nonlinear import copper_k_at_temp
-from .interfaces import apply_cut_rays, apply_exact_width, cut_rays
+from .interfaces import add_contact_conductance, apply_cut_rays, apply_exact_width, cut_rays
 
 
 class CopperLaw:
@@ -23,6 +23,7 @@ class CopperLaw:
         self.rays = cached_rays if cached_rays is not None else (
             tuple(cut_rays(net.problem, mesh)) if mesh.cut_copper else ())
         self.exact_width = getattr(net.links, 'exact_width_faces', None) or ()
+        self.contacts = getattr(net.links, 'raster_contacts', ())
         self.raster_k0 = self._raster_k0() if scale_raster and level == 1 else None
 
     def _raster_k0(self):
@@ -65,10 +66,11 @@ class CopperLaw:
             temp = (temp @ self.area_weights)[:, None]
         if self.raster_k0 is not None:
             # At one k per layer, di/k + dj/k = (di+dj)/k. Only the copper
-            # term changes. foil_copper already includes the board aperture.
+            # channel scales linearly. Series contacts are updated separately.
             # The immutable reference uses the board material, not cfg.kRef.
             k = copper_k_at_temp(net.ambient + temp, *self.params)
             delta = links.foil_copper[:layers] * ((k - self.raster_k0) / self.raster_k0)
+            add_contact_conductance(delta, self.contacts, self.thickness, self.resin, k, self.raster_k0)
             h = net.hanging
             hanging = links.foil[:, h] + links.substrate[:, h]
             hanging[:layers] += delta[:, h]
@@ -83,6 +85,7 @@ class CopperLaw:
             half*mesh.size[i]/k[:, i] + half*mesh.size[j]/k[:, j])
         apply_cut_rays(mesh, self.rays, foil, self.thickness, self.resin, copper)
         apply_exact_width(mesh, self.exact_width, foil, None, self.thickness, self.resin, copper)
+        add_contact_conductance(foil, self.contacts, self.thickness, self.resin, copper)
         if mesh.face_aperture is not None:
             foil = foil * mesh.face_aperture[None, :]
         h = net.hanging

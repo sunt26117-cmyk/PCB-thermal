@@ -31,15 +31,21 @@ def _sources(problem, mesh, shape):
         poly = h.polygon
         hit = ((high > poly.min(axis=0)) & (low < poly.max(axis=0))).all(axis=1)
         ids = np.flatnonzero(hit)
-        weights = []
-        for i in ids:
-            a, b = low[i]
-            c, d = high[i]
-            w_i = geometry.polygon_overlap_area(poly, [(a,b), (c,b), (c,d), (a,d)])
+        if geometry.axis_aligned_rectangle(poly):
+            length = np.minimum(high[ids], poly.max(axis=0)) - np.maximum(low[ids], poly.min(axis=0))
+            weights = length.prod(axis=1)
             if mesh.cover is not None:
-                w_i *= float(mesh.cover[i])
-            weights.append(w_i)
-        total = sum(weights)
+                weights *= mesh.cover[ids]
+        else:
+            weights = []
+            for i in ids:
+                a, b = low[i]
+                c, d = high[i]
+                w_i = geometry.polygon_overlap_area(poly, [(a,b), (c,b), (c,d), (a,d)])
+                if mesh.cover is not None:
+                    w_i *= float(mesh.cover[i])
+                weights.append(w_i)
+        total = np.sum(weights)
         if total <= 0:
             raise ValueError('Heater outside resolved board')
         q[h.layer, ids] += np.asarray(weights) * (h.average_power()/total)

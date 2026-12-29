@@ -23,6 +23,7 @@ class Interfaces:
     exact_width_faces: tuple = None
     fill: np.ndarray = None          # copper fraction per leaf, rows bottom-up
     via_records: dict = None
+    raster_contacts: tuple = ()  # one copper half-cell in series with one bare half-cell
 
 
 def _exposed(mesh):
@@ -360,6 +361,91 @@ def apply_exact_width(mesh, exact_entries, foil, foil_copper, thickness, k, copp
             foil_copper[layer, ids] = np.where(w_cu > 0.0, g_cu, 0.0)
 
 
+def _raster_contacts(mesh, substrate, thickness, resin):
+    """Resolve single Cu/resin transitions on equal, raster-aligned cells.
+
+    A stripe is eligible only when each path from the face to a centre
+    stays in one material. Blocked or ambiguous paths retain the bare
+    channel. A hanging face is outside the scope of this correction.
+    """
+    rt = mesh.raster_topology
+    if rt is None or not len(mesh.faces):
+        return
+    pitch = rt.pitch * .001
+    i, j, axes = mesh.faces.T
+    xy = (mesh.origin * mesh.pitch - [0., rt.y_origin*.001])/pitch
+    side = mesh.size * mesh.pitch[0]/pitch
+    aligned = (np.abs(xy - np.rint(xy)) < 1e-7).all(axis=1)
+    aligned &= np.abs(mesh.size * mesh.pitch[1]/pitch - side) < 1e-7
+    if mesh.cover is not None:
+        aligned &= mesh.cover == 1.
+    allowed = (mesh.size[i] == mesh.size[j]) & aligned[i] & aligned[j]
+    if mesh.face_aperture is not None:
+        allowed &= mesh.face_aperture == 1.
+    xy = np.rint(xy).astype(np.intp)
+    # The two local refinement levels resolve up to four native pixels
+    # per side. Coarser leaves and non-registered grids keep their old rule.
+    for axis in (0, 1):
+        for n in (1, 2, 4):
+            candidates = np.flatnonzero(allowed & (axes == axis) & (abs(side[i]-n) < 1e-7))
+            for start in range(0, len(candidates), 32768):
+                ids = candidates[start:start+32768]
+                forward = xy[i[ids], axis] < xy[j[ids], axis]
+                low = np.where(forward, i[ids], j[ids])
+                high = np.where(forward, j[ids], i[ids])
+                x, y = xy[high, axis], xy[high, 1-axis]
+                ny, nx = (rt.ny, rt.nx) if axis == 0 else (rt.nx, rt.ny)
+                reach = max(1, n//2)
+                ok = (x >= reach) & (x+reach <= nx) & (y >= 0) & (y+n <= ny)
+                x, y, ids = x[ok], y[ok], ids[ok]
+                if not len(ids):
+                    continue
+                for layer in rt.source_layers:
+                    labels = rt.labels[layer] if axis == 0 else rt.labels[layer].T
+                    blocked = rt.blocked_x[layer] if axis == 0 else rt.blocked_y[layer].T
+                    ambiguous = rt.unresolved_mask[layer] if axis == 0 else rt.unresolved_mask[layer].T
+                    cuts = rt.cut_pixels[layer] if axis == 0 else rt.cut_pixels[layer].T
+                    counts = np.zeros((2, len(x)), dtype=np.uint8)
+                    for t in range(n):
+                        row = y+t
+                        left, right = labels[row, x-1], labels[row, x]
+                        valid = (left > 0) ^ (right > 0)
+                        valid &= ~blocked[row, x-1]
+                        for d in range(reach):
+                            a, b = x-1-d, x+d
+                            valid &= ~(ambiguous[row, a] | ambiguous[row, b] | cuts[row, a] | cuts[row, b])
+                            if d:
+                                valid &= (labels[row, a] == left) & (labels[row, b] == right)
+                                valid &= ~(blocked[row, a] | blocked[row, b-1])
+                        counts[0] += valid & (left > 0)
+                        counts[1] += valid & (right > 0)
+                    aspect = mesh.pitch[1-axis]/mesh.pitch[axis]
+                    for count, nodes in zip(counts, (low, high)):
+                        hit = count > 0
+                        if np.any(hit):
+                            faces = ids[hit]
+                            bare = substrate[layer, faces]/aspect + thickness[layer]*resin[layer]
+                            yield layer, faces, nodes[ok][hit], count[hit]*(aspect/n), bare
+
+
+def add_contact_conductance(out, contacts, thickness, resin, copper_k, reference=None):
+    """Increment the existing bare stripe by its series contact correction.
+
+    Let B be the sheet of a bare cell and D = t_Cu*(k_Cu-k_resin).
+    Half-cell sheets B+D and B in series give 2*B*(B+D)/(2*B+D).
+    Subtracting the bare sheet leaves B*D/(2*B+D). No direct copper
+    channel is created. The retained laminate has already been reduced.
+    """
+    for layer, ids, nodes, ratio, bare in contacts:
+        k = copper_k[layer, nodes] if copper_k.shape[1] > 1 else copper_k[layer, 0]
+        diff = thickness[layer]*(k-resin[layer])
+        extra = bare*diff/(2*bare+diff)
+        if reference is not None:
+            old = thickness[layer]*(reference-resin[layer])
+            extra -= bare*old/(2*bare+old)
+        out[layer, ids] += ratio*extra
+
+
 def apply_cut_rays(mesh, rays, foil, thickness, k, copper_k, foil_copper=None):
     """Put metal and resin in series per ray, then sum in parallel."""
     i, j, _ = mesh.faces.T
@@ -489,6 +575,8 @@ def interfaces(problem, mesh, metal_area=None):
             substrate = np.vstack((substrate, extra*width/(di+dj)))
             foil = np.pad(foil, ((0, len(th)), (0, 0)))
             foil_copper = np.pad(foil_copper, ((0, len(th)), (0, 0)))
+    contacts = tuple(_raster_contacts(mesh, substrate, thickness, k)) if has_raster else ()
+    add_contact_conductance(foil, contacts, thickness, k, cu_k_full)
     if mesh.face_aperture is not None:
         foil = foil * mesh.face_aperture[None, :]
         foil_copper = foil_copper * mesh.face_aperture[None, :]
@@ -496,4 +584,5 @@ def interfaces(problem, mesh, metal_area=None):
     return Interfaces(foil, substrate, vertical, vias, slab, sheet, capacity,
                       np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh),
                       foil_copper=foil_copper, copper_width=cw,
-                      cut_rays_cache=rays, exact_width_faces=exact_span, fill=fill, via_records=via_records)
+                      cut_rays_cache=rays, exact_width_faces=exact_span, fill=fill, via_records=via_records,
+                      raster_contacts=contacts)
