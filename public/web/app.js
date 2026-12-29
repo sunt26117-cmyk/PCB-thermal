@@ -84,6 +84,8 @@ import {
   buildElectricalPayload,
   sourcePatchCandidate,
   sourcePatchResultLabel,
+  highLossCandidate,
+  highLossResultLabel,
   configureMeshReview,
   bindStageArchiveOption,
   renderStageArchive,
@@ -2180,12 +2182,14 @@ function startMeshReview(wp, project, electrical) {
       $('chkThermalMesh').checked = true;
     }
     const label = { quadtree: '四叉树', full_fine: '整板精算', board: '规则整板' }[payload?.mesh];
+    const protection = highLossResultLabel(payload?.protect_high_loss);
     const info = $('meshReviewInfo');
     info.hidden = false;
     info.textContent = [
       version.error,
       label && `本次网格 · ${label}`,
       Number.isInteger(payload?.nodes) && `${payload.nodes.toLocaleString()} 个热节点`,
+      protection && `高铜耗保护${protection}`,
       version.reading ? '正在读取网格…' : mesh
         ? `${mesh.count.toLocaleString()} 个平面格 · 滚轮缩放，拖动平移`
         : payload?.reason || '网格预览暂不可用，请检查网格规模与可用内存。',
@@ -2328,7 +2332,9 @@ function syncSolverRecommendation() {
     const focusNote = !zone ? '' : zone.active
       ? `已按 ${zone.networks} 路电网、${zone.sources} 个器件分区，${probe.board_nodes.toLocaleString()} 个板内节点。`
       : (zone.reason || '当前工况沿用原网格') + '。';
-    reason = `${status}${meshNote}${focusNote}${reduction}${plan.reason}${plan.warning}`;
+    const protection = highLossResultLabel(probe.protect_high_loss);
+    const lossNote = protection ? `高铜耗保护${protection}。` : '';
+    reason = `${status}${meshNote}${lossNote}${focusNote}${reduction}${plan.reason}${plan.warning}`;
   }
   $('elSolverReason').textContent = reason;
 
@@ -2528,6 +2534,8 @@ function syncElectricalForm() {
   const steadyFocus = window.__NATIVE_DESKTOP__ && p.files?.length && mode === 'smart'
     && p.runMode === 'steady' && $('selElAction').value === 'coupled';
   $('elLoadFocusPanel').hidden = !smartPulse && !steadyFocus;
+  $('elHighLossPanel').hidden = !highLossCandidate(p, $('selElAction').value);
+  $('elHighLoss').checked = !$('elHighLossPanel').hidden && el.adaptive_mesh?.protect_high_loss === true;
   $('elSourceEdgePanel').hidden = !(window.__NATIVE_DESKTOP__ && p.files?.length
     && ['smart','region'].includes(mode) && ['coupled','ampacity'].includes($('selElAction').value));
   $('elSourceEdge').checked = el.adaptive_mesh?.source_edge_detail === true;
@@ -4635,6 +4643,7 @@ function renderElectricalResults() {
   const clock = rt.action === 'coupled' && !st.result.stale
     ? autoTimeStepLabel(st.result.data?.nonlinear_log?.transient) : '';
   const sourcePatch = sourcePatchResultLabel(el.adaptive_mesh?.source_patch_detail);
+  const highLoss = highLossResultLabel(el.adaptive_mesh?.protect_high_loss);
 
   const cards = [
     { label: '分析模式', val: actionLabels[rt.action] || rt.action || '电热' },
@@ -4657,6 +4666,7 @@ function renderElectricalResults() {
             : `整板 ${el.thermal_cell_mm} mm${el.adaptive_mesh?.reason === 'dense_refinement' ? '（密集加密回退）' : ''}`,
         }
       : null,
+    highLoss ? { label: '高铜耗保护', val: highLoss } : null,
     el.adaptive_mesh?.load_focus ? { label: '工况分区', val: el.adaptive_mesh.load_focus.active
       ? (el.adaptive_mesh.load_focus.method === 'balanced_siblings'
         ? `已合并远处均匀格 · 平面叶格 ${el.adaptive_mesh.load_focus.before_leaves.toLocaleString()} → ${el.adaptive_mesh.load_focus.after_leaves.toLocaleString()}`
@@ -6868,6 +6878,12 @@ function bindEvents() {
       ensureElectrical().region_mm = regionInputs.map((key) => $(key).value === '' ? null : Number($(key).value));
       store.markProjectDirty('region');
       editor2d.render(store.state);
+    };
+    $('elHighLoss').onchange = (event) => {
+      const el = ensureElectrical();
+      el.adaptive_mesh = { ...el.adaptive_mesh, protect_high_loss:event.target.checked };
+      store.markProjectDirty();
+      syncElectricalForm();
     };
     $('elLoadFocus').onchange = (event) => {
       const el = ensureElectrical();

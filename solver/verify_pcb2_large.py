@@ -50,11 +50,12 @@ def require(condition, message):
 def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm=None,
             current_A=8., mos_W=1., heat_s=2., cool_s=2., steps=12, load_focus=True,
             auto_time_step=True, max_level=2, max_extra_level=2, electrical_cell_mm=.2,
-            history=False, balanced_focus=False, solver='cg'):
+            history=False, balanced_focus=False, solver='cg', protect_high_loss=False):
     """Build a fresh production request. No DLL paths or saved worker settings."""
     require(route in ROUTES and mode in ('pulse', 'steady'), 'Invalid route or mode')
     require(solver in ('auto', 'cg'), 'Invalid solver')
     require(route != 'amgx' or mode == 'pulse', 'AMGX is a pulse route')
+    require(not protect_high_loss or route != 'amgx', 'High copper loss protection requires CPU')
     if thermal_cell_mm is None:
         thermal_cell_mm = max(1., 10*pixel_mm)
     require(.1 <= pixel_mm <= .2 and 10*pixel_mm <= thermal_cell_mm + 1.e-12 and thermal_cell_mm <= 10.,
@@ -111,6 +112,8 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
     if balanced_focus:
         require(load_focus and route != 'amgx', 'Balanced focus requires CPU load focus')
         cfg['adaptive_mesh']['balanced_focus'] = True
+    if protect_high_loss:
+        cfg['adaptive_mesh']['protect_high_loss'] = True
     if route == 'fast':
         require(mode == 'pulse' and auto_time_step, 'Fast stepping needs automatic pulse timesteps')
         cfg['fast_auto_step'] = True
@@ -219,6 +222,10 @@ def measure(data, route, report_path, *, preflight=False):
                   exclusive_wall_s=dict(profile.wall))
     report['large'] = bool(profile.meshes) and all(m['nodes'] >= LARGE_ROWS for m in profile.meshes)
     reason = check_backend(route, data['runMode'], trials)
+    if data['electrical']['adaptive_mesh'].get('protect_high_loss'):
+        loss = report['refinement']['protect_high_loss'] = grid.get('protect_high_loss') or {}
+        if loss.get('active') is not True:
+            reason = reason or loss.get('reason') or 'High copper loss protection was not active'
     if not reason and data['electrical'].get('auto_time_step'):
         from adaptive_time import ThermalClock
         clock = report['auto_time_step'] or {}
@@ -237,7 +244,7 @@ def measure(data, route, report_path, *, preflight=False):
     return report
 
 
-def compare(left, right):
+def compare(left, right, *, protect_high_loss=False):
     """Compare identical loads and meshes. Fast stepping may change accepted times."""
     from contextlib import ExitStack
     import numpy as np
@@ -256,6 +263,10 @@ def compare(left, right):
             r = json.loads(path.read_bytes())
             require(r['status'] == 'measured' and r['large'] and r['metrics']['resolved'],
                     'Only resolved large-board measurements can be compared')
+            requested = r['conditions'].get('mesh_request', {}).get('protect_high_loss')
+            if protect_high_loss or requested:
+                require(requested is True and (r['refinement'].get('protect_high_loss') or {}).get('active') is True,
+                        'Missing requested high-loss protection')
             trials = [t for run in r['runs'] for t in run['trials']]
             require(not check_backend(r['route'], r['conditions']['mode'], trials),
                     'Unverified acceleration or fallback')
@@ -329,6 +340,7 @@ def main():
     parser.add_argument('--load-focus', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--history', action='store_true')
     parser.add_argument('--balanced-focus', action='store_true')
+    parser.add_argument('--protect-high-loss', action='store_true', help='Protect high-loss pixels and one ring on CPU')
     args = vars(parser.parse_args())
     board, dest, preflight = args.pop('board'), args.pop('report'), args.pop('preflight')
     pair = args.pop('compare')
@@ -340,7 +352,7 @@ def main():
     report = dict(status='failed', route=args['route'])
     try:
         if pair:
-            report = compare(*pair)
+            report = compare(*pair, protect_high_loss=args['protect_high_loss'])
         else:
             data = payload(board, **args)
             report['board_sha256'] = sha256(board.read_bytes()).hexdigest()

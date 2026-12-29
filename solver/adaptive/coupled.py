@@ -468,7 +468,19 @@ def prepare(problem, d, circuit, info, artwork):
             progress.emit_now(message=message)
 
     stage(None, '定位电流热点')
-    power = [] if cfg.get('load_focus') is True else None
+    el = d.get('electrical') or {}
+    protect = cfg.get('protect_high_loss') is True
+    if protect:
+        protection = meta['protect_high_loss'] = dict(active=False)
+        if (el.get('action', 'coupled') != 'coupled' or el.get('thermal_mode') != 'smart'
+                or d['runMode'] not in ('pulse', 'steady') or el.get('transient_backend') != 'cpu'):
+            protection.update(reason='高铜耗区保护仅支持智能电热耦合的 CPU 脉冲或稳态')
+        elif cfg.get('source_patch_detail') is True:
+            protection.update(reason='热源局部重采样会更换铜图，无法保护原始高铜耗区')
+        elif level == 0:
+            protection.update(reason='普通细化等级为零，整板已不粗于基础格')
+        protect = 'reason' not in protection
+    power = [] if cfg.get('load_focus') is True or protect else None
     patch_hot = []
     if cfg.get('source_patch_detail') is True and not hasattr(circuit, 'members'):
         seeds = _hotspots(circuit, board.ambient, fine, power, patch_hot)
@@ -499,7 +511,6 @@ def prepare(problem, d, circuit, info, artwork):
         else:
             status['reason'] = '工况分区仅用于智能电热耦合，GPU 脉冲需开启四叉树扩展。手动孔细化及超大半径沿用原网格'
     stage('hotspots', '构建四叉树、平衡网格并检查铜岛')
-    el = d.get('electrical') or {}
     kernels = None
     if ((el.get('large_board_cpu') is True or
          (d.get('runMode') == 'pulse' and el.get('transient_backend') == 'cpu' and el.get('fast_pulse_cpu') is True))
@@ -509,6 +520,8 @@ def prepare(problem, d, circuit, info, artwork):
         kernels = desktop_kernels()
         meta['raster_cpu'] = kernels.log if kernels is not None else {'fallback': 'not_available'}
     detail = {'source_edge_detail': True} if cfg.get('source_edge_detail') is True else {}
+    if protect:
+        detail['protect_high_loss'] = (power, protection)
     mesh = build(problem, fine*(1 << level), level, cfg.get('halo', 2), seeds,
                  max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes,
                  artwork=artwork, raster_topology=shared_topology, via_targets=via_targets,
@@ -531,7 +544,7 @@ def prepare(problem, d, circuit, info, artwork):
             reason = str(exc) or '局部细化可用内存不足'
             status.update(active=False, reason=reason)
             info.setdefault('notes', []).append('热源局部重采样未启用，沿用原网格。'+reason)
-    if detail:
+    if 'source_edge_detail' in detail:
         meta['source_edge_detail'] = mesh.source_edge_detail
     aggregate = aggregate_eligible(problem, d)
     if aggregate:
@@ -579,7 +592,7 @@ def prepare(problem, d, circuit, info, artwork):
             and ref_dof['nx']*ref_dof['ny']*board.layers < 650000 and
             (ratio >= .85 or (coverage >= .70 and ratio >= .70 and direct >= baseline))):
         meta.update(reason='dense_refinement', budget_checks=budget_checks)
-        for feature in ('load_focus', 'source_edge_detail', 'source_patch_detail'):
+        for feature in ('load_focus', 'source_edge_detail', 'source_patch_detail', 'protect_high_loss'):
             if meta.get(feature, {}).get('active'):
                 meta[feature].update(active=False, reason='加密区域过密，已回退至整板细网格')
         return None, meta

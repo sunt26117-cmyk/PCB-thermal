@@ -53,6 +53,54 @@ def _hot_fraction(member, density, high):
         high |= total >= np.quantile(positive, .9, overwrite_input=True)
 
 
+def high_loss_targets(rt, board, shape, power, status):
+    """Limit hot copper and one base-cell ring to the base pitch or finer."""
+    if (rt is None or shape is None or not power
+            or abs(board.width*1000.-rt.width) > 1.e-9
+            or abs(board.height*1000.-rt.height) > 1.e-9
+            or any(getattr(getattr(member, 'topology', None), 'raster_topology', None) is not rt
+                   or member.mask.shape != rt.foil.shape for member, _ in power)):
+        raise ValueError('高铜耗区保护要求电热共用同一板域和原始铜图')
+    ny, nx = shape
+    # One XY projection per net, then a single summed-area table. Bound
+    # temporary gathers on both dense copper and long, thin boards.
+    extra = 16*2**20 + 32*rt.ny*rt.nx + 4*nx*ny + 64*(nx+ny)
+    if not memory.check_desktop_budget('protect_high_loss', memory.process_rss_bytes()+extra)[0]:
+        raise ValueError('高铜耗区投影超出内存预算')
+    high = np.zeros((rt.ny, rt.nx), bool)
+    for member, density in power:
+        if not np.isfinite(density).all():
+            raise ValueError('冷态铜耗密度无效')
+        _hot_fraction(member, density, high)
+    status.update(networks=len(power), power_pixels=int(high.sum()), quantile=.90, halo=1)
+    if not status['power_pixels']:
+        raise ValueError('没有正的冷态铜耗')
+
+    def spans(n, length, origin, count):
+        # Use actual fitted base edges, including the top-anchored raster's
+        # fractional bottom row. Ignore exact edge contact, retain slivers.
+        edges = (np.arange(n+1)*(length/n)-origin)/rt.pitch
+        rounded = np.rint(edges)
+        edges = np.where(np.abs(edges-rounded) <= 16*np.finfo(float).eps*count, rounded, edges)
+        np.clip(edges, 0, count, out=edges)
+        return np.floor(edges[:-1]).astype(np.intp), np.ceil(edges[1:]).astype(np.intp)
+
+    x, u = spans(nx, rt.width, 0., rt.nx)
+    y, v = spans(ny, rt.height, rt.y_origin, rt.ny)
+    area = np.zeros((rt.ny+1, rt.nx+1), np.int64)
+    np.cumsum(high, axis=1, out=area[1:, 1:])
+    np.cumsum(area, axis=0, out=area)
+    marked = np.empty(shape, bool)
+    rows = max(1, (1 << 18)//nx)
+    for start in range(0, ny, rows):
+        band = slice(start, start+rows)
+        bottom, top = y[band, None], v[band, None]
+        marked[band] = area[top, u]-area[bottom, u] > area[top, x]-area[bottom, x]
+    protected = maximum_filter(marked, size=3, mode='constant')
+    status.update(base_cells=int(marked.sum()), protected_cells=int(protected.sum()))
+    return protected
+
+
 def _blocked(rt, net, fine, power, status=None):
     blocked = (rt.cut_pixels | rt.unresolved_mask).any(axis=0)
     bx, by = rt.blocked_x.any(axis=0), rt.blocked_y.any(axis=0)

@@ -812,7 +812,7 @@ def _raster_faces(shape, root, cells, copper_at):
 def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, max_leaves,
                     refine_radius, contact_boxes, source, masks, rings, edge_boxes, ring_tree,
                     zones, boxes_l1, boxes_l2, local_targets=None, raster_seed=None, via_targets=(),
-                    quadrant_targets=None):
+                    quadrant_targets=None, protected_base=None):
     board = problem.board
     extent = np.array([board.width, board.height], dtype=float)
     nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
@@ -933,6 +933,8 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
 
         if sub == 1:
             fine = binary_dilation(seed, np.ones((3, 3), bool), iterations=halo)
+            if protected_base is not None:
+                fine |= protected_base[bottom:top, left:right]
             target_size = None
         else:
             # Dilate standard seeds at the base-cell stride, then dive locally at narrow features.
@@ -955,6 +957,11 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                 q = quadrant_targets[2*b_bot:2*b_top, 2*b_left:2*b_right]
                 q = q.repeat(2, 0).repeat(2, 1)[:th, :tw]
                 target_size[fine_base & (q == -2)] = min(root, 2*sub)
+            if protected_base is not None:
+                # The one-cell ring is already included. Ordinary halo and
+                # optional coarsening must not change its extent or ceiling.
+                marked = protected_base[b_bot:b_top, b_left:b_right]
+                target_size[marked[np.ix_(row_idx, col_idx)]] = sub
             if boxes_l1:
                 m1 = np.zeros((th, tw), dtype=bool)
                 _mark_boxes(m1, boxes_l1, xs, ys)
@@ -1346,7 +1353,7 @@ def source_quadrants(problem, rt, base, original, mask, halo, detail, refine=(),
 def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
           refine_radius=0., contact_boxes=(), max_extra_level=2,
           artwork=None, raster_topology=None, allow_coarse_raster=False, via_targets=(), load_focus=None,
-          raster_kernels=None, source_edge_detail=False):
+          raster_kernels=None, source_edge_detail=False, protect_high_loss=None):
     """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
 
     Resolve imported copper at least at native pixel resolution. An input coverage
@@ -1459,6 +1466,16 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 status.update(active=False, reason=str(exc) or '工况分区不可用')
         else:
             status.update(active=False, reason='仅支持原始铜图双级细化')
+    protected_base = None
+    if protect_high_loss is not None:
+        from .load_focus import high_loss_targets
+        densities, protection = protect_high_loss
+        try:
+            protected_base = high_loss_targets(raster_topology, board,
+                                               getattr(raster_seed, 'shape', None), densities, protection)
+            protection.update(active=True)
+        except (ValueError, MemoryError) as exc:
+            protection.update(active=False, reason=str(exc) or '高铜耗区投影内存不足')
     while True:
         # Use exactly the unpartitioned grid when plan, topology validation
         # or the partitioned build declined. Never relax the same patch twice.
@@ -1477,7 +1494,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 max_leaves, refine_radius, contact_boxes, source, masks,
                 rings, edge_boxes, ring_tree, zones, use_l1, use_l2,
                 local_targets=local_targets, raster_seed=raster_seed, via_targets=via_targets,
-                quadrant_targets=selected,
+                quadrant_targets=selected, protected_base=protected_base,
             )
             if source_edge_detail:
                 mesh.source_edge_detail = detail
@@ -1501,6 +1518,10 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                         raise ValueError('工况网格存在未分离铜岛')
                     if eligible is not None:
                         from .load_focus import merge_balanced
+                        if protected_base is not None:
+                            h, w = eligible.shape
+                            groups = protected_base[:2*h, :2*w].reshape(h, 2, w, 2)
+                            eligible &= ~groups.any((1, 3))
                         merged = merge_balanced(mesh, eligible, status)
                         validate_mesh_topology(merged, full_rectangle=not rings)
                         if raster_kernels is not None:
@@ -1518,7 +1539,14 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                     del mesh
                     continue
             return mesh
-        except ValueError as exc:
+        except (ValueError, MemoryError) as exc:
+            if protected_base is not None and (isinstance(exc, MemoryError) or '内存预算' in str(exc)):
+                # Retry all original targets before reducing any existing detail.
+                protection.update(active=False, reason='高铜耗区加密超出内存预算，恢复原始目标')
+                protected_base = None
+                continue
+            if isinstance(exc, MemoryError):
+                raise
             if max_leaves and extra_level > 0 and '内存预算' in str(exc):
                 if eligible is not None:
                     load_focus[1].update(active=False, reason='触发网格预算保护')

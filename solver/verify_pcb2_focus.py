@@ -39,6 +39,29 @@ def _owner(mesh):
     return result
 
 
+def check_high_loss_cover(mesh, high):
+    """Audit actual leaf sizes in every touched cell and its eight neighbours."""
+    rt, unit = mesh.raster_topology, int(mesh.base_size)
+    pitch = mesh.pitch*unit*1000.
+    require(np.all(pitch >= rt.pitch) and abs(rt.y_origin) < 1.e-9
+            and not any(n % unit for n in mesh.shape), 'Expected a registered PCB2 base lattice')
+    ny, nx = (n//unit for n in mesh.shape)
+    y, x = np.nonzero(high)
+    marked = np.zeros((ny, nx), bool)
+    # A pixel smaller than a base cell can cross at most one line per axis.
+    # Include both corners, excluding edge-only contact with a neighbour.
+    for i in (np.floor(x*rt.pitch/pitch[0]+1.e-9), np.ceil((x+1)*rt.pitch/pitch[0]-1.e-9)-1):
+        for j in (np.floor(y*rt.pitch/pitch[1]+1.e-9), np.ceil((y+1)*rt.pitch/pitch[1]-1.e-9)-1):
+            marked[j.astype(int), i.astype(int)] = True
+    padded = np.pad(marked, 1)
+    halo = np.logical_or.reduce([padded[j:j+ny, i:i+nx] for i in range(3) for j in range(3)])
+    owner = _owner(mesh)
+    coarse = (owner >= 0) & (mesh.size[owner] > unit)
+    require(not coarse.reshape(ny, unit, nx, unit).any(axis=(1, 3))[halo].any(),
+            'Coarse leaves overlap the high-loss mask or its halo')
+    return dict(power_pixels=len(x), base_cells=int(marked.sum()), protected_cells=int(halo.sum()))
+
+
 def _pairs(faces, ids, n):
     a, b, axis = faces.T
     i, j = ids[a], ids[b]
@@ -149,6 +172,8 @@ def protected(args, net, merged, audit):
         plane[member.mask] = density[member.pixel_node]
         total = plane.sum(0)
         high |= total >= np.percentile(total[total > 0], 90)
+    if data['electrical']['adaptive_mesh'].get('protect_high_loss'):
+        audit['high_loss_cover'] = check_high_loss_cover(mesh, high)
     for seeds, radius in ((circuit.mask.any(0), 2*fine), (high, 8*fine)):
         unsafe |= distance_transform_edt(~seeds) <= radius/rt.pitch + np.sqrt(2.)
     # Include both halo pixels and any blocked edge with just one end in the halo.
@@ -203,6 +228,11 @@ def preflight(data, *, include_clearance=False):
         probe = probe_solver(data)
     require(probe['load_focus']['active'] and probe['mesh'] == 'quadtree', 'Unexpected mesh fallback')
     audit.update(load_focus=probe['load_focus'], nnz=probe['nnz'], cold_loss_W=probe['cold_loss_W'])
+    if data['electrical']['adaptive_mesh'].get('protect_high_loss'):
+        loss = audit['protect_high_loss'] = probe.get('protect_high_loss') or {}
+        require(loss.get('active') is True and loss['power_pixels'] == probe['load_focus']['power_pixels']
+                and all(loss[k] == v for k, v in audit['high_loss_cover'].items()),
+                loss.get('reason') or 'Missing or inconsistent high-loss protection')
     if include_clearance:
         return audit, snapshot['parent'], snapshot['clearance']
     return audit, snapshot['parent']
@@ -260,6 +290,9 @@ def compare(paths, checksum, expected, audit, parent, *, clearance=None):
         require(report['route'] in ('serial', 'multicore', 'fast')
                 and not check_backend(report['route'], 'pulse', trials), 'Unverified CPU execution')
         mode = report['refinement']['load_focus']
+        if expected['mesh_request'].get('protect_high_loss'):
+            require(report['refinement'].get('protect_high_loss') == audit['protect_high_loss'],
+                    'Different or missing high-loss protection')
         require(mode['active'] is bool(index) and (not index or mode['method'] == 'balanced_siblings'),
                 'Expected baseline then active balanced mesh')
         request = report['conditions']['mesh_request'].copy()
@@ -316,11 +349,12 @@ def main():
     parser.add_argument('--board', type=Path, required=True)
     parser.add_argument('--compare', nargs=2, type=Path, metavar=('BASE', 'BALANCED'))
     parser.add_argument('--report', type=Path)
+    parser.add_argument('--protect-high-loss', action='store_true', help='Require protection on both meshes')
     args = parser.parse_args()
     if args.report and args.report.exists():
         parser.error('Choose an unused output file')
     checksum = sha256(args.board.read_bytes()).hexdigest()
-    data = payload(args.board, balanced_focus=True)
+    data = payload(args.board, balanced_focus=True, protect_high_loss=args.protect_high_loss)
     expected = conditions(data)
     expected['mesh_request'] = expected['mesh_request'].copy()
     del expected['mesh_request']['balanced_focus']

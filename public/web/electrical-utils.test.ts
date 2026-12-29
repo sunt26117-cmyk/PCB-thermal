@@ -11,6 +11,8 @@ import {
   configureMeshReview,
   sourcePatchCandidate,
   sourcePatchResultLabel,
+  highLossCandidate,
+  highLossResultLabel,
   variableCopperCandidate,
   bindStageArchiveOption,
   renderStageArchive,
@@ -381,6 +383,60 @@ test('stage archives require fresh explicit consent for a native coupled run, ev
     assert.equal(request.save_stage_data, ['smart', 'region'].includes(thermal_mode) ? true : undefined);
     assert.ok(!('pause_after_mesh' in request));
   }
+});
+
+test('high copper loss protection is a separate CPU opt-in and preserves saved preferences', t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __NATIVE_DESKTOP__:true } });
+  const store = new StateStore();
+  const raw = JSON.parse(store.serializeProject());
+  raw.files = [{ name:'top.gtl', text:'M02*' }];
+  raw.runMode = 'pulse';
+  Object.assign(raw.electrical, { enabled:true, action:'coupled', thermal_mode:'smart', transient_backend:'cpu',
+    ports:[5,25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
+  const flag = (p, action = 'coupled') => buildElectricalPayload(p, action).adaptive_mesh?.protect_high_loss;
+  assert.equal(flag(raw), undefined);
+  for (const value of [false, 'true', 1, {active:true}]) {
+    raw.electrical.adaptive_mesh.protect_high_loss = value;
+    assert.equal(flag(raw), undefined);
+    assert.ok(!('protect_high_loss' in serializeElectricalConfig(raw.electrical).adaptive_mesh));
+  }
+  raw.electrical.adaptive_mesh.protect_high_loss = true;
+  store.loadProject(raw);
+  const p = store.state.project, el = p.electrical, mesh = el.adaptive_mesh;
+  assert.equal(flag(p), true);
+  assert.equal(buildElectricalPayload(p).adaptive_mesh.load_focus, undefined);
+  assert.equal(flag({...p, files:[]}), undefined);
+  for (const action of ['ampacity','dc']) assert.equal(flag(p, action), undefined);
+  for (const runMode of ['pulse','steady']) {
+    p.runMode = runMode;
+    assert.equal(highLossCandidate(p), true);
+    assert.equal(flag(p), true);
+    for (const option of [
+      {transient_backend:'auto'}, {transient_backend:'gpu'}, {thermal_mode:'board'},
+      {thermal_mode:'region', region_mm:[10,10,2,2]}, {adaptive_mesh:{...mesh,max_level:0}},
+    ]) assert.equal(flag({...p,electrical:{...el,...option}}), undefined);
+  }
+  Object.assign(mesh, {load_focus:true, balanced_focus:true});
+  assert.equal(flag(p), true);
+  assert.equal(buildElectricalPayload(p).adaptive_mesh.balanced_focus, true);
+  mesh.source_patch_detail = true;
+  assert.equal(highLossCandidate(p), false);
+  assert.equal(flag(p), undefined);
+  assert.equal(JSON.parse(store.serializeProject()).electrical.adaptive_mesh.protect_high_loss, true);
+  mesh.source_patch_detail = false;
+  assert.equal(flag(p), true);
+});
+
+test('high copper loss labels distinguish actual protection from budget fallback', () => {
+  for (const invalid of [null, false, {}, {active:'true'}]) assert.equal(highLossResultLabel(invalid), '');
+  assert.equal(highLossResultLabel({active:false, reason:'内存不足'}), '未启用 · 内存不足');
+  assert.equal(highLossResultLabel({active:true, networks:2, power_pixels:17, protected_cells:23}),
+    '已启用 · 2 路电网 · 17 个高铜耗像素 · 保护 23 个基础格');
 });
 
 test('source patches round-trip as an opt-in for eligible desktop Gerber steady solves', () => {

@@ -229,6 +229,7 @@ export function normalizeElectrical(raw) {
     region_mm: Array.isArray(raw.region_mm) && raw.region_mm.length === 4 ? [...raw.region_mm] : null,
     adaptive_mesh: {
       enabled: Boolean(raw.adaptive_mesh?.enabled),
+      ...(raw.adaptive_mesh?.protect_high_loss === true && { protect_high_loss: true }),
       ...(raw.adaptive_mesh?.load_focus === true && { load_focus: true }),
       ...(raw.adaptive_mesh?.load_focus === true && raw.adaptive_mesh.balanced_focus === true
         && { balanced_focus: true }),
@@ -533,6 +534,25 @@ export function sourcePatchCandidate(project, action = project.electrical?.actio
     && !project.heatsinkBlocks?.length && !el.additional_networks?.length);
 }
 
+export function highLossCandidate(project, action = project.electrical?.action, el = project.electrical) {
+  return Boolean(action === 'coupled' && el?.thermal_mode === 'smart'
+    && ['pulse', 'steady'].includes(project.runMode) && (el.transient_backend ?? 'cpu') === 'cpu'
+    && Array.isArray(project.files) && project.files.length && (el.adaptive_mesh?.max_level ?? 2) >= 1
+    && !(el.adaptive_mesh?.source_patch_detail === true && sourcePatchCandidate(project, action)));
+}
+
+export function highLossResultLabel(status) {
+  if (!status || typeof status.active !== 'boolean') return '';
+  const reason = typeof status.reason === 'string' ? status.reason.trim() : '';
+  if (!status.active) return reason ? `未启用 · ${reason}` : '未启用，沿用原网格';
+  return ['已启用',
+    Number.isInteger(status.networks) && `${status.networks} 路电网`,
+    Number.isInteger(status.power_pixels) && `${status.power_pixels.toLocaleString('zh-CN')} 个高铜耗像素`,
+    Number.isInteger(status.protected_cells) && `保护 ${status.protected_cells.toLocaleString('zh-CN')} 个基础格`,
+    reason,
+  ].filter(Boolean).join(' · ');
+}
+
 export function sourcePatchResultLabel(status) {
   if (!status || typeof status !== 'object') return '';
   const reason = typeof status.reason === 'string' ? status.reason.trim() : '';
@@ -653,6 +673,7 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
     if (mode !== 'legacy') out.thermal_mode = mode;
     if (mode === 'smart' || mode === 'region' || (mode === 'legacy' && el.adaptive_mesh.enabled)) {
       out.adaptive_mesh = { ...el.adaptive_mesh, enabled: true };
+      if (!highLossCandidate(project, action, el)) delete out.adaptive_mesh.protect_high_loss;
       const steadyFocus = project.runMode === 'steady' && hasGerber && globalThis.window?.__NATIVE_DESKTOP__;
       if (mode !== 'smart' || action !== 'coupled' || (!steadyFocus &&
           (project.runMode !== 'pulse' || (out.transient_backend === 'gpu' && !out.quadtree_gpu_extended))))

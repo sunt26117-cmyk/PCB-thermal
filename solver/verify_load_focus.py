@@ -17,7 +17,7 @@ import numpy as np
 
 import engine
 from adaptive import quadtree
-from adaptive.load_focus import _include_disk_halo, _hot_fraction, plan
+from adaptive.load_focus import _include_disk_halo, _hot_fraction, high_loss_targets, plan
 from pcbthermal.model import Problem
 from verify_submodel import _base_payload, _gerber_rect, _make_outline_gerber, _wrap_gerber
 
@@ -303,6 +303,133 @@ def test_projection_buffers():
     np.testing.assert_array_equal(high, ref >= np.quantile(ref[ref > 0], .9))
 
 
+def test_high_loss_projection():
+    # 0.24 mm fitted vertical pitch, fractional bottom row, 0.25 mm
+    # horizontal pitch. The first hot pixel straddles four base cells.
+    raw = np.zeros((2, 10, 10), bool)
+    rt = SimpleNamespace(width=1., height=.96, pitch=.1, y_origin=-.04, nx=10, ny=10, foil=raw)
+    board = SimpleNamespace(width=.001, height=.00096)
+
+    def member(mask):
+        return SimpleNamespace(topology=SimpleNamespace(raster_topology=rt), mask=mask,
+                               pixel_node=np.arange(mask.sum()))
+
+    first = raw.copy()
+    first[0, 0, :9] = True
+    first[:, 2, 2] = True
+    second = raw.copy()
+    second[1, 7, 5] = True
+    raw[:] = first | second
+    # Only the sum across layers ranks (2,2) above the nine other
+    # positive pixels. The weak second network gets its own quantile.
+    power = [(member(first), np.array([10.]*9 + [6., 5.])), (member(second), np.array([.001]))]
+    status = {}
+    marked = high_loss_targets(rt, board, (4, 4), power, status)
+    # The second pixel starts exactly at x=.5. It must not mark column 1.
+    expected = np.zeros_like(marked)
+    expected[:3, :3] = expected[1:, 1:] = True
+    np.testing.assert_array_equal(marked, expected)
+    assert status == dict(networks=2, power_pixels=2, base_cells=6,
+                          protected_cells=14, quantile=.9, halo=1)
+    with np.testing.assert_raises_regex(ValueError, '正的冷态铜耗'):
+        high_loss_targets(rt, board, (4, 4), [(member(second), np.zeros(1))], {})
+    power[1][0].topology.raster_topology = SimpleNamespace(**vars(rt))
+    with np.testing.assert_raises_regex(ValueError, '共用'):
+        high_loss_targets(rt, board, (4, 4), power, {})
+
+
+def test_high_loss_mesh():
+    from adaptive import coupled
+    from electrical.coupling import probe_solver
+    from pcbthermal import memory
+
+    # A uniform rail has no conventional hotspot seeds. Its P90 intersects
+    # otherwise unrefined interiors even when load_focus is disabled.
+    width, height = 12., 6.
+    d = _base_payload(width=width, height=height, cu=[35, 35], cell=1.,
+                      run_mode='pulse', steps=4, heat=.01, cool=0.)
+    d.update(fields=False, rasterMM=.1,
+             edge=dict(name='board.gko', text=_make_outline_gerber(
+                 [(0., 0.), (width, 0.), (width, height), (0., height)])),
+             files=[dict(name='top.gtl', text=_wrap_gerber([_gerber_rect(0., 1., width, 5.)])),
+                    dict(name='bottom.gbl', text=_wrap_gerber([_gerber_rect(0., 0., width, height)]))])
+    cfg = dict(max_level=2, max_extra_level=2, halo=2, solver='cg', load_focus=False)
+    d['electrical'] = dict(enabled=True, action='coupled', thermal_mode='smart', transient_backend='cpu',
+                           pixel_mm=.1, cell_mm=.2, maps=False, current_A=4., adaptive_mesh=cfg,
+                           ports=[dict(layer=1, x_mm=x, y_mm=3., w_mm=.4, h_mm=4.) for x in (.5, 11.5)])
+    captured = []
+
+    def capture(*args, **kwargs):
+        mesh = quadtree.build(*args, **kwargs)
+        captured.append((args, kwargs, mesh))
+        return mesh
+
+    with patch.object(coupled, 'build', capture):
+        plain = probe_solver(d)
+        cfg['protect_high_loss'] = True
+        guarded = probe_solver(d)
+        d['electrical']['transient_backend'] = 'auto'
+        auto = probe_solver(d)
+    assert auto['overlay'] == plain['overlay'] and plain['cold_loss_W'] == guarded['cold_loss_W']
+    assert all('protect_high_loss' not in captured[i][1] for i in (0, 2))
+    args, kwargs, after = captured[1]
+    before = captured[0][2]
+    power, report = kwargs['protect_high_loss']
+    assert report['active'] and not len(args[4]) and not kwargs['load_focus']
+    assert len(after.size) > len(before.size)
+    # Verify positive-area overlap on the 5:2 grid independently in
+    # 0.05 mm integer units, for both base-only and locally finer trees.
+    high = np.zeros((60, 120), bool)
+    _hot_fraction(*power[0], high)
+    touched = high.repeat(2, 0).repeat(2, 1).reshape(24, 5, 48, 5).any((1, 3))
+    assert report['base_cells'] == int(touched.sum()) > 0
+    from scipy.ndimage import binary_dilation
+    marked = binary_dilation(touched, np.ones((3, 3), bool))
+
+    def verify(mesh):
+        assert quadtree.validate_mesh_topology(mesh)
+        x, y = mesh.origin.T//mesh.base_size
+        n = mesh.size//mesh.base_size
+        for size in np.unique(n[n > 1]):
+            rows = y[n == size, None, None] + np.arange(size)[:, None]
+            cols = x[n == size, None, None] + np.arange(size)
+            assert not marked[rows, cols].any()
+
+    verify(after)
+
+    def rebuild(**options):
+        state = {}
+        mesh = quadtree.build(*args, **(kwargs | dict(protect_high_loss=(power, state)) | options))
+        return mesh, state
+
+    # A rejected load-focus plan must not suppress the independent guard.
+    focus = {}
+    separate, report2 = rebuild(load_focus=(power[0][0], focus, power, d))
+    assert focus['active'] is False and report2 == report
+    np.testing.assert_array_equal(separate.origin, after.origin)
+    np.testing.assert_array_equal(separate.size, after.size)
+
+    local = dict(via_targets=((.006, .003, .0001),))
+    original = quadtree.build(*args, **(kwargs | local | dict(protect_high_loss=None)))
+    detailed, status = rebuild(**local)
+    assert detailed.extra_level == 2 and status['active']
+    verify(detailed)
+    for name in ('origin', 'size'):
+        a, b = [getattr(m, name)[m.size < m.base_size] for m in (original, detailed)]
+        assert len(a) > 0
+        np.testing.assert_array_equal(a, b)
+
+    def check_retry(mesh, status):
+        assert not status['active'] and '内存预算' in status['reason']
+        for name in ('origin', 'size', 'faces', 'copper'):
+            np.testing.assert_array_equal(getattr(mesh, name), getattr(before, name))
+
+    check_retry(*rebuild(max_leaves=len(before.size)))
+    with patch.object(memory, 'check_desktop_budget', return_value=(False, {})):
+        check_retry(*rebuild())
+    print('PASS independent high-loss protection', report, 'leaves', len(before.size), len(after.size))
+
+
 def test_steady_focus():
     def steady(enabled):
         return dict(fixture(enabled), runMode='steady')
@@ -531,6 +658,8 @@ def test_load_focus():
 
 if __name__ == '__main__':
     test_projection_buffers()
+    test_high_loss_projection()
+    test_high_loss_mesh()
     test_steady_focus()
     test_steady_fallback()
     test_uniform_relaxation()

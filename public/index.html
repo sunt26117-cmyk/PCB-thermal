@@ -938,6 +938,10 @@
                 <label class="check-label"><input id="elSaveStageData" type="checkbox" autocomplete="off" aria-describedby="elSaveStageHint"> 保留本次测试数据</label>
                 <p id="elSaveStageHint" class="note-hint" style="overflow-wrap:anywhere">仅保存在本机 %LOCALAPPDATA%\PCB-Thermal\test-runs，含板图和输入，可能占用数百 MB，不计入性能基准。每次正式求解后自动取消勾选。</p>
               </div>
+              <div id="elHighLossPanel" hidden>
+                <label class="check-label"><input id="elHighLoss" type="checkbox" aria-describedby="elHighLossNote"> 保护高铜耗区的细网格（实验）</label>
+                <p class="note-hint" id="elHighLossNote">各网冷态铜耗密度前 10% 区域及外侧一圈，网格边长不超过基础格。内存不足时沿用原方案。</p>
+              </div>
               <div id="elLoadFocusPanel" hidden>
                 <label class="check-label"><input id="elLoadFocus" type="checkbox"> 按电流与器件功耗分区（实验）</label>
                 <div id="elBalancedFocusPanel" hidden>
