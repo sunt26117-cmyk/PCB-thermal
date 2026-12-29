@@ -1,8 +1,10 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L / L1 基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
+**接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L 系列基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
 
 ## L 版交接
+
+**L2 更新**　高精度越限探测在主步内存恢复后可重新启用原生多核。分开显示求解回退和缓存受限。工况分区在 3 倍铜图像素边界不再受浮点舍入影响，未分区时会解释是否因边长比、板框或开槽而保留原网格。[七组 PCB2 初算](pcb2-focus.md#从初算判断节点数)包含 112 万行的可复现设置，内存预检与运行时线程采样分开记录。
 
 **L1 更新**　固定金属外壳开启高精度越限定位时，旧版虽有多核主步，额外的中点探测仍在单核求解。L1 给主步和探测分别分配原生分块 PCG，保留前置稳态 Schur 补，在运行详情分开显示实测线程。PCB2 追加外壳、100 mV 阈值的两核单次对照中，161 次主步与 131 次探测线性求解全部实测双线程，耗时从 454.87 s 降到 271.25 s，末态最大差 5.77×10⁻¹¹ K。[结果和复现](win64l-large-board.md#l1-追加对照--固定金属外壳和高精度越限定位) · [数据](handoff/desktop/pcb2-fixed-probes.json)。
 
