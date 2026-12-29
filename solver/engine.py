@@ -797,11 +797,16 @@ def _large_pulse_stats(d, context, observer):
             # The main step, steady reference and event probes have distinct
             # factors. A projected initial guess is valid only for a continuous
             # sequence on one fixed operator. Never carry it through a retry.
-            if (cfg.get('krylov_history') is True and not cfg.get('reject_over_target')
-                    and not cfg.get('fast_pulse_reference')
+            if (not cfg.get('reject_over_target') and not cfg.get('fast_pulse_reference')
                     and cfg.get('transient_backend', 'cpu') == 'cpu'
                     and 'krylov_history' not in (cfg.get('cpu_opt_out') or ())):
-                stats['krylov_history'] = True
+                # The steady reference repeatedly solves exactly the same
+                # operator. Recycle only verified (x, Ax) initial guesses.
+                # Its factor (including the history) dies before time zero.
+                if cfg.get('steady_history') is not False:
+                    stats['steady_history'] = True
+                if cfg.get('krylov_history') is True:
+                    stats['krylov_history'] = True
     return stats
 
 
@@ -1164,7 +1169,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                     if tree_backend is not None and not border and native_stats is None:
                         native_stats = tree_backend.fallback_stats()
                         adaptive_factor.native_stats = native_stats
-                    if native_stats and native_stats.get('krylov_history'):
+                    if native_stats and (native_stats.get('krylov_history') or native_stats.get('steady_history')):
                         adaptive_factor.history_step = dict(stage='steady', iteration=_it, start=None,
                                                             dt=None, weight=None, scale=None)
                     theta_new = adaptive_factor.solve(K, Q, signature, cur_theta)
@@ -1236,6 +1241,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 if native_stats is not None:
                     released.close()
                     native_stats['steady_calls'] = native_stats['calls']
+                    native_stats['steady_team_samples'] = native_stats.get('team_samples', 0)
+                    native_stats['main_team_samples'] = 0
                 del released
             # Report the flux at the accepted state, including tangential correction.
             change = net.correction_rhs(steady, pic_res['info']['hanging']) - pic_res['info']['deferred']

@@ -753,6 +753,18 @@ class PicardStepper:
 
     def _step(self, before, start, dt, scale, boundary_at, forced, depth, weight):
         cfg = self.cfg
+        # A one-off tail may borrow a hierarchy built up to 2x away. If the
+        # altered step persists, a single refresh amortizes better than many
+        # extra PCG iterations. The current stage CSR and warm seed are valid.
+        stats = self.log.get('native_amg')
+        if (not self._probing and self._cache_adaptive_matrix and stats
+                and stats.get('step_reuse') and not stats.get('fallback')
+                and self.factor_scale == (dt, weight) and getattr(self.factor, 'native', None) is not None):
+            built = getattr(self.factor, 'mass_reference', 0.)
+            if built > 0 and not built*.8 <= dt*weight <= built*1.25:
+                self.factor.close()
+                self.factor = self.factor_scale = None
+                stats['stage_refreshes'] = stats.get('stage_refreshes', 0) + 1
         # Only the Krylov initial vector changes. Never predict the Picard state
         # or let an event probe consume the accepted main-step increment.
         main = self._warm_enabled and not self._probing
@@ -769,12 +781,23 @@ class PicardStepper:
             guess[self.boundary] = boundary_at(start + dt)
         previous_power = None
         previous_delta = np.inf
+        fixed_flux = None
         for iteration in range(1, max(1, int(cfg.get('maxIter', 50))) + 1):
             self.log['iterations'] += 1
             film_state = (1 - weight) * before + weight * guess
             K, C, source, ground, border, power, cross, hanging, signature, feedback = self._assemble(film_state, scale, forced)
             # Solve for the temperature increment to avoid cancellation at very small dt.
-            rhs = source - K @ before[idx]
+            # The old temperature and conductances do not change during
+            # this Picard loop. Never carry their product to another step,
+            # rollback, event probe or temperature-dependent assembly.
+            if self._cache_adaptive_matrix and self.system is not None and K is self.system[0]:
+                if fixed_flux is None:
+                    fixed_flux = K @ before[idx]
+                else:
+                    self.log['fixed_flux_reuses'] = self.log.get('fixed_flux_reuses', 0) + 1
+                rhs = source - fixed_flux
+            else:
+                rhs = source - K @ before[idx]
             if cross is not None:
                 rhs -= cross @ film_state[self.boundary]
             key = (dt, weight)

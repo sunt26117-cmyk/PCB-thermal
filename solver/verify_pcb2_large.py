@@ -150,8 +150,12 @@ def check_backend(route, mode, trials):
                 return cpu.get('fallback') or 'native memory pause'
             if mode == 'pulse':
                 native_calls += cpu.get('short_calls', 0) - cpu.get('steady_calls', 0)
+                if (not cpu.get('main_team_samples') or cpu.get('team_samples', 0) !=
+                        cpu.get('steady_team_samples', 0) + cpu.get('main_team_samples', 0)):
+                    return 'no independent main-step kernel measurement'
             if (cpu.get('large_board') is not True or cpu.get('threads', 0) <= 1 or gpu_calls
-                    or cpu.get('min_observed_threads', 0) <= 1 or not cpu.get('team_samples') or native_calls <= 0):
+                    or cpu.get('team_source') != 'preconditioner' or cpu.get('min_observed_threads', 0) <= 1
+                    or not cpu.get('team_samples') or native_calls <= 0):
                 return 'no verified large-board multicore calls on requested phase'
         elif route == 'amgx':
             if acc.get('fallback') or acc.get('cleanup_error'):

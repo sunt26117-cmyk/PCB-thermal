@@ -526,6 +526,12 @@ test('869664 rows and 6013702 nonzeros can use the new guarded CPU route only', 
   assert.match(actual, /AMGCL 4 线程/);
   assert.match(actual, /短步 Jacobi PCG/);
   assert.match(actual, /变步长复用 3 次/);
+  assert.match(actual, /短步 Jacobi PCG（未报告线程数）/);
+  const sampled = actualAmgRoute([{threads:8, team_source:'preconditioner', calls:5, short_calls:2,
+    amg_threads:4, short_threads:2, actual_threads:2, team_samples:7, min_observed_threads:2}]);
+  assert.match(sampled, /AMGCL 4 线程/);
+  assert.match(sampled, /短步 Jacobi PCG（2 线程）/);
+  assert.equal(adaptiveSolverLabel({adaptive_solver:'cg+short_omp', native_threads:4}), '短步 Jacobi PCG（4 线程）');
   const limited = actualAmgRoute([{threads:8, calls:4, actual_threads:2, min_observed_threads:1, team_samples:4}]);
   assert.match(limited, /AMGCL 2 线程/);
   assert.match(limited, /请求 8 线程，实际最低 1 线程/);

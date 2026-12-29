@@ -397,11 +397,13 @@ def verify_adaptive_cache():
         ref, before = pulse()
     actual, after = pulse()
     assert after['matrix_reuses'] > 0 and after['matrix_builds'] < before['matrix_builds']
+    assert after['fixed_flux_reuses'] > 0 and not before['fixed_flux_reuses']
     assert after['event_probes'] and not after['acceleration']['gpu_calls']
     for key in ('t', 'z', 'transient_balance_W', 'transient_board_peak_C', 'transient_board_peak_s'):
         np.testing.assert_allclose(actual[key], ref[key], rtol=0, atol=1e-9)
     assert actual['electrical']['first_exceeded'] == ref['electrical']['first_exceeded']
-    assert not pulse(True)[1]['matrix_reuses']
+    dynamic = pulse(True)[1]
+    assert not dynamic['matrix_reuses'] and not dynamic['fixed_flux_reuses']
     print('adaptive projection and cache OK', before['matrix_builds'], after['matrix_builds'])
 
 

@@ -22,7 +22,7 @@ from verify_amgx_backend import emulate
 
 def check_cpu_diagnostics():
     from adaptive import native_amg
-    current = SimpleNamespace(solve_current=object(), solve_diagonal_short=object(), last_team_threads=object())
+    current = SimpleNamespace(solve_current=object(), solve_diagonal_short=object(), last_kernel_threads=object())
     profiles = [dict(threads=2, available=4, native_threads=0, raster_threads=2),
                 dict(threads=1, available=4, native_threads=0, raster_threads=1)]
     for idx, profile in enumerate(profiles):

@@ -480,7 +480,8 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         trial.update(steady_iterations=log.get('iterations'), accepted_steps=transient.get('steps', 0),
                      transient_iterations=transient.get('iterations', 0),
                      matrix_builds=transient.get('matrix_builds', 0),
-                     matrix_reuses=transient.get('matrix_reuses', 0))
+                     matrix_reuses=transient.get('matrix_reuses', 0),
+                     fixed_flux_reuses=transient.get('fixed_flux_reuses', 0))
         summary = load.summary(result)
         if _verification is not None:
             _verification.trial(ctx, load, result, summary)

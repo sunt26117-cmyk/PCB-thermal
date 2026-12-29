@@ -41,7 +41,7 @@ before distributing Microsoft components.
 
 ## Calling contract
 
-- create accepts a full SPD matrix, 0-based int32 CSR, unique columns per
+- create accepts a full SPD matrix, 0-based int32 CSR, sorted unique columns per
   row, finite FP64 values, n > 0, and 1 to 64 threads. Caller guarantees SPD,
   buffer sizes and index ranges representable in int32, including the input
   nonzero count. Internal CSR row offsets use 64-bit ptrdiff_t. Input is copied during setup. NULL signals failure.
@@ -51,6 +51,11 @@ before distributing Microsoft components.
   nonfinite solver error, and -3 for caught exceptions. Check the true
   residual separately, especially on return of 5000. The recursive residual
   threshold is max(1e-11 * norm(rhs), 1e-14).
+- `last_kernel_threads()` reports the minimum size observed in iterative
+  preconditioner work on the caller's last accepted native solve. It returns
+  zero when the initial guess sufficed, the solve failed, or no such region
+  ran. Python counts a sample only after the true residual passes. Older DLLs
+  exporting just `last_team_threads` cannot provide this measurement.
 - destroy releases a handle exactly once. NULL is accepted.
 
 ## Preconditioner

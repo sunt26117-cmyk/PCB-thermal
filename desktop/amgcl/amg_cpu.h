@@ -19,6 +19,9 @@ AMG_API int solve_diagonal_short(int threads, int n, int nnz, const int *ptr, co
 AMG_API void destroy(void *handle) AMG_THROW;
 /* Calling thread's last observed OpenMP team, zero if no solve was sampled. */
 AMG_API int last_team_threads(void) AMG_THROW;
+/* Minimum OpenMP team inside the accepted solver's preconditioner, or zero
+   for a failed solve or an initial guess that needed no iteration. */
+AMG_API int last_kernel_threads(void) AMG_THROW;
 #ifdef __cplusplus
 }
 #endif

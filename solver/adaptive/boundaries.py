@@ -8,6 +8,7 @@ from pcbthermal import fvm, memory
 from physics_nonlinear import film_coefficients
 from thermal_ports import Bordered
 from .materials import CopperLaw
+from .native_amg import InvalidThermalOperator
 from .projection import rectangle_area
 
 
@@ -374,6 +375,8 @@ class FrozenFactor:
             with fvm.mkl_threads(1):
                 x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'],
                                                  large=True, short=True, stats=stats)
+        except InvalidThermalOperator:
+            raise
         except AttributeError:
             # Existing DLLs have a 5000-iteration diagonal solve, which would
             # defeat this bounded trial. Keep the original SciPy trial instead.
@@ -388,7 +391,7 @@ class FrozenFactor:
             self.cg_iterations += it
             self.cg_residual = max(self.cg_residual, residual)
             if progress.is_active():
-                progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=stats.get('actual_threads'),
+                progress.emit_now(adaptive_solver='cg+short_omp', native_threads=stats.get('actual_threads'),
                                   adaptive_fallback=None, cg_iterations=self.cg_iterations, cg_residual_W=residual)
             return x
 
@@ -483,7 +486,9 @@ class FrozenFactor:
                     if bordered and stats.get('krylov_history'):
                         meta, self.history_step = self.history_step, None
                         x, it, residual = self.native.solve(matrix, rhs, initial, history_step=meta)
-                    elif (stats.get('large_board') and stats.get('krylov_history')
+                    elif (stats.get('large_board') and (stats.get('krylov_history')
+                          or (stats.get('steady_history') and self.history_step is not None
+                              and self.history_step.get('stage') == 'steady'))
                           and not stats.get('variable_copper') and not stats.get('changing_boundary')
                           and not self.border and not stats.get('steady')):
                         x, it, residual = self._fixed_pulse_solve(matrix, rhs, initial, stats)
@@ -500,6 +505,9 @@ class FrozenFactor:
                                 self._drop_history('allocation')
                     else:
                         x, it, residual = self.native.solve(matrix, rhs, initial)
+            except InvalidThermalOperator:
+                self.close()
+                raise
             except (OSError, ImportError, AttributeError, RuntimeError, ValueError, MemoryError,
                     np.linalg.LinAlgError, FloatingPointError) as exc:
                 # Rebuild on CPU, including the ordinary PyAMG memory check.
@@ -555,6 +563,8 @@ class FrozenFactor:
                 with fvm.mkl_threads(1):
                     options = dict(large=bool(stats.get('large_board')), stats=stats)
                     x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'], **options)
+            except InvalidThermalOperator:
+                raise
             except (OSError, AttributeError, RuntimeError, ValueError, MemoryError,
                     FloatingPointError) as exc:
                 if isinstance(exc, MemoryError):
@@ -568,7 +578,7 @@ class FrozenFactor:
             else:
                 stats['diagonal_calls'] = stats.get('diagonal_calls', 0) + 1
                 used = stats.get('actual_threads')
-                stats.update(diagonal_threads=used, diagonal_active=True)
+                stats['diagonal_active'] = True
                 self.cg_info.update(method='diagonal_omp', threads=used, fallback='budget')
                 self.cg_iterations += it
                 self.cg_residual = max(self.cg_residual, residual)

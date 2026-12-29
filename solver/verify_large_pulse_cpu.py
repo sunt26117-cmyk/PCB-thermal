@@ -31,13 +31,32 @@ def network(matrix):
 def auto_selection():
     observed = dict(threads=8)
     native_amg._observe_team(NS(last_team_threads=lambda: 2), observed)
-    assert observed == dict(threads=8, actual_threads=2, min_observed_threads=2, team_samples=1)
+    assert observed == dict(threads=8)  # legacy validation pass, not a solver kernel
+    native_amg._observe_team(NS(last_kernel_threads=lambda: 2), observed, 'amg', 4)
+    assert observed == dict(threads=8, actual_threads=2, min_observed_threads=2, team_samples=1,
+                            amg_threads=2, amg_samples=1, team_source='preconditioner')
     native_amg._observe_team(NS(), observed)
     assert 'actual_threads' not in observed and observed['team_samples'] == 1
+    observed['steady_team_samples'] = 1
+    native_amg._observe_team(NS(last_kernel_threads=lambda: 8), observed, 'short', 0)
+    assert observed['zero_iterations'] == 1 and 'actual_threads' not in observed
+    assert 'short_samples' not in observed
+    native_amg._observe_team(NS(last_kernel_threads=lambda: 4), observed, 'short', 1)
+    assert observed['main_team_samples'] == 1 and observed['amg_threads'] == 2
+    assert observed['short_threads'] == 4 and observed['short_samples'] == 1
+    # The old global scale allowed this unpaired edge past 1e-12*max(abs(A)).
+    for value in (0., -0.5):
+        matrix = sparse.csr_matrix(([1e15, 2., -1., value, 2.], [0, 1, 2, 1, 2], [0, 1, 3, 5]), shape=(3, 3))
+        try:
+            native_amg.check_thermal_operator(matrix)
+        except native_amg.InvalidThermalOperator:
+            pass
+        else:
+            raise AssertionError('unpaired local edge accepted')
     data = pulse()
     candidate = native_amg.prefer_large_pulse
     k = NS(shape=(869664, 869664), nnz=6013702)
-    ready = NS(solve_current=True, solve_diagonal_short=True, last_team_threads=True)
+    ready = NS(solve_current=True, solve_diagonal_short=True, last_kernel_threads=True)
     with patch.object(native_amg, 'cpu_profile', return_value=dict(threads=2, raster_threads=2)), \
             patch.object(native_amg, '_load_library', return_value=ready) as dll, \
             patch.object(memory, 'check_desktop_budget', return_value=(True, {})) as enough:
@@ -113,10 +132,14 @@ def routing():
         assert not select(dict(data, electrical=dict(cfg, **change)), ctx, None).get('chebyshev')
     assert not select(dict(data, electrical=dict(cfg, auto_time_step=False)), ctx, None).get('step_reuse')
     enabled = dict(cfg, krylov_history=True)
+    steady = select(data, ctx, None)
+    assert steady['steady_history'] and 'krylov_history' not in steady
+    assert not select(dict(data, electrical=dict(cfg, steady_history=False)), ctx, None).get('steady_history')
     assert select(dict(data, electrical=enabled), ctx, None)['krylov_history']
     for extra in (dict(reject_over_target=True), dict(auto_time_step=False), dict(fast_pulse_reference=True),
                   dict(transient_backend='gpu'), dict(cpu_opt_out=['krylov_history'])):
         assert not select(dict(data, electrical=enabled | extra), ctx, None).get('krylov_history')
+        assert not select(dict(data, electrical=enabled | extra), ctx, None).get('steady_history')
     net.boundary.variable = True
     stats = select(data, ctx, None)
     assert stats['changing_boundary'] and not stats.get('step_reuse')
@@ -234,6 +257,8 @@ def native_large(lib):
     assert stats['short_calls'] == 1 and stats['setups'] == 2 and stats['calls'] == 5, stats
     assert stats['reused_time_steps'] == 3 and not stats.get('fallback') and worst < 1.e-8, stats
     assert stats['team_samples'] == 6 and stats['min_observed_threads'] == threads, stats
+    assert stats['amg_samples'] == 5 and stats['short_samples'] == 1, stats
+    assert stats['amg_threads'] == stats['short_threads'] == threads, stats
     print('Synthetic large pulse', K.shape, K.nnz, stats, 'max error', worst,
           'elapsed', perf_counter() - start, 'peak RSS', memory.peak_rss_bytes())
 
@@ -299,6 +324,14 @@ def stage_roundoff():
         else:
             assert len(samples) == 22 and 0 < samples[-1] < 1.e-14
         # A genuine short final interval still lands on its own endpoint.
+        tiny = ThermalClock({}, fast=fast, reject=reject)
+        tiny.suggested = .02
+        rounded = []
+        for dt in tiny.intervals(0., .02 + 3.21e-11, .02, .02):
+            rounded.append(dt)
+            tiny.previous_dt = dt
+        assert len(rounded) == (1 if fast and not reject else 2)
+        assert sum(rounded) == .02 + 3.21e-11
         clock = ThermalClock({}, fast=fast)
         steps = list(clock.intervals(0., .10001, .1, .1))
         assert len(steps) == 2 and abs(steps[-1] - .00001) < 1.e-14

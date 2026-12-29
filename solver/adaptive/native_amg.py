@@ -44,7 +44,7 @@ def prefer_large_pulse(data, matrix):
         return False
     try:
         lib = _load_library()
-        return all(hasattr(lib, name) for name in ('solve_current', 'solve_diagonal_short', 'last_team_threads'))
+        return all(hasattr(lib, name) for name in ('solve_current', 'solve_diagonal_short', 'last_kernel_threads'))
     except (ImportError, OSError, AttributeError, ValueError):
         return False
 
@@ -58,9 +58,9 @@ def _bind(lib):
         lib.create_chebyshev.restype = ptr
     lib.solve.argtypes = [ptr, ptr, ptr]
     lib.solve.restype = integer
-    if hasattr(lib, 'last_team_threads'):
-        lib.last_team_threads.argtypes = []
-        lib.last_team_threads.restype = integer
+    if hasattr(lib, 'last_kernel_threads'):
+        lib.last_kernel_threads.argtypes = []
+        lib.last_kernel_threads.restype = integer
     if hasattr(lib, 'solve_current'):
         lib.solve_current.argtypes = [ptr, integer, integer, ptr, ptr, ptr, ptr, ptr]
         lib.solve_current.restype = integer
@@ -91,19 +91,53 @@ def required_bytes(matrix):
     return int(memory.process_rss_bytes() + 200*matrix.nnz + 256*matrix.shape[0])
 
 
-def _observe_team(lib, stats):
-    measure = getattr(lib, 'last_team_threads', None)
+def _observe_team(lib, stats, method='amg', iterations=None):
+    """Count only verified solves and only samples taken in actual PCG work."""
+    measure = getattr(lib, 'last_kernel_threads', None)
     if stats is None:
         return
-    # A new call on an old DLL cannot inherit the previous kernel's sample.
+    # last_team_threads on legacy builds sampled validation passes. Do not
+    # attribute them to the solver, or use a previous method's sample.
     stats.pop('actual_threads', None)
+    if iterations == 0:
+        stats['zero_iterations'] = stats.get('zero_iterations', 0) + 1
+        return
     if measure is None:
         return
     used = measure()
     if type(used) is int and 1 <= used <= 64:
+        stats['team_source'] = 'preconditioner'
         stats['actual_threads'] = used
         stats['min_observed_threads'] = min(used, stats.get('min_observed_threads', used))
         stats['team_samples'] = stats.get('team_samples', 0) + 1
+        stats[method + '_threads'] = min(used, stats.get(method + '_threads') or used)
+        stats[method + '_samples'] = stats.get(method + '_samples', 0) + 1
+        if 'steady_team_samples' in stats:
+            stats['main_team_samples'] = stats['team_samples'] - stats['steady_team_samples']
+
+
+class InvalidThermalOperator(ValueError):
+    """An invalid SPD operator cannot be repaired by switching CG backends."""
+
+
+def check_thermal_operator(matrix):
+    """Check symmetry at each edge's own scale, including explicit zeros."""
+    a = matrix.tocsr()
+    if not np.isfinite(a.data).all() or np.any(a.diagonal() <= 0):
+        raise InvalidThermalOperator('nonfinite thermal matrix or invalid diagonal')
+    mirror = a.T.tocsr()
+    if not (np.array_equal(a.indptr, mirror.indptr) and np.array_equal(a.indices, mirror.indices)):
+        # Explicit zero on only one side is allowed in assembled sparse sums.
+        a = a.copy()
+        a.eliminate_zeros()
+        mirror.eliminate_zeros()
+        if not (np.array_equal(a.indptr, mirror.indptr) and np.array_equal(a.indices, mirror.indices)):
+            raise InvalidThermalOperator('asymmetric thermal sparsity')
+    for start in range(0, a.nnz, 262144):
+        v = a.data[start:start + 262144]
+        u = mirror.data[start:start + 262144]
+        if not np.array_equal(u, v) and np.any(np.abs(u-v) > 1.e-12 * np.maximum(np.abs(u), np.abs(v))):
+            raise InvalidThermalOperator('asymmetric thermal conductance')
 
 
 def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, stats=None):
@@ -134,12 +168,18 @@ def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, s
                b.ctypes.data, x.ctypes.data)
     if it == -8:
         raise MemoryError('diagonal CG allocation failed')
+    if it == -5:
+        # Standalone Jacobi additionally requires *strict* row dominance.
+        # A valid, anchored graph may have only weakly dominant rows. If
+        # the operator itself is valid, retry this step with the full solver.
+        check_thermal_operator(matrix)
+        raise RuntimeError('diagonal CG trial rejected (-5)')
     if not 0 <= it < (40 if short else 5000):
         raise RuntimeError(f'diagonal CG rejected ({it})')
-    _observe_team(lib, stats)
     residual = float(np.linalg.norm(b - matrix @ x))
     if not np.isfinite(residual) or residual > 1e-10*(1+np.linalg.norm(b)):
         raise RuntimeError('diagonal CG solution rejected')
+    _observe_team(lib, stats, 'short' if short else 'diagonal', it)
     return x.reshape(rhs.shape), it, residual
 
 
@@ -180,10 +220,9 @@ class FixedAMG:
         a = (matrix if self.changing else self.saved).tocsr()
         a.check_format(full_check=True)
         if (a.indices.dtype != np.int32 or a.indptr.dtype != np.int32
-                or not all(v.flags.c_contiguous and v.flags.aligned for v in (a.data, a.indices, a.indptr))
-                or not np.isfinite(a.data).all() or a.diagonal().min() <= 0
-                or abs(a-a.T).max() > 1e-12*abs(a).max()):
+                or not all(v.flags.c_contiguous and v.flags.aligned for v in (a.data, a.indices, a.indptr))):
             raise ValueError('AMGCL matrix validation failed')
+        check_thermal_operator(a)
         args = n, a.indptr.ctypes.data, a.indices.ctypes.data, a.data.ctypes.data, self.threads
         if stats.get('chebyshev') and not stats.get('chebyshev_fallback'):
             create = getattr(self.lib, 'create_chebyshev', None)
@@ -248,14 +287,16 @@ class FixedAMG:
             iterations = self.lib.solve(self.handle, b.ctypes.data, x.ctypes.data)
         if iterations == -8:
             raise MemoryError('AMGCL current solve allocation failed')
+        if iterations == -5:
+            raise InvalidThermalOperator('invalid current thermal operator')
         if iterations < 0:
             raise RuntimeError(f'AMGCL solve rejected ({iterations})')
-        _observe_team(self.lib, self.stats)
         ax = matrix @ x
         residual = float(np.linalg.norm(b-ax))
         if (not 0 <= iterations < 5000 or not np.isfinite(x).all() or not np.isfinite(residual)
                 or residual > 1e-10*(1+np.linalg.norm(b))):
             raise RuntimeError(f'AMGCL solution rejected ({iterations}, {residual:.3g} W)')
+        _observe_team(self.lib, self.stats, 'amg', iterations)
         return x.reshape(rhs.shape), iterations, residual, ax
 
     def close(self):

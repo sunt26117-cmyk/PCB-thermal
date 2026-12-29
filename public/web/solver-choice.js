@@ -344,6 +344,7 @@ export function adaptiveSolverLabel(prog) {
   if (solver === 'cg+amgcl') return `CG + AMGCL（${prog.variable_copper ? '温变铜，' : ''}${threads}）`;
   if (solver === 'cg+amgcl+schur') return `CG + AMGCL + Schur 补（${threads}）`;
   if (solver === 'cg+diagonal_omp') return `低内存 Jacobi PCG（${threads}）`;
+  if (solver === 'cg+short_omp') return `短步 Jacobi PCG（${threads}）`;
   if (solver === 'cg+jacobi') return 'CG + Jacobi（单线程）';
   return 'CG（预条件器准备中）';
 }
@@ -403,9 +404,10 @@ export function actualAmgRoute(runs) {
   if (accelerated) {
     const calls = runs.reduce((sum, run) => sum + (run.calls || 0), 0);
     const schur = runs.reduce((sum, run) => sum + (run.schur_calls || 0), 0);
-    parts.push(`AMGCL ${reportedThreads(accelerated.actual_threads)}`, schur === calls ? `Schur 补 ${calls} 次` : `${calls} 次`);
+    const threads = accelerated.team_source ? accelerated.amg_threads : accelerated.actual_threads;
+    parts.push(`AMGCL ${reportedThreads(threads)}`, schur === calls ? `Schur 补 ${calls} 次` : `${calls} 次`);
     const copper = runs.find(run => run.variable_copper === true && run.calls > 0);
-    if (copper) parts.push(copper.actual_threads > 1 ? '温变铜多核' : '温变铜');
+    if (copper) parts.push((copper.team_source ? copper.amg_threads : copper.actual_threads) > 1 ? '温变铜多核' : '温变铜');
     if (schur > 0 && schur < calls) parts.push(`其中 Schur 补 ${schur} 次`);
     parts.push(actualAmgSmoother(runs));
   }
@@ -416,7 +418,7 @@ export function actualAmgRoute(runs) {
   const short = runs.find(run => run.short_calls > 0);
   if (short) {
     const calls = runs.reduce((count, r) => count + (r.short_calls || 0), 0);
-    parts.push(`短步 Jacobi PCG（${reportedThreads(short.actual_threads)}）${calls} 次`);
+    parts.push(`短步 Jacobi PCG（${reportedThreads(short.short_threads)}）${calls} 次`);
   }
   const limited = runs.find(run => run.team_samples && run.min_observed_threads < run.threads);
   if (limited) parts.push(`请求 ${limited.threads} 线程，实际最低 ${limited.min_observed_threads} 线程`);

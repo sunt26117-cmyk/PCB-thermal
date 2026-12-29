@@ -28,7 +28,20 @@ namespace {
 // The host checks the selected route and process memory before calling us.
 constexpr int max_rows = 3000000;
 constexpr int max_nnz = 24000000;
-thread_local int measured_team = 0;
+// Only the primary thread records its team, inside a fine-grid PCG
+// preconditioner application. Failed calls and exact initial guesses never
+// publish a sample from a validation or setup loop.
+struct KernelSample {
+    int rows = 0;
+    int minimum = 0;
+    int published = 0;
+    void observe(int n) noexcept {
+        if (n != rows) return;
+        const int team = omp_get_num_threads();
+        if (!minimum || team < minimum) minimum = team;
+    }
+};
+thread_local KernelSample kernel;
 
 struct ThreadScope {
     int old = omp_get_max_threads();
@@ -61,21 +74,58 @@ struct Jacobi : amgcl::relaxation::damped_jacobi<B> {
                 throw std::runtime_error("Invalid Chebyshev interval");
         }
     }
+    template<class M, class X>
+    static double dot_row(const M& a, int i, const X& x) {
+        // Keep the pinned builtin backend's exact row summation order.
+        return amgcl::backend::detail::crs_row_dot_impl<double>::apply(
+            a.col, a.val, x, a.ptr[i], a.ptr[i+1]);
+    }
     template<class M, class R, class X, class T>
     void apply_pre(const M& a, const R& rhs, X& x, T& tmp) const {
-        if (!first) return Base::apply_pre(a, rhs, x, tmp);
+        const int n = static_cast<int>(a.nrows);
+        const auto& d = *this->dia;
+        if (!first) {
+            amgcl::backend::residual(rhs, a, x, tmp);
+            const double weight = this->prm.damping;
+            #pragma omp parallel
+            {
+                #pragma omp master
+                { kernel.observe(n); }
+                #pragma omp for
+                for (int i=0; i<n; ++i) x[i] = weight*d[i]*tmp[i] + x[i];
+            }
+            return;
+        }
         // AMGCL apply() clears each level's correction before its one V-cycle.
-        amgcl::backend::vmul(first, *this->dia, rhs, 0., x);
-        amgcl::backend::residual(rhs, a, x, tmp);
-        amgcl::backend::vmul(second, *this->dia, tmp, 1., x);
+        // Alternate the existing buffers. The implicit barrier between sweeps
+        // is essential: every row reads its neighbours' previous corrections.
+        #pragma omp parallel
+        {
+            #pragma omp master
+            { kernel.observe(n); }
+            #pragma omp for
+            for (int i=0; i<n; ++i) tmp[i] = first*d[i]*rhs[i];
+            #pragma omp for
+            for (int i=0; i<n; ++i)
+                x[i] = second*d[i]*(rhs[i] - dot_row(a, i, tmp)) + tmp[i];
+        }
     }
     template<class M, class R, class X, class T>
     void apply_post(const M& a, const R& rhs, X& x, T& tmp) const {
         if (!first) return Base::apply_post(a, rhs, x, tmp);
         // Reverse order for an adjoint post-sweep and a symmetric preconditioner.
-        for (const double weight : {second, first}) {
-            amgcl::backend::residual(rhs, a, x, tmp);
-            amgcl::backend::vmul(weight, *this->dia, tmp, 1., x);
+        const int n = static_cast<int>(a.nrows);
+        const auto& d = *this->dia;
+        #pragma omp parallel
+        {
+            #pragma omp master
+            { kernel.observe(n); }
+            #pragma omp for
+            for (int i=0; i<n; ++i)
+                tmp[i] = second*d[i]*(rhs[i] - dot_row(a, i, x)) + x[i];
+            #pragma omp for
+            for (int i=0; i<n; ++i)
+                x[i] = first*d[i]*(rhs[i] - dot_row(a, i, tmp)) + tmp[i];
         }
     }
 };
@@ -160,6 +210,81 @@ bool overlaps(const void *a, size_t an, const void *b, size_t bn) {
     auto bb = reinterpret_cast<std::uintptr_t>(b);
     return aa<=bb ? bb-aa<an : aa-bb<bn;
 }
+
+// A large C/dt on an unrelated row must never mask a one-sided conductance.
+// Applying the previous relative tolerance to each pair also satisfies the
+// previous global bound. Missing entries have the mathematical value zero.
+template<class Offset>
+bool symmetric_entry(const Offset *ptr, const int *col, const double *val,
+                     int i, int j, double v) {
+    int low=static_cast<int>(ptr[j]), high=static_cast<int>(ptr[j+1]);
+    while (low<high) {
+        const int mid=low+(high-low)/2;
+        if (col[mid]<i) low=mid+1;
+        else high=mid;
+    }
+    const double mirror=(low<ptr[j+1] && col[low]==i) ? val[low] : 0.;
+    return v==mirror || std::abs(v-mirror) <= 1e-12*std::max(std::abs(v),std::abs(mirror));
+}
+
+// Validate all row pointers before any indirect lookup. Setup and standalone
+// diagonal CG share the canonical CSR guard. Only the latter additionally
+// requires strict diagonal dominance and a finite reciprocal at every node.
+int check_full(int n, int nnz, const int *ptr, const int *col, const double *val,
+               const double *rhs=nullptr, const double *x=nullptr, double *inv=nullptr) {
+    if (ptr[0]!=0 || ptr[n]!=nnz) return -4;
+    for (int i=0; i<n; ++i) if (ptr[i]>=ptr[i+1]) return -4;
+    int invalid=0;
+    #pragma omp parallel for reduction(|:invalid)
+    for (int i=0; i<n; ++i) {
+        double diag=0., off=0.;
+        if (inv && (!std::isfinite(rhs[i]) || !std::isfinite(x[i]))) invalid=1;
+        for (int k=ptr[i]; k<ptr[i+1]; ++k) {
+            const int j=col[k];
+            const double v=val[k];
+            if (j<0 || j>=n || (k>ptr[i] && col[k-1]>=j) || !std::isfinite(v)) {
+                invalid=1;
+                continue;
+            }
+            if (i==j) diag=v;
+            else {
+                if (!symmetric_entry(ptr,col,val,i,j,v)) invalid=1;
+                if (inv) off+=std::abs(v);
+            }
+        }
+        if (!(diag>off)) invalid=1;
+        else if (inv) {
+            inv[i]=1./diag;
+            if (!std::isfinite(inv[i])) invalid=1;
+        }
+    }
+    return invalid ? -5 : 0;
+}
+
+// The hierarchy privately owns the validated, canonical fine matrix. Compare
+// all offsets, columns and values exactly on every call. An unchanged entry
+// inherits its checks. If either member of a pair changes, that member looks
+// up its mirror in today's values. Never index through untrusted offsets.
+int check_current(const Backend::matrix &ref, int n, int nnz, const int *ptr,
+                  const int *col, const double *val, const double *rhs, const double *x) {
+    if (static_cast<size_t>(nnz)!=ref.nnz || ptr[n]!=nnz) return -4;
+    int invalid=0;
+    #pragma omp parallel for reduction(|:invalid)
+    for (int i=0; i<n; ++i) {
+        if (ptr[i]!=ref.ptr[i]) invalid|=1;
+        if (!std::isfinite(rhs[i]) || !std::isfinite(x[i])) invalid|=2;
+        for (auto k=ref.ptr[i]; k<ref.ptr[i+1]; ++k) {
+            const int j=ref.col[k];
+            if (col[k]!=j) invalid|=1;
+            const double v=val[k];
+            if (v==ref.val[k]) continue;
+            if (!std::isfinite(v) ||
+                (i==j ? !(v>0.) : !symmetric_entry(ref.ptr,ref.col,val,i,j,v)))
+                invalid|=2;
+        }
+    }
+    return (invalid&1) ? -4 : (invalid ? -5 : 0);
+}
 }
 
 static void* build(int n,const int *ptr,const int *col,const double *val,int threads,bool polynomial) noexcept {
@@ -167,19 +292,8 @@ static void* build(int n,const int *ptr,const int *col,const double *val,int thr
         if (n<=0 || n>max_rows || !ptr || !col || !val || ptr[0]!=0 ||
             ptr[n]<n || ptr[n]>max_nnz || threads<1 || threads>64)
             return nullptr;
-        for(int i=0;i<n;++i) {
-            if(ptr[i]>=ptr[i+1] || ptr[i+1]>ptr[n]) return nullptr;
-            bool diag = false;
-            for(int k=ptr[i];k<ptr[i+1];++k) {
-                if(col[k]<0 || col[k]>=n || !std::isfinite(val[k])) return nullptr;
-                if(col[k]==i) {
-                    if(diag || val[k]<=0) return nullptr;
-                    diag=true;
-                }
-            }
-            if(!diag) return nullptr;
-        }
         ThreadScope scope(threads);
+        if (check_full(n,ptr[n],ptr,col,val)) return nullptr;
         return new Handle(n,threads,ptr,col,val,polynomial);
     } catch (...) { return nullptr; }
 }
@@ -192,33 +306,28 @@ void* create_chebyshev(int n,const int *ptr,const int *col,const double *val,int
     return build(n,ptr,col,val,threads,true);
 }
 
-int last_team_threads() noexcept { return measured_team; }
+extern "C" int last_kernel_threads() noexcept { return kernel.published; }
+int last_team_threads() noexcept { return last_kernel_threads(); }
 
 int solve(void *handle,const double *rhs,double *x) noexcept {
-    measured_team = 0;
+    kernel = {};
     try {
         if(!handle || !rhs || !x || rhs==x) return -1;
         auto& h = *static_cast<Handle*>(handle);
         SolverLease lease(h);
         if (!lease.count) return -7;
         ThreadScope scope(lease.count);
+        kernel.rows = h.n;
         auto b = amgcl::make_iterator_range(rhs,rhs+h.n);
         auto y = amgcl::make_iterator_range(x,x+h.n);
         auto [iters,err] = h.solver(b,y);
         if(!std::isfinite(err)) return -2;
-        // Capture the actual team, even when the OpenMP runtime dynamically
-        // caps it below the requested size. Do not infer it from the host CPU.
-        int failed = 0, team = 0;
+        int failed = 0;
         const int n = h.n;
-        #pragma omp parallel reduction(|:failed)
-        {
-            #pragma omp master
-            { team = omp_get_num_threads(); }
-            #pragma omp for
-            for (int i=0; i<n; ++i) if (!std::isfinite(x[i])) failed = 1;
-        }
-        measured_team = team;
+        #pragma omp parallel for reduction(|:failed)
+        for (int i=0; i<n; ++i) if (!std::isfinite(x[i])) failed = 1;
         if (failed) return -2;
+        if (iters && iters < h.solver.solver().prm.maxiter) kernel.published = kernel.minimum;
         return static_cast<int>(iters);
     } catch (...) { return -3; }
 }
@@ -233,8 +342,13 @@ struct Diagonal {
     explicit Diagonal(int n) : inv(n) {}
     template<class X, class Y> void apply(const X &x, Y &y) const {
         const int n=static_cast<int>(inv.size());
-        #pragma omp parallel for
-        for (int i=0;i<n;++i) y[i]=inv[i]*x[i];
+        #pragma omp parallel
+        {
+            #pragma omp master
+            { kernel.observe(n); }
+            #pragma omp for
+            for (int i=0;i<n;++i) y[i]=inv[i]*x[i];
+        }
     }
 };
 
@@ -242,7 +356,7 @@ struct Diagonal {
 // length-n vectors are allocated (inverse diagonal and AMGCL CG's r,s,p,q).
 int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const int *col,
                   const double *val, const double *rhs, double *x, bool trial=false) noexcept {
-    measured_team = 0;
+    kernel = {};
     try {
         if (!ptr || !col || !val || !rhs || !x || count<1 || count>64 ||
             n<1 || n>max_rows || nnz<n || nnz>max_nnz) return -1;
@@ -251,71 +365,18 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
             reinterpret_cast<std::uintptr_t>(val)%alignof(double) ||
             reinterpret_cast<std::uintptr_t>(rhs)%alignof(double) ||
             reinterpret_cast<std::uintptr_t>(x)%alignof(double)) return -1;
-        if (h) {
-            const auto &cold=h->solver.system_matrix();
-            if (n != h->n || static_cast<size_t>(nnz) != cold.nnz ||
-                !std::equal(ptr,ptr+size_t(n)+1,cold.ptr) || !std::equal(col,col+nnz,cold.col))
-                return -4;
-        } else {
-            if (ptr[0]!=0 || ptr[n]!=nnz) return -4;
-            for (int i=0;i<n;++i) if (ptr[i]>=ptr[i+1]) return -4;
-        }
+        if (h && n!=h->n) return -4;
         const size_t xbytes = size_t(n)*sizeof(double);
         if (overlaps(x,xbytes,rhs,xbytes) || overlaps(x,xbytes,val,size_t(nnz)*sizeof(double)) ||
             overlaps(x,xbytes,col,size_t(nnz)*sizeof(int)) || overlaps(x,xbytes,ptr,(size_t(n)+1)*sizeof(int)))
             return -1;
         ThreadScope threads(count);
         Diagonal diagonal(h ? 0 : n);
-        int invalid = 0, team = 0;
-        double largest=0., asymmetry=0.;
-        #pragma omp parallel reduction(|:invalid)
-        {
-            double local_max=0., local_error=0.;
-            #pragma omp master
-            { team = omp_get_num_threads(); }
-            #pragma omp for
-            for (int i=0; i<n; ++i) {
-                bool has_diag=false;
-                double diag=0., off=0.;
-                if (!std::isfinite(rhs[i]) || !std::isfinite(x[i])) invalid=1;
-                for (int k=ptr[i]; k<ptr[i+1]; ++k) {
-                    const int j=col[k];
-                    if (j<0 || j>=n) { invalid=1; continue; }
-                    const double v=val[k];
-                    if (i==j && v>0.) {
-                        has_diag=true;
-                        diag=v;
-                        if (!h) {
-                            diagonal.inv[i]=1./v;
-                            if (!std::isfinite(diagonal.inv[i])) invalid=1;
-                        }
-                    }
-                    if (!std::isfinite(v) || (j==i && v<=0.) ||
-                        (k>ptr[i] && col[k-1]>=j)) invalid=1;
-                    if (!h && j!=i) off+=std::abs(v);
-                    local_max=std::max(local_max,std::abs(v));
-                    // Both routes check the actual operator without forming A-A.T.
-                    int low=ptr[j], high=ptr[j+1];
-                    while (low<high) {
-                        const int mid=low+(high-low)/2;
-                        if (col[mid]<i) low=mid+1;
-                        else high=mid;
-                    }
-                    const double mirror=(low<ptr[j+1] && col[low]==i) ? val[low] : 0.;
-                    local_error=std::max(local_error,std::abs(v-mirror));
-                }
-                // Standalone diagonal CG is only for positive-mass transient
-                // rows. Reject a missing anchor before entering vendor CG.
-                if (!has_diag || (!h && !(diag>off))) invalid=1;
-            }
-            #pragma omp critical(dynamic_max)
-            {
-                largest=std::max(largest,local_max);
-                asymmetry=std::max(asymmetry,local_error);
-            }
-        }
-        measured_team = team;
-        if (invalid || asymmetry>1e-12*largest) return -5;
+        const int status = h ?
+            check_current(h->solver.system_matrix(),n,nnz,ptr,col,val,rhs,x) :
+            check_full(n,nnz,ptr,col,val,rhs,x,diagonal.inv.data());
+        if (status) return status;
+        kernel.rows = n;
         // The AMGCL tuple adapter stores sizes and iterators inline and enables
         // the native OpenMP sparse operations. It neither owns nor copies CSR.
         const auto A = std::make_tuple(n, amgcl::make_iterator_range(ptr,ptr+size_t(n)+1),
@@ -339,6 +400,7 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
         }
         if (!std::isfinite(r2) || !std::isfinite(b2) ||
             std::sqrt(r2)>1e-10*(1.+std::sqrt(b2))) return -6;
+        if (iters) kernel.published = kernel.minimum;
         return static_cast<int>(iters);
     } catch (const std::bad_alloc&) { return -8; }
       catch (...) { return -3; }
@@ -347,6 +409,7 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
 
 int solve_current(void *handle,int n,int nnz,const int *ptr,const int *col,
                   const double *val,const double *rhs,double *x) noexcept {
+    kernel = {};
     if (!handle) return -1;
     auto &h=*static_cast<Handle*>(handle);
     SolverLease lease(h);

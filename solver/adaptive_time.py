@@ -63,7 +63,7 @@ class ThermalClock:
             # a proposal beyond the current segment or move a load switch.
             tol = 8*math.ulp(end)
             if self.fast:
-                tol = max(tol, h*1.e-10)
+                tol = max(tol, h*1.e-8)
                 if h + 8*math.ulp(end) < remaining <= h + tol:
                     self.stats['rounded_stage_tails'] = self.stats.get('rounded_stage_tails', 0) + 1
             if remaining <= h + tol:
@@ -172,7 +172,7 @@ class ThermalClock:
                 self.stats['rejected_iterations'] += trial['iterations'] - log['iterations']
                 for key in ('factorizations', 'factor_retries', 'cg_iterations', 'cpu_linear_s',
                             'amg_setup_s', 'amg_setups', 'matrix_builds', 'matrix_reuses',
-                            'warm_starts', 'warm_retries'):
+                            'fixed_flux_reuses', 'warm_starts', 'warm_retries'):
                     if key in trial:
                         log[key] = trial[key]
         del restore

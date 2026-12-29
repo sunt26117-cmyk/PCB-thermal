@@ -110,7 +110,9 @@ def large_cpu(base, headers, info, destination):
     assert fields and summary['resolved'] and summary['steps'] > 1 and math.isfinite(summary['peak_C'])
     assert abs(summary['projected_W']-summary['copper_W']) <= 1.e-10 and abs(summary['max_step_balance_W']) <= 1.e-6
     assert stats.get('large_board') and stats['rows'] >= 650000 and not stats.get('fallback')
-    assert stats['min_observed_threads'] >= 2 and stats['team_samples'] > stats['steady_calls']
+    assert stats['min_observed_threads'] >= 2 and stats['team_source'] == 'preconditioner'
+    assert stats['team_samples'] == stats['steady_team_samples'] + stats['main_team_samples']
+    assert stats['main_team_samples'] > 0
     assert stats['calls'] > stats['steady_calls'] and not stats.get('memory_pauses')
     assert acceleration['actual'] == 'cpu' and not acceleration['gpu_calls']
 

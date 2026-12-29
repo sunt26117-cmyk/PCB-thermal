@@ -379,7 +379,7 @@ def _amgcl_status():
         if lib is None:
             return 'missing'
         return ('ready' if all(hasattr(lib, name) for name in
-                ('solve_current', 'solve_diagonal_short', 'last_team_threads')) else 'legacy')
+                ('solve_current', 'solve_diagonal_short', 'last_kernel_threads')) else 'legacy')
     except OSError as exc:
         # PyInstaller wraps ctypes.CDLL errors with the loader's OSError as
         # __cause__. Only ERROR_MOD_NOT_FOUND points to a missing dependency.

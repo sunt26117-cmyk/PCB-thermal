@@ -4,7 +4,7 @@ from time import perf_counter
 import numpy as np
 
 from pcbthermal import memory
-from .native_amg import FixedAMG, supported_size as native_size
+from .native_amg import FixedAMG, check_thermal_operator, supported_size as native_size
 
 
 def enclosure_border(data):
@@ -53,9 +53,7 @@ class FixedBorderedAMG:
         self.matrix = matrix
         self.saved = matrix.copy()
         self.saved.check_format(full_check=True)
-        if (not np.isfinite(self.saved.data).all() or self.saved.diagonal().min() <= 0
-                or abs(self.saved-self.saved.T).max() > 1e-12*abs(self.saved).max()):
-            raise ValueError('invalid or asymmetric enclosure operator')
+        check_thermal_operator(self.saved)
         self.n = n
         self.a = self.saved[:n, :n].tocsr()
         coupling = self.saved[:n, n:].tocsc()
