@@ -1,0 +1,142 @@
+name: Windows desktop simulation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-desktop.yml
+      - desktop/**
+      - solver/**
+      - public/index.html
+      - public/bridge.js
+      - public/web/**
+      - docs/device-power-example.csv
+      - package.json
+      - bun.lock
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  PCB_THERMAL_NATIVE_64BIT: '1'
+  PCB_THERMAL_DISABLE_GPU: '1'
+
+jobs:
+  desktop:
+    name: Desktop, project library and Edge
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: python -m pip install -r desktop/requirements.txt playwright
+      - name: Confirm native Windows x64
+        shell: python
+        run: |
+          import platform, sys
+          sys.path.insert(0, 'desktop')
+          from benchmark_cpu import runtime_environment, cpu_profile
+          env = runtime_environment()
+          print(platform.platform(), sys.version, env, cpu_profile())
+          assert env == 'windows'
+      - run: python -B desktop/verify_project_library.py
+      - run: python -B desktop/verify_runtime.py
+      - name: Save and reopen simulations with the Windows desktop backend
+        if: success() || failure()
+        run: python -B desktop/verify_project_ui.py --out validation
+      - name: Type check
+        if: success() || failure()
+        run: npm run lint
+      - name: Run workbench unit tests
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          $tests = (Get-ChildItem public/web/*.test.ts).FullName
+          if (!$tests) { throw 'No workbench tests found' }
+          node --import tsx --test --test-isolation=none $tests
+      - name: Exercise CPU solvers on the 100000-node verification grid
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          python -B desktop/app_desktop.py --cpu-check --repeats 2 --report grid.json --summary-file grid.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content grid.txt
+          $report = Get-Content -Raw grid.json | ConvertFrom-Json
+          if ($report.runtime_environment -ne 'windows' -or $report.status -ne 'passed') { throw 'Invalid CPU report' }
+          $direct = @($report.samples | Where-Object route -eq 'direct')
+          if (!$direct.Count) { throw 'Missing direct solve' }
+          foreach ($row in $direct) {
+            if ($row.backend -ne 'MKL-Pardiso' -or $row.mkl_pool_limit -ne $row.threads) { throw 'Unexpected direct backend or thread count' }
+          }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: |
+            validation/*.png
+            grid.txt
+            grid.json
+
+  solver:
+    name: Thermal and electrothermal regressions
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - name: Run thermal, electrical and geometry suites
+        shell: python
+        run: |
+          import platform, subprocess, sys, time
+          from pathlib import Path
+          sys.path.insert(0, 'desktop')
+          from benchmark_cpu import runtime_environment
+          print(platform.platform(), sys.version)
+          assert runtime_environment() == 'windows'
+          suites = ['power_table', 'thermal_inputs', 'scheduled_power', 'electrical',
+                    'excellon', 'slot_thermal', 'slot_electrical', 'raster_tree',
+                    'steady_recycle', 'core', 'submodel']
+          failed = []
+          for suite in suites:
+              start = time.monotonic()
+              print('::group::' + suite)
+              log = Path('validation', suite + '.log')
+              log.parent.mkdir(exist_ok=True)
+              with log.open('wb') as output:
+                  status = subprocess.call([sys.executable, '-B', 'solver/verify_' + suite + '.py'],
+                                           stdout=output, stderr=subprocess.STDOUT)
+              print(log.read_text(encoding='utf-8', errors='replace'))
+              print('::endgroup::')
+              print('FAIL' if status else 'PASS', suite, round(time.monotonic()-start, 2), 's')
+              if status:
+                  failed.append(suite)
+          if failed:
+              sys.exit('Failed suites: ' + ', '.join(failed))
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solver-windows-x64
+          path: validation/*.log

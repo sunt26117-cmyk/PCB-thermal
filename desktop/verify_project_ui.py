@@ -1,0 +1,258 @@
+"""Exercise the desktop server and a real Edge/Chromium with an isolated project library.
+
+Playwright is only needed for this test. The installed Windows Edge is used by
+default. Pass --browser PATH to run against another local Chromium executable.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+
+from app_desktop import start_server
+
+
+def exercise(page, out, restart):
+    def control(name):
+        return page.locator('#' + name)
+
+    def click(name):
+        control(name).click()
+
+    def change(name, value):
+        # Inputs in collapsed sections still go through the app's change handler.
+        control(name).evaluate("""(el, v) => {
+            el.value = v;
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+        }""", str(value))
+
+    def solve(button):
+        with page.expect_response(lambda r: r.url.endswith('/api/solve/run'), timeout=120000) as call:
+            click(button)
+        assert call.value.ok, call.value.status
+        if button == 'btnRunSolve':
+            page.wait_for_function("document.querySelector('#workProgress').hidden", timeout=120000)
+            page.locator('[data-rtab=log]').click()
+
+    def wait_list():
+        page.wait_for_function("""document.querySelector('#dlgProjectLibrary[open]:not([aria-busy])')
+                               && document.querySelector('#plLocation').title""")
+
+    def library():
+        click('btnProjectMenu')
+        click('btnProjectLibrary')
+        wait_list()
+
+    def named(name):
+        control('plName').fill(name)
+        click('plSubmit')
+
+    def saved(name):
+        page.wait_for_function("""name => document.title.startsWith(name)
+                               && !document.querySelector('#btnSaveLocalProject').disabled""", arg=name)
+
+    def choose(name):
+        page.locator('#plRows tr').filter(has_text=name).first.click()
+
+    def load(name):
+        choose(name)
+        click('plOpen')
+        control('dlgProjectLibrary').wait_for(state='hidden')
+
+    def open_power():
+        control('btnImportPowerCsv').evaluate('el => el.click()')
+        control('dlgPowerModel').wait_for(state='visible')
+
+    def close_power():
+        page.locator('#dlgPowerModel .modal-foot .modal-close').click()
+
+    if not restart:
+        change('selRunMode', 'steady')
+        change('inAmbient', 32)
+        for i in range(7):
+            page.locator('.src-f[data-col="6"]').nth(i).evaluate("""el => {
+                el.value = '0.7';
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+            }""")
+        open_power()
+        assert control('pmMeasuredMode').input_value() == 'table'
+        name = control('pmSrcSelect').input_value()
+        control('filePowerCsv').set_input_files(str(Path(__file__).resolve().parents[1] /
+                                                   'docs' / 'device-power-example.csv'))
+        page.wait_for_function("document.querySelector('#txtPowerCsv').value.includes('125,1.1')")
+        click('btnApplyPowerCsv')
+        assert control('pmKind').input_value() == 'power_table' and control('pmNode').input_value() == 'Pad'
+        assert control('pmTablePreview').inner_text().startswith('0.9125 W')
+        control('dlgPowerModel').screenshot(path=out / 'power.png')
+        control('pmTestTemperature').fill('145')
+        assert '表外' in control('pmTablePreview').inner_text()
+        click('btnSaveSinglePm')
+        close_power()
+        solve('btnRunSolve')
+        row = page.locator('#powerTableResult tbody tr').first.locator('td').all_inner_texts()
+        print('STEADY', row)
+        assert row[:2] == [name, '焊盘'] and '表内' in row
+        t = float(row[2])
+        assert 85 < t < 125 and abs(float(row[3]) - (.8 + (t-85)*.3/40)) < 1.e-5
+        control('powerTableResult').screenshot(path=out / 'result.png')
+        page.keyboard.press('Control+s')
+        control('plCategory').fill('无刷驱动')
+        control('plNotes').fill('四层板 · 环境 32 °C')
+        named('驱动板 热稳态')
+        saved('驱动板 热稳态')
+        library()
+        preview = control('plPreview').inner_text()
+        print('SAVED', preview.replace('\n', ' '))
+        assert '含云图' in preview
+        click('plCopy')
+        named('驱动板 载流工况')
+        wait_list()
+        load('载流工况')
+        page.locator('[data-solve-mode=ampacity]').click()
+        change('inElCurrent', 17.5)
+        page.keyboard.press('Control+s')
+        saved('驱动板 载流工况')
+        library()
+        click('plNew')
+        named('PWM 干扰')
+        saved('PWM 干扰')
+        control('dlgProjectLibrary').wait_for(state='hidden')
+        click('btnSignalIntegrity')
+        click('si-tab-wave')
+        page.locator('#si-wave-form [name=frequency_kHz]').fill('27')
+        page.locator('#si-wave-form [name=filter_enabled]').check()
+        solve('si-wave-run')
+        page.wait_for_function("document.querySelector('#si-wave-output').textContent.includes('mV')")
+        print('PWM', control('si-wave-output').text_content()[:100])
+        page.keyboard.press('Control+s')
+        saved('PWM 干扰')
+        click('si-close')
+        library()
+        choose('热稳态')
+        page.screenshot(path=out / 'library.png')
+        print('PASS steady heat, CSV, Ctrl+S, copy, ampacity setup and PWM')
+        return
+
+    library()
+    assert page.locator('#plRows tr').count() == 3
+    load('PWM 干扰')
+    page.wait_for_function("document.querySelector('#si-wave-form').closest('dialog').open")
+    assert page.locator('#si-wave-form [name=frequency_kHz]').input_value() == '27'
+    assert page.locator('#si-wave-form [name=filter_enabled]').is_checked()
+    click('si-close')
+    library()
+    load('载流工况')
+    assert control('inElCurrent').input_value() == '17.5'
+    assert page.locator('[data-solve-mode=ampacity]').get_attribute('aria-selected') == 'true'
+    click('btnSignalIntegrity')
+    click('si-tab-wave')
+    assert page.locator('#si-wave-form [name=frequency_kHz]').input_value() != '27'
+    click('si-close')
+    change('inAmbient', 42)
+    library()
+    choose('热稳态')
+    click('plOpen')
+    click('plDismiss')
+    wait_list()
+    assert control('inAmbient').input_value() == '42'
+    click('plOpen')
+    click('plDiscard')
+    control('dlgProjectLibrary').wait_for(state='hidden')
+    assert control('inAmbient').input_value() == '32'
+    assert '焊盘' in control('powerTableResult').text_content()
+    open_power()
+    assert control('pmKind').input_value() == 'power_table'
+    assert '125, 1.1' in control('pmPowerTable').input_value()
+    close_power()
+    library()
+    choose('热稳态')
+    click('plEdit')
+    control('plNotes').fill('保留结果')
+    click('plSubmit')
+    wait_list()
+    with page.expect_download() as download:
+        click('plExport')
+    raw = json.loads(download.value.path().read_text(encoding='utf-8-sig'))
+    assert raw['savedSimulation']['fieldDataB64'] and raw['workspace']['info']['notes'] == '保留结果'
+    assert not raw['savedSimulation']['stale']
+    with page.expect_file_chooser() as chooser:
+        click('plImport')
+    chooser.value.set_files({'name': '备份.json', 'mimeType': 'application/json', 'buffer': json.dumps(raw).encode()})
+    named('备份导入')
+    saved('备份导入')
+    library()
+    choose('载流工况')
+    click('plDelete')
+    click('plConfirm')
+    wait_list()
+    click('plTrash')
+    choose('载流工况')
+    click('plRestore')
+    wait_list()
+    choose('PWM 干扰')
+    click('plDelete')
+    click('plConfirm')
+    wait_list()
+    click('plTrash')
+    choose('PWM 干扰')
+    click('plPurge')
+    click('plConfirm')
+    wait_list()
+    assert not page.locator('#plRows tr').count()
+    click('plAll')
+    assert page.locator('#plRows tr').count() == 3
+    print('PASS restart, input isolation, undo open, JSON roundtrip, trash, restore and purge')
+    load('热稳态')
+    for key, value in [('inCellMm', 4), ('selRunMode', 'pulse'), ('inHeatS', .1),
+                       ('inCoolS', .1), ('inSteps', 4)]:
+        change(key, value)
+    solve('btnRunSolve')
+    row = page.locator('#powerTablePeaks tbody tr').first.locator('td').all_inner_texts()
+    print('PULSE', row)
+    assert 0 < float(row[1]) <= .10000001 and .6 < float(row[3]) < .8
+    control('powerTablePeaks').screenshot(path=out / 'pulse.png')
+    print('PASS peak at accepted transient step and cooldown')
+
+
+def session(browser, out, restart):
+    errors = []
+    page = browser.new_page(viewport={'width': 1460, 'height': 920})
+    page.on('pageerror', lambda err: errors.append(str(err)))
+    page.on('response', lambda r: errors.append(f'{r.status} {r.url}') if r.status >= 400 else None)
+    page.set_default_timeout(45000)
+    server, port, runtime = start_server()
+    try:
+        runtime.ensure_loaded()
+        page.goto(f'http://127.0.0.1:{port}/', wait_until='domcontentloaded')
+        page.wait_for_function("""window.__NATIVE_DESKTOP__ && document.querySelector('#dlgProjectLibrary')
+                               && !document.getElementById('btnEcu').disabled""")
+        exercise(page, out, restart)
+        assert not errors, errors
+    except Exception:
+        print('Page errors', errors, 'title', page.title())
+        page.screenshot(path=out / 'failure.png')
+        raise
+    finally:
+        page.close()
+        server.shutdown()
+
+
+if __name__ == '__main__':
+    from playwright.sync_api import sync_playwright
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--browser')
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    args.out.mkdir(exist_ok=True, parents=True)
+    kwargs = dict(executable_path=args.browser) if args.browser else dict(channel='msedge')
+    with sync_playwright() as pw, tempfile.TemporaryDirectory() as root:
+        browser = pw.chromium.launch(headless=True, args=['--enable-unsafe-swiftshader', '--use-angle=swiftshader'],
+                                     **kwargs)
+        print('Browser', args.browser or 'msedge', browser.version)
+        try:
+            with patch.dict(os.environ, LOCALAPPDATA=str(Path(root).resolve() / '中文工程')):
+                session(browser, args.out, False)
+                session(browser, args.out, True)
+        finally:
+            browser.close()
