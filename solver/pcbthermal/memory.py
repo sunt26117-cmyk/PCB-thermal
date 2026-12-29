@@ -112,14 +112,23 @@ CONTINUOUS = {
 # path keeps the original law.
 FVM_PARDISO = (613.0, 1.374, 0.79, 1.15)
 
+# One isolated steady factor, interpolated only between measured grid sizes.
+# At 70k retain the old growth before the safety factor. At 280k take the
+# historical FVM-only peak rounded up to 725 MiB, less the same 108 MB base
+# and 94 MB copper allowance. Fit a power through these values at t=7 and
+# apply the original 1.15 margin in estimate_bytes. See docs/pardiso-memory.md.
+FVM_PARDISO_ISOLATED = (501.84742233855, 1.272241445622194, 0.79, 1.15)
 
-def _fvm_law(unknowns: float):
+
+def _fvm_law(unknowns: float, *, isolated_fvm: bool = False):
     """Select the calibrated FVM law for the direct backend actually in use."""
     if unknowns < 15000.0:
         return CONTINUOUS["fvm"]
     module = sys.modules.get(f"{__package__}.fvm")
     if module is None or not getattr(module, "USE_PARDISO", False):
         return CONTINUOUS["fvm"]
+    if isolated_fvm and sys.maxsize > 2**32 and 70_000 < unknowns <= 280_000:
+        return FVM_PARDISO_ISOLATED
     return FVM_PARDISO
 
 # Solve time law of the classes of README 5.4 (model -> list of (largest t, seconds at N_REF, exponent q)); the last row has no upper edge. Times of the
@@ -477,7 +486,8 @@ def limit_bytes(fraction: Optional[float] = None, ram: Optional[int] = None) -> 
     return float(r) * f if r else FALLBACK_LIMIT
 
 
-def estimate_bytes(model: str, unknowns: float, cells: float, base: Optional[float] = None, factor: float = 1.0, via_footprint_cells: float = 0.0) -> float:
+def estimate_bytes(model: str, unknowns: float, cells: float, base: Optional[float] = None, factor: float = 1.0,
+                   via_footprint_cells: float = 0.0, *, isolated_fvm: bool = False) -> float:
     """!
     @brief Estimated peak memory of a solve, with the safety factor of the model.
     @details peak = base + safety * factor * k1 t_eff^a N (N / N_REF)^(p - 1). The safety and time factors multiply the part that the solve allocates, not the
@@ -489,6 +499,7 @@ def estimate_bytes(model: str, unknowns: float, cells: float, base: Optional[flo
     @param base Resident bytes of the process (None: baseline_bytes(), the size read once for the process).
     @param factor Multiplier of a time simulation or profile run (TRANSIENT_FACTOR, PROFILE_FACTOR); 1 for a steady solve.
     @param via_footprint_cells Cells of the via footprints of the FVM or FDM (via_cells), count; 0 for no vias, which leaves the estimate unchanged. Ignored by the 3D solid.
+    @param isolated_fvm Opt in only for one independent steady thermal FVM factor. Via surcharges and time multipliers keep the full law.
     @return Bytes.
     @throws KeyError If the model has no law (lumped, analytic).
     """
@@ -509,7 +520,11 @@ def estimate_bytes(model: str, unknowns: float, cells: float, base: Optional[flo
         tc_eff = max(min(tc, float(cells) / tc), 1.0)
         return (baseline_bytes() if base is None else base) + k1c * tc_eff ** ac * nc * (nc / N_REF) ** (pc - 1.0) * sc * FEM_TRANSIENT_FACTOR_CG * via_gain("fem", via_footprint_cells)
     n = max(float(unknowns), 1.0)
-    k1, p, a, safety = _fvm_law(n) if model == "fvm" else CONTINUOUS[model]
+    if model == "fvm":
+        isolated = isolated_fvm and factor == 1.0 and via_footprint_cells == 0.0
+        k1, p, a, safety = _fvm_law(n, isolated_fvm=isolated)
+    else:
+        k1, p, a, safety = CONTINUOUS[model]
     if model == "fem" and n <= FEM_DIRECT_MAX:
         # Up to the direct-solve limit the FEM factorises (SuperLU): more bytes per unknown than the conjugate gradients, and the factor is the whole growth.
         # (a time run has its own law, model "fem_time", with the direct factor up to femcore.FEM_TRANSIENT_DIRECT_MAX, which may be above this steady limit)

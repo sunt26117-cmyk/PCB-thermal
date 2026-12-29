@@ -100,7 +100,7 @@ def matrix_sample(route, row, bench):
     fvm, memory = bench.fvm, bench.memory
     nx, ny = 400, 250
     n = nx*ny
-    estimate = memory.estimate_bytes('fvm', n, n) if route == 'direct' else 0
+    estimate = memory.estimate_bytes('fvm', n, n, isolated_fvm=True) if route == 'direct' else 0
     required = max(estimate, memory.process_rss_bytes() + (128 << 20))
     ok, row['host_budget'] = memory.check_desktop_budget('cpu_benchmark', required)
     hw.require(ok, 'Insufficient memory budget for the thermal grid')

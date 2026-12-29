@@ -429,7 +429,7 @@ def _scheduled_loads(d, notes):
     return _build_periodic_schedule(d, notes)[0]
 
 
-def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False):
+def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False, isolated_fvm=False):
     cells = nx * ny
     ports = len(d.get('sources', []))
     auxiliary = sum(len(branch) for branch in (d.get('packages') or {}).values())
@@ -453,8 +453,10 @@ def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False):
               '迭代参考仅支持无附加节点的稳态整板工况')
         estimate = memory.baseline_bytes() + 2048*nodes + 1024*cells
     else:
+        footprint = memory.via_cells(problem, spacing)
         estimate = memory.estimate_bytes('fvm', nodes, cells, factor=factor,
-                                         via_footprint_cells=memory.via_cells(problem, spacing))
+                                         via_footprint_cells=footprint,
+                                         isolated_fvm=isolated_fvm and not (auxiliary or extra or footprint))
     frames = 0 if d.get('checkOnly') or d.get('fields') is False else (1 if d.get('runMode') == 'steady' else 3)
     cases = ports if d.get('mode') == 'unit' else 1
     estimate += memory.copper_run_bytes(problem) + extra + nodes * (24 * ports + 12 * frames * cases)
@@ -466,7 +468,8 @@ def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False):
     return int(estimate)
 
 
-def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0, _steady_reference=None):
+def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0, _steady_reference=None,
+            isolated_fvm=False):
     # This object is supplied by the in-process verifier only, never a request key.
     use_cg = _steady_reference is not None
     if use_cg:
@@ -510,9 +513,16 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
     w, h = b.width * 1000, b.height * 1000
     cell = d['cell']
     nx, ny = max(2, round(w / cell)), max(2, round(h / cell))
+    # A single direct thermal load. Coupled solves, submodels and caches
+    # also call the budget guard and must keep its default full allowance.
+    isolated = (isolated_fvm and not distributed and circuit is None and not use_cg
+                and d.get('runMode') == 'steady' and d.get('mode') == 'load'
+                and not d.get('focus') and not (d.get('nonlinear') or {}).get('enabled')
+                and not (d.get('electrical') or {}).get('enabled'))
+    budget_options = dict(steady_cg=use_cg, isolated_fvm=isolated)
     if circuit is None:
         check(w * h / cell ** 2 * b.layers < 650000, '网格过密，请增大单元尺寸')
-        check_budget(p, d, b.layers, nx, ny, extra_bytes, steady_cg=use_cg)
+        check_budget(p, d, b.layers, nx, ny, extra_bytes, **budget_options)
         n, L, nx, ny = fvm.unknowns(p, cell)
     else:
         n, L = nx*ny*b.layers, b.layers
@@ -560,7 +570,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
             info['stackup_templates'] = {}
         return info
 
-    estimate = check_budget(p, d, L, nx, ny, extra_bytes, steady_cg=use_cg) if circuit is None else 0
+    estimate = check_budget(p, d, L, nx, ny, extra_bytes, **budget_options) if circuit is None else 0
     info['estimated_bytes'] = estimate
 
     src_rows = d.get('sources') or []
@@ -614,7 +624,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
 
     net = fvm.Network(p, nx, ny)
     if net.nl != L:
-        estimate = info['estimated_bytes'] = check_budget(p, d, net.nl, nx, ny, extra_bytes, steady_cg=use_cg)
+        estimate = info['estimated_bytes'] = check_budget(p, d, net.nl, nx, ny, extra_bytes, **budget_options)
     info['nodes'] = net.K.shape[0]
     dx, dy = w / nx, h / ny
     masks = {}
@@ -743,7 +753,7 @@ def run(d, preview=False):
         return run_electrical(d)
     task_type = 'thermal_steady' if d.get('runMode', 'pulse') == 'steady' else 'thermal_transient'
     with progress.task_scope(task_type):
-        context = prepare(d, False)
+        context = prepare(d, False, isolated_fvm=task_type == 'thermal_steady')
         return solve_prepared(d, context)
 
 

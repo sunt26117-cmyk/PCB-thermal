@@ -2,8 +2,9 @@
 
 Each grid runs in its own interpreter so `peak_rss_bytes` is a true process
 peak, not the residue of an earlier solve.  The estimate is evaluated after
-the real Gerber project is imported and before the FVM network exists, which
-matches `engine.prepare`'s pre-network budget check.
+the real Gerber project is imported and before the FVM network exists. This
+isolated factor includes the physical via couplings. The full engine also
+budgets a via surcharge, ports and output fields separately.
 """
 import argparse
 import json
@@ -30,6 +31,72 @@ def report(name, **values):
     print(name, json.dumps(values, ensure_ascii=False, allow_nan=False), flush=True)
 
 
+def verify_law(fvm, memory):
+    """Exercise the guards and calibration on every platform without a solve."""
+    mib = 1024**2
+    static = 108_000_000 + 94_000_000
+
+    def estimate(n, **kwargs):
+        return memory.estimate_bytes('fvm', n, n / 7, base=static, **kwargs)
+
+    with patch.object(fvm, 'USE_PARDISO', True), patch.object(sys, 'maxsize', 2**63 - 1):
+        assert memory.FVM_PARDISO == (613., 1.374, .79, 1.15)
+        assert memory.FVM_PARDISO_ISOLATED[2:] == (.79, 1.15)
+        lo = 613 * 7**.79 * 70_000 * (70_000 / 500_000)**.374
+        hi = 725 * mib - static
+        exponent = math.log(hi / lo) / math.log(4)
+        previous = 0
+        for n in (17_500, 69_999, 70_000, 70_001, 140_000, 279_999, 280_000, 280_001, 500_000):
+            old = estimate(n)
+            actual = estimate(n, isolated_fvm=True)
+            if 70_000 < n <= 280_000:
+                target = static + 1.15 * lo * (n / 70_000)**exponent
+                assert math.isclose(actual, target, rel_tol=1e-12) and actual < old
+            else:
+                assert actual == old
+            assert actual > previous
+            previous = actual
+        assert int(estimate(280_000, isolated_fvm=True)) >= static + 1.15 * hi
+        for options in (dict(factor=1.3), dict(factor=memory.TRANSIENT_FACTOR),
+                        dict(via_footprint_cells=1), dict(via_footprint_cells=1218 + 1/3)):
+            assert estimate(280_000, isolated_fvm=True, **options) == estimate(280_000, **options)
+        with patch.object(sys, 'maxsize', 2**31 - 1):
+            assert estimate(280_000, isolated_fvm=True) == estimate(280_000)
+        with patch.object(fvm, 'USE_PARDISO', False):
+            assert memory._fvm_law(280_000, isolated_fvm=True) == memory.CONTINUOUS['fvm']
+        for (_, _, n, _, _), historical in zip(CASES, (155.7, 242.1, 724.8)):
+            predicted = int(estimate(n, isolated_fvm=True))
+            assert 1 <= predicted / (historical * mib) <= 1.5
+            assert predicted >= static + 1.15 * max(0., historical * mib - static)
+
+
+def verify_production_budget(memory):
+    """Stop at the real engine's first budget request, before building a mesh."""
+    import engine
+    from verify_submodel import _base_payload
+
+    class AtBudget(Exception):
+        pass
+
+    data = _base_payload(cell=.5, run_mode='steady')
+    data['sources'] = [['Q', 1, 12, 12, 4, 4, 2]]
+
+    def isolated(entry, **changes):
+        with patch.object(memory, 'estimate_bytes', side_effect=AtBudget) as request:
+            try:
+                entry(dict(data, **changes))
+            except AtBudget:
+                return request.call_args.kwargs.get('isolated_fvm', False)
+        raise AssertionError('missing FVM budget check')
+
+    assert isolated(engine.run)
+    assert not isolated(engine.prepare)  # other callers retain the full budget
+    for changes in (dict(runMode='pulse'), dict(mode='unit'), dict(focus=1),
+                    dict(nonlinear=dict(enabled=True)), dict(packages={'Q': [[1., .1]]}),
+                    dict(vias=[[12., 12., .3]])):
+        assert not isolated(engine.run, **changes), changes
+
+
 def measure(cell):
     sys.path.insert(0, str(ROOT / 'solver'))
     import verify_gerber
@@ -41,7 +108,7 @@ def measure(cell):
     active, layers, nx, ny = fvm.unknowns(problem, cell)
     dense = int(layers) * nx * ny
     cells = nx * ny
-    network_estimate = memory.estimate_bytes('fvm', dense, cells)
+    network_estimate = memory.estimate_bytes('fvm', dense, cells, isolated_fvm=True)
     copper = memory.copper_run_bytes(problem)
     estimate = network_estimate + copper
     process = psutil.Process()
@@ -78,7 +145,7 @@ def measure(cell):
     report('MemoryMeasurement', cell_mm=cell, active_unknowns=int(active),
            dense_unknowns=dense, cells=cells, nnz=int(net.K.nnz),
            base_bytes=int(base), copper_bytes=int(copper),
-           growth_bytes=int(network_estimate - base), law=memory._fvm_law(dense),
+           growth_bytes=int(network_estimate - base), law=memory._fvm_law(dense, isolated_fvm=True),
            via_footprint_cells=footprint, engine_via_gain=memory.via_gain('fvm', footprint),
            pre_network_rss_bytes=before_network.rss, pre_network_peak_bytes=before_network.peak_wset,
            pre_factor_rss_bytes=before_factor.rss, pre_factor_peak_bytes=before_factor.peak_wset,
@@ -100,6 +167,9 @@ def main():
     sys.path.insert(0, str(ROOT / 'solver'))
     from pcbthermal import fvm, memory
 
+    verify_law(fvm, memory)
+    verify_production_budget(memory)
+    print('PASS MEMORY_PARDISO_LAW')
     if not fvm.USE_PARDISO:
         print('SKIP MEMORY_PARDISO (Intel MKL Pardiso is not active)')
         return

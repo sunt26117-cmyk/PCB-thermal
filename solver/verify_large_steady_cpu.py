@@ -151,15 +151,24 @@ def native(path, threads):
             closing(FrozenFactor(NS(iterative=True), 0)) as factor:
         factor.native_stats = stats
         factor.begin_fixed_steady()
+        active_solves = 0
         for i in range(4):
             x = target*(1.+i*.01)
             rhs = matrix @ x
+            before_iterations = factor.cg_iterations
             computed = factor.solve(matrix, rhs[:, None], None, initial[:, None]).ravel()
+            active_solves += int(factor.cg_iterations > before_iterations)
+            if factor.cg_iterations == before_iterations:
+                assert 'actual_threads' not in stats
+            else:
+                assert stats['actual_threads'] == threads
             error = max(error, float(abs(computed-x).max()))
             assert np.linalg.norm(rhs-matrix @ computed) <= 1e-10*(1+np.linalg.norm(rhs))
         assert not initial.any() and error < 1e-8
         assert stats['calls'] == 4 and stats['setups'] == 1 and 'fallback' not in stats
-        assert stats['team_samples'] == 4 and stats['min_observed_threads'] == threads, stats
+        assert active_solves > 0 and stats['team_samples'] == stats['amg_samples'] == active_solves, stats
+        assert stats.get('zero_iterations', 0) == 4 - active_solves, stats
+        assert stats['min_observed_threads'] == threads and stats['team_source'] == 'preconditioner', stats
         assert factor.cg_info['method'] == 'amgcl' and factor.cg_info['k_steady_used'] > 0
         print('Native steady', n, stats, 'max error', error, 'true residual', factor.cg_residual,
               'history uses', factor.cg_info['k_steady_used'], 'peak RSS', memory.peak_rss_bytes())
