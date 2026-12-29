@@ -24,6 +24,7 @@ jobs:
       - run: python -m pip install numpy scipy shapely psutil threadpoolctl
       - run: npm run lint
       - run: npm run check:frozen-browser
+      - run: python -B scripts/compare-si-waveforms.py --self-test
       - run: npm test
       - run: npm run test:core
       - run: npm run test:geometry4d1
