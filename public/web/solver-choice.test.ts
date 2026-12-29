@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { migrateProjectV061 } from './physics-utils.js';
-import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption } from './electrical-utils.js';
+import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption, sourceEdgeResultLabel } from './electrical-utils.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother, autoTimeStepLabel,
   actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings,
@@ -103,6 +103,18 @@ test('source edge detail is opt-in for desktop Gerber smart or region solves onl
     if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
     else Reflect.deleteProperty(globalThis, 'window');
   }
+});
+
+test('source edge detail reports actual overlap pitch separately from registered native pixels', () => {
+  const overlap = {active:true, method:'overlap', pitch_mm:[.0625,.0625], step_mm:.0625,
+    mixed_cells:12, selected_cells:36, promoted_cells:29};
+  assert.equal(sourceEdgeResultLabel(overlap), '按面积交叠补细 29 个基础格 · 小格 62.5 μm · 原图分辨率不变');
+  assert.match(sourceEdgeResultLabel({...overlap, pitch_mm:[.06125,.0625]}), /61.25 × 62.5 μm/);
+  assert.match(sourceEdgeResultLabel({...overlap, pitch_mm:undefined}), /62.5 μm/);
+  assert.equal(sourceEdgeResultLabel({active:true, native_mm:.1, promoted_cells:4}), '4 个基础格细化至 100 μm');
+  assert.equal(sourceEdgeResultLabel({...overlap, active:false, reason:'内存不足'}), '内存不足');
+  assert.equal(sourceEdgeResultLabel({active:false}), '沿用原网格');
+  for (const invalid of [null, {}, {active:'true'}]) assert.equal(sourceEdgeResultLabel(invalid), '');
 });
 
 test('GPU extension and load focus require explicit flags on a native smart pulse', () => {

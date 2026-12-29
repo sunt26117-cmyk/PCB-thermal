@@ -556,6 +556,22 @@ export function highLossResultLabel(status) {
   ].filter(Boolean).join(' · ');
 }
 
+export function sourceEdgeResultLabel(status) {
+  if (!status || typeof status.active !== 'boolean') return '';
+  if (!status.active) return (typeof status.reason === 'string' && status.reason.trim()) || '沿用原网格';
+  const count = Number.isInteger(status.promoted_cells) && status.promoted_cells >= 0
+    ? `${status.promoted_cells.toLocaleString('zh-CN')} 个基础格` : '';
+  const positive = n => Number.isFinite(n) && n > 0;
+  if (status.method === 'overlap') {
+    const pitch = status.pitch_mm;
+    const steps = Array.isArray(pitch) && pitch.length === 2 && pitch.every(positive)
+      ? pitch : [status.step_mm].filter(positive);
+    const size = [...new Set(steps.map(mm => +(mm * 1000).toFixed(3)))].join(' × ');
+    return [`按面积交叠补细 ${count}`.trim(), size && `小格 ${size} μm`, '原图分辨率不变'].filter(Boolean).join(' · ');
+  }
+  return positive(status.native_mm) ? `${count}细化至 ${+(1000 * status.native_mm).toFixed(2)} μm` : '已启用';
+}
+
 export function sourcePatchResultLabel(status) {
   if (!status || typeof status !== 'object') return '';
   const reason = typeof status.reason === 'string' ? status.reason.trim() : '';

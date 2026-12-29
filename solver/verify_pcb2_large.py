@@ -59,7 +59,7 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
             current_A=8., mos_W=1., heat_s=2., cool_s=2., steps=12, load_focus=True,
             auto_time_step=True, max_level=2, max_extra_level=2, electrical_cell_mm=.2,
             history=False, balanced_focus=False, solver=None, protect_high_loss=False, quick_estimate=False,
-            metal_event_check=False):
+            metal_event_check=False, source_edge_detail=False):
     """Build a fresh production request. No DLL paths or saved worker settings."""
     require(route in ROUTES and mode in ('pulse', 'steady'), 'Invalid route or mode')
     if solver is None:
@@ -134,6 +134,9 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
         cfg['adaptive_mesh']['balanced_focus'] = True
     if protect_high_loss:
         cfg['adaptive_mesh']['protect_high_loss'] = True
+    if source_edge_detail:
+        require(not balanced_focus, 'Source-edge refinement is incompatible with balanced focus')
+        cfg['adaptive_mesh']['source_edge_detail'] = True
     if route == 'fast' or quick_estimate:
         require(mode == 'pulse' and auto_time_step, 'Fast stepping needs automatic pulse timesteps')
         cfg['fast_auto_step'] = True
@@ -327,6 +330,10 @@ def measure(data, route, report_path, *, preflight=False, case_conditions=None):
         reason = reason or check_cpu_auto(report)
         if report['conditions'].get('enclosure'):
             reason = reason or check_fixed_probes(trials)
+    if data['electrical']['adaptive_mesh'].get('source_edge_detail'):
+        detail = report['refinement']['source_edge_detail'] = grid.get('source_edge_detail') or {}
+        if detail.get('active') is not True:
+            reason = reason or detail.get('reason') or 'Requested source-edge detail was not active'
     if data['electrical']['adaptive_mesh'].get('protect_high_loss'):
         loss = report['refinement']['protect_high_loss'] = grid.get('protect_high_loss') or {}
         if loss.get('active') is not True:
@@ -353,7 +360,7 @@ def measure(data, route, report_path, *, preflight=False, case_conditions=None):
     return report
 
 
-def compare(left, right, *, protect_high_loss=False):
+def compare(left, right, *, protect_high_loss=False, source_edge_detail=False):
     """Compare identical loads and meshes. Fast stepping may change accepted times."""
     from contextlib import ExitStack
     import numpy as np
@@ -372,6 +379,10 @@ def compare(left, right, *, protect_high_loss=False):
             r = json.loads(path.read_bytes())
             require(r['status'] == 'measured' and r['large'] and r['metrics']['resolved'],
                     'Only resolved large-board measurements can be compared')
+            detail = r['conditions'].get('mesh_request', {}).get('source_edge_detail')
+            if source_edge_detail or detail:
+                require(detail is True and (r['refinement'].get('source_edge_detail') or {}).get('active') is True,
+                        'Missing requested source-edge detail')
             requested = r['conditions'].get('mesh_request', {}).get('protect_high_loss')
             if protect_high_loss or requested:
                 require(requested is True and (r['refinement'].get('protect_high_loss') or {}).get('active') is True,
@@ -461,6 +472,7 @@ def main():
     parser.add_argument('--history', action='store_true')
     parser.add_argument('--balanced-focus', action='store_true')
     parser.add_argument('--protect-high-loss', action='store_true', help='Protect high-loss pixels and one ring on CPU')
+    parser.add_argument('--source-edge-detail', action='store_true', help='Refine copper edges near heat sources')
     args = vars(parser.parse_args())
     board, dest, preflight = args.pop('board'), args.pop('report'), args.pop('preflight')
     pair = args.pop('compare')
@@ -476,7 +488,8 @@ def main():
     report = dict(status='failed', route=args['route'])
     try:
         if pair:
-            report = compare(*pair, protect_high_loss=args['protect_high_loss'])
+            report = compare(*pair, protect_high_loss=args['protect_high_loss'],
+                             source_edge_detail=args['source_edge_detail'])
         else:
             data = payload(board, **args)
             report['board_sha256'] = sha256(board.read_bytes()).hexdigest()

@@ -82,6 +82,7 @@ import {
   activeNetwork,
   revalidateElectricalPorts,
   buildElectricalPayload,
+  sourceEdgeResultLabel,
   sourcePatchCandidate,
   sourcePatchResultLabel,
   highLossCandidate,
@@ -4653,6 +4654,7 @@ function renderElectricalResults() {
   const actualBackend = actualTransientBackend(el);
   const clock = rt.action === 'coupled' && !st.result.stale
     ? autoTimeStepLabel(st.result.data?.nonlinear_log?.transient) : '';
+  const sourceEdge = sourceEdgeResultLabel(el.adaptive_mesh?.source_edge_detail);
   const sourcePatch = sourcePatchResultLabel(el.adaptive_mesh?.source_patch_detail);
   const highLoss = highLossResultLabel(el.adaptive_mesh?.protect_high_loss);
 
@@ -4683,9 +4685,7 @@ function renderElectricalResults() {
         ? `已合并远处均匀格 · 平面叶格 ${el.adaptive_mesh.load_focus.before_leaves.toLocaleString()} → ${el.adaptive_mesh.load_focus.after_leaves.toLocaleString()}`
         : `已启用 · ${el.performance.thermal_nodes.toLocaleString()} 个板内节点`)
       : (el.adaptive_mesh.load_focus.reason || '沿用原网格') } : null,
-    el.adaptive_mesh?.source_edge_detail ? { label: '热源铜边', val: el.adaptive_mesh.source_edge_detail.active
-      ? `${el.adaptive_mesh.source_edge_detail.promoted_cells.toLocaleString()} 个基础格细化至 ${+(1000 * el.adaptive_mesh.source_edge_detail.native_mm).toFixed(2)} μm`
-      : (el.adaptive_mesh.source_edge_detail.reason || '沿用原网格') } : null,
+    sourceEdge ? { label: '热源铜边', val: sourceEdge } : null,
     sourcePatch ? { label: '热源局部重采样', val: sourcePatch } : null,
     el.thermal_mesh === 'quadtree' && !actualBackend.startsWith('GPU · ')
       ? { label: '自适应线性求解', val: adaptiveResultSolver(el) }

@@ -951,7 +951,7 @@
               </div>
               <div id="elSourceEdgePanel" hidden>
                 <label class="check-label"><input id="elSourceEdge" type="checkbox" aria-describedby="elSourceEdgeNote"> 细化热源附近的铜边（实验）</label>
-                <p class="note-hint" id="elSourceEdgeNote">在器件和铜耗热点附近细化到原图像素，并修正铜边热接触。基础格需与 4 × 4 原图像素对齐。内存不足时优先撤销这项细化。</p>
+                <p class="note-hint" id="elSourceEdgeNote">基础格与原图像素的边长比为 1 至 4 之间的非整数（如 2.5）时，在热源附近补细铜和基材都占有面积的格子及邻格，原图分辨率不变。仅当基础格与 4 × 4 原图像素对齐时，才细化到原图像素并修正铜边热接触。超出网格预算时会撤销这项细化。</p>
               </div>
               <div id="elSourcePatchPanel" hidden>
                 <label class="check-label"><input id="elSourcePatch" type="checkbox" aria-describedby="elSourcePatchNote"> 热源局部重采样（实验）</label>

@@ -39,6 +39,12 @@ class RestoredCPU(unittest.TestCase):
         self.assertIs(estimate['electrical'].pop('fast_auto_step'), True)
         self.assertIs(estimate['electrical'].pop('quick_estimate'), True)
         self.assertEqual(auto, estimate)
+        overlap = pcb.payload(self.board, route='cpu-auto', source_edge_detail=True)
+        self.assertIs(pcb.conditions(overlap)['mesh_request']['source_edge_detail'], True)
+        self.assertIs(overlap['electrical']['adaptive_mesh'].pop('source_edge_detail'), True)
+        self.assertEqual(auto, overlap)
+        with self.assertRaisesRegex(ValueError, 'balanced focus'):
+            pcb.payload(self.board, route='cpu-auto', source_edge_detail=True, balanced_focus=True)
         for changes in (dict(mode='steady'), dict(solver='cg'), dict(auto_time_step=False), dict(history=True)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 pcb.payload(self.board, route='cpu-auto', **changes)

@@ -4,7 +4,8 @@
   python -B scripts/pcb2-mesh-report.py --self-test [--output NEW_PRIVATE_DIR]
 
 Use --balanced-focus for post-balance merging or --protect-high-loss for
-cold high-loss coverage. These options can be combined.
+cold high-loss coverage. Use --source-edge-detail to check the copper edge
+splits around sources instead of --balanced-focus.
 Both generated files contain board geometry. Keep them outside the repository.
 """
 import argparse
@@ -176,6 +177,16 @@ def inspect_mesh(data, probe, snap, *, synthetic=False):
             coverage = result['high_loss_cover'] = check_high_loss_cover(mesh, high)
             require(all(loss[k] == v for k, v in coverage.items()) and areas['high']['max_mm'] <= base+1.e-12,
                     'High-loss coverage disagrees with the actual mesh')
+    if data['electrical']['adaptive_mesh'].get('source_edge_detail'):
+        detail = probe.get('source_edge_detail')
+        require(isinstance(detail, dict) and isinstance(detail.get('active'), bool),
+                'Missing source-edge telemetry')
+        if detail['active'] and detail.get('method') == 'overlap':
+            require(mesh.extra_level == 2 and mesh.source_edge_mask is None
+                    and np.allclose(mesh.pitch*1000., detail['pitch_mm'], rtol=1.e-12, atol=0.)
+                    and 0 < detail['mixed_cells'] <= detail['selected_cells'],
+                    'Source-edge telemetry does not match the actual leaf lattice')
+        result['source_edge_detail'] = detail
     owner = _owner(mesh)
     valid = owner >= 0
     tile = np.zeros(mesh.shape, dtype='u1')
@@ -202,7 +213,9 @@ def main():
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument('--board', type=Path)
     mode.add_argument('--self-test', action='store_true')
-    p.add_argument('--balanced-focus', action='store_true')
+    detail = p.add_mutually_exclusive_group()
+    detail.add_argument('--balanced-focus', action='store_true')
+    detail.add_argument('--source-edge-detail', action='store_true')
     p.add_argument('--protect-high-loss', action='store_true')
     p.add_argument('--output', type=Path, help='New private directory outside this checkout')
     args = p.parse_args()
@@ -213,7 +226,10 @@ def main():
         if dest == ROOT or ROOT in dest.parents or dest.exists():
             p.error('Choose a new private directory outside the repository')
     d = tiny_board() if args.self_test else payload(args.board, balanced_focus=args.balanced_focus,
+                                                    source_edge_detail=args.source_edge_detail,
                                                     protect_high_loss=args.protect_high_loss)
+    if args.self_test and args.source_edge_detail:
+        d['electrical']['adaptive_mesh']['source_edge_detail'] = True
     if args.self_test and args.balanced_focus:
         d['electrical']['adaptive_mesh']['balanced_focus'] = True
     if args.self_test and args.protect_high_loss:
@@ -280,7 +296,7 @@ details{padding:14px 18px;margin:10px 0}summary{cursor:pointer;font-weight:600}d
 <div class="row"><h2>各级叶元</h2><small id="nodes"></small></div><div id="hist"></div><hr>
 <h2>关键区域覆盖</h2><table><thead><tr><th>区域</th><th>叶元数</th><th>边长范围</th><th id="fine"></th></tr></thead><tbody id="regions"></tbody></table>
 <p class="muted" id="definition"></p><div class="focus"><div id="loss"></div><p class="muted" id="warning"></p></div></aside></div>
-<details open><summary>检查范围与分辨率</summary><p id="quality"></p><p id="focus"></p><p id="protection"></p><p id="model"></p>
+<details open><summary>检查范围与分辨率</summary><p id="quality"></p><p id="focus"></p><p id="protection"></p><p id="sourceEdge"></p><p id="model"></p>
 <p id="method"></p><p id="hash" class="muted"></p></details>
 <details><summary>导入和网格提示</summary><ul id="notes"></ul></details>
 </main>
@@ -314,6 +330,13 @@ if(unresolved||K.residual_islands)$("warning").className="warn";
 text("quality","共检查 "+fmt(R.faces)+" 个实际连接面，另有 "+fmt(K.omitted_faces)+" 个省略面。各层未解析像素按层序为 "+K.unresolved_pixels_by_layer.join(" / ")+"，切断像素为 "+K.cut_pixels_by_layer.join(" / ")+"。");
 text("focus","工况分区"+(R.load_focus?.active?"已启用":"未启用")+ "。"+(R.load_focus?.reason||"")+(K.budget_fallback?"　预算回退 "+K.budget_fallback:""));
 const protection=R.protect_high_loss;
+const detail=R.source_edge_detail;
+if(!detail)$("sourceEdge").hidden=true;
+else if(!detail.active)text("sourceEdge","热源铜边细化未启用。"+(detail.reason||""));
+else{
+ const method=detail.method==="overlap"?"按交叠面积查出 "+fmt(detail.mixed_cells)+" 个混合基础格。":"铜边细化采用对齐的 4 × 4 原图像素。";
+ text("sourceEdge",method+"热源附近共提升 "+fmt(detail.promoted_cells)+" 个基础格的目标等级，最小步长 "+mm(detail.step_mm??detail.native_mm)+" mm。");
+}
 text("protection",protection?.active?"高铜耗保护已启用。"+fmt(protection.power_pixels)+" 个高铜耗像素覆盖 "+fmt(protection.base_cells)+" 个基础格，外扩 "+protection.halo+" 圈后共保护 "+fmt(protection.protected_cells)+" 个基础格。":"高铜耗保护未启用。"+(protection?.reason||""));
 text("model","以下为基准假设。环境 "+C.ambient_C+" °C，铜厚 "+C.cu_um.join(" / ")+" µm，铜图像素 "+mm(V.raster)+" mm。仅做冷态电气和网格检查，未求解温度或脉冲，不代表实测负载、温升或额定电流。");
 text("method","选中网络覆盖端口相连的全部导体，含弱流分支。高铜耗按 1 A 网格种子的各层铜箔损耗密度之和取正值前 10%（含并列）。当前冷态 P90 约 "+(R.p90_W_mm2*1000).toPrecision(4)+" mW/mm²，峰值 "+(R.peak.sum_W_mm2*1000).toPrecision(4)+" mW/mm²。统计取像素与叶元的正面积交叠。热源按实际非零注热单元计，过孔邻域按孔缘外扩 "+mm(R.via_margin_mm)+" mm 计，共 "+R.via_count+" 孔，选中 "+R.selected_vias+" 孔。");

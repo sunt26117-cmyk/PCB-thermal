@@ -1210,8 +1210,70 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                 omitted_faces=omitted_faces)
 
 
+def _overlap_edge_targets(problem, rt, shape, boxes, pad, halo):
+    """Find cut cells in source windows even when pixel centres miss a sliver.
+
+    Only split leaf targets. The new cells are not registered image pixels:
+    keep the ordinary shared-face channels and never use the 4:1 grey-tip law.
+    """
+    ny, nx = shape
+    board = problem.board
+    pitch = np.array([board.width / nx, board.height / ny])
+    window = np.zeros(shape, dtype=bool)
+    for lo, hi in boxes:
+        left, bottom = np.maximum(0, np.floor((lo-pad)/pitch)).astype(np.intp)
+        right, top = np.minimum([nx, ny], np.ceil((hi+pad)/pitch)).astype(np.intp)
+        if right > left and top > bottom:
+            window[bottom:top, left:right] = True
+
+    def spans(count, spacing, pixels, origin):
+        # The tree fits the actual extent. Snap shared endpoints before taking
+        # floor/ceil, including cancellation in the bottom row of a cropped map.
+        edges = (np.arange(count+1)*spacing*1000. - origin)/rt.pitch
+        rounded = np.rint(edges)
+        edges = np.where(abs(edges-rounded) <= 8*np.spacing(float(pixels)), rounded, edges)
+        low = np.clip(np.floor(edges[:-1]).astype(np.intp), 0, pixels-1)
+        high = np.clip(np.ceil(edges[1:]).astype(np.intp)-1, 0, pixels-1)
+        return low, high
+
+    x0, x1 = spans(nx, pitch[0], rt.nx, 0.)
+    y0, y1 = spans(ny, pitch[1], rt.ny, rt.y_origin)
+    uncertain = {int(item['layer'])-1 for item in getattr(rt, 'conflicts', ())
+                 if item.get('unresolved') and item.get('kind') == 'gerber_subresolution'}
+    mixed = np.zeros_like(window)
+    # A cell spans at most five pixels on each axis. Bound gathers even when
+    # the union of source windows covers the board. Repeat the last valid index
+    # for shorter runs, preserving both any() and all().
+    dx = np.arange(1+int((x1-x0).max()))
+    dy = np.arange(1+int((y1-y0).max()))
+    stride = max(1, 32768//nx)
+    for start in range(0, ny, stride):
+        stop = min(ny, start+stride)
+        row, col = np.nonzero(window[start:stop])
+        if not len(row):
+            continue
+        row += start
+        xs = np.minimum(x0[col, None]+dx, x1[col, None])[:, None, :]
+        ys = np.minimum(y0[row, None]+dy, y1[row, None])[:, :, None]
+        for layer, plane in enumerate(rt.foil):
+            if layer in uncertain and rt.unresolved_mask[layer, ys, xs].any():
+                raise ValueError(f'第 {layer+1} 层热源窗口存在低于铜图分辨率的 Gerber 特征，'
+                                 '请减小 pixel_mm 并重新核对铜间隙')
+            cells = plane[ys, xs]
+            mixed[row, col] |= cells.any((1, 2)) & ~cells.all((1, 2))
+    if not mixed.any():
+        return None, dict(active=False, reason='热源窗口内没有铜与基材交叠的基础格')
+    # A single base-cell ring covers both requested fine-grid halo widths.
+    selected = binary_dilation(mixed, np.ones((3, 3), bool))
+    fine_mm = pitch*1000./4.
+    return selected, dict(active=True, method='overlap', windows=len(boxes), halo=halo,
+                          pad_mm=float(pad*1000.), pitch_mm=fine_mm.tolist(),
+                          step_mm=float(fine_mm.max()), mixed_cells=int(mixed.sum()),
+                          selected_cells=int(selected.sum()))
+
+
 def source_edge_targets(problem, rt, base, shape, halo, refine=(), refine_radius=0.):
-    """Optional native copper-edge detail around heat sources on a registered 4:1 raster.
+    """Optional copper-edge detail around heat sources.
 
     Base pitch and halo radii are separate. A board thickness of lateral
     spread is a geometric selection heuristic, not a temperature estimate.
@@ -1222,17 +1284,21 @@ def source_edge_targets(problem, rt, base, shape, halo, refine=(), refine_radius
         return None, dict(active=False, reason=reason)
 
     ny, nx = shape
-    if (rt is None or (rt.ny, rt.nx) != (4*ny, 4*nx) or
-            abs(rt.y_origin) > 1e-9 or abs(rt.pitch*4e-3-base) > 1e-12 or
-            abs(ny*base-problem.board.height) > 1e-12 or
-            abs(nx*base-problem.board.width) > 1e-12):
-        return empty('需要与基础格对齐的 4 × 4 原始像素')
     boxes = [(h.polygon.min(axis=0), h.polygon.max(axis=0)) for h in problem.heaters]
     boxes.extend((np.asarray(point)-refine_radius, np.asarray(point)+refine_radius)
                  for point in refine)
     if not boxes:
         return empty('未指定热源或加密点')
     pad = max(2*base, problem.board.total_thickness())
+    if (rt is None or (rt.ny, rt.nx) != (4*ny, 4*nx) or
+            abs(rt.y_origin) > 1e-9 or abs(rt.pitch*4e-3-base) > 1e-12 or
+            abs(ny*base-problem.board.height) > 1e-12 or
+            abs(nx*base-problem.board.width) > 1e-12):
+        if rt is not None:
+            ratio = base*1000./rt.pitch
+            if 1. < ratio < 4. and abs(ratio-round(ratio)) > 8*np.spacing(ratio):
+                return _overlap_edge_targets(problem, rt, shape, boxes, pad, halo)
+        return empty('基础格需与 4 × 4 原图像素对齐，或边长为 1 至 4 个原图像素之间的非整数')
     tile = np.zeros(shape, bool)
     pad_px = halo+1
     uncertain = {int(item['layer'])-1 for item in getattr(rt, 'conflicts', ())
@@ -1480,7 +1546,8 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
         # Use exactly the unpartitioned grid when plan, topology validation
         # or the partitioned build declined. Never relax the same patch twice.
         selected = quadrant_targets
-        if selected is None and detail_mask is not None and not (rings or zones or via_targets):
+        registered_detail = detail_mask is not None and detail.get('method') != 'overlap'
+        if selected is None and registered_detail and not (rings or zones or via_targets):
             selected = source_quadrants(problem, raster_topology, step_base, original_targets,
                                         detail_mask, halo, detail, refine, refine_radius, contact_boxes)
         use_l1 = boxes_l1 if extra_level >= 1 else []
@@ -1498,7 +1565,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
             )
             if source_edge_detail:
                 mesh.source_edge_detail = detail
-                mesh.source_edge_mask = detail_mask
+                mesh.source_edge_mask = detail_mask if registered_detail else None
             if raster_kernels is not None:
                 mesh.raster_kernels = raster_kernels
             if source is not None and raster_topology is not None and allow_coarse_raster:

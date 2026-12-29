@@ -181,6 +181,7 @@ def _publish_prepared_mesh(ctx, mode, spacing, pause):
     payload = dict(mesh=mode, board_nodes=count, nodes=count, fine_cell_mm=float(spacing),
                    prepare_seconds=meta.get('prepare_seconds', {}),
                    raster_cpu=meta.get('raster_cpu', {}), load_focus=meta.get('load_focus'),
+                   source_edge_detail=meta.get('source_edge_detail'),
                    protect_high_loss=meta.get('protect_high_loss'))
     payload.update(_mesh_overlay(net))
     if 'grid_shape' in payload and meta.get('reason'):
@@ -437,6 +438,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                     cold_loss_W=float(watts), current_A=float(rated), reason=(meta or {}).get('reason') or '',
                     budget_fallback=(meta or {}).get('budget_fallback'),
                     load_focus=(meta or {}).get('load_focus'),
+                    source_edge_detail=(meta or {}).get('source_edge_detail'),
                     protect_high_loss=(meta or {}).get('protect_high_loss'), **_mesh_overlay(net),
                     probe_s=perf_counter()-start)
     mesh_wait_s = 0.

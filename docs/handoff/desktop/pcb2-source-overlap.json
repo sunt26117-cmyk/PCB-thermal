@@ -1,0 +1,152 @@
+{
+  "cases": {
+    "base": {
+      "rows": 869664,
+      "leaves": 144944,
+      "nnz": 6013702,
+      "raw_peak_C": 52.74875204079434,
+      "load_W": 0.16589474860160247,
+      "max_drop_mV": 20.736843574193163,
+      "steps": 162,
+      "max_balance_W": 4.0749625895841746e-12,
+      "power_error_W": 0.0,
+      "peak_rss_bytes": 1399779328.0,
+      "mean_active_cores": 1.6121547484539664,
+      "wall_s": 225.17457039600413,
+      "min_threads": 2,
+      "main_thread_samples": 324,
+      "cell_mm": 1,
+      "level": 2,
+      "refinement": null
+    },
+    "dense": {
+      "rows": 1122462,
+      "leaves": 187077,
+      "nnz": 7845218,
+      "raw_peak_C": 53.139602787002794,
+      "load_W": 0.16597916775470814,
+      "max_drop_mV": 20.747395972820733,
+      "steps": 161,
+      "max_balance_W": 2.4851232183209504e-12,
+      "power_error_W": 0.0,
+      "peak_rss_bytes": 1765130240.0,
+      "mean_active_cores": 1.7196424933284187,
+      "wall_s": 307.6636888380017,
+      "min_threads": 2,
+      "main_thread_samples": 322,
+      "cell_mm": 1.6,
+      "level": 3,
+      "refinement": null
+    },
+    "overlap": {
+      "rows": 1261848,
+      "leaves": 210308,
+      "nnz": 8640718,
+      "raw_peak_C": 53.161553540918035,
+      "load_W": 0.16591855858617904,
+      "max_drop_mV": 20.73981982480141,
+      "steps": 159,
+      "max_balance_W": 3.5980107782052073e-12,
+      "power_error_W": 0.0,
+      "peak_rss_bytes": 1913438208.0,
+      "mean_active_cores": 1.7741548368796798,
+      "wall_s": 409.4346488559968,
+      "min_threads": 2,
+      "main_thread_samples": 318,
+      "cell_mm": 1,
+      "level": 2,
+      "refinement": {
+        "active": true,
+        "method": "overlap",
+        "windows": 27,
+        "halo": 2,
+        "pad_mm": 1.5999999999999999,
+        "pitch_mm": [
+          0.0625,
+          0.0625
+        ],
+        "step_mm": 0.0625,
+        "mixed_cells": 1968,
+        "selected_cells": 4487,
+        "promoted_cells": 4487,
+        "corner_pixels": 0,
+        "straight_pixels": 0
+      }
+    }
+  },
+  "pairs": {
+    "base vs dense": {
+      "raw_peak_K": 0.39085074620845006,
+      "common_1mm_4_layers": {
+        "max_K": 2.71523380279541,
+        "p95_K": 0.14402611255645736,
+        "rms_K": 0.09085430177886346,
+        "n": 19184,
+        "over_1K": 14
+      },
+      "by_layer_max_K": [
+        2.71523380279541,
+        1.4668936729431152,
+        0.7929000854492188,
+        0.8305253982543945
+      ],
+      "six_probes": {
+        "max_K": 0.3271512045644478,
+        "p95_K": 0.29604321222052654,
+        "rms_K": 0.20527660833073758,
+        "n": 6,
+        "over_1K": 0
+      },
+      "drop_mV": 0.010552398627570625
+    },
+    "base vs overlap": {
+      "raw_peak_K": 0.41280150012369177,
+      "common_1mm_4_layers": {
+        "max_K": 2.774158477783203,
+        "p95_K": 0.052950382232665925,
+        "rms_K": 0.06014539820083343,
+        "n": 19184,
+        "over_1K": 11
+      },
+      "by_layer_max_K": [
+        2.774158477783203,
+        1.5018272399902344,
+        0.5253598690032959,
+        0.6392822265625
+      ],
+      "six_probes": {
+        "max_K": 0.33839937229671335,
+        "p95_K": 0.28145770755398125,
+        "rms_K": 0.15310003472449107,
+        "n": 6,
+        "over_1K": 0
+      },
+      "drop_mV": 0.0029762506082455786
+    },
+    "dense vs overlap": {
+      "raw_peak_K": 0.021950753915241705,
+      "common_1mm_4_layers": {
+        "max_K": 0.9302825927734375,
+        "p95_K": 0.09093992710113508,
+        "rms_K": 0.056672417359726536,
+        "n": 19184,
+        "over_1K": 0
+      },
+      "by_layer_max_K": [
+        0.9302825927734375,
+        0.7522683143615723,
+        0.6132392883300781,
+        0.4524097442626953
+      ],
+      "six_probes": {
+        "max_K": 0.19560663114363663,
+        "p95_K": 0.17562362795069486,
+        "rms_K": 0.11217320289407255,
+        "n": 6,
+        "over_1K": 0
+      },
+      "drop_mV": 0.007576148019325046
+    }
+  },
+  "scope": "Private PCB2, 2 s reconstructed test. 1 mm production projection, not a converged native reference. Linux two-core quota, one run per case with shared host load. Time not suitable for speedup claims."
+}
