@@ -127,9 +127,20 @@ def protected(args, net, merged, audit):
         center = np.array([port['x_mm'], port['y_mm']])
         half = .5*np.array([port['w_mm'], port['h_mm']])
         box(center-half, center+half, 0.)
-    for rows, pad in ((data['sources'], 8*fine), (data['probes'], 2*fine)):
-        for _, _, x, y, w, h, *_ in rows:
-            box(np.array([x-w/2, y-h/2]), np.array([x+w/2, y+h/2]), pad)
+    for _, _, x, y, w, h in data['probes']:
+        box(np.array([x-w/2, y-h/2]), np.array([x+w/2, y+h/2]), 2*fine)
+    # Independent box-to-box clearance in the same square metric as the
+    # thermal source guard. Retain only aggregated distances in reports.
+    centers = mesh.centers*1000.
+    half = mesh.size[:, None]*mesh.pitch*500.
+    clearance = np.full(len(merged), np.inf)
+    peak = max(power/(w*h) for _, _, _, _, w, h, power in data['sources'])
+    for _, _, x, y, w, h, watts in data['sources']:
+        weight = np.sqrt(watts/(w*h)/peak) if peak > 0 else 0.
+        gap = np.maximum(0., (abs(centers-[x, y])-half-[w/2, h/2]).max(axis=1))
+        require((gap[merged] > max(w, h, (4+4*weight)*fine)).all(), 'Heater halo overlap')
+        np.minimum(clearance, gap, out=clearance)
+    audit['minimum_merged_source_gap_mm'] = float(clearance[merged].min())
 
     unsafe = (rt.cut_pixels | rt.unresolved_mask).any(0)
     high = np.zeros_like(unsafe)
@@ -157,9 +168,10 @@ def protected(args, net, merged, audit):
     require(len(net.links.via_records) == len(problem.vias), 'Missing via footprint')
     audit.update(via_records=len(net.links.via_records), capacity_J_K=float(net.C.sum()),
                  protected_merges=0, residual_islands=mesh.residual_multi_island)
+    return clearance
 
 
-def preflight(data):
+def preflight(data, *, include_clearance=False):
     """Read-only capture of the two meshes in one production mesh build."""
     snapshot, audit = {}, {}
     plan, merge, mapping = load_focus.plan, load_focus.merge_balanced, Circuit.map_to_heat
@@ -177,7 +189,7 @@ def preflight(data):
         require('original' in snapshot and hasattr(net, 'mesh'), 'Balanced mesh unavailable')
         old = snapshot['original']
         parent, merged = geometry(old, net, audit)
-        protected(snapshot['args'], net, merged, audit)
+        snapshot['clearance'] = protected(snapshot['args'], net, merged, audit)
         snapshot['parent'] = parent
         layers = len(net.C)
         base = SimpleNamespace(mesh=old, ny=net.ny, nx=net.nx,
@@ -191,6 +203,8 @@ def preflight(data):
         probe = probe_solver(data)
     require(probe['load_focus']['active'] and probe['mesh'] == 'quadtree', 'Unexpected mesh fallback')
     audit.update(load_focus=probe['load_focus'], nnz=probe['nnz'], cold_loss_W=probe['cold_loss_W'])
+    if include_clearance:
+        return audit, snapshot['parent'], snapshot['clearance']
     return audit, snapshot['parent']
 
 
@@ -202,7 +216,38 @@ def _delta(a, b):
                 hotspot_K=abs(float(a.max())-float(b.max())))
 
 
-def compare(paths, checksum, expected, audit, parent):
+def _position_groups(full, focused, parent, clearance=None):
+    """Count XY sites once across all thermal layers, before any display averaging."""
+    merged = np.bincount(parent) == 4
+    changed = merged[parent]
+    ids = np.flatnonzero(changed)
+    children = ids[np.argsort(parent[ids])].reshape(-1, 4)
+    # All four children of a contracted group are full squares of equal
+    # volume within a layer. Their mean separates representation error
+    # from the difference at the common parent scale.
+    values = full[:, children]
+    diff = abs(full-focused[:, parent])
+    layer, leaf = np.unravel_index(diff.argmax(), diff.shape)
+    result = dict(merged_max_K=float(diff[:, changed].max()),
+                  unmerged_max_K=float(diff[:, ~changed].max()),
+                  parent_mean_max_K=float(abs(values.mean(axis=2)-focused[:, merged]).max()),
+                  original_span_max_K=float(np.ptp(values, axis=2).max()),
+                  worst_layer=int(layer+1), worst_merged=bool(changed[leaf]), above=[])
+    if clearance is not None:
+        result['worst_source_gap_mm'] = float(clearance[parent[leaf]])
+    for tol in (.1, .2, .5, 1., 2.):
+        over = diff > tol
+        xy = over.any(axis=0)
+        groups = np.unique(parent[xy & changed])
+        count = dict(threshold_K=tol, thermal_rows=int(over.sum()), xy_leaves=int(xy.sum()),
+                     merged_xy_leaves=int((xy & changed).sum()), merged_groups=len(groups))
+        if clearance is not None and len(groups):
+            count['merged_source_gap_mm'] = [float(clearance[groups].min()), float(clearance[groups].max())]
+        result['above'].append(count)
+    return result
+
+
+def compare(paths, checksum, expected, audit, parent, *, clearance=None):
     """Expand the focused field onto the unmodified leaves, never by ordinal position."""
     reports, fields = [], []
     for index, (path, mesh) in enumerate(zip(paths, audit['meshes'], strict=True)):
@@ -254,6 +299,7 @@ def compare(paths, checksum, expected, audit, parent):
                'kcl_error_A', 'power_error_W', 'balance_W')
     result = dict(route=a['route'], powered_all=_delta(full, expanded),
                   powered_copper=_delta(full[:4], expanded[:4]),
+                  position_groups=_position_groups(full, y['powered'], parent, clearance),
                   display=_delta(x['display'], y['display']), pulse=_delta(x['display'][1:], y['display'][1:]),
                   wall_s=[r['wall_s'] for r in reports], accepted_steps=[len(z['accepted']) for z in fields],
                   same_accepted_steps=np.array_equal(x['accepted'], y['accepted']),
@@ -278,11 +324,11 @@ def main():
     expected = conditions(data)
     expected['mesh_request'] = expected['mesh_request'].copy()
     del expected['mesh_request']['balanced_focus']
-    audit, parent = preflight(data)
+    audit, parent, clearance = preflight(data, include_clearance=True)
     audit.update(status='audited', board_sha256=checksum)
     if args.compare:
         audit.update(status='compared', comparison=compare(args.compare, audit['board_sha256'],
-                                                           expected, audit, parent))
+                                                           expected, audit, parent, clearance=clearance))
     summary = json.dumps(audit, indent=2, allow_nan=False, ensure_ascii=False)
     if args.report:
         with args.report.open('x', encoding='utf-8') as f:

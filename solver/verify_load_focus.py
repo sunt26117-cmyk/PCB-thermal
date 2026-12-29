@@ -117,6 +117,15 @@ def test_balanced_protection():
         permitted(enabled=False)
     with np.testing.assert_raises(ValueError):
         permitted(level=1)
+    # This candidate is 3.5 mm from a 0.5 x 3.5 mm heater, clear of
+    # the power-based halo even at full drive. A cold pad still needs its
+    # complete long-side halo in the transverse direction, including ties.
+    for rect, outside in (((1., 2., 1.5, 5.5), (10, 11)), ((2., 1., 5.5, 1.5), (11, 10))):
+        p = Problem.new(10, 10, 2)
+        p.add_heater(layer=1, power=1., rect=rect)
+        status = {}
+        result = plan(rt, target, p, .25, c, (), (), status, (), {}, 2, balanced=True)
+        assert not result[10, 10] and result[outside] and status['source_guard'] == 'long_side'
     rt.y_origin = -.05
     with np.testing.assert_raises(ValueError):
         permitted()
@@ -160,8 +169,9 @@ def test_balanced_focus():
     with patch.object(Circuit, 'map_to_heat', capture):
         left, right = [engine.run(balanced_fixture(enabled)) for enabled in (False, True)]
     from verify_pcb2_focus import preflight
-    audit, assigned = preflight(balanced_fixture(True))
+    audit, assigned, clearance = preflight(balanced_fixture(True), include_clearance=True)
     assert audit['protected_merges'] == 0 and audit['partial_faces'] > 0
+    assert audit['minimum_merged_source_gap_mm'] == clearance[np.bincount(assigned) == 4].min() > 2.
     a, b = left['electrical'], right['electrical']
     assert not a['adaptive_mesh']['load_focus']['active']
     status = b['adaptive_mesh']['load_focus']
@@ -207,6 +217,23 @@ def test_balanced_focus():
     np.testing.assert_allclose(a['peak_C'], b['peak_C'], rtol=0, atol=.01)
     np.testing.assert_allclose(a['max_drop_mV'], b['max_drop_mV'], rtol=.001)
     print('PASS post-balance groups, copper widths, slot edge, heat capacity and projection', status)
+
+
+def test_position_groups():
+    from verify_pcb2_focus import _position_groups
+    # Four non-contiguous original leaves share parent 1. Two over-limit
+    # rows at the same XY position count as a single affected location.
+    parent = np.array([1, 0, 1, 1, 1])
+    full = np.array([[0., 10., 1., 2., 3.], [2., 3., 1., 1., 1.]])
+    focused = np.array([[10.125, 1.], [3., 1.25]])
+    groups = _position_groups(full, focused, parent, np.array([0., 4.25]))
+    assert (groups['merged_max_K'], groups['unmerged_max_K']) == (2., .125)
+    assert (groups['parent_mean_max_K'], groups['original_span_max_K']) == (.5, 3.)
+    assert groups['worst_layer'] == 1 and groups['worst_merged'] and groups['worst_source_gap_mm'] == 4.25
+    counts = {entry['threshold_K']: entry for entry in groups['above']}
+    assert counts[.5] == dict(threshold_K=.5, thermal_rows=4, xy_leaves=3, merged_xy_leaves=3,
+                              merged_groups=1, merged_source_gap_mm=[4.25, 4.25])
+    assert counts[2.]['thermal_rows'] == 0 and counts[1.]['thermal_rows'] == 1
 
 
 def run(focus):
@@ -512,5 +539,6 @@ if __name__ == '__main__':
     test_balanced_protection()
     test_balanced_fallback()
     test_balanced_focus()
+    test_position_groups()
     test_load_focus()
     print('PASS load-focused quadtree with two rails, two packages and a remote probe')

@@ -80,7 +80,7 @@ def _blocked(rt, net, fine, power, status=None):
     return blocked
 
 
-def _protect(problem, contacts, hot, fine, data, *, via_pad=0.):
+def _protect(problem, contacts, hot, fine, data, *, via_pad=0., protect_span=False):
     groups = {}
     for via in problem.vias:
         radius = max(fine, via.diameter*500. + max(.5*fine, via_pad))
@@ -96,7 +96,13 @@ def _protect(problem, contacts, hot, fine, data, *, via_pad=0.):
     for h in problem.heaters:
         weight = np.sqrt(flux.get(h.name, 0.)/maximum) if maximum > 0. else 0.
         pad = (4 + 4*weight)*fine
-        boxes.append((h.polygon.min(axis=0)*1000.-pad, h.polygon.max(axis=0)*1000.+pad))
+        low, high = h.polygon.min(axis=0)*1000., h.polygon.max(axis=0)*1000.
+        if protect_span:
+            # Even uniformly bare cells can have steep gradients beside a
+            # large pad. Preserve at least its full long side in every
+            # direction, including contact at the limit after mm rounding.
+            pad = max(pad, float((high-low).max())) + 1.e-9
+        boxes.append((low-pad, high+pad))
     for _, _, x, y, w, h in data.get('probes', []):
         half = .5*np.array([w, h])+2*fine
         boxes.append((np.array([x, y])-half, np.array([x, y])+half))
@@ -153,7 +159,7 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
         via_pad = max(2*fine, rt.pitch*rim_sampling(rt.pitch*.001)[1])
         status['via_halo_mm'] = via_pad
         blocked = _blocked(rt, circuit.mask, fine, power, status)
-        points, boxes = _protect(problem, contacts, hot, fine, data, via_pad=via_pad)
+        points, boxes = _protect(problem, contacts, hot, fine, data, via_pad=via_pad, protect_span=True)
     else:
         blocked = _blocked(rt, circuit.mask, fine, power)
         points, boxes = _protect(problem, contacts, hot, fine, data)
@@ -239,7 +245,8 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
         if balanced:
             # Only unrequested 2x2 base groups. Keep all R1-R4 and induced
             # fine splits intact, including any uniform quadrants around them.
-            status.update(method='balanced_siblings', network_halo_mm=2*fine, power_halo_mm=8*fine,
+            status.update(method='balanced_siblings', source_guard='long_side',
+                          network_halo_mm=2*fine, power_halo_mm=8*fine,
                           edge_halo_mm=2*rt.pitch, boundary_halo_mm=2*fine, merged_pitch_mm=2*fine,
                           networks=len(power), sources=len(problem.heaters), probes=len(data.get('probes', [])),
                           hotspots=len(hot), vias=len(problem.vias), plated_slots=len(problem.board.plated_slots))

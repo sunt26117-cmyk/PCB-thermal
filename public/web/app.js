@@ -2549,7 +2549,7 @@ function syncElectricalForm() {
   $('elLoadFocusNote').textContent = $('elLoadFocus').disabled
     ? '请取消单独指定的过孔细化。GPU 脉冲还需启用四叉树 GPU 扩展。'
     : $('elBalancedFocus').checked
-    ? '保留通流铜区、器件、过孔和测点细格。基础格为铜图像素的 2.5 倍至不足 3 倍时，尝试在平衡后合并远处均匀格。可在 2D 检查实际网格。'
+    ? '保留通流铜区、过孔和测点细格，热源外至少保护一个长边距离。基础格为铜图像素的 2.5 倍至不足 3 倍时可尝试合并。局部温度可能变化，也可能更慢。定额评估请关闭合并后复算。'
     : '保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。接近限值时用原网格复算。';
   $('elAdaptiveSolver').disabled = forceCg;
   $('elAdaptiveSolver').value = forceCg ? 'cg' : el.adaptive_mesh?.solver ?? 'auto';
