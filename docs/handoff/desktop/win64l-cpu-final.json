@@ -1,0 +1,552 @@
+{
+  "workflow": 52606090643,
+  "artifact": 18181834846,
+  "zip_sha256": "6f12af93b796fa038360ccf0219b4f1626a26dda9080a4e9751ca0b03ef1c56e",
+  "git": "b86c878",
+  "platform": "Windows Server 2022 x64",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "fixture": "BLDC 100 mm VIN 8 A, six 1 W MOS loads, 2 s",
+  "formal_pass": false,
+  "repeats": 3,
+  "cpu_profile": {
+    "logical": 4,
+    "physical": 2,
+    "available": 4,
+    "available_physical": 2,
+    "threads": 2,
+    "native_threads": 0,
+    "raster_threads": 2,
+    "reason": "physical",
+    "limits": {},
+    "cpu_set_threads": 4,
+    "cpu_set_cores": 2,
+    "efficiency_classes": {
+      "0": 2
+    },
+    "cpu_set_restricted": false,
+    "processor_group": 0
+  },
+  "identity": {
+    "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+    "conditions": {
+      "input_sha256": "01a7dbb337bbc7b8791fe4580c904d94f33db5395f444c7575428ecc050ada00",
+      "mode": "pulse",
+      "heat_s": 2.0,
+      "cool_s": 0.0,
+      "steps": 4,
+      "ambient_C": 25.0,
+      "ports": [
+        {
+          "name": "VIN_A",
+          "layer": 1,
+          "x_mm": 37.49,
+          "y_mm": 31.6,
+          "w_mm": 0.8,
+          "h_mm": 0.8
+        },
+        {
+          "name": "VIN_B",
+          "layer": 1,
+          "x_mm": 33.22,
+          "y_mm": 87.06,
+          "w_mm": 0.8,
+          "h_mm": 0.8
+        }
+      ],
+      "sources": [
+        [
+          "Q1",
+          1,
+          32.20001688,
+          31.600018079999998,
+          4.5,
+          4.0,
+          1.0
+        ],
+        [
+          "Q2",
+          1,
+          11.40000514,
+          31.200016339999998,
+          4.5,
+          4.0,
+          1.0
+        ],
+        [
+          "Q3",
+          1,
+          43.509379579999994,
+          49.3898428,
+          4.5,
+          4.0,
+          1.0
+        ],
+        [
+          "Q4",
+          1,
+          23.30936664,
+          51.723450019999994,
+          4.5,
+          4.0,
+          1.0
+        ],
+        [
+          "Q5",
+          1,
+          27.936944379999996,
+          87.0570776,
+          4.5,
+          4.0,
+          1.0
+        ],
+        [
+          "Q6",
+          1,
+          10.536935999999999,
+          79.79067862,
+          4.5,
+          4.0,
+          1.0
+        ]
+      ],
+      "probes": [
+        [
+          "P_Q1",
+          1,
+          32.20001688,
+          31.600018079999998,
+          1.0,
+          1.0
+        ],
+        [
+          "P_Q2",
+          1,
+          11.40000514,
+          31.200016339999998,
+          1.0,
+          1.0
+        ],
+        [
+          "P_Q3",
+          1,
+          43.509379579999994,
+          49.3898428,
+          1.0,
+          1.0
+        ],
+        [
+          "P_Q4",
+          1,
+          23.30936664,
+          51.723450019999994,
+          1.0,
+          1.0
+        ],
+        [
+          "P_Q5",
+          1,
+          27.936944379999996,
+          87.0570776,
+          1.0,
+          1.0
+        ],
+        [
+          "P_Q6",
+          1,
+          10.536935999999999,
+          79.79067862,
+          1.0,
+          1.0
+        ]
+      ],
+      "current_A": 8.0,
+      "auto_time_step": true,
+      "snapshot_step_s": 0.2,
+      "mesh_request": {
+        "solver": "cg",
+        "max_level": 1,
+        "max_extra_level": 2
+      },
+      "pixel_mm": 0.15,
+      "electrical_cell_mm": 2.0,
+      "cell_mm": 1.8,
+      "cu_um": [
+        35,
+        35,
+        35,
+        35
+      ],
+      "thickness_mm": 1.6
+    },
+    "meshes": [
+      {
+        "leaves": 93688,
+        "faces": 198491,
+        "nodes": 655816,
+        "nnz": 4567042,
+        "topology_sha256": "68029cba0a3516e0b1d012ef7a3eaaab6a3989c973fa1c6b31b4c161e601d8bd",
+        "solver": "cg",
+        "extra_level": 2,
+        "copper_scale": false
+      }
+    ],
+    "geometry": {
+      "dc_sha256": "02b7b4cfaa90e2779bcb8369d9bdaed06f36d378d4b7ed7fce5d12f2c1a5ee19",
+      "projection_sha256": "8db7134ec10678b9deed95637dcb0d9a963eea59e1f4a9965311d687eb58e219",
+      "ports_sha256": "1802f22213d44344816201e8acf62fe41338a594191b97b4fb687a48e0385dbb",
+      "thermal_sha256": "716c387254ac34e98ca90bdeb1b417cec4558c83e40673c2ef861ae2b609e894",
+      "capacity_J_K": 34.109011326335285,
+      "board_rows": 374752,
+      "thermal_rows": 655816,
+      "dc_nodes": 9056
+    },
+    "dll_sha256": {
+      "mkl_rt.2.dll": "95844d971f88ad0acaf07bcb13762e53a5b9bc5c1b1fab65c3a7639c2103cb7d",
+      "amg_cpu.dll": "3b3775c8d10ae94be953348c42b4eeb2eff59e3fbf7be0bd56059186c0ac53bf"
+    },
+    "cpu": "INTEL(R) XEON(R) PLATINUM 8573C"
+  },
+  "timing": "engine.run including instrumentation. process_wall_s includes startup and archive I/O.",
+  "medians": {
+    "serial": {
+      "team": 1,
+      "repeats": 3,
+      "wall_s": 476.9895187999998,
+      "process_wall_s": 478.17717779999975,
+      "pre_steady_s": 81.5392875,
+      "main_s": 384.8498922999984,
+      "probe_s": 0,
+      "peak_rss_bytes": 1200734208.0,
+      "accepted_steps": 160,
+      "metrics": {
+        "resolved": true,
+        "peak_C": 52.58464578349417,
+        "board_peak_C": 52.58464578349417,
+        "sample_s": 2.0,
+        "max_drop_mV": 22.13645130653756,
+        "copper_W": 0.17709161045238284,
+        "projected_W": 0.17709161045238284,
+        "kcl_error_A": 1.049539962658068e-11,
+        "power_error_W": 6.109002192999924e-14,
+        "exceeded": false,
+        "first_exceeded": null,
+        "substeps_accepted": 160,
+        "thermal_mesh": "quadtree",
+        "balance_W": 5.0537352080937126e-12,
+        "max_step_balance_W": 5.0537352080937126e-12
+      },
+      "steady_reference": {
+        "status": "converged",
+        "converged": true,
+        "peak_C": 94.7144206063223,
+        "balance_W": 0.0008030138563048794,
+        "residual_W": 3.827192237092561e-05,
+        "tolT_K": 0.02,
+        "tolP": 0.001,
+        "max_dT_K": 0.01916,
+        "rel_dP_pct": 0.0009,
+        "v24_balance_limit_W": 1e-06,
+        "within_v24_balance": false,
+        "within_v24_residual": false,
+        "formal_pass": false
+      },
+      "auto_time_step": {
+        "target_K": 0.01,
+        "max_indicator_K": 0.035560244854092475,
+        "over_target": 2,
+        "floor_hits": 3,
+        "steps": 159
+      },
+      "max_projection_error_W": 5.551115123125783e-17,
+      "max_linear_residual_scaled": 2.1777310339785884e-12,
+      "max_step_balance_W": 5.0537352080937126e-12
+    },
+    "multicore": {
+      "team": 2,
+      "repeats": 3,
+      "wall_s": 179.2690169,
+      "process_wall_s": 180.49070899999992,
+      "pre_steady_s": 35.2399875000001,
+      "main_s": 136.32418830000006,
+      "probe_s": 0,
+      "peak_rss_bytes": 970391552.0,
+      "workload_speedup": 2.660747110952667,
+      "accepted_steps": 160,
+      "metrics": {
+        "resolved": true,
+        "peak_C": 52.58464578349414,
+        "board_peak_C": 52.58464578349414,
+        "sample_s": 2.0,
+        "max_drop_mV": 22.136451306536213,
+        "copper_W": 0.17709161045240174,
+        "projected_W": 0.17709161045240174,
+        "kcl_error_A": 1.0725812784135965e-11,
+        "power_error_W": 5.56776846849516e-14,
+        "exceeded": false,
+        "first_exceeded": null,
+        "substeps_accepted": 160,
+        "thermal_mesh": "quadtree",
+        "balance_W": 5.0679460628089146e-12,
+        "max_step_balance_W": 5.0679460628089146e-12
+      },
+      "steady_reference": {
+        "status": "converged",
+        "converged": true,
+        "peak_C": 94.71442060646837,
+        "balance_W": 0.0008030138137398168,
+        "residual_W": 3.827192238467156e-05,
+        "tolT_K": 0.02,
+        "tolP": 0.001,
+        "max_dT_K": 0.01916,
+        "rel_dP_pct": 0.0009,
+        "v24_balance_limit_W": 1e-06,
+        "within_v24_balance": false,
+        "within_v24_residual": false,
+        "formal_pass": false
+      },
+      "auto_time_step": {
+        "target_K": 0.01,
+        "max_indicator_K": 0.03556024485401788,
+        "over_target": 2,
+        "floor_hits": 3,
+        "steps": 159
+      },
+      "max_projection_error_W": 5.551115123125783e-17,
+      "max_linear_residual_scaled": 2.406574120611725e-12,
+      "max_step_balance_W": 5.0679460628089146e-12,
+      "max_deltas_K": {
+        "powered": {
+          "max_K": 3.5793590313915047e-12,
+          "p95_K": 8.626432901337466e-14,
+          "hotspot_K": 3.552713678800501e-14
+        },
+        "pulse": {
+          "max_K": 2.2737367544323206e-13,
+          "p95_K": 1.2705494208814505e-21,
+          "hotspot_K": 0.0
+        }
+      }
+    },
+    "fast": {
+      "team": 2,
+      "repeats": 3,
+      "wall_s": 102.99841229999993,
+      "process_wall_s": 104.17372250000017,
+      "pre_steady_s": 34.26167149999992,
+      "main_s": 62.1373503999971,
+      "probe_s": 0,
+      "peak_rss_bytes": 1000411136.0,
+      "workload_speedup": 4.631037587362889,
+      "accepted_steps": 64,
+      "metrics": {
+        "resolved": true,
+        "peak_C": 52.58590067891361,
+        "board_peak_C": 52.58590067891361,
+        "sample_s": 2.0,
+        "max_drop_mV": 22.13648207036773,
+        "copper_W": 0.17709185656291143,
+        "projected_W": 0.17709185656291143,
+        "kcl_error_A": 1.0660326895496919e-11,
+        "power_error_W": 1.3100631690576847e-14,
+        "exceeded": false,
+        "first_exceeded": null,
+        "substeps_accepted": 64,
+        "thermal_mesh": "quadtree",
+        "balance_W": 1.1996803550573532e-10,
+        "max_step_balance_W": 1.1996803550573532e-10
+      },
+      "steady_reference": {
+        "status": "converged",
+        "converged": true,
+        "peak_C": 94.71442060646837,
+        "balance_W": 0.0008030138137398168,
+        "residual_W": 3.827192238467156e-05,
+        "tolT_K": 0.02,
+        "tolP": 0.001,
+        "max_dT_K": 0.01916,
+        "rel_dP_pct": 0.0009,
+        "v24_balance_limit_W": 1e-06,
+        "within_v24_balance": false,
+        "within_v24_residual": false,
+        "formal_pass": false
+      },
+      "auto_time_step": {
+        "target_K": 0.075,
+        "max_indicator_K": 0.04217991173607298,
+        "over_target": 0,
+        "floor_hits": 0,
+        "steps": 63
+      },
+      "max_projection_error_W": 5.551115123125783e-17,
+      "max_linear_residual_scaled": 1.8942782242681762e-11,
+      "max_step_balance_W": 1.1996803550573532e-10,
+      "max_deltas_K": {
+        "powered": {
+          "max_K": 0.0013817318742344042,
+          "p95_K": 0.00023020127913786492,
+          "hotspot_K": 0.0012548954194393502
+        },
+        "pulse": {
+          "max_K": 0.003910064697265625,
+          "p95_K": 0.00017189979553222656,
+          "hotspot_K": 0.0010013580322265625
+        }
+      }
+    }
+  },
+  "samples": [
+    {
+      "route": "serial",
+      "repetition": 1,
+      "wall_s": 474.6968059000001,
+      "main_s": 382.72483030000046,
+      "pre_steady_s": 81.04802660000007,
+      "peak_rss_bytes": 1200734208.0,
+      "main_step_cpu": {
+        "calls": 0,
+        "team_samples": 0,
+        "min_observed_threads": 0,
+        "amg_samples": 0,
+        "short_samples": 0,
+        "estimate_calls": 0,
+        "steady_calls": 0
+      }
+    },
+    {
+      "route": "serial",
+      "repetition": 2,
+      "wall_s": 476.9895187999998,
+      "main_s": 384.8498922999984,
+      "pre_steady_s": 81.5392875,
+      "peak_rss_bytes": 1202167808.0,
+      "main_step_cpu": {
+        "calls": 0,
+        "team_samples": 0,
+        "min_observed_threads": 0,
+        "amg_samples": 0,
+        "short_samples": 0,
+        "estimate_calls": 0,
+        "steady_calls": 0
+      }
+    },
+    {
+      "route": "serial",
+      "repetition": 3,
+      "wall_s": 479.2845559000002,
+      "main_s": 386.6378595999986,
+      "pre_steady_s": 82.06329049999977,
+      "peak_rss_bytes": 1200422912.0,
+      "main_step_cpu": {
+        "calls": 0,
+        "team_samples": 0,
+        "min_observed_threads": 0,
+        "amg_samples": 0,
+        "short_samples": 0,
+        "estimate_calls": 0,
+        "steady_calls": 0
+      }
+    },
+    {
+      "route": "multicore",
+      "repetition": 1,
+      "wall_s": 179.2690169,
+      "main_s": 136.32418830000006,
+      "pre_steady_s": 35.64739430000009,
+      "peak_rss_bytes": 966414336.0,
+      "main_step_cpu": {
+        "calls": 320,
+        "team_samples": 320,
+        "min_observed_threads": 2,
+        "amg_samples": 290,
+        "short_samples": 30,
+        "estimate_calls": 0,
+        "steady_calls": 13
+      }
+    },
+    {
+      "route": "multicore",
+      "repetition": 2,
+      "wall_s": 177.7707092999999,
+      "main_s": 136.2812497000009,
+      "pre_steady_s": 34.52907419999997,
+      "peak_rss_bytes": 980844544.0,
+      "main_step_cpu": {
+        "calls": 320,
+        "team_samples": 320,
+        "min_observed_threads": 2,
+        "amg_samples": 290,
+        "short_samples": 30,
+        "estimate_calls": 0,
+        "steady_calls": 13
+      }
+    },
+    {
+      "route": "multicore",
+      "repetition": 3,
+      "wall_s": 179.516748,
+      "main_s": 137.27663920000123,
+      "pre_steady_s": 35.2399875000001,
+      "peak_rss_bytes": 970391552.0,
+      "main_step_cpu": {
+        "calls": 320,
+        "team_samples": 320,
+        "min_observed_threads": 2,
+        "amg_samples": 290,
+        "short_samples": 30,
+        "estimate_calls": 0,
+        "steady_calls": 13
+      }
+    },
+    {
+      "route": "fast",
+      "repetition": 1,
+      "wall_s": 103.1458705,
+      "main_s": 61.88265480000018,
+      "pre_steady_s": 34.617451099999926,
+      "peak_rss_bytes": 1000411136.0,
+      "main_step_cpu": {
+        "calls": 136,
+        "team_samples": 136,
+        "min_observed_threads": 2,
+        "amg_samples": 136,
+        "short_samples": 0,
+        "estimate_calls": 136,
+        "steady_calls": 13
+      }
+    },
+    {
+      "route": "fast",
+      "repetition": 2,
+      "wall_s": 102.99841229999993,
+      "main_s": 62.35060000000067,
+      "pre_steady_s": 33.99699580000015,
+      "peak_rss_bytes": 996724736.0,
+      "main_step_cpu": {
+        "calls": 136,
+        "team_samples": 136,
+        "min_observed_threads": 2,
+        "amg_samples": 136,
+        "short_samples": 0,
+        "estimate_calls": 136,
+        "steady_calls": 13
+      }
+    },
+    {
+      "route": "fast",
+      "repetition": 3,
+      "wall_s": 102.98751059999995,
+      "main_s": 62.1373503999971,
+      "pre_steady_s": 34.26167149999992,
+      "peak_rss_bytes": 1000869888.0,
+      "main_step_cpu": {
+        "calls": 136,
+        "team_samples": 136,
+        "min_observed_threads": 2,
+        "amg_samples": 136,
+        "short_samples": 0,
+        "estimate_calls": 136,
+        "steady_calls": 13
+      }
+    }
+  ]
+}

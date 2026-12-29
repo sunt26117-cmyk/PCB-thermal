@@ -4,10 +4,26 @@
 
 ## L 版交接
 
-- **大板 CPU**　超过 65 万节点的智能电热耦合已经增加 2、4、8 线程的原生 AMGCL 路径，含短步、前置稳态、独立的越限探测缓存和实际线程统计。PCB2 的 869,664 行真板重建工况，K 单线程 2,134.32 s，L 标准 703.07 s，快速 556.21 s。详见[基准、假设和复现命令](win64l-large-board.md)。测量用两核 Linux 配额，ZIP 和完整场仅本地保存。
-- **GPU**　[可选 AMGX](amgx-large-board.md) 已接独立子进程自检、桌面选择、同一步 CPU 回退和[配对测试工具](amgx-benchmark.md)。需显式指定可信运行库。K 版 RTX 5060 记录限于旧版本与当时的网格，L 的扩围需要 NVIDIA Windows 硬件重新核验。
-- **交互与信号**　2D 与 3D 共用层选择。3D 可独显一层、切回全部，拾取和色标跟随。补了[金属化槽的信号与回流路径](si-plated-slots.md)。PWM 的实测回路端接、连接器和波形标定仍需硬件数据。
-- **V24**　先读[同几何规则参考](v24-reference-stages.md)、[整板分块](v24-blocks.md)和[局部复核](v24-block-windows.md)。规则 0.50 与 0.25 mm 的最大差为 8.573616 K，主要来自固定器件的注热响应。**在满足正式参考条件前，35.16 A 仅属历史试算。** 150 °C 限值针对 PCB 最高温度。各网格必须独立搜索、核验热平衡及投影，保持区间宽度与最坏交叉端点门槛。
+**大板 CPU 的结论**　按用户提供的 PCB2 图纸重建通电 2 s、冷却 0 s 工程，电流假设为 8 A，六个器件各 1 W。两核 Linux x64 每档跑三次。旧版单线程中位 662.03 s，新版标准档 225.01 s，快速预估 168.31 s。标准档与旧版 162 个接受步逐项一致，2 s 原生温度最大差 9.08×10⁻¹¹ K。快速预估接受 65 步，末态最大差 0.001548 K。详见[数据](handoff/desktop/pcb2-pulse-l.json)。这些数字反映指定工况下的计算性能，原板实际电流、功耗和热边界须由工程确认。
+
+**源码复核**　原生 Windows x64 的[九次速度对照](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52606090643)使用仓库公开的 100 mm 四层 BLDC，用户的 PCB2 仅本地运行。`fb5cad9` 通过[通用检查](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52611879357)、[Windows 桌面仿真](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52611879327)及[多核验收](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52611879272)。本地求解器检查 97/97，另有 11/11 原生内核检查和 205/205 前端测试。V24 的高分辨率对照单独列出。
+
+### 使用和验证顺序
+
+1. 选择智能加密、电热耦合、仅 CPU、自动时间步，勾选大板多核加速。2 秒通电不需要冷却时把冷却时间填 0。标准档用于复核，快速预估用于筛选。查看运行详情中的主步后端与实测线程数。CG 只表示算法。原生短步、前置稳态和越限探测有独立计数。[选型和实测](win64l-large-board.md) · [本机检查](windows-cpu-benchmark.md)。
+2. 旧版上限为 70 万行或 600 万非零元。PCB2 重建输入有 144,944 个 XY 叶格、869,664 行、6,013,702 个非零元，两项都越界。新版可在 65 万至 300 万行、至多 2,400 万非零元范围内按线程和内存预算尝试 2、4、8 线程。使用旧 DLL、用户选择退出、亲和性或环境变量限制、内存不足时仍可能回退。看[工况加密](pcb2-focus.md)核对铜损集中区与原始网格。
+3. 3D 视图可用右侧层按钮独显一层、恢复全部，拾取和色标随之改变。工程库保存在本机。更换电脑前请导出工程并备份原始附件，求解器原始输入和工程库 JSON 的用途不同。
+
+### 交接任务进度
+
+| 任务 | 本次范围与结论 |
+|---|---|
+| P0-A 局部与整板 | [Gerber 局部重采样](v24-source-patch.md)已接入指定工况的整板迭代。六窗最差差值降至 0.90 K 以内。[规则参考](v24-reference-stages.md)原始 0.50/0.25 mm 的 10 A 最大差仍为 8.573616 K。 |
+| P0-B 150 °C 反推 | [工程试算](v24-engineering.md)与[登记孔缘的独立搜索](v24-blocks.md)已执行。后者两档区间最坏偏差为 0.30349%，但 35 A 全场未达 1 K。[2,800 万行规则参考](v24-uniform.md)仍有局部误差。保留 `formal_pass=false`，不得据此给出额定电流。 |
+| P0-C Windows | [公开板九次验证](handoff/desktop/win64l-cpu-final.json)用原生 Windows x64 两物理核，标准档 2.66×，快速预估 4.63×。4、8、16 物理核的本机性能仍需对应硬件。 |
+| P0-C GPU | [可选 AMGX](amgx-large-board.md)已接独立自检、桌面选择、同一步 CPU 回退和[配对基准](amgx-benchmark.md)。完整版内置 cuDSS，AMGX 使用可信外部库。K 版 RTX 5060 记录限于旧版与当时的网格，新版硬件速度和显存仍待实卡确认。 |
+| P1 信号与标定 | [金属化槽的回流路径](si-plated-slots.md)、[PWM 波形比对](si-measurement.md)已实现。仍需真实连接器、回流、端接和示波器波形。热仿真须核对成品铜厚、孔铜、叠层、焊盘和实际损耗，详见[工况审查](thermal-input-review.md)。 |
+
 - **交付边界**　浏览器单文件与 `thermal.zip` 保持 K 基线。使用 `npm run check:frozen-browser` 核对冻结物，在干净 checkout 中用 `npm run build:desktop && npm run check:desktop-kit` 核对新的桌面源码包。桌面代码与冻结压缩包不同步时，原 `check:solver-bundle` 仍会严格报差异。需要新版本时从源码构建，避免使用仓库中历史套件。Windows 完整构建为手动触发的 `windows-full.yml`，EXE 不进入 Git。
 
 ### K 版历史基线
@@ -62,13 +78,13 @@ node --import tsx --test --test-isolation=none $tests
 | 已实现 | 共享 XY 四叉树、2:1 平衡、金字塔构树、热源铜边与工况分区、稳态迭代初值复用 | [构树](raster-tree.md) · [稳态实测](desktop-steady-check.md) |
 | 已实现 | 固定负载下逐颗元件 P(T) 插值与反馈。查表温度可取焊盘或结温，表外取端点并提示。单张表不能识别不同负载下各管的基准损耗 | [使用说明](device-power-table.md) · [CSV](device-power-example.csv) |
 | 已实现 | 本地工程分类、检索、预览、复制、回收站、恢复及 JSON 迁移。大型温度场和完整波形按需重算 | [工程库](project-library.md) · [后端](../desktop/project_library.py) · [界面](../public/web/project-library-ui.js) |
-| 已实现，待实测 | 多路异频 PWM、互感和互容、共地与接收端滤波。带金属化槽的信号分析仍有限制 | [PWM 与滤波](si-mixed-pwm.md) · [回流敏感性](si-loop-sensitivity.md) |
+| 已实现，待实测 | 多路异频 PWM、互感和互容、共地与接收端滤波。金属化槽已加入提取，仍需核对端接与实测波形 | [PWM 与滤波](si-mixed-pwm.md) · [回流敏感性](si-loop-sensitivity.md) |
 
-最近三次源码提交依次为 `44443f2`（钻铣、网格及稳态）、`3e33dae`（工程库和 P(T)）、`ce3a437`（独立 Windows 验证）。工程库默认位于 `%LOCALAPPDATA%\PCB-Thermal\projects.sqlite3`。迁移用户工程可导出 JSON，整库备份须先关闭程序。仓库不包含个人工程库。
+历史版本的三次重要提交为 `44443f2`（钻铣、网格及稳态）、`3e33dae`（工程库和 P(T)）、`ce3a437`（独立 Windows 验证）。工程库默认位于 `%LOCALAPPDATA%\PCB-Thermal\projects.sqlite3`。迁移用户工程可导出 JSON，整库备份须先关闭程序。仓库不包含个人工程库。
 
 [Windows 专项运行 52534485580](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52534485580) 的两个任务均通过。环境为 Windows Server 2022 x64、Python 3.12.10，GPU 禁用。工程库 7/7，工作台 166/166，求解器 11 组通过。无头 Edge 实测桌面服务重启、中文路径、功耗表、PWM 参数及工程恢复。演示板 Q1_UH 焊盘 92.499 °C、查表 0.85624 W。该结果与下文 BLDC 真板工况分开记录。
 
-[旧综合流程](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52534485558) 在 Linux 与 Windows 都因 `public/thermal.zip` 与当前求解器不同步而失败。桌面源码验证看 [windows-desktop.yml](../.github/workflows/windows-desktop.yml)。只改文档不会触发此专项。保留浏览器冻结决策，后续单独处理打包策略。
+[旧综合流程](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52534485558) 在 Linux 与 Windows 都因 `public/thermal.zip` 与当前求解器不同步而失败。桌面源码验证看 [windows-desktop.yml](../.github/workflows/windows-desktop.yml)。L 版已将冻结物核验与桌面源码测试分开。用 `npm run check:frozen-browser` 检查浏览器基线。桌面验证必须使用当前源码。
 
 ## 3. V24 基准和五份交接数据
 
@@ -86,7 +102,7 @@ node --import tsx --test --test-isolation=none $tests
 
 ## 4. 历史任务清单与验收要求
 
-下列清单保留原始验收要求，勾选状态早于 K 版。请先对照第 6 节的实测结果，仅推进尚未覆盖的部分。
+以下复选框保存 K 之前的验收要求。请按[本轮进度](#l-版交接)判断哪些工作仍需推进。原验收条件保留，工程对照、离线诊断和小板自测都不能替代正式验收。
 
 ### P0-A　规则参考收敛、局部细化与整板反馈
 
@@ -117,7 +133,7 @@ node --import tsx --test --test-isolation=none $tests
 - [ ] 根据 [工况审查](thermal-input-review.md) 核对成品铜厚、孔铜、实际叠层、封装热阻与接触面积。负载变化时如需逐管损耗随支路电流同步更新，需要额外的器件负载数据。
 - [ ] 将浏览器包冻结与通用 CI 的一致性检查分开决策，未经确认不重建浏览器或安装套件。
 
-**停工点**　已存在 `source_edge_detail` 和 `load_focus`。新想法 `source_patch_detail`、六窗网格可视化脚本、独立载流区间脚本和 Windows CPU/GPU 一键联测脚本都还没有实现。现有脚本如下。
+**历史清单的后续进展**　现已实现[局部重采样](v24-source-patch.md)、[六窗可视化](v24-source-quadrants.md)、[独立载流搜索](v24-blocks.md)、[多核复测](windows-cpu-benchmark.md)和[可选 GPU 对照](amgx-benchmark.md)。下面的命令保留用于复现旧工况。当前 Windows 使用说明见[完整版起步指南](win64l-start.txt)。
 
 ## 5. 复现命令
 
@@ -173,7 +189,7 @@ foreach ($suite in 'adaptive','boundaries','enclosure','tree_balance','geometry_
 - AMGX 2.5.0 FP64 已在 RTX 5060 Laptop 上实测。入口为 `solver/electrical/transient_backend.py` 和 `solver/electrical/amgx_backend.py`，实验请求使用 `electrical.quadtree_amgx=true` 与 `amgx_reuse="resetup"`。需显式选择扩展四叉树 GPU。不要同时开启 cuDSS 专用的 `cudss_refine_reuse`。前端已能显示实际后端，尚无 AMGX 选择入口，K 版未内置 AMGX DLL。
 - 以 [637,882 节点重建输入的配对记录](handoff/desktop/pulse-reuse-win64.json) 为起点。源码单次计时为原 cuDSS 193.92 s、优化 cuDSS 96.95 s、AMGX 100.52 s。K 版 EXE 经本机 API 实测 cuDSS 94.43 s。该输入与原始约 65.6 万节点慢算例有区别，不能外推为其他显卡或大板的通用提速比。
 
-### 建议接续开发
+### K 版提出的接续建议（历史）
 
 1. 先在原机器验证 AMGX 自检。仅在已配置的可信目录发现兼容运行库时允许桌面端选择。检查 `desktop/app_desktop.py`、`public/web/electrical-utils.js`、`public/web/solver-choice.js` 和打包脚本。建议先支持独立可选运行库，处理同名 CUDA DLL 冲突，避免旧工程自动切换后端。
 2. 同一张卡串行复测，使用相同网格和接受步序。比较多次端到端中位数、显存、主存、全场、越限、压降、铜损与平衡。覆盖缺库、不收敛、预算拒绝和同一步 CPU 回退。保留 FP64 真实残差检查和原保护阈值。超过 70 万节点尚未验收，不直接扩围。
