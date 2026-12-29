@@ -274,26 +274,10 @@ def _via_targets(cfg, vias, max_extra, meta):
     return tuple((vias[i].x, vias[i].y, radius * 1e-3) for i in ids)
 
 
-def prepare(problem, d, circuit, info, artwork):
-    """Return an engine context or a reason for a budget-checked fine solve."""
-    cfg = d['adaptive_mesh']
-    level = cfg.get('max_level', 2)
-    if not isinstance(level, int) or not 0 <= level <= 8:
-        raise ValueError('max_level 应为 0 到 8 的整数')
-    max_extra = int(cfg.get('max_extra_level', 2))
-    if not 0 <= max_extra <= 2:
-        raise ValueError('max_extra_level 应为 0 到 2 的整数')
-    fine, reference_fine = raster_fine_cells(
-        problem, d['cell'], level, max_extra, coarse=bool(cfg.get('coarse_raster', True))
-    )
-    meta = dict(mode='full_fine', fine_cell_mm=reference_fine,
-                base_fine_cell_mm=fine, max_level=level, max_extra_level=max_extra)
-    via_targets = _via_targets(cfg, problem.vias, max_extra, meta)
-    nl = d['nonlinear']
-    enclosed = (d.get('environment') or {}).get('mode', 'bare') != 'bare'
+def mesh_costs(problem, d, circuit, info):
+    """Use the same pre-assembly accounting for V24 and the live solver."""
     board = problem.board
-    budget_checks = []
-    limit = memory.desktop_budget_bytes(safety=0.80)
+    nl = d['nonlinear']
     overhead = memory.copper_run_bytes(problem) + circuit.budget_bytes
     path_count = path_nodes(d)
     if d.get('ecu'):
@@ -311,6 +295,29 @@ def prepare(problem, d, circuit, info, artwork):
     if board.layers == 1:
         layers += laminate.n_for_gap(board.total_thickness()-board.copper_thickness[0],
                                      *laminate.parameters())
+    return layers, per_node, path_count, overhead
+
+
+def prepare(problem, d, circuit, info, artwork):
+    """Return an engine context or a reason for a budget-checked fine solve."""
+    cfg = d['adaptive_mesh']
+    level = cfg.get('max_level', 2)
+    if not isinstance(level, int) or not 0 <= level <= 8:
+        raise ValueError('max_level 应为 0 到 8 的整数')
+    max_extra = int(cfg.get('max_extra_level', 2))
+    if not 0 <= max_extra <= 2:
+        raise ValueError('max_extra_level 应为 0 到 2 的整数')
+    fine, reference_fine = raster_fine_cells(
+        problem, d['cell'], level, max_extra, coarse=bool(cfg.get('coarse_raster', True))
+    )
+    meta = dict(mode='full_fine', fine_cell_mm=reference_fine,
+                base_fine_cell_mm=fine, max_level=level, max_extra_level=max_extra)
+    via_targets = _via_targets(cfg, problem.vias, max_extra, meta)
+    enclosed = (d.get('environment') or {}).get('mode', 'bare') != 'bare'
+    board = problem.board
+    budget_checks = []
+    limit = memory.desktop_budget_bytes(safety=0.80)
+    layers, per_node, path_count, overhead = mesh_costs(problem, d, circuit, info)
     # Guard 1: pre-mesh / copper preprocessing memory check.
     ok_mesh, info_mesh = memory.check_desktop_budget('pre_mesh', overhead + memory.baseline_bytes())
     budget_checks.append(info_mesh)

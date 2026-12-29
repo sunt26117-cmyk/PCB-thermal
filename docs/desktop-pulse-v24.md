@@ -118,12 +118,25 @@ Linux x64，AMD EPYC 9V74，云实例 2 核配额、8 GiB，OpenBLAS 单线程�
 
 平衡阶段只查找尺寸至少为当前单元四倍的越级邻居，平衡后生成一次完整共边表。新旧有序叶元及有序面逐项对照。铜导热优化仅用于按层均温更新、铜通道完整可分离的指定 CPU 智能脉冲。保留局部温变、非完整栅格和复杂边界原路径。
 
-## V24 参考解的验收范围
+## V24 稳态参考和载流反推
 
-`verify_v24_accuracy.py` 对比稳态 0.5 → 0.25 mm 规则网格与自适应网格，固定电网络铜图为 0.05 mm，另用 0.025 mm 热铜图核对导体连通性。必须明确给出六热源与 VIN 叠加工况的工程温限，才能正式验收载流反推。电流采用上下限区间的最坏相对偏差，区间宽度最多 0.01 A。只有报告中的 `formal_pass=true` 代表完成正式对标。
+工程判据为 **PCB 最高温度 150 °C**。热源位置取自仓库无刷驱动板的 Q1–Q6。各器件按顶层 4.5 × 4 mm 均匀注入 1 W，四层铜各 35 μm，板厚 1.6 mm，环境 25 °C，顶、底、侧边对流系数分别为 12、10、8 W/(m²·K)。尺寸、材料、功耗和散热条件均为基准假设。器件结温、连接器额定值、寿命降额需要独立核对。
 
-* 双栅格合成自测通过。自适应对细网最大温差 0.317301 K、P95 0.309060 K、峰温差 0.303170 K、载流区间最坏偏差 1.28082%、热容相对误差 3.33e-16。
-* 真板完整参考预检预计 15.39 GB，超过当前求解预算 5.15 GB，在组装前停止，状态为 `unverified`。未核验真板双栅格电热拓扑，也没有真板正式载流偏差。单 VIN 0.5 mm 预检通过，不能据此确认正式精度。
+VIN 使用 50 μm 电铜图，25 μm 热铜图仅用于导热和拓扑核对。两套铜图逐层检查相接关系后，确认 VIN 的 47 个铜岛与 21 个过孔连接一致。电网络有 22,300 个未知量和 234,026 个支路。先在 10 A 比较全场，再比较 150 °C 温限对应的电流区间。100 A 只用作搜索上界，区间宽度最多 0.01 A。
+
+### 参考解的开销
+
+0.25 mm 参考网格共有 1,120,000 行。默认直接分解预计 15.39 GB，超过本机 5.15 GB 预算。离线验证可显式选择 `--reference-solver cg`。此模式保留所有规则热网格行，在组装前核算 CG 工作区，随后根据实际非零元和当前进程内存复核 AMG 建层预算。对角必须为正，相对无穷范数对称误差最多 1e-12。大型参考算例需要桌面环境已安装的 PyAMG。初值使用最多六组载荷与对应温升，最终解始终在原方程上复核真残差。改变热矩阵、缺少大规模预条件器或超预算都会终止该次验证。工程文件无法打开此离线通道。
+
+`--topology-only` 跳过规则细网格分解预算，核对两套铜图并给出四叉树的最小成本。在本矩形夹具的一级普通细分下，每个含加密目标的根先拆一次。再下潜一级、两级的基础格分别净增 3、15 个叶元。由此得到的下界尚未计入 Halo、热源、过孔和 2∶1 平衡，低于预算时仍要经过实际构树和矩阵检查。
+
+本次真板预检的普通步长为 0.1 mm。250,000 个根中至少 40,993 个需要先拆开，80,377 个基础格再下潜一级，17 个再下潜两级。下限为 614,365 个叶元、4,300,555 行，按当前成本模型至少需要 8.47 GB。重测时并发可用预算为 3.61 GB，即使按进程预算上限 5.15 GB 也无法容纳。该数值是当前离散规则下的估算下界，实际只做预检时的进程峰值为 1.29 GB。没有把退化网格或规则解当成四叉树验收结果。
+
+### 如何看验收结果
+
+* `--self-test` 用小型合成 Gerber 校验直接法与 CG、故意断网和热点超差等情况。小板自适应对细网最大温差 0.317301 K，P95 为 0.309060 K，峰温差 0.303170 K，载流区间最坏偏差 1.28082%，热容相对误差 3.33e-16。
+* `--references-only` 只评估 0.5 mm 与 0.25 mm 两套规则参考网格。细网格按 2 × 2 等面积平均后与粗网格比较，原生峰温单独核对。载流使用区间端点的最坏相对偏差。
+* 只有完整对比报告的 `formal_pass=true` 表示 V24 通过。预检、单网格、合成板和只比较规则参考网格均不能替代正式验收。
 
 ## 回归范围
 
@@ -146,9 +159,11 @@ python3 -B solver/benchmark_bldc_pulse.py --report pulse.json
 python3 -B solver/benchmark_bldc_pulse.py --load-focus --report focused.json
 python3 -B solver/verify_v24_accuracy.py --self-test
 python3 -B solver/verify_v24_accuracy.py --suite full --preflight --report budget.json
+python3 -B solver/verify_v24_accuracy.py --suite full --topology-only --report topology.json
+python3 -B solver/verify_v24_accuracy.py --suite full --reference-solver cg --limit-C 150 --max-A 100 --references-only --report reference.json
 ```
 
 * 网格检查输出四份 NPZ 及统计 JSON。`--analyze-only` 复算并核对已有统计。`--steady-report` 额外执行两次持续稳态对照。超过 1 K 会先保留逐点误差报告，再返回非零状态。
 * 从核查包解压 `paired/` 到仓库根目录后，可用 `python3 -B solver/benchmark_bldc_pulse.py --baseline paired/pre.json --compare-only paired/after.json --report replay.json` 复算配对结论。保留 JSON 同目录的两份 `.fields.npz`。也可以在导出网格之后运行 `python3 -B paired/audit_merge_candidates.py --export-prefix bldc --report merges.json` 复核远场候选数。
 * 脉冲基准只指定报告路径时重建本文工况，`--smoke` 使用小板。可用 `--request` 传入阶段归档的 input.json，`--record` 单独记录新归档。同输入和同离散化的复跑可用 `--baseline` 比较。Windows x64 可通过 `--native-dir` 指向可信的本地原生库并用 `--threads 4` 或 `--threads 8` 复核实际后端，检查报告是否发生回退。
-* 真板正式运行使用 `python3 -B solver/verify_v24_accuracy.py --suite full --limit-C <工程温限> --report full.json`。在参考网格预算充足时将温限占位符替换为工程判定温度（°C）。自测或预检的退出码不能代替正式报告。
+* 完整对比可运行 `python3 -B solver/verify_v24_accuracy.py --suite full --reference-solver cg --limit-C 150 --max-A 100 --report full.json`。直接分解预算足够时可省略 `--reference-solver cg`。每次使用新报告文件名。

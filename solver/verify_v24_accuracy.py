@@ -8,6 +8,11 @@
 --suite full --preflight --report B.json
                                     fine reference guards and topology, no solve
 
+--suite full --reference-solver cg --limit-C 150 --max-A 100 --report B.json
+                                    uniform reference without LU, unchanged V24 gates
+--references-only                   compare only 0.5 and 0.25 mm grids, no certification
+--topology-only                     check VIN and estimate minimum smart mesh size
+
 Only full can certify the numerical comparison. Without an explicit joint limit
 it runs the temperature comparison and reports ampacity as unverified. The
 50 um DC raster is fixed across all electrical solves. The 25 um raster is
@@ -244,20 +249,123 @@ def field(net, state, pitch):
     return (view.display @ raw.T).T.reshape(b.layers, ny, nx)
 
 
+class SteadyReference:
+    """Solve the unchanged reference FVM with a checked, fixed SPD preconditioner.
+
+    Recent responses form a small starting space only. Each candidate is
+    projected in load space and CG enforces its own true-residual gate on
+    the original full matrix. A changing operator invalidates the study.
+    """
+    def __init__(self, out):
+        from adaptive.boundaries import FrozenFactor
+        self.factor = FrozenFactor(SimpleNamespace(iterative=True), None)
+        self.factor.steady_sweeps = True
+        self.operator = None
+        self.starts = []
+        self.out = out
+
+    def _check_amg(self):
+        info = self.factor.cg_info
+        if info.get('fallback') in ('budget', 'MemoryError'):
+            raise memory.MemoryGuardError(f'AMG budget refused: {info}')
+        require(self.factor.preconditioner is not None and info.get('method') == 'amg'
+                and not info.get('fallback'), f'AMG unavailable: {info}')
+
+    def solve(self, matrix, rhs, current):
+        require(rhs.shape == current.shape == (matrix.shape[0], 1), 'Expected one steady load')
+        if self.operator is None:
+            check_room('v24_steady_setup', 176*matrix.nnz + 384*matrix.shape[0])
+            # Duplicate parallel conductances can sum in different orders in
+            # the two triangles. Measure the actual relative infinity norm.
+            norm = float(abs(matrix).sum(axis=1).max())
+            defect = float(abs(matrix-matrix.T).sum(axis=1).max())
+            require(np.isfinite(norm) and norm > 0 and np.all(matrix.diagonal() > 0),
+                    'Invalid reference diagonal or norm')
+            self.out['reference_symmetry'] = defect / norm
+            require(defect <= 1e-12*norm, f'Reference symmetry failed: {defect/norm:g}')
+            self.operator = matrix.tocsr(copy=True)
+            if matrix.shape[0] >= 100000:
+                self.factor._setup_amg(self.operator)
+                self._check_amg()
+        else:
+            require((self.operator != matrix).nnz == 0, 'Nonconstant reference matrix')
+        a = self.operator
+        b = rhs[:, 0]
+        initial = current[:, 0]
+        if self.starts:
+            estimate = np.zeros_like(b)
+            for load, response in self.starts:
+                estimate += (load @ b) * response
+            if np.linalg.norm(b-a@estimate) < np.linalg.norm(b-a@initial):
+                initial = estimate
+        x = self.factor.solve(a, b, None, initial)
+        # A failed first sweep may trigger a new hierarchy or a fallback.
+        if a.shape[0] >= 100000:
+            self._check_amg()
+        observed = a @ x
+        residual = float(np.linalg.norm(b-observed))
+        require(residual <= 1e-10*(1+np.linalg.norm(b)), 'Uniform reference residual failed')
+        self.out['reference_iterations'] = self.factor.cg_iterations
+        self.out['reference_residual_W'] = max(residual, self.out.get('reference_residual_W', 0.))
+        self.out['reference_cg'] = self.factor.cg_info.copy()
+        if len(self.starts) < 6:
+            v = x.copy()
+            for load, response in self.starts:
+                coefficient = load @ observed
+                observed -= coefficient*load
+                v -= coefficient*response
+            norm = np.linalg.norm(observed)
+            if norm > 1e-7*np.linalg.norm(b):
+                self.starts.append((observed/norm, v/norm))
+        return x[:, None]
+
+
+def smart_minimum(p, d, circuit, thermal):
+    """Lower bound for the rectangular V24 mesh, without halo or balancing.
+
+    A root containing a marked cell must split down to base pitch. Each
+    marked base cell splits once, and all four children split again for a
+    level-2 target. Other roots may stay whole. No leaf dictionary needed.
+    """
+    from adaptive.coupled import mesh_costs, raster_fine_cells
+    cfg = d['electrical']['adaptive_mesh']
+    require(cfg['max_level'] == 1 and cfg['max_extra_level'] == 2 and not cfg.get('load_focus')
+            and not p.board.mesh_rings and d['fields'] is False, 'Unexpected mesh for V24 costing')
+    base, _ = raster_fine_cells(p, d['cell'], 1, 2)
+    targets = thermal.refinement_targets(base, circuit.topology.width, circuit.topology.height, max_levels=2)
+    ny, nx = targets.shape
+    require(nx % 2 == 0 and ny % 2 == 0, 'Expected aligned V24 roots')
+    roots = (ny//2)*(nx//2)
+    split = int(targets.reshape(ny//2, 2, nx//2, 2).any(axis=(1,3)).sum())
+    first = int(np.count_nonzero(targets == 1))
+    second = int(np.count_nonzero(targets == 2))
+    leaves = roots + 3*split + 3*first + 15*second
+    layers, per_node, extra, overhead = mesh_costs(p, d, circuit, {})
+    fixed = overhead + memory.baseline_bytes() + per_node*extra
+    each = per_node*layers + 1024
+    budget = memory.desktop_budget_bytes()
+    return dict(base_mm=base, roots=roots, split_roots=split, level1=first, level2=second,
+                min_leaves=leaves, min_thermal_rows=layers*leaves,
+                min_estimated_bytes=int(fixed+each*leaves), budget_bytes=int(budget),
+                max_budget_leaves=max(0, int((budget-fixed)/each)),
+                required_extra_level=int(targets.max()))
+
+
 class Audit:
     """Private hooks for the production DC, Picard, and ampacity paths."""
 
-    def __init__(self, d, out):
+    def __init__(self, d, out, iterative=False):
         self.d = d
         self.out = out
         self.smart = d['electrical']['thermal_mode'] == 'smart'
         self.field = None
+        self.steady_reference = SteadyReference(out) if iterative and not self.smart else None
 
     def dc_input(self, d):
         # The DC board has its own valid import cell. Thermal input d stays intact.
         return dict(d, rasterMM=DC_MM, cell=max(d['cell'], 10*DC_MM))
 
-    def before_mesh(self, d, circuit, thermal_board=None):
+    def before_mesh(self, d, circuit, thermal_board=None, *, topology_only=False):
         out = self.out
         dc = circuit.topology
         require(math.isclose(dc.pitch, DC_MM) and circuit.net_tier == 'power' and not circuit.topology_conflicts,
@@ -274,26 +382,29 @@ class Audit:
         def via_geometry(problem):
             return [(v.x, v.y, v.diameter) for v in problem.vias]
         require(via_geometry(p) == via_geometry(dc.problem), 'Via positions or order changed')
-        if not self.smart:
+        if not self.smart and not topology_only:
             _, nl, nx, ny = fvm.unknowns(p, d['cell'])
-            out['preflight_bytes'] = engine.check_budget(p, d, nl, nx, ny, extra=circuit.budget_bytes)
+            out['preflight_bytes'] = engine.check_budget(
+                p, d, nl, nx, ny, extra=circuit.budget_bytes, steady_cg=self.steady_reference is not None)
         if math.isclose(d['rasterMM'], DC_MM):
             thermal = dc.raster_topology
         else:
-            # Budget for the thermal masks/labels and the sparse four-neighbour
-            # graph workspace of one dense layer, in addition to the live DC grid.
+            # Allow for persistent masks, labels, Gerber bridge resolution
+            # and a single plane of subdivided edges, never a full CSR graph.
             src = copper.CopperSource.of(p)
             plane = src.raster(0).size
-            out['topology_guard'] = check_room('v24_thermal_topology', (18*p.board.layers+192)*plane)
+            out['topology_guard'] = check_room('v24_thermal_topology', (18*p.board.layers+96)*plane)
             thermal = RasterTopology(p, artwork)
         out['thermal_topology'] = thermal.signature
         out['connectivity'] = check_connectivity(circuit, thermal)
         out['trials'] = []
+        if self.smart or thermal_board is not None:
+            cost = out['smart_minimum'] = smart_minimum(p, self.d, circuit, thermal)
         if self.smart:
-            from adaptive.coupled import raster_fine_cells
-            base, _ = raster_fine_cells(p, d['cell'], 1, 2)
-            targets = thermal.refinement_targets(base, dc.width, dc.height, max_levels=2)
-            out['required_extra_level'] = int(targets.max())
+            out['required_extra_level'] = cost['required_extra_level']
+            if cost['min_estimated_bytes'] >= cost['budget_bytes']:
+                raise memory.MemoryGuardError(
+                    f"V24 最少 {cost['min_leaves']} 个叶元，预算上限 {cost['max_budget_leaves']}，未计 Halo 和平衡加密")
             if thermal is not dc.raster_topology:
                 circuit._verification_thermal_topology = thermal
 
@@ -324,7 +435,7 @@ class Audit:
     def trial(self, ctx, load, result, summary):
         out = self.out
         net = ctx['net']
-        if not self.smart:
+        if not self.smart and self.steady_reference is None:
             out['direct_factor'] = type(ctx['thermal_lu'][1]).__name__
         require(summary['resolved'], f"Unresolved at {load.current} A: {summary['status']}")
         watts = load.last_power
@@ -375,10 +486,11 @@ def current_error(test, reference):
     return max(abs(test['lower_A']/reference['upper_A']-1), abs(test['upper_A']/reference['lower_A']-1))
 
 
-def preflight(d, out):
+def preflight(d, out, iterative=False, topology_only=False):
     """Apply the actual fine-reference guards before any thermal matrix assembly."""
     from electrical.multinet import build_circuit
     from electrical.topology import Topology
+    study = d
     cfg = d.get('electrical')
     if cfg:
         d = dict(d, cell=cfg['fine_cell_mm'])
@@ -393,16 +505,18 @@ def preflight(d, out):
                thermal_sha256=fingerprint(*(source.raster(k) for k in range(b.layers))))
     require(math.isclose(source.pix*1000, d['rasterMM']) and not b.mesh_rings,
             'Unexpected fine artwork pitch or outline')
-    out['before_circuit_bytes'] = engine.check_budget(p, d, layers, nx, ny)
+    if not topology_only:
+        out['before_circuit_bytes'] = engine.check_budget(p, d, layers, nx, ny, steady_cg=iterative)
     if cfg:
-        audit = Audit(d, out)
+        audit = Audit(study, out, iterative)
+        out['topology_only'] = topology_only
         dc_artwork = {}
         dc, _ = engine.board(audit.dc_input(d), artwork=dc_artwork)
         circuit = build_circuit(Topology(dc, dc_artwork, cfg), dict(cfg, _sources=d['sources']))
-        audit.before_mesh(d, circuit, thermal_board=(p, artwork))
+        audit.before_mesh(d, circuit, thermal_board=(p, artwork), topology_only=topology_only)
 
 
-def solve_case(d, kind, out):
+def solve_case(d, kind, out, iterative=False):
     out.update(sources_W=sum(r[-1] for r in d['sources']), requested_mesh=kind,
                request_sha256=hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())
     # Compare the actual physical configuration in addition to the graph
@@ -423,7 +537,7 @@ def solve_case(d, kind, out):
         a = np.frombuffer(engine.LAST_FIELD_BYTES, '<f4').reshape(len(d['cu']), net.ny, net.nx)
         out.update(probes_K=result['steady'][0], balance_W=result['balance'], peak_C=d['ambient']+float(a.max()))
         return a.astype(float)
-    audit = Audit(d, out)
+    audit = Audit(d, out, iterative)
     result = _run_electrical_impl(d, _verification=audit)['electrical']
     if 'ampacity' in result:
         bounds = result['ampacity']
@@ -480,10 +594,13 @@ def child(args):
     exit_code = 0
     try:
         d = payload(args.suite, args.child, args.limit_C)
+        iterative = args.reference_solver == 'cg'
+        if args.max_A is not None:
+            d['electrical']['search']['max_A'] = args.max_A
         if args.preflight:
-            preflight(d, row)
+            preflight(d, row, iterative, args.topology_only)
         else:
-            values = solve_case(d, args.child, row)
+            values = solve_case(d, args.child, row, iterative)
             require(np.isfinite(values).all(), 'Nonfinite field')
             if fvm.pardiso_stats()['fallbacks']:
                 raise Unverified('Pardiso fallback during comparison')
@@ -508,8 +625,11 @@ def run_child(args, kind, directory):
            '--field', str(field_path)]
     if args.limit_C is not None:
         cmd.extend(['--limit-C', str(args.limit_C)])
+    cmd.extend(['--reference-solver', args.reference_solver])
+    if args.max_A is not None:
+        cmd.extend(['--max-A', str(args.max_A)])
     if args.preflight:
-        cmd.append('--preflight')
+        cmd.append('--topology-only' if args.topology_only else '--preflight')
     start = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, encoding='utf8', errors='replace', timeout=args.timeout_s)
@@ -532,8 +652,7 @@ def evaluate(cases, fields, report):
             report[key] = compare(cases[kind], cases['fine'], fields[kind], fields['fine'])
     if any(r['status'] == 'failed' for r in cases.values()):
         return 'failed'
-    kinds = {'coarse', 'fine'} if suite == 'thermal' else {'coarse', 'fine', 'smart'}
-    require(set(fields) == kinds, 'One or more required fields are missing')
+    require({'coarse', 'fine'} <= set(fields), 'One or more reference fields are missing')
     sensitivity = report['reference_sensitivity']
     keys = ('maximum_K', 'native_peak_K', 'current_worst_relative', 'capacity_relative')
     report['reference_stable'] = all(sensitivity[k] <= GATES[k] for k in keys if k in sensitivity)
@@ -541,6 +660,11 @@ def evaluate(cases, fields, report):
         return 'failed'
     if suite == 'thermal':
         return 'complete'
+    if report.get('references_only'):
+        require('current_worst_relative' in sensitivity, 'Missing reference ampacity interval')
+        require(report['reference_stable'], 'Reference grid sensitivity exceeds the comparison limits')
+        return 'references_only'
+    require(set(fields) == {'coarse', 'fine', 'smart'}, 'Missing adaptive field')
     metrics = report['smart_vs_fine']
     require('current_worst_relative' in metrics, 'Joint ampacity needs an explicit --limit-C')
     for key in keys:
@@ -560,7 +684,10 @@ def run(args):
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
             versions[package] = None
-    report = dict(suite=args.suite, preflight_only=args.preflight, status='running', formal_pass=False, cases=cases,
+    report = dict(suite=args.suite, preflight_only=args.preflight, topology_only=args.topology_only,
+                  reference_solver=args.reference_solver, references_only=args.references_only,
+                  max_A=args.max_A or 40.,
+                  status='running', formal_pass=False, cases=cases,
                   revision=revision, solver_sha256=solver_digest(), versions=versions,
                   board_sha256=hashlib.sha256(BOARD.read_bytes()).hexdigest(),
                   python=platform.python_version(), platform=platform.platform(),
@@ -579,7 +706,7 @@ def run(args):
     try:
         with tempfile.TemporaryDirectory(prefix='v24-accuracy-') as directory:
             for kind in (('fine',) if args.preflight else ('coarse', 'fine', 'smart')):
-                if kind == 'smart' and (args.suite == 'thermal' or 'fine' not in fields):
+                if kind == 'smart' and (args.references_only or args.suite == 'thermal' or 'fine' not in fields):
                     break
                 print('V24', args.suite, kind, flush=True)
                 row, values = run_child(args, kind, directory)
@@ -620,6 +747,17 @@ def self_test():
                 cases[kind]['dc_topology'] != cases[kind]['thermal_topology'], 'Expected split rasters')
     report = dict(suite='full')
     require(evaluate(cases, fields, report) == 'pass', str(report))
+    uniform = {k: fields[k] for k in ('coarse', 'fine')}
+    partial = dict(suite='full', references_only=True)
+    require(evaluate(cases, uniform, partial) == 'references_only', 'Uniform comparison cannot certify V24')
+    # A new linear backend must solve the original system at each trial.
+    trial = {}
+    pcg = solve_case(payload('full', 'fine', 40., tiny=True), 'fine', trial, iterative=True)
+    np.testing.assert_allclose(pcg, fields['fine'], rtol=1e-8, atol=1e-8)
+    for key in ('lower_A', 'upper_A'):
+        np.testing.assert_allclose(trial['ampacity'][key], cases['fine']['ampacity'][key],
+                                   rtol=0., atol=1e-7)
+    assert trial['reference_iterations'] > 0 and trial['reference_residual_W'] < 1e-10
     # An outlier on the last layer must fail even when probes and peaks are unchanged.
     bad = fields['smart'].copy()
     bad[-1, -1, -1] += 2.
@@ -630,6 +768,26 @@ def self_test():
         except Unverified:
             return
         raise AssertionError('An invalid run passed')
+
+    # Refuse a changed operator, appreciable skew, and a failed AMG retry.
+    from scipy import sparse
+    load = np.ones((2, 1))
+    initial = np.zeros_like(load)
+    reference = SteadyReference({})
+    a = sparse.csr_matrix([[2., -1.], [-1., 2.]])
+    np.testing.assert_allclose(reference.solve(a, load, initial), load)
+    rejects(lambda: reference.solve(2*a, load, initial))
+    skewed = sparse.csr_matrix([[2., -1.], [-.99, 2.]])
+    rejects(lambda: SteadyReference({}).solve(skewed, load, initial))
+    rejects(reference._check_amg)
+    reference.factor.cg_info = dict(fallback='budget')
+    try:
+        reference._check_amg()
+    except memory.MemoryGuardError:
+        pass
+    else:
+        raise AssertionError('An AMG budget fallback was accepted')
+    rejects(lambda: evaluate(cases, uniform, dict(suite='full')))
 
     # Stronger films make the reference ampacity grid-sensitive even though
     # the adaptive-to-fine comparison alone meets both error limits.
@@ -659,6 +817,8 @@ def self_test():
     pre = {}
     preflight(d, pre)
     require(pre['thermal_topology'] == cases['fine']['thermal_topology'], 'Preflight topology changed')
+    assert pre['smart_minimum']['min_leaves'] <= sum(cases['smart']['leaf_counts'].values())
+    assert pre['smart_minimum']['min_leaves'] == cases['smart']['smart_minimum']['min_leaves']
     unstable = dict(fields, coarse=fields['coarse']+2)
     rejects(lambda: evaluate(cases, unstable, dict(suite='full')))
     rejects(lambda: evaluate(cases, dict(fine=fields['fine']), dict(suite='full')))
@@ -679,6 +839,11 @@ def main():
     task.add_argument('--self-test', action='store_true')
     task.add_argument('--suite', choices=('thermal', 'pilot', 'full'))
     parser.add_argument('--report', type=Path)
+    parser.add_argument('--references-only', action='store_true', help='Compare only the uniform references')
+    parser.add_argument('--reference-solver', choices=('direct', 'cg'), default='direct',
+                        help='Use full uniform FVM with direct or residual-checked CG on the same grid')
+    parser.add_argument('--topology-only', action='store_true', help='Verify paired VIN rasters without thermal assembly')
+    parser.add_argument('--max-A', type=float, help='Explicit joint search ceiling, default 40 A')
     parser.add_argument('--preflight', action='store_true', help='Check only fine reference budget and topology')
     parser.add_argument('--limit-C', type=float, help='Explicit joint board temperature limit in degrees Celsius')
     parser.add_argument('--timeout-s', type=float, default=3600., help='Deadline per child, in seconds')
@@ -688,6 +853,14 @@ def main():
     if args.self_test:
         self_test()
         return 0
+    if args.suite == 'thermal' and (args.topology_only or args.reference_solver == 'cg'):
+        parser.error('CG reference and connectivity checks require the electrical suite')
+    if args.topology_only:
+        args.preflight = True
+    if args.references_only and (args.suite != 'full' or args.limit_C is None or args.preflight):
+        parser.error('--references-only requires --suite full and --limit-C without preflight')
+    if args.max_A is not None and (args.limit_C is None or not 10 <= args.max_A <= 1e6):
+        parser.error('--max-A requires --limit-C and must be in [10, 1e6]')
     if args.limit_C is not None and (args.suite != 'full' or not 25 < args.limit_C <= 2000):
         parser.error('--limit-C is for the joint full suite and must exceed ambient')
     if not math.isfinite(args.timeout_s) or args.timeout_s <= 0:

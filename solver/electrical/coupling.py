@@ -333,11 +333,14 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
     if _verification is not None:
         _verification.before_mesh(d, circuit)
     progress.enter_phase('thermal_mesh')
-    ctx = engine.prepare(d, distributed=True, circuit=circuit if adaptive else None)
+    reference = getattr(_verification, 'steady_reference', None)
+    ctx = engine.prepare(d, distributed=True, circuit=circuit if adaptive else None,
+                         _steady_reference=reference,
+                         extra_bytes=circuit.budget_bytes if reference is not None else 0)
     meta = ctx['info'].get('adaptive_mesh')
     if not hasattr(ctx['net'], 'mesh'):
         engine.check_budget(ctx['prob'], d, ctx['net'].nl, ctx['nx'], ctx['ny'],
-                            extra=circuit.budget_bytes)
+                            extra=circuit.budget_bytes, steady_cg=reference is not None)
     mesh_mode = meta['mode'] if meta else ('full_fine' if fine else 'board')
     spacing = meta['fine_cell_mm'] if meta else d['cell']
     mapping_start = perf_counter()

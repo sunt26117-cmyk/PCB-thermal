@@ -377,7 +377,7 @@ def _scheduled_loads(d, notes):
     return _build_periodic_schedule(d, notes)[0]
 
 
-def check_budget(problem, d, layers, nx, ny, extra=0):
+def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False):
     cells = nx * ny
     ports = len(d.get('sources', []))
     auxiliary = sum(len(branch) for branch in (d.get('packages') or {}).values())
@@ -393,8 +393,16 @@ def check_budget(problem, d, layers, nx, ny, extra=0):
     spacing = 1000 * min(problem.board.width / nx, problem.board.height / ny)
     # Both time steppers release the previous factor before refactoring.
     factor = 1.0 if d.get('runMode') == 'steady' else 1.3
-    estimate = memory.estimate_bytes('fvm', nodes, cells, factor=factor,
-                                     via_footprint_cells=memory.via_cells(problem, spacing))
+    if steady_cg:
+        # The offline uniform reference has no sparse LU. Allow for thermal
+        # operators, CG workspace, a bounded AMG hierarchy and recycled starts.
+        # The actual hierarchy is checked again with the assembled nnz and RSS.
+        check(not auxiliary and d.get('runMode') == 'steady' and d.get('mode') == 'load',
+              '迭代参考仅支持无附加节点的稳态整板工况')
+        estimate = memory.baseline_bytes() + 2048*nodes + 1024*cells
+    else:
+        estimate = memory.estimate_bytes('fvm', nodes, cells, factor=factor,
+                                         via_footprint_cells=memory.via_cells(problem, spacing))
     frames = 0 if d.get('checkOnly') or d.get('fields') is False else (1 if d.get('runMode') == 'steady' else 3)
     cases = ports if d.get('mode') == 'unit' else 1
     estimate += memory.copper_run_bytes(problem) + extra + nodes * (24 * ports + 12 * frames * cases)
@@ -406,7 +414,12 @@ def check_budget(problem, d, layers, nx, ny, extra=0):
     return int(estimate)
 
 
-def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0):
+def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0, _steady_reference=None):
+    # This object is supplied by the in-process verifier only, never a request key.
+    use_cg = _steady_reference is not None
+    if use_cg:
+        check(distributed and not preview and circuit is None and d.get('runMode') == 'steady',
+              '迭代参考需要稳态规则电热网格')
     if not preview and (d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu'):
         check((d.get('environment') or {}).get('mode') == 'ecu' and
               isinstance(d.get('ecu'), dict) and d['ecu'].get('enabled') is True,
@@ -436,7 +449,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
     nx, ny = max(2, round(w / cell)), max(2, round(h / cell))
     if circuit is None:
         check(w * h / cell ** 2 * b.layers < 650000, '网格过密，请增大单元尺寸')
-        check_budget(p, d, b.layers, nx, ny, extra_bytes)
+        check_budget(p, d, b.layers, nx, ny, extra_bytes, steady_cg=use_cg)
         n, L, nx, ny = fvm.unknowns(p, cell)
     else:
         n, L = nx*ny*b.layers, b.layers
@@ -483,7 +496,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
             info['stackup_templates'] = {}
         return info
 
-    estimate = check_budget(p, d, L, nx, ny, extra_bytes) if circuit is None else 0
+    estimate = check_budget(p, d, L, nx, ny, extra_bytes, steady_cg=use_cg) if circuit is None else 0
     info['estimated_bytes'] = estimate
 
     src_rows = d.get('sources') or []
@@ -537,7 +550,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
 
     net = fvm.Network(p, nx, ny)
     if net.nl != L:
-        estimate = info['estimated_bytes'] = check_budget(p, d, net.nl, nx, ny)
+        estimate = info['estimated_bytes'] = check_budget(p, d, net.nl, nx, ny, extra_bytes, steady_cg=use_cg)
     info['nodes'] = net.K.shape[0]
     dx, dy = w / nx, h / ny
     masks = {}
@@ -638,7 +651,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
 
     return dict(prob=p, net=net, info=info, notes=notes, w=w, h=h, nx=nx, ny=ny,
                 Q_unit_board=Q_unit_board, W_board=W_board, estimate=estimate,
-                base_state=_build_base_state(net, d), **artwork)
+                base_state=_build_base_state(net, d), _steady_reference=_steady_reference, **artwork)
 
 
 def run(d, preview=False):
@@ -997,6 +1010,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                         archive = current()
                         if archive is not None:
                             archive.linear('steady', K, Q, cur_theta, theta_new, border)
+            elif context.get('_steady_reference') is not None:
+                check(joule is not None and run_mode == 'steady' and not border, '迭代参考不支持此工况')
+                theta_new = context['_steady_reference'].solve(K, Q, cur_theta)
             elif joule is not None and run_mode == 'steady' and not border:
                 # Reuse only identical thermal operators within this electrical search.
                 cached = context.get('thermal_lu')
