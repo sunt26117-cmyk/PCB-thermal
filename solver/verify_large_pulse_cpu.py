@@ -43,6 +43,11 @@ def auto_selection():
     assert 'short_samples' not in observed
     native_amg._observe_team(NS(last_kernel_threads=lambda: 4), observed, 'short', 1)
     assert observed['main_team_samples'] == 1 and observed['amg_threads'] == 2
+    assert observed['main_min_observed_threads'] == observed['main_short_threads'] == 4
+    assert 'main_amg_threads' not in observed and 'main_diagonal_threads' not in observed
+    native_amg._observe_team(NS(last_kernel_threads=lambda: 8), observed, 'amg', 2)
+    assert observed['main_amg_threads'] == 8 and observed['main_amg_samples'] == 1
+    assert observed['min_observed_threads'] == 2 and observed['main_min_observed_threads'] == 4
     assert observed['short_threads'] == 4 and observed['short_samples'] == 1
     # The old global scale allowed this unpaired edge past 1e-12*max(abs(A)).
     for value in (0., -0.5):
@@ -60,7 +65,14 @@ def auto_selection():
     with patch.object(native_amg, 'cpu_profile', return_value=dict(threads=2, raster_threads=2)), \
             patch.object(native_amg, '_load_library', return_value=ready) as dll, \
             patch.object(memory, 'check_desktop_budget', return_value=(True, {})) as enough:
-        assert candidate(data, k)
+        detail = dict(auto_cpu_skip='stale')
+        with patch.object(native_amg, 'cpu_profile', return_value=dict(threads=1, reason='OMP_THREAD_LIMIT')):
+            assert not candidate(data, k, detail=detail)
+            assert detail == dict(auto_cpu_skip='cpu_thread_limit', auto_cpu_limit='OMP_THREAD_LIMIT')
+        assert candidate(data, k, detail=detail) and 'auto_cpu_skip' not in detail
+        assert 'auto_cpu_limit' not in detail
+        assert not candidate(dict(data, electrical=data['electrical'] | dict(auto_time_step=False)),
+                             k, detail=detail) and detail['auto_cpu_skip'] == 'manual_time_step'
         for changes in (dict(auto_time_step=False), dict(large_board_cpu=False),
                         dict(transient_backend='gpu'), dict(action='ampacity')):
             assert not candidate(dict(data, electrical=data['electrical'] | changes), k)
@@ -68,12 +80,12 @@ def auto_selection():
         assert not candidate(data, NS(shape=(649999,)*2, nnz=5000000))
         assert not candidate(data, NS(shape=(869664,)*2, nnz=24000001))
         dll.return_value = NS(solve_current=True)
-        assert not candidate(data, k)
+        assert not candidate(data, k, detail=detail) and detail['auto_cpu_skip'] == 'old_library'
         dll.side_effect = OSError('not installed')
-        assert not candidate(data, k)
+        assert not candidate(data, k, detail=detail) and detail['auto_cpu_skip'] == 'load_failed'
         enough.return_value = False, {}
         dll.reset_mock()
-        assert not candidate(data, k)
+        assert not candidate(data, k, detail=detail) and detail['auto_cpu_skip'] == 'memory_budget'
         dll.assert_not_called()
     # A restored CPU-only archive can lack the older fast_pulse_cpu flag.
     # Test the selection on a real small network without allocating 650k rows.

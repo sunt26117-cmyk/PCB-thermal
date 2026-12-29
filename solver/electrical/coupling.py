@@ -418,6 +418,8 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                     schur_border=schur_border, schur_required_bytes=schur_bytes,
                     schur_budget_ok=bool(schur_border and schur_bytes <= budget),
                     estimated_cg_bytes=(meta or {}).get('estimated_cg_bytes'),
+                    auto_cpu_skip=(meta or {}).get('auto_cpu_skip'),
+                    auto_cpu_limit=(meta or {}).get('auto_cpu_limit'),
                     fixed_boundary=not variable, bordered=bool(border), nnz=int(matrix.nnz),
                     copper_variable=bool((nl.get('copperK') or {}).get('enabled')),
                     cold_loss_W=float(watts), current_A=float(rated), reason=(meta or {}).get('reason') or '',

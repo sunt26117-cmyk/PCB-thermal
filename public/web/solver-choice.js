@@ -35,6 +35,21 @@ function largeBoardThreads(caps) {
     (caps.cpus >= 2 && caps.cpu?.threads >= 2 && caps.cpu.raster_threads === 2 ? 2 : 0);
 }
 
+// Reports can come from saved projects. Only display known CPU policy keys.
+const threadVariables = ['PCB_THERMAL_CPU_THREADS', 'OMP_THREAD_LIMIT', 'OMP_NUM_THREADS',
+  'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS'];
+
+function cpuLimitLabel(code) {
+  if (typeof code !== 'string') return '';
+  if (threadVariables.includes(code)) return code;
+  const limits = {
+    logical: '逻辑核心数', physical: '物理核心数', affinity: '进程亲和性',
+    affinity_cores: '亲和性范围内的物理核心数', cpu_sets: 'Windows CPU 集合',
+    job_limit: 'Windows 作业限额', unknown_topology: '核心信息不完整', desktop_limit: '桌面版线程上限',
+  };
+  return Object.hasOwn(limits, code) ? limits[code] : '';
+}
+
 export function desktopHardwareLabel(caps) {
   if (!caps?.cpu) return '';
   const team = caps.amgcl && nativeThreads(caps);
@@ -67,10 +82,28 @@ export function largeCpuHint(caps) {
   }[caps?.amgcl_status];
   if (reason) return reason;
   const limits = caps?.cpu?.limits || {};
-  const cap = Object.entries(limits).find(([, value]) => value === 1)?.[0];
+  const cap = threadVariables.find(name => limits[name] === 1);
   if (cap) return cap + ' 将可用线程限制为 1，当前使用常规 CPU 求解。';
   if (caps?.cpu?.reason === 'unknown_topology') return '无法确认可用物理核心数，当前使用常规 CPU 求解。';
-  return '需要桌面版 AMGCL 和至少 2 个可用物理核心，当前使用常规 CPU 求解。';
+  const limit = cpuLimitLabel(caps?.cpu?.reason);
+  if (limit && caps?.cpu?.threads < 2) return `可用原生线程不足 2 个（${limit}），当前使用常规 CPU 求解。`;
+  return '需要桌面版 AMGCL 和至少 2 个可用原生线程，当前使用常规 CPU 求解。';
+}
+
+function largeCpuSkip({auto_cpu_skip: code, auto_cpu_limit}) {
+  if (typeof code !== 'string') return '';
+  const limit = cpuLimitLabel(auto_cpu_limit);
+  const reason = {
+    cpu_thread_limit: '可用原生线程不足 2 个' + (limit ? `（${limit}）` : ''),
+    memory_budget: '大板多核预估内存超过预算',
+    old_library: '原生多核库版本较旧',
+    load_failed: '原生多核库加载失败',
+    manual_time_step: '自动切换大板 CG 需要自动时间步',
+    gpu_requested: '工程仍启用四叉树 GPU',
+    macro_nodes: '附加热节点需单独选择 CG',
+    large_operator_size: '矩阵超出大板多核支持范围',
+  }[code];
+  return typeof reason === 'string' ? reason : '';
 }
 
 export function amgxHint(caps, selected) {
@@ -149,14 +182,15 @@ export function recommendSolver(project, probe, caps = {}) {
 
   if (tree) {
     const cpu = cpuOptionsForProject(project, caps);
-    const large = mode === 'smart' && el.action === 'coupled' && !manualOff
+    const largeRows = mode === 'smart' && el.action === 'coupled' && !manualOff && probe.nodes >= 650_000;
+    const large = largeRows
       && !el.cpu_opt_out?.includes('fast_pulse_cpu') && el.large_board_cpu !== false
       && largeBoardThreads(caps)
-      && probe.nodes >= 650_000 && probe.nodes <= 3_000_000
+      && probe.nodes <= 3_000_000
       && probe.nnz >= probe.nodes && probe.nnz <= 24_000_000;
+    const legacySize = probe.nodes >= 100_000 && probe.nodes <= 700_000 && probe.nnz > 0 && probe.nnz <= 6_000_000;
     const canUseAmg = cpu.fast_pulse_cpu && fixed && probe.fixed_boundary === true && probe.copper_variable === false
-      && probe.estimated_cg_bytes > 0 && probe.estimated_cg_bytes < probe.budget_bytes
-      && probe.nodes >= 100_000 && probe.nodes <= 700_000 && probe.nnz > 0 && probe.nnz <= 6_000_000;
+      && probe.estimated_cg_bytes > 0 && probe.estimated_cg_bytes < probe.budget_bytes && legacySize;
     const canUseSchur = canUseAmg && cpu.bordered_amg_cpu && probe.solver === 'cg' && probe.bordered === true
       && probe.schur_border === schurBorderForProject(project) && probe.nodes - probe.schur_border >= 100_000;
     const canUseBare = canUseAmg && !bordered && probe.bordered === false;
@@ -172,7 +206,9 @@ export function recommendSolver(project, probe, caps = {}) {
       if (smartPulse && fixed && el.auto_time_step) reason += '自动时间步按步长变化决定是否复用多重网格层级。';
       reason += '求解时复查实际内存与残差，结果中显示实际线程数和回退原因。';
       if (smartPulse) Object.assign(settings, cpu);
-    } else if (mode === 'smart' && el.action === 'coupled' && !manualOff && probe.nodes > 700_000) {
+    } else if (largeRows && (!legacySize || (caps.large_board_cpu !== undefined && !canUseBare && !canUseSchur))) {
+      // Between 650k and 700k, a valid legacy recommendation still takes
+      // precedence over a rejection of the optional large-board path.
       if (el.large_board_cpu === false || el.cpu_opt_out?.includes('fast_pulse_cpu')) {
         reason += '已关闭大板多核。';
       } else if (probe.nodes > 3_000_000 || probe.nnz > 24_000_000 || probe.nnz < probe.nodes) {
@@ -180,7 +216,7 @@ export function recommendSolver(project, probe, caps = {}) {
       } else if (!largeBoardThreads(caps)) {
         reason += caps.large_board_cpu ? '当前运行库或线程预算不支持大板多核。' : largeCpuHint(caps);
       } else if (probe.solver !== 'cg') {
-        reason += '大板 AMGCL 需要 CG 迭代法。';
+        reason += (largeCpuSkip(probe) || '大板 AMGCL 需要 CG 迭代法') + '。';
       } else if (steady && (!fixed || bordered)) {
         reason += '大板稳态多核要求固定热矩阵且无附加边界节点。';
       } else if (probe.amgcl_budget_ok === false) {
@@ -238,6 +274,9 @@ export function recommendSolver(project, probe, caps = {}) {
   } else if (blockReason) {
     title = '仅 CPU · 整板瞬态';
     reason = `${blockReason}，采用常规 CPU 瞬态路径。`;
+  } else if (el.transient_backend === 'cpu') {
+    title = '仅 CPU · 整板瞬态';
+    reason = '保留「仅 CPU」设置，整板瞬态使用 CPU 求解。';
   } else if (caps.cudss !== true) {
     title = '仅 CPU · 整板瞬态';
     reason = '当前桌面环境未启用可用的 CUDA 驱动和 cuDSS 运行库。';
@@ -376,7 +415,10 @@ export function adaptiveResultSolver(el) {
   if (!native.length && el.native_amg) native.push(el.native_amg);
   const route = actualAmgRoute(native);
   if (native.some(run => run.calls > 0 || run.diagonal_calls > 0 || run.short_calls > 0)) return route;
-  if (el?.adaptive_mesh?.solver === 'direct') return '直接法';
+  if (el?.adaptive_mesh?.solver === 'direct') {
+    const reason = largeCpuSkip(el.adaptive_mesh);
+    return reason ? `自动选择直接法 · ${reason}` : '直接法';
+  }
   const preconditioner = el?.cg_preconditioner;
   const prog = { adaptive_solver: `cg+${preconditioner?.method}`, adaptive_fallback: preconditioner?.fallback,
     native_threads: preconditioner?.threads };
@@ -396,6 +438,38 @@ export function actualAmgSmoother(runs) {
 }
 
 export function actualAmgRoute(runs) {
+  // A coupled pulse shares its native counters with the steady reference.
+  // Per-method minima from the whole run cannot establish the main-step team.
+  const run = runs.length === 1 ? runs[0] : null;
+  if (!Number.isInteger(run?.steady_calls) || run.steady_calls < 0 || run.steady_calls > run.calls
+      || !(run.calls || run.short_calls || run.diagonal_calls)) return describeNativeRuns(runs);
+
+  const sampled = run.main_team_samples > 0;
+  const main = {
+    ...run,
+    calls: run.calls - run.steady_calls,
+    schur_calls: Math.max(0, (run.schur_calls || 0) - run.steady_calls),
+    team_samples: run.main_team_samples,
+    min_observed_threads: sampled && run.main_min_observed_threads,
+    actual_threads: undefined,
+    amg_threads: sampled && run.main_amg_threads,
+    diagonal_threads: sampled && run.main_diagonal_threads,
+    short_threads: sampled && run.main_short_threads,
+  };
+  const sampleLabel = (count, minimum) => {
+    if (!Number.isInteger(count)) return '未报告线程采样';
+    if (count === 0) return '未测到线程样本';
+    const valid = Number.isInteger(minimum) && minimum > 0;
+    const request = valid && Number.isInteger(run.threads) && minimum < run.threads ? `，请求 ${run.threads} 线程` : '';
+    return `线程采样 ${count} 次${request}` + (valid ? `，最低 ${minimum} 线程` : '');
+  };
+  const steady = run.steady_calls > 0
+    ? `稳态参考 AMGCL ${run.steady_calls} 次（${sampleLabel(run.steady_team_samples, run.steady_min_observed_threads)}）` : '';
+  return [steady, `主瞬态（${sampleLabel(main.team_samples, main.min_observed_threads)}）`,
+    describeNativeRuns([main])].filter(Boolean).join(' · ');
+}
+
+function describeNativeRuns(runs) {
   const accelerated = runs.find(run => run.calls > 0);
   const diagonal = runs.find(run => run.diagonal_calls > 0);
   // During a successful low-memory solve, fallback still describes AMGCL.
@@ -420,7 +494,7 @@ export function actualAmgRoute(runs) {
     const calls = runs.reduce((count, r) => count + (r.short_calls || 0), 0);
     parts.push(`短步 Jacobi PCG（${reportedThreads(short.short_threads)}）${calls} 次`);
   }
-  const limited = runs.find(run => run.team_samples && run.min_observed_threads < run.threads);
+  const limited = runs.find(run => run.steady_calls == null && run.team_samples && run.min_observed_threads < run.threads);
   if (limited) parts.push(`请求 ${limited.threads} 线程，实际最低 ${limited.min_observed_threads} 线程`);
   const reused = runs.reduce((count, r) => count + (r.reused_time_steps || 0), 0);
   if (reused) parts.push(`变步长复用 ${reused} 次`);
@@ -431,7 +505,9 @@ export function actualAmgRoute(runs) {
     : `内存紧张降级 ${pauses} 次，恢复多核 ${resumed} 次`);
   if (failed) {
     const method = failed.variable_copper === true ? '温变铜多核' : failed.schur_border > 0 ? 'Schur 补' : 'AMGCL ';
-    const why = failed.fallback === 'cpu_thread_limit' ? `（可用线程不足 ${failed.large_board ? 2 : 4} 个）`
+    const limit = cpuLimitLabel(failed.cpu?.reason);
+    const why = failed.fallback === 'cpu_thread_limit' ?
+      `（${failed.large_board ? '可用原生线程不足 2 个' : '可用线程不足 4 个'}${limit ? '，' + limit : ''}）`
       : ['large_operator_size','steady_size'].includes(failed.fallback) ? '（超出大板多核矩阵范围）'
       : failed.fallback === 'steady_border' ? '（稳态附加边界节点）'
       : failed.fallback === 'steady_variable_operator' ? '（稳态热矩阵随温度变化）'

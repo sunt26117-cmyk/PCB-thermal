@@ -49,6 +49,19 @@ def check_route():
         assert engine._amgcl_reason(data, net, joule, observer, None, 0) is None
     net.iterative = False
     assert reason() is None
+    cfg.update(large_board_cpu=True, adaptive_mesh={'solver': 'auto'})
+    net.K = NS(shape=(650000, 650000), nnz=4550000)
+    net.auto_cpu_skip = 'load_failed'
+    assert '直接法' in reason() and '运行库' in reason()
+    net.auto_cpu_skip = 'memory_budget'
+    assert '预算' in reason()
+    cfg['adaptive_mesh']['solver'] = 'direct'
+    assert '已选直接法' in reason() and '预算' not in reason()
+    cfg['transient_backend'] = 'gpu'
+    assert reason() is None
+    cfg['transient_backend'] = 'cpu'
+    cfg['cpu_opt_out'] = ['fast_pulse_cpu']
+    assert reason() is None
     net.iterative = True
     data['runMode'] = 'steady'
     assert reason() is None

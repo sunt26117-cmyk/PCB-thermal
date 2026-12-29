@@ -617,10 +617,17 @@ def prepare(problem, d, circuit, info, artwork):
         # set. Prefer the reusable native hierarchy only after the real matrix
         # and its memory budget are known. The solver probe uses this path too.
         from .native_amg import prefer_large_pulse
-        if prefer_large_pulse(d, net.K):
+        if prefer_large_pulse(d, net.K, detail=meta):
             net.iterative, net.factor = True, JacobiCG
             estimate = cg_est
             meta.update(solver='cg', auto_reason='large_pulse_amgcl')
+    elif (not iterative and solver == 'auto' and el.get('large_board_cpu') is True
+          and d.get('runMode') == 'pulse' and el.get('transient_backend', 'cpu') == 'cpu'):
+        from .native_amg import large_requested
+        if large_requested(d, net.K):
+            meta['auto_cpu_skip'] = 'memory_budget' if cg_est >= limit else 'macro_nodes'
+    if 'auto_cpu_skip' in meta:
+        net.auto_cpu_skip = meta['auto_cpu_skip']
     stage('assembly', '映射边界与器件热源')
     net.attach_boundary(d, pads)
     if net.aggregate_steady:

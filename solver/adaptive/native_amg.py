@@ -31,22 +31,43 @@ def large_requested(data, matrix):
             and matrix is not None and matrix.shape[0] >= LARGE_MIN_ROWS)
 
 
-def prefer_large_pulse(data, matrix):
+def prefer_large_pulse(data, matrix, *, detail=None):
     """Auto mode, after assembly. Never override an explicit solver or device."""
     cfg = data.get('electrical') or {}
-    if (data.get('runMode') != 'pulse' or cfg.get('auto_time_step') is not True
-            or cfg.get('transient_backend', 'cpu') != 'cpu' or cfg.get('quadtree_gpu')
-            or not large_requested(data, matrix) or not supported_size(matrix, large=True)):
+    if detail is not None:
+        detail.pop('auto_cpu_skip', None)
+        detail.pop('auto_cpu_limit', None)
+    if (data.get('runMode') != 'pulse' or cfg.get('transient_backend', 'cpu') != 'cpu'
+            or not large_requested(data, matrix)):
         return False
+
+    def skipped(code):
+        # Record the result of this admission attempt. A second check, for
+        # example after allocating a direct factor, can see a different budget.
+        if detail is not None:
+            detail['auto_cpu_skip'] = code
+        return False
+    if cfg.get('quadtree_gpu'):
+        return skipped('gpu_requested')
+    if cfg.get('auto_time_step') is not True:
+        return skipped('manual_time_step')
+    if not supported_size(matrix, large=True):
+        return skipped('large_operator_size')
     from pcbthermal.cpu_policy import large_board_threads
-    if (not large_board_threads(cpu_profile())
-            or not memory.check_desktop_budget('amg_auto', required_bytes(matrix))[0]):
-        return False
+    cpu = cpu_profile()
+    if not large_board_threads(cpu):
+        if detail is not None:
+            detail['auto_cpu_limit'] = cpu.get('reason', 'unknown_topology')
+        return skipped('cpu_thread_limit')
+    if not memory.check_desktop_budget('amg_auto', required_bytes(matrix))[0]:
+        return skipped('memory_budget')
     try:
         lib = _load_library()
-        return all(hasattr(lib, name) for name in ('solve_current', 'solve_diagonal_short', 'last_kernel_threads'))
+        if not all(hasattr(lib, name) for name in ('solve_current', 'solve_diagonal_short', 'last_kernel_threads')):
+            return skipped('old_library')
+        return True
     except (ImportError, OSError, AttributeError, ValueError):
-        return False
+        return skipped('load_failed')
 
 
 def _bind(lib):
@@ -114,6 +135,10 @@ def _observe_team(lib, stats, method='amg', iterations=None):
         stats[method + '_samples'] = stats.get(method + '_samples', 0) + 1
         if 'steady_team_samples' in stats:
             stats['main_team_samples'] = stats['team_samples'] - stats['steady_team_samples']
+            stats['main_min_observed_threads'] = min(used, stats.get('main_min_observed_threads', used))
+            name = 'main_' + method
+            stats[name + '_threads'] = min(used, stats.get(name + '_threads', used))
+            stats[name + '_samples'] = stats.get(name + '_samples', 0) + 1
 
 
 class InvalidThermalOperator(ValueError):

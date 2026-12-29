@@ -50,9 +50,10 @@ def require(condition, message):
 def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm=None,
             current_A=8., mos_W=1., heat_s=2., cool_s=2., steps=12, load_focus=True,
             auto_time_step=True, max_level=2, max_extra_level=2, electrical_cell_mm=.2,
-            history=False, balanced_focus=False):
+            history=False, balanced_focus=False, solver='cg'):
     """Build a fresh production request. No DLL paths or saved worker settings."""
     require(route in ROUTES and mode in ('pulse', 'steady'), 'Invalid route or mode')
+    require(solver in ('auto', 'cg'), 'Invalid solver')
     require(route != 'amgx' or mode == 'pulse', 'AMGX is a pulse route')
     if thermal_cell_mm is None:
         thermal_cell_mm = max(1., 10*pixel_mm)
@@ -96,7 +97,7 @@ def payload(board, *, route='serial', mode='pulse', pixel_mm=.1, thermal_cell_mm
         enabled=True, action='coupled', thermal_mode='smart', current_A=current_A,
         pixel_mm=pixel_mm, cell_mm=electrical_cell_mm, ports=ports, alpha_per_K=.00393,
         reference_C=20., maps=True, net_class='power', transient_backend='cpu',
-        adaptive_mesh=dict(solver='cg', max_level=max_level, max_extra_level=max_extra_level,
+        adaptive_mesh=dict(solver=solver, max_level=max_level, max_extra_level=max_extra_level,
                            load_focus=load_focus))
     if mode == 'pulse':
         data.update(snapshotStep=snapshot_step(heat_s+cool_s), snapshotMaxFrames=120)
@@ -193,6 +194,11 @@ def measure(data, route, report_path, *, preflight=False):
     elapsed, cpu = profile.elapsed, sum(profile.cpu.values())
     e = result['electrical']
     grid = e.get('adaptive_mesh') or {}
+    report['solver_selection'] = dict(requested=data['electrical']['adaptive_mesh']['solver'],
+                                      selected=grid.get('solver'), auto_reason=grid.get('auto_reason'),
+                                      auto_cpu_skip=grid.get('auto_cpu_skip'),
+                                      auto_cpu_limit=grid.get('auto_cpu_limit'),
+                                      budget_fallback=grid.get('budget_fallback'))
     transient = result['nonlinear_log'].get('transient') or {}
     metrics = {key: e.get(key) for key in ('resolved', 'peak_C', 'board_peak_C', 'sample_s',
                'max_drop_mV', 'copper_W', 'projected_W', 'kcl_error_A', 'power_error_W',
@@ -306,6 +312,8 @@ def main():
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--preflight', '--probe', action='store_true')
     parser.add_argument('--route', choices=ROUTES, default='serial')
+    parser.add_argument('--solver', choices=('cg', 'auto'), default='cg',
+                        help='Use auto to check desktop routing. Both inputs to --compare must match.')
     parser.add_argument('--mode', choices=('steady', 'pulse'), default='pulse')
     parser.add_argument('--pixel-mm', type=float, default=.1)
     parser.add_argument('--thermal-cell-mm', type=float)

@@ -932,15 +932,34 @@ def _amgcl_reason(d, net, joule, observer, stats, border):
     """Explain the selected quadtree route without changing it."""
     if stats and stats.get('steady'):
         return {
-            'cpu_thread_limit': 'AMGCL 未启用，大板多核至少需要 2 个可用物理核心',
+            'cpu_thread_limit': 'AMGCL 未启用，大板多核至少需要 2 个可用原生线程',
             'steady_variable_operator': 'AMGCL 未启用，大板稳态要求固定热边界及铜热导率',
             'steady_border': 'AMGCL 未启用，大板稳态不支持附加边界节点',
             'steady_size': 'AMGCL 未启用，稳态热矩阵规模超出支持范围',
         }.get(stats.get('fallback'))
     cfg = d.get('electrical') or {}
-    if (joule is None or observer is not None or not net.iterative
+    if (joule is None or observer is not None
             or d.get('runMode') != 'pulse' or cfg.get('action', 'coupled') != 'coupled'):
         return None
+    if not net.iterative:
+        from adaptive.native_amg import large_requested
+        if (cfg.get('transient_backend', 'cpu') != 'cpu'
+                or not large_requested(d, getattr(net, 'K', None))):
+            return None
+        if (cfg.get('adaptive_mesh') or {}).get('solver') == 'direct':
+            return '已选直接法，未启用大板 CG'
+        skip = getattr(net, 'auto_cpu_skip', None)
+        reason = {
+            'cpu_thread_limit': '可用原生线程不足 2 个',
+            'memory_budget': '大板多核预估内存超过预算',
+            'old_library': '原生库版本较旧，请使用同版本的完整版',
+            'load_failed': '未能加载原生多核库，请检查完整版和 VC++ 运行库',
+            'manual_time_step': '自动切换大板 CG 需要自动时间步',
+            'gpu_requested': '工程仍启用四叉树 GPU',
+            'macro_nodes': '附加热节点需单独选择 CG 路径',
+            'large_operator_size': '矩阵超出大板多核支持范围',
+        }.get(skip)
+        return '自动选择直接法，' + reason if reason else '本次使用直接法，未启用大板 CG'
     if stats is None:
         # A GPU request has its own admission and fallback messages.
         backend = cfg.get('transient_backend', 'cpu')
@@ -963,7 +982,7 @@ def _amgcl_reason(d, net, joule, observer, stats, border):
         return None
     if stats.get('fallback') == 'cpu_thread_limit':
         if stats.get('large_board'):
-            return 'AMGCL 未启用，大板多核至少需要 2 个可用物理核心'
+            return 'AMGCL 未启用，大板多核至少需要 2 个可用原生线程'
         return 'AMGCL 未启用，可用线程少于 4 个'
     if stats.get('fallback') == 'large_operator_size':
         return 'AMGCL 未启用，大板矩阵超过 300 万行或 2400 万非零元，或不符合稀疏矩阵要求'
@@ -1266,6 +1285,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                     native_stats['steady_calls'] = native_stats['calls']
                     native_stats['steady_team_samples'] = native_stats.get('team_samples', 0)
                     native_stats['main_team_samples'] = 0
+                    if native_stats['steady_team_samples']:
+                        native_stats['steady_min_observed_threads'] = native_stats['min_observed_threads']
                 del released
             # Report the flux at the accepted state, including tangential correction.
             change = net.correction_rhs(steady, pic_res['info']['hanging']) - pic_res['info']['deferred']
@@ -1593,6 +1614,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept,
                                 tree_backend=tree_backend, allow_warm_start=observer is None)
         if native_stats is not None:
+            # Fast-reference and retry paths can start without a native prelude.
+            native_stats.setdefault('steady_team_samples', 0)
+            native_stats.setdefault('main_team_samples', 0)
             stepper.log['native_amg'] = native_stats
             if (border and native_stats.get('schur_border') == border
                     and stepper.fixed_matrix and stepper._cache_adaptive_matrix):

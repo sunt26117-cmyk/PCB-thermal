@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { migrateProjectV061 } from './physics-utils.js';
 import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption } from './electrical-utils.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother, autoTimeStepLabel,
   actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
@@ -494,6 +495,102 @@ test('desktop worker CPU limits and selected GPU flow through recommendations an
     { ...card, gpu_calls, cpu_calls: 1 } }] } });
   assert.match(actualTransientBackend(result(2)), /Test Card \[CUDA 1\]/);
   assert.equal(actualTransientBackend(result(0)), 'CPU');
+});
+
+test('old smart CPU pulse projects use large-board defaults on the first solve and retain opt-outs', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const dual = { ...caps, cpus:2, large_board_cpu:true, cpu:{native_threads:0, threads:2, raster_threads:2} };
+  const old = { enabled:true, action:'coupled', thermal_mode:'smart', auto_time_step:true,
+    adaptive_mesh:{enabled:true, solver:'auto'}, ports:[
+      { name:'IN', role:'in', layer:1, x_mm:1, y_mm:1, w_mm:.2, h_mm:.2 },
+      { name:'OUT', role:'out', layer:1, x_mm:2, y_mm:2, w_mm:.2, h_mm:.2 },
+    ] };
+  const restore = (electrical: object) => migrateProjectV061({runMode:'pulse', heat:2, files:[{}], electrical});
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{
+      __NATIVE_DESKTOP__:true, __SOLVER_CAPS__:dual,
+    } });
+    const first = buildElectricalPayload(restore(old));
+    assert.equal(first.transient_backend, 'cpu');
+    assert.equal(first.auto_time_step, true);
+    assert.equal(first.large_board_cpu, true);
+    assert.equal(first.fast_pulse_cpu, undefined);
+    assert.equal(first.fast_auto_step, undefined);
+    assert.equal(first.adaptive_mesh.solver, 'auto');
+    for (const options of [{large_board_cpu:false}, {cpu_opt_out:['fast_pulse_cpu']}]) {
+      const p = restore({...old, ...options});
+      selectTransientBackend(p, 'cpu', dual);
+      const reloaded = restore(serializeElectricalConfig(p.electrical));
+      const off = buildElectricalPayload(reloaded);
+      assert.equal(off.large_board_cpu, undefined);
+      assert.equal(off.transient_backend, 'cpu');
+      assert.equal(off.fast_pulse_cpu, undefined);
+      assert.doesNotMatch(recommendSolver(reloaded, quadtree, dual).title, /大板 AMGCL/);
+    }
+    dual.large_board_cpu = false;
+    assert.equal(buildElectricalPayload(restore(old)).large_board_cpu, undefined);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('large-board explanations begin at 650k and retain legacy acceleration in the overlap', () => {
+  const p = project();
+  selectTransientBackend(p, 'cpu', caps);
+  const dual = { ...caps, cpus:2, large_board_cpu:true, cpu:{native_threads:0, threads:2, raster_threads:2} };
+  const old = { ...caps, large_board_cpu:false, amgcl_status:'legacy' };
+  assert.doesNotMatch(recommendSolver(p, {...quadtree,nodes:649999}, dual).title, /大板/);
+  for (const nodes of [650000, 700000, 700001, 1500000, 3000000]) {
+    const probe = { ...quadtree, nodes, nnz:nodes * 7 };
+    assert.match(recommendSolver(p, probe, dual).title, /大板 AMGCL 2 线程/);
+    assert.match(recommendSolver(p, {...probe, amgcl_budget_ok:false}, dual).reason, /内存不足/);
+    assert.match(recommendSolver(p, {...probe, solver:'direct'}, dual).reason, /需要 CG/);
+    assert.match(recommendSolver(p, {...probe, nnz:6_000_001}, old).reason, /最新完整版/);
+    if (nodes <= 700000) assert.match(recommendSolver(p, probe, old).title, /AMGCL 8 线程/);
+  }
+  assert.match(recommendSolver(p, {...quadtree,nodes:3000001}, dual).reason, /超出大板/);
+  const dense = recommendSolver(p, {...board,mesh:'full_fine',reason:'dense_refinement'}, caps);
+  assert.equal(dense.settings.transient_backend, 'cpu');
+  assert.match(dense.reason, /保留「仅 CPU」/);
+});
+
+test('pulse results distinguish steady reference samples from actual main-step kernels', () => {
+  const reference = { large_board:true, threads:8, team_source:'preconditioner', calls:16, steady_calls:16,
+    team_samples:16, steady_team_samples:16, main_team_samples:0,
+    min_observed_threads:4, steady_min_observed_threads:4, amg_threads:4 };
+  const label = (native_amg: object) => adaptiveResultSolver({performance:{ trials:[{native_amg}] }});
+  const only = label(reference);
+  assert.match(only, /稳态参考 AMGCL 16 次.*线程采样 16 次，请求 8 线程，最低 4 线程.*主瞬态.*未测到/);
+  assert.doesNotMatch(only, /主瞬态.*AMGCL 4 线程/);
+  const pulse = { ...reference, calls:19, team_samples:22, main_team_samples:6, short_calls:2, diagonal_calls:1,
+    main_min_observed_threads:2, main_amg_threads:8, main_short_threads:2, main_diagonal_threads:4 };
+  assert.match(label(pulse), /主瞬态.*线程采样 6 次，请求 8 线程，最低 2 线程.*AMGCL 8 线程.*3 次.*低内存 Jacobi PCG（4 线程）.*短步 Jacobi PCG（2 线程）/);
+  const old = label({...reference, calls:17, team_samples:17, main_team_samples:1});
+  assert.match(old, /主瞬态.*线程采样 1 次.*AMGCL 未报告线程数/);
+  assert.doesNotMatch(old, /主瞬态.*4 线程/);
+  assert.match(label({...reference, fallback:'cpu_thread_limit'}), /主瞬态.*回退常规 CPU.*线程不足/);
+  assert.match(label({...pulse,main_min_observed_threads:1,main_amg_threads:1}), /主瞬态.*最低 1 线程.*AMGCL 1 线程/);
+});
+
+test('automatic direct and native thread limits report known causes without echoing project text', () => {
+  const hw = {...caps, large_board_cpu:true};
+  const probe = { ...quadtree, nodes:869664, nnz:6013702, solver:'direct',
+    auto_cpu_skip:'cpu_thread_limit', auto_cpu_limit:'OMP_NUM_THREADS' };
+  const describe = (auto_cpu_limit: string) => {
+    const adaptive_mesh = {...probe, auto_cpu_limit};
+    return [
+      recommendSolver(project(), adaptive_mesh, hw).reason,
+      adaptiveResultSolver({adaptive_mesh}),
+      actualAmgRoute([{large_board:true, fallback:'cpu_thread_limit', cpu:{reason:auto_cpu_limit}}]),
+    ];
+  };
+  for (const reason of describe('OMP_NUM_THREADS')) assert.match(reason, /可用原生线程不足 2 个.*OMP_NUM_THREADS/);
+  for (const reason of describe('job_limit')) assert.match(reason, /Windows 作业限额/);
+  for (const reason of describe('<img src=x>')) assert.doesNotMatch(reason, /<img/);
+  assert.match(adaptiveResultSolver({adaptive_mesh:{...probe, auto_cpu_skip:'memory_budget'}}), /自动选择直接法.*内存超过预算/);
+  assert.equal(adaptiveResultSolver({adaptive_mesh:{...probe, auto_cpu_skip:'<img src=x>'}}), '直接法');
+  assert.equal(adaptiveResultSolver({adaptive_mesh:{solver:'direct'}}), '直接法');
 });
 
 test('869664 rows and 6013702 nonzeros can use the new guarded CPU route only', () => {
