@@ -99,6 +99,11 @@ class TransientBackend:
             elif os.getenv('PCB_THERMAL_DISABLE_GPU') == '1':
                 self.disable('disabled_by_environment')
 
+        # Match the desktop capability probe even for saved GPU projects.
+        # Explicitly hidden devices must not trigger DLL loading or CUDA init.
+        if self.enabled and os.getenv('CUDA_VISIBLE_DEVICES', 'auto').strip() in ('', '-1'):
+            self.disable('no visible CUDA device (CUDA_VISIBLE_DEVICES)')
+
     def fallback_stats(self):
         if self.enabled or self.cpu_fallback is None:
             return None

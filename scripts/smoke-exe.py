@@ -142,6 +142,8 @@ def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None):
     if gpu_test:
         env.pop('PCB_THERMAL_DISABLE_GPU', None)
         env.pop('PCB_THERMAL_CUDA_ROOT', None)
+    if gpu_test == 'hidden':
+        env['CUDA_VISIBLE_DEVICES'] = '-1'
     if cuda_root is not None:
         env['PCB_THERMAL_CUDA_ROOT'] = str(cuda_root)
     proc = subprocess.Popen([str(exe), '--headless', '--port', str(port)], env=env)
@@ -184,7 +186,19 @@ def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None):
                 assert 'fallback' not in acceleration, acceleration
             else:
                 assert acceleration['actual'] == 'cpu' and acceleration['gpu_calls'] == 0, acceleration
-                assert 'cuDSS runtime not installed' in acceleration.get('fallback', ''), acceleration
+                reason = 'CUDA_VISIBLE_DEVICES' if gpu_test == 'hidden' else 'cuDSS runtime not installed'
+                assert reason in acceleration.get('fallback', ''), acceleration
+                if gpu_test == 'hidden':
+                    assert info['capabilities']['cudss'] is False
+                    assert acceleration['cpu_calls'] > 0
+                    cpu = gpu_payload()
+                    cpu['electrical']['transient_backend'] = 'cpu'
+                    reference, _ = solve(base, headers, 'run', cpu, 180)
+                    assert reference['electrical']['resolved']
+                    for key in ('board_peak_C', 'max_drop_mV', 'copper_W', 'projected_W'):
+                        a, b = electrical[key], reference['electrical'][key]
+                        assert math.isfinite(a) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9), (key, a, b)
+                    print('No-visible-device fallback matches CPU temperature, voltage and power.')
             print(json.dumps(acceleration, ensure_ascii=False, sort_keys=True))
     finally:
         if proc.poll() is None:
@@ -204,7 +218,7 @@ if __name__ == '__main__':
     parser.add_argument('exe', type=Path)
     parser.add_argument('--bldc-si', action='store_true', help='Run the repository BLDC mutual-inductance case')
     parser.add_argument('--large-cpu', type=Path, metavar='REPORT', help='Check bundled multicore on a 2 s BLDC pulse')
-    parser.add_argument('--gpu', choices=('available', 'missing'))
+    parser.add_argument('--gpu', choices=('available', 'missing', 'hidden'))
     parser.add_argument('--cuda-root', type=Path, help='External runtime to use with --gpu available')
     args = parser.parse_args()
     if args.cuda_root is not None and args.gpu != 'available':

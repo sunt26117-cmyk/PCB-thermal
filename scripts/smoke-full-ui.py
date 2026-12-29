@@ -1,5 +1,6 @@
-"""Exercise the packaged Windows desktop UI and native STEP importer in Edge."""
+"""Exercise the packaged Windows UI, STEP import and project persistence in Edge."""
 import argparse
+from base64 import b64decode
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -31,7 +32,7 @@ def make_step(path, cad_root):
 
 
 @contextmanager
-def launcher(exe, directory, evidence):
+def launcher(exe, directory, evidence, *, restart=False):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
@@ -40,7 +41,7 @@ def launcher(exe, directory, evidence):
     for key in ('PCB_THERMAL_AMGCL_ROOT', 'PCB_THERMAL_AMGX_ROOT', 'PCB_THERMAL_CUDA_ROOT',
                 'PCB_THERMAL_CAD_ROOT', 'PYPARDISO_MKL_RT', 'PYTHONPATH'):
         env.pop(key, None)
-    with (evidence / 'ui-launcher.txt').open('xb') as log:
+    with (evidence / ('ui-restart.txt' if restart else 'ui-launcher.txt')).open('xb') as log:
         proc = subprocess.Popen([str(exe), '--headless', '--port', str(port)],
                                 cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -65,7 +66,7 @@ def launcher(exe, directory, evidence):
             proc.wait(timeout=15)
 
 
-def check_layers(page, evidence):
+def open_viewer(page):
     # Observe the real Three.js objects without shipping a test API in the app.
     page.evaluate("""async () => {
         const { PCBViewer3D } = await import('/web/viewer3d.js');
@@ -78,6 +79,10 @@ def check_layers(page, evidence):
     }""")
     page.locator('#tabView3D').click()
     page.wait_for_function("window.viewer?.resultRef?.fieldData?.length && viewer.layerEntries.length === 4")
+
+
+def check_layers(page, evidence):
+    open_viewer(page)
     page.locator('#btnColorbarCfg').click()
     page.locator('#selScaleMode').select_option('layer')
     page.keyboard.press('Escape')
@@ -118,10 +123,125 @@ def check_layers(page, evidence):
                 layer_L4_pick_C=pick, all_layers_restored=True)
 
 
-def exercise(page, base, step, evidence):
+PROJECT = '成品自检 · 四层板稳态'
+
+
+def open_library(page, directory):
+    page.locator('#btnProjectMenu').click()
+    with page.expect_response('**/api/projects/list') as call:
+        page.locator('#btnProjectLibrary').click()
+    assert call.value.ok
+    page.locator('#dlgProjectLibrary[open]:not([aria-busy])').wait_for()
+    data = call.value.json()
+    # Never write into, or remove anything from, an existing user catalogue.
+    expected = directory / 'appdata' / 'PCB-Thermal'
+    assert expected.samefile(data['location']) and (expected / 'projects.sqlite3').is_file()
+    assert expected.samefile(page.locator('#plLocation').get_attribute('title'))
+    return data['items']
+
+
+def preview(page, key):
+    row = page.locator('#plRows tr')
+    assert row.count() == 1 and row.get_attribute('data-id') == key
+    row.locator('.pl-name').click()
+    assert page.locator('#plPreview h3').inner_text() == PROJECT
+    assert page.locator('#plPreview .pl-field').inner_text() == '含云图'
+    assert '4 层' in page.locator('#plPreview').inner_text()
+
+
+def viewer_field_hash(page):
+    return page.evaluate("""async () => {
+        const {fieldData, stale} = viewer.resultRef;
+        if (stale || !(fieldData instanceof Float32Array) || !fieldData.length)
+            throw Error('Missing or stale project temperature field');
+        const digest = await crypto.subtle.digest('SHA-256', fieldData);
+        return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    }""")
+
+
+def document_hash(project):
+    return sha256(json.dumps(project, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def save_project(page, directory, evidence):
+    assert open_library(page, directory) == []
+    page.locator('#plSaveAs').click()
+    page.locator('#plName').fill(PROJECT)
+    with page.expect_response('**/api/projects/save') as call:
+        page.locator('#plSubmit').click()
+    assert call.value.ok
+    item = call.value.json()['item']
+    assert item['name'] == PROJECT and item['revision'] == 1 and item['summary']['status'] == 'field'
+    project = call.value.request.post_data_json['project']
+    saved = project['savedSimulation']
+    assert not saved['stale'] and project['cell'] == 4 and project['runMode'] == 'steady'
+    field = b64decode(saved['fieldDataB64'], validate=True)
+    digest = sha256(field).hexdigest()
+    assert field and digest == viewer_field_hash(page)
+    page.locator('#dlgProjectLibrary[open]:not([aria-busy])').wait_for()
+    preview(page, item['id'])
+    page.screenshot(path=evidence / 'project-library.png', mask=[page.locator('#plLocation')])
+    return dict(id=item['id'], isolated=True, preview_with_field=True, size_bytes=item['sizeBytes'],
+                document_sha256=document_hash(project), field_bytes=len(field), field_sha256=digest)
+
+
+def reopen_project(page, directory, metrics):
+    saved = metrics['project_library']
+    items = open_library(page, directory)
+    assert len(items) == 1 and items[0]['id'] == saved['id'] and items[0]['sizeBytes'] == saved['size_bytes']
+    preview(page, saved['id'])
+    with page.expect_response('**/api/projects/get') as call:
+        page.locator('#plOpen').click()
+    assert call.value.ok
+    data = call.value.json()
+    assert data['item']['id'] == saved['id'] and document_hash(data['project']) == saved['document_sha256']
+    page.locator('#dlgProjectLibrary').wait_for(state='hidden')
+    assert page.title().startswith(PROJECT)
+    assert float(page.locator('#inCellMm').input_value()) == 4
+    assert page.locator('#selRunMode').input_value() == 'steady'
+    peak = float(page.locator('#kpiMaxBoard').inner_text().split()[0])
+    assert peak == metrics['peak_C'] and not page.locator('#staleBanner.visible').count()
+    open_viewer(page)
+    assert viewer_field_hash(page) == saved['field_sha256']
+
+    # Every change in the dialog reloads the catalogue from SQLite.
+    def change(button, operation):
+        with page.expect_response('**/api/projects/list') as refresh:
+            with page.expect_response('**/api/projects/' + operation) as mutation:
+                page.locator('#' + button).click()
+                if operation != 'restore':
+                    page.locator('#plConfirm').click()
+        assert mutation.value.ok and mutation.value.request.post_data_json['id'] == saved['id']
+        assert refresh.value.ok
+        page.locator('#dlgProjectLibrary[open]:not([aria-busy])').wait_for()
+        return refresh.value.json()['items']
+
+    open_library(page, directory)
+    for action in ('restore', 'purge'):
+        preview(page, saved['id'])
+        deleted, = change('plDelete', 'trash')
+        assert deleted['id'] == saved['id'] and deleted['deletedAt']
+        page.locator('#plTrash').click()
+        preview(page, saved['id'])
+        if action == 'restore':
+            restored, = change('plRestore', action)
+            assert restored['id'] == saved['id'] and restored['deletedAt'] is None
+        else:
+            assert change('plPurge', action) == []
+    assert page.locator('#plRows tr').count() == 0
+    page.locator('#plAll').click()
+    assert page.locator('#plRows tr').count() == 0
+    saved.update(restarted=True, document_match=True, viewer_field_match=True, restored_peak_C=peak,
+                 trash_restore=True, purged=True, remaining_projects=0)
+
+
+def exercise(page, base, step, evidence, directory, previous=None):
     errors = []
     page.on('pageerror', lambda err: errors.append(str(err)))
     page.on('response', lambda r: errors.append(f'{r.status} {r.url}') if r.status >= 400 else None)
+    if previous is not None:
+        page.on('request', lambda r: errors.append('Unexpected solve on restart')
+                if r.url.endswith('/api/solve/run') else None)
     page.set_default_timeout(30000)
     try:
         started = monotonic()
@@ -138,6 +258,11 @@ def exercise(page, base, step, evidence):
         assert block is True, 'The UI did not receive the native enclosure solver capability'
         assert info['build_label'] == 'v1.0 L · 完整版'
         assert page.locator('.header-brand .ver-tag').text_content() == info['build_label']
+        if previous is not None:
+            reopen_project(page, directory, previous)
+            assert not errors, errors
+            previous['project_library'].update(restart_ready_s=ready_s, recomputed=False)
+            return previous
         page.locator('#btnEcu').click()
         with page.expect_response(lambda r: r.url.endswith('/api/solve/ecu-step'), timeout=120000) as call:
             page.locator('#ecuFile').set_input_files(step)
@@ -169,9 +294,10 @@ def exercise(page, base, step, evidence):
         if not step_preview:
             raise RuntimeError('STEP import and 2D solve succeeded, but the STEP WebGL preview is unavailable')
         layers = check_layers(page, evidence)
+        library = save_project(page, directory, evidence)
         assert not errors, errors
         return dict(backend=info['backend'], bundled_amgcl=info['capabilities']['amgcl'],
-                    build_label=info['build_label'],
+                    build_label=info['build_label'], project_library=library,
                     amgcl_status=info['capabilities']['amgcl_status'], block_border_cpu=block,
                     ui_native_ready_s=ready_s, peak_C=peak, **layers)
     except Exception:
@@ -200,10 +326,15 @@ def main():
             browser = pw.chromium.launch(channel='msedge', headless=True,
                                          args=['--enable-unsafe-swiftshader', '--use-angle=swiftshader'])
             try:
-                page = browser.new_page(viewport={'width': 1460, 'height': 920})
-                with launcher(exe, directory, evidence) as base:
-                    metrics = exercise(page, base, step, evidence)
-                    page.close()
+                metrics = None
+                for restart in (False, True):
+                    # A fresh process and browser context share only the temporary library.
+                    with launcher(exe, directory, evidence, restart=restart) as base:
+                        page = browser.new_page(viewport={'width': 1460, 'height': 920})
+                        try:
+                            metrics = exercise(page, base, step, evidence, directory, metrics)
+                        finally:
+                            page.close()
                 assert 'Intel MKL Pardiso' in metrics['backend'] and metrics['bundled_amgcl'] is True, metrics
                 assert metrics['amgcl_status'] == 'ready', metrics
                 report = dict(status='passed', browser=browser.version, **metrics,

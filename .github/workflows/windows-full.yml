@@ -118,6 +118,8 @@ jobs:
           with exe.open('rb') as binary:
               digest = hashlib.file_digest(binary, 'sha256').hexdigest()
           (exe.parent / 'SHA256SUMS.txt').write_text(f'{digest}  {exe.name}\n', encoding='ascii')
+          (exe.parent / 'START-HERE.txt').write_text(
+              Path('docs/win64l-start.txt').read_text(encoding='utf-8'), encoding='utf-8-sig')
           report = dict(commit=os.environ['GITHUB_SHA'], executable=exe.name, bytes=exe.stat().st_size,
                         sha256=digest, archive_verified=True, amgx_external=True)
           (root / 'evidence' / 'bundle.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -126,7 +128,7 @@ jobs:
         shell: pwsh
         run: |
           Remove-Item Env:PCB_THERMAL_AMGX_ROOT, Env:PCB_THERMAL_CUDA_ROOT, Env:PCB_THERMAL_AMGCL_ROOT, Env:PCB_THERMAL_CAD_ROOT, Env:PYPARDISO_MKL_RT -ErrorAction SilentlyContinue
-          python -B scripts/smoke-exe.py windows-full/release/BLDC_PCB_Thermal_v1.0.exe --bldc-si --large-cpu windows-full/evidence/bldc-pulse.json 2>&1 |
+          python -B scripts/smoke-exe.py windows-full/release/BLDC_PCB_Thermal_v1.0.exe --bldc-si --gpu hidden --large-cpu windows-full/evidence/bldc-pulse.json 2>&1 |
             Tee-Object -FilePath windows-full/evidence/exe-smoke.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise the frozen CPU solvers at eligible thread counts
@@ -208,6 +210,7 @@ jobs:
           path: |
             windows-full/release/BLDC_PCB_Thermal_v1.0.exe
             windows-full/release/check_multicore.cmd
+            windows-full/release/START-HERE.txt
             windows-full/release/SHA256SUMS.txt
             windows-full/evidence/
       - name: Upload validation evidence separately

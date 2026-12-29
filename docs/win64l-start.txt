@@ -1,0 +1,28 @@
+BLDC PCB Thermal 1.0 L · Windows x64 完整版
+
+解压与启动
+
+1. 请将整个 release 文件夹解压到本地可写目录。双击 BLDC_PCB_Thermal_v1.0.exe。
+   已内置 Python、MKL、原生多核求解器、STEP 和 cuDSS 运行库。首次解包需要一些时间和磁盘空间。
+   请在窗口标题或页头核对 L 与“完整版”。旧版可执行文件可能与本版同名。
+2. Windows 10/11 x64 请使用 Microsoft Edge WebView2 常青运行时。
+   https://developer.microsoft.com/microsoft-edge/webview2/
+3. 多核计算需要 Visual C++ x64 运行库。缺少 VCOMP140.DLL 或提示 OpenMP 不可用时，
+   请使用微软官方安装程序后重开软件。请勿从 DLL 下载站复制文件。
+   https://aka.ms/vs/17/release/vc_redist.x64.exe
+4. 在 release 文件夹中用 PowerShell 执行以下命令，核对 SHA256SUMS.txt 的第一列。
+   Get-FileHash -Algorithm SHA256 .\BLDC_PCB_Thermal_v1.0.exe
+
+电热瞬态
+
+选择智能加密、仅 CPU、自动时间步，保持大板多核加速开启。只通电 2 秒时，
+加热填 2 秒，冷却填 0 秒。先用快速预估筛选，再用标准档核对温度、越限和载流。
+“CG”是算法名称。请在求解详情查看实际后端、线程数和回退说明。
+双击 check_multicore.cmd，选 2 可单独做约 87 万行的合成矩阵自检。
+报告保存在 %LOCALAPPDATA%\PCB-Thermal\cpu-check。该测试仅用于核对本机后端。
+
+GPU 和 3D
+
+仅 CPU 模式不使用 GPU。cuDSS 需要兼容的 NVIDIA 显卡及驱动。没有可用设备时请使用 CPU。
+可选 AMGX 需另配可信运行库，完整 EXE 不内置 AMGX。3D 图层切换使用视图右侧的层按钮。
+工程库保存在当前用户的本机数据目录。换机前请导出工程 JSON，并备份原始设计文件。

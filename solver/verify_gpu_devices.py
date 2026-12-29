@@ -330,8 +330,13 @@ def test_failures():
     with simulated() as dll:
         dll.runtime_version = 12080
         fallback('expected CUDA runtime')
-    with simulated(visible=[], mask=''):
+    with simulated(visible=[]):
         fallback('no visible CUDA')
+    for mask in ('', '  -1  '):
+        with simulated(visible=[], mask=mask) as dll, patch.object(
+                ct, 'CDLL', side_effect=AssertionError('hidden GPU must not load DLLs')):
+            fallback('CUDA_VISIBLE_DEVICES')
+            assert not dll.inits
     with simulated(visible=[0, 0]):
         fallback('ambiguous CUDA PCI')
     with simulated() as dll:
