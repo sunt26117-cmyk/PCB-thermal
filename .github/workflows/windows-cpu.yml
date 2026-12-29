@@ -2,6 +2,12 @@ name: Windows x64 CPU acceptance
 
 on:
   workflow_dispatch:
+    inputs:
+      real_pulse:
+        description: Public BLDC 2-second pulse comparison on the same Windows runner
+        default: skip
+        type: choice
+        options: [skip, once, median]
   push:
     branches: [main]
     paths:
@@ -19,7 +25,7 @@ permissions:
 jobs:
   cpu:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.real_pulse != 'skip' && 330 || 35 }}
     env:
       PCB_THERMAL_NATIVE_64BIT: '1'
       PCB_THERMAL_DISABLE_GPU: '1'
@@ -191,3 +197,22 @@ jobs:
             frozen.json
             frozen.txt
             pardiso-memory.json
+      - name: Compare complete BLDC pulses on one and two CPU threads
+        if: github.event_name == 'workflow_dispatch' && inputs.real_pulse != 'skip'
+        shell: pwsh
+        env:
+          REPEATS: ${{ inputs.real_pulse == 'median' && '3' || '1' }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          $env:PCB_THERMAL_AMGCL_ROOT = (Resolve-Path desktop/amgcl).Path
+          python -B desktop/benchmark_real_cpu.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B desktop/benchmark_real_cpu.py --out measurements --repeats $env:REPEATS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload paired timings, numerical checks and actual kernel teams
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.real_pulse != 'skip'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-real-pulse
+          path: measurements/*.json
+          if-no-files-found: warn

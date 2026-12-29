@@ -223,13 +223,15 @@ def check_backend(route, mode, trials):
                 return 'no verified AMGX FP64 calls'
 
 
-def measure(data, route, report_path, *, preflight=False):
+def measure(data, route, report_path, *, preflight=False, case_conditions=None):
+    """A public fixture may supply its own conditions without the PCB2 assumptions."""
     import numpy as np
     from contextlib import ExitStack
     import benchmark_bldc_pulse as bench
     from electrical.coupling import probe_solver
     from pcbthermal import memory
-    report = dict(route=route, conditions=conditions(data), cpu=bench.cpu_model(),
+    report = dict(route=route, conditions=conditions(data) if case_conditions is None else case_conditions,
+                  cpu=bench.cpu_model(),
                   history_requested=bool(data['electrical'].get('krylov_history')),
                   threads=bench.thread_configuration(), platform=sys.platform, pid=os.getpid())
     if route == 'cpu-auto':
