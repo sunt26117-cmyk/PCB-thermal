@@ -82,9 +82,11 @@ def _bind(lib):
     if hasattr(lib, 'last_kernel_threads'):
         lib.last_kernel_threads.argtypes = []
         lib.last_kernel_threads.restype = integer
-    if hasattr(lib, 'solve_current'):
-        lib.solve_current.argtypes = [ptr, integer, integer, ptr, ptr, ptr, ptr, ptr]
-        lib.solve_current.restype = integer
+    for name in ('solve_current', 'solve_estimate_current'):
+        if hasattr(lib, name):
+            method = getattr(lib, name)
+            method.argtypes = [ptr, integer, integer, ptr, ptr, ptr, ptr, ptr]
+            method.restype = integer
     if hasattr(lib, 'solve_border_current'):
         lib.solve_border_current.argtypes = [ptr, integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
         lib.solve_border_current.restype = integer
@@ -348,6 +350,8 @@ class FixedAMG:
         x = np.zeros(n) if initial is None else np.array(initial, dtype=np.float64, order='C', copy=True).ravel()
         if not np.isfinite(b).all() or not np.isfinite(x).all():
             raise ValueError('nonfinite AMGCL vector')
+        norm_b = np.linalg.norm(b)
+        estimate = False
         if self.changing:
             if not (b.flags.aligned and x.flags.aligned and x.flags.writeable):
                 raise ValueError('invalid current AMGCL vectors')
@@ -355,6 +359,13 @@ class FixedAMG:
                     a.data.ctypes.data, b.ctypes.data, x.ctypes.data)
             if self.border:
                 iterations = self.lib.solve_border_current(self.handle, self.border, *args)
+            elif (self.large and self.stats.get('estimate_transient') is True
+                  and self.stats.get('step_reuse') is True and norm_b >= .002
+                  and hasattr(self.lib, 'solve_estimate_current')):
+                # Limit the relaxed absolute stopping floor to at most
+                # 1e-8 of this load. Both independent acceptance gates remain.
+                iterations = self.lib.solve_estimate_current(self.handle, *args)
+                estimate = True
             else:
                 iterations = self.lib.solve_current(self.handle, *args)
         else:
@@ -371,11 +382,13 @@ class FixedAMG:
         ax = matrix @ x
         residual = float(np.linalg.norm(b-ax))
         if (not 0 <= iterations < 5000 or not np.isfinite(x).all() or not np.isfinite(residual)
-                or residual > 1e-10*(1+np.linalg.norm(b))):
+                or residual > 1e-10*(1+norm_b)):
             raise RuntimeError(f'AMGCL solution rejected ({iterations}, {residual:.3g} W)')
         _observe_team(self.lib, self.stats, 'amg', iterations)
         if self.border:
             self.stats['block_calls'] = self.stats.get('block_calls', 0) + 1
+        if estimate:
+            self.stats['estimate_calls'] = self.stats.get('estimate_calls', 0) + 1
         return x.reshape(rhs.shape), iterations, residual, ax
 
     def close(self):

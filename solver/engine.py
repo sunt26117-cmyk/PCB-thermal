@@ -1694,6 +1694,10 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             # A stored UI preference must never loosen an ampacity search.
             estimate = (fast and cfg.get('quick_estimate') is True and cfg.get('action') == 'coupled'
                         and d.get('runMode') == 'pulse' and cfg.get('transient_backend') == 'cpu')
+            if estimate and native_stats and native_stats.get('step_reuse') and not native_stats.get('fallback'):
+                # Main steps only. Steady iteration is already complete and
+                # event probes construct separate, strict solver statistics.
+                native_stats['estimate_transient'] = True
             clock = ThermalClock(stepper.log, reject=cfg.get('reject_over_target') is True,
                                  fast=fast and cfg.get('action') != 'ampacity', estimate=estimate)
         for stage in range(count):

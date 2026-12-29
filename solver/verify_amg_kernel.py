@@ -29,6 +29,25 @@ def csr(a):
     return a.indptr.ctypes.data, a.indices.ctypes.data, a.data.ctypes.data
 
 
+def check_estimate(lib, factor, a, n):
+    # Start with a residual between the two absolute stopping thresholds.
+    # An exact estimate may skip work. The next regular solve must not do so.
+    b = np.zeros(n)
+    b[0] = .01
+    x = np.zeros(n)
+    args = factor, n, a.nnz, *csr(a), b.ctypes.data, x.ctypes.data
+    assert lib.solve_current(*args) > 0
+    b[0] += 1.e-11
+    assert lib.solve_estimate_current(*args) == 0
+    assert lib.last_kernel_threads() == 0
+    assert lib.solve_current(*args) > 0
+    assert np.linalg.norm(a@x-b) < 2.e-13
+    b[0] += 1.e-11
+    assert lib.solve_estimate_current(factor, n, a.nnz-1, *args[3:]) == -4
+    assert lib.solve_current(*args) > 0
+    assert np.linalg.norm(a@x-b) < 2.e-13
+
+
 def run(lib, threads, verify):
     a = operator()
     n = a.shape[0]
@@ -68,6 +87,7 @@ def run(lib, threads, verify):
             changed.data *= .85
             solve(lib.solve_current, factor, changed)
             if verify:
+                check_estimate(lib, factor, a, n)
                 b, x = np.zeros(n), np.zeros(n)
                 for k in (1, a.indptr[1]):  # both orientations of (0, 1)
                     bad = a.copy()

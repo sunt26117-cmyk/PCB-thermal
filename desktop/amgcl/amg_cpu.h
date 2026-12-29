@@ -14,6 +14,7 @@ AMG_API void* create(int n, const int *ptr, const int *col, const double *val, i
 AMG_API void* create_chebyshev(int n, const int *ptr, const int *col, const double *val, int threads) AMG_THROW;
 AMG_API int solve(void *handle, const double *rhs, double *x) AMG_THROW;
 AMG_API int solve_current(void *handle, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
+AMG_API int solve_estimate_current(void *handle, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
 /* handle owns only the n-border PCB rows. The current CSR and vectors have n rows. */
 AMG_API int solve_border_current(void *handle, int border, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
 AMG_API int solve_diagonal(int threads, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;

@@ -19,6 +19,7 @@ PCB2 复测工况的实际热矩阵有 869,664 行、6,013,702 个非零元。�
 ## 求解细节
 
 - 时间步矩阵为 `C/Δt + wK`。对固定热容与固定热导，`Δt·w` 相对建立预条件器时的比值在 [0.5, 2] 内，才可连续复用同一个 SPD 预条件器。相对基准固定，防止多个小变化累计成过大的漂移。每次使用当前矩阵求解并用 FP64 复核真实残差，要求 `||b−Ax||₂ ≤ 1e−10 (1+||b||₂)`。
+- “快速预估”仅在固定、无外壳大板的主瞬态中允许原生 PCG 提前结束。对 `||b||₂ ≥ 0.002 W` 的当前方程，内部残差绝对停止值从 1e−14 调为 2e−11 W。每次调用结束后恢复，原生和 Python 的真实残差验收不变。小负载、旧库、前置稳态、越限探测、载流反推和超标拒步均沿用原有精度。
 - 很短的时间步先用有上限的并行对角预条件 CG。40 次迭代内未达到要求，就在同一步升级求解。热容、温变铜、膜系数、焦耳热和非正交修正的物理关系保持不变。
 - 冷却段的越限中点探测有单独的求解器缓存。只在固定无外壳宏节点的可用工况下保留一个相同步长与权重的缓存，使用前重新检查预算。拒步、失败或换步长时释放，恢复主步的状态和电网络缓存。
 - 在相同算子、负载和步长下，可用最近两个已接受步的温度增量与 Picard 修正分别外推 CG 初值。中点探测只用已接受端点的变化量拟合自己方程的初值。真实残差至少下降 15% 才使用，失败时丢弃预测重解同一步。Brent 区间内的试算不使用端点拟合。可用 `predict_increment: false` 关闭。
@@ -75,7 +76,8 @@ $env:PCB_THERMAL_NATIVE_64BIT = '1'
 $env:PCB_THERMAL_AMGCL_ROOT = (Resolve-Path desktop/amgcl).Path
 $board = Read-Host 'PCB2 ZIP 本机路径'
 $test = 'solver/verify_pcb2_large.py'
-python -B $test --board $board --route multicore --solver auto --preflight --report probe.json
+python -B $test --board $board --route cpu-auto --preflight --report probe.json
+python -B $test --board $board --route cpu-auto --cool-s 0 --report cpu-2s.json
 python -B $test --board $board --route serial --report serial.json
 python -B $test --board $board --route multicore --report multi.json
 python -B $test --compare serial.json multi.json --report paired.json
@@ -85,4 +87,4 @@ python -B $test --board $board --route fast --quick-estimate --report estimate.j
 python -B $test --compare serial.json estimate.json --report paired-estimate.json
 ```
 
-预检附加 `--solver auto` 可复核自动选型及其原因。配对命令默认指定 CG，左右试算必须使用相同求解器选项。配对校验会核对输入、网格摘要、场文件摘要、时刻及布局。快速模式步序变化时只报告同工况加速。
+`cpu-auto` 重现旧工程仅开启大板多核、未保存 `fast_pulse_cpu` 的默认入口，要求自动选型。用 `multicore --solver auto` 可隔离该旧选项的影响。其余配对命令默认指定 CG，左右试算必须使用相同求解器选项。配对校验会核对输入、网格摘要、场文件摘要、时刻及布局。快速模式步序变化时只报告同工况加速。

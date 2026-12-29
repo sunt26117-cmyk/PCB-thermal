@@ -505,6 +505,23 @@ int solve_current(void *handle,int n,int nnz,const int *ptr,const int *col,
     return solve_checked(&h,lease.count,n,nnz,ptr,col,val,rhs,x);
 }
 
+// Restricted to exploratory transient loads selected by the CPU caller.
+// Keep the native and independent SciPy residual gates unchanged.
+int solve_estimate_current(void *handle,int n,int nnz,const int *ptr,const int *col,
+                           const double *val,const double *rhs,double *x) noexcept {
+    kernel = {};
+    if (!handle) return -1;
+    auto &h=*static_cast<Handle*>(handle);
+    SolverLease lease(h);
+    if (!lease.count) return -7;
+    auto &tol=h.solver.solver().prm.abstol;
+    const double previous=tol;
+    tol=2.e-11;
+    const int result=solve_checked(&h,lease.count,n,nnz,ptr,col,val,rhs,x);
+    tol=previous;
+    return result;
+}
+
 int solve_border_current(void *handle,int border,int n,int nnz,const int *ptr,const int *col,
                          const double *val,const double *rhs,double *x) noexcept {
     kernel = {};

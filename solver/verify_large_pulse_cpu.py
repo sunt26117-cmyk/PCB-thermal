@@ -242,6 +242,30 @@ def operators(lib):
     assert short['short_calls'] == 1 and short['setups'] == 0 and short['short_iterations'] < 40, short
 
 
+def estimate_selection():
+    k = sparse.diags(np.arange(1., 65.), format='csr')
+    lib = DiagonalLibrary()
+    stats = dict(threads=2, large_board=True, step_reuse=True, calls=0, setups=0)
+    rhs = np.full(k.shape[0], .002)
+    with patch.object(native_amg, '_load_library', return_value=lib):
+        with closing(native_amg.FixedAMG(k, stats)) as solver:
+            stats['estimate_transient'] = True
+            solver.solve(k, rhs, None)  # Older library.
+            assert 'estimate_calls' not in stats
+            lib.solve_estimate_current = lib.solve_current
+            solver.solve(k, rhs*.001, None)  # Very small load.
+            assert 'estimate_calls' not in stats
+            solver.solve(k, rhs, None)
+            assert stats['estimate_calls'] == 1
+            lib.stale = True
+            with np.testing.assert_raises(RuntimeError):
+                solver.solve(2*k, rhs, None)  # Independent true-residual check.
+            assert stats['estimate_calls'] == 1
+            stats['estimate_transient'] = False
+            solver.solve(k, rhs, None)
+            assert stats['estimate_calls'] == 1
+
+
 def native_large(lib):
     """Synthetic SPD operator matching the PCB2 size, independent of private geometry."""
     from pcbthermal.cpu_policy import cpu_profile, large_board_threads
@@ -518,6 +542,7 @@ def coupled(*, large, fast=False, reject=False, history=False, estimate=False):
     def solve(self, matrix, rhs, border, key, signature, initial):
         if self._probing:
             assert 'native_amg' not in self.log
+            assert not (self._probe_cpu or {}).get('estimate_transient')
         elif key not in checks:
             dt, weight = key
             K, C = self.system[:2]
@@ -547,6 +572,7 @@ def coupled(*, large, fast=False, reject=False, history=False, estimate=False):
     assert abs(r['electrical']['projected_W'] - r['electrical']['copper_W']) < 1.e-10
     if large:
         stats = log['native_amg']
+        assert bool(stats.get('estimate_transient')) == (fast and estimate and not reject)
         assert stats['large_board'] and stats['calls'] > stats['setups'] and stats['reused_time_steps'] > 0
         if history:
             assert stats.get('k_max_bytes') and 'krylov_disabled' not in stats
@@ -575,6 +601,7 @@ if __name__ == '__main__':
         auto_selection()
         routing()
         operators(DiagonalLibrary())
+        estimate_selection()
         fallback()
         stage_roundoff()
         projection_safety()
