@@ -8,12 +8,16 @@ from .quadtree import build
 from .recovery import gradient_operators
 
 
-def conductance_matrix(i, j, g, boundary):
-    """Graph Laplacian plus at least one ground connection per component."""
-    n = len(boundary)
+def _validate(g, boundary):
     if (not np.isfinite(g).all() or np.any(g <= 0) or
             not np.isfinite(boundary).all() or np.any(boundary < 0)):
         raise ValueError('Invalid thermal conductance')
+
+
+def conductance_matrix(i, j, g, boundary):
+    """Graph Laplacian plus at least one ground connection per component."""
+    n = len(boundary)
+    _validate(g, boundary)
     adj = sp.csr_matrix((g, (i, j)), shape=(n, n))
     adj = adj + adj.T
     count, labels = sp.csgraph.connected_components(adj, directed=False)
@@ -21,6 +25,107 @@ def conductance_matrix(i, j, g, boundary):
         raise ValueError('Unanchored thermal component')
     degree = np.asarray(adj.sum(axis=1)).ravel()
     return sp.diags(degree + boundary, format='csr') - adj
+
+
+def _edge_arrays(links, faces):
+    """Preserve horizontal, vertical, barrel order without full-size gathers."""
+    layers, cells = links.capacity.shape
+    vi, vj, vg = links.vias
+    xy = layers*len(faces)
+    via = xy + links.vertical.size
+    count = via + len(vg)
+    dtype = np.int32 if layers*cells <= np.iinfo(np.int32).max else np.int64
+    offsets = np.arange(layers, dtype=dtype)*cells
+    column = np.arange(cells, dtype=dtype)
+
+    def endpoints(nodes, planes, vias):
+        out = np.empty(count, dtype=dtype)
+        np.add(nodes, offsets[:, None], out=out[:xy].reshape(layers, len(faces)))
+        np.add(column, offsets[planes, None], out=out[xy:via].reshape(len(planes), cells))
+        out[via:] = vias
+        return out
+
+    start = endpoints(faces[:, 0], links.layer_pairs[:, 0], vi)
+    end = endpoints(faces[:, 1], links.layer_pairs[:, 1], vj)
+    g = np.empty(count, dtype=np.result_type(links.foil, links.substrate, links.vertical, vg))
+    np.add(links.foil, links.substrate, out=g[:xy].reshape(links.foil.shape))
+    g[xy:via] = links.vertical.ravel()
+    g[via:] = vg
+    return start, end, g
+
+
+def _stack_matrix(i, j, g, ground, links):
+    """Stream one layer of CSR rows at a time, using the shared XY graph.
+
+    Every column has the same connected chain of positive dielectric links.
+    Its members therefore share an anchor. Vias from _via_links join nodes
+    within a column. After contracting the columns the XY graph is exact.
+    """
+    layers, cells = ground.shape
+    n = ground.size
+    faces = links.foil.shape[1]
+    via = layers*faces + links.vertical.size
+    pairs = links.layer_pairs
+    vi, vj, _ = links.vias
+    # Keep the general assembly for shallow boards and unusual via graphs.
+    # With distinct via pairs, at most one via and one dielectric link
+    # coincide. More parallel terms need the reference summation order.
+    if (layers < 4 or not cells or len(pairs) != layers-1 or
+            (len(vi) and (np.any(vi % cells != vj % cells) or
+                          len(np.unique(vi.astype(np.int64)*n + vj)) != len(vi)))):
+        return conductance_matrix(i, j, g, ground.ravel())
+    chain = sp.csr_matrix((np.ones(len(pairs)), pairs.T), shape=(layers, layers))
+    if sp.csgraph.connected_components(chain, directed=False, return_labels=False) != 1:
+        return conductance_matrix(i, j, g, ground.ravel())
+
+    _validate(g, ground)
+    xy = sp.csr_matrix((np.ones(faces), (i[:faces], j[:faces])), shape=(cells, cells))
+    count, labels = sp.csgraph.connected_components(xy, directed=False)
+    if np.any(np.bincount(labels, weights=ground.sum(axis=0), minlength=count) <= 0):
+        raise ValueError('Unanchored thermal component')
+    del xy, labels
+
+    capacity = n + 2*len(g)
+    dtype = np.int32 if capacity <= np.iinfo(np.int32).max else np.int64
+    indices = np.empty(capacity, dtype=dtype)
+    data = np.empty(capacity, dtype=g.dtype)
+    indptr = np.empty(n+1, dtype=dtype)
+    indptr[0] = 0
+    local = np.arange(cells+1, dtype=dtype)
+
+    def row_block(k):
+        first = k*cells
+        planar = slice(k*faces, (k+1)*faces)
+        from_k = [planar]
+        to_k = [planar]
+        for z, (u, v) in enumerate(pairs):
+            a = layers*faces + z*cells
+            if u == k:
+                from_k.append(slice(a, a+cells))
+            if v == k:
+                to_k.append(slice(a, a+cells))
+        from_k.append(via + np.flatnonzero(vi//cells == k))
+        to_k.append(via + np.flatnonzero(vj//cells == k))
+        rows = np.concatenate([i[b] for b in from_k] + [j[b] for b in to_k])
+        rows -= first
+        cols = np.concatenate([j[b] for b in from_k] + [i[b] for b in to_k])
+        values = np.concatenate([g[b] for b in from_k + to_k])
+        adj = sp.csr_matrix((values, (rows, cols)), shape=(cells, n))
+        del rows, cols, values
+        degree = np.asarray(adj.sum(axis=1)).ravel()
+        diag = sp.csr_matrix((degree + ground[k], first + local[:-1], local), shape=adj.shape)
+        return diag - adj
+
+    used = 0
+    for k in range(layers):
+        block = row_block(k)
+        stop = used + block.nnz
+        data[used:stop] = block.data
+        indices[used:stop] = block.indices
+        np.add(block.indptr[1:], used, out=indptr[k*cells+1:(k+1)*cells+1])
+        used = stop
+        del block
+    return sp.csr_matrix((data[:used], indices[:used], indptr), shape=(n, n))
 
 
 def _sources(problem, mesh, shape):
@@ -94,6 +199,19 @@ class Result:
     residual_W: list
 
 
+def _correction_operator(mesh, hanging):
+    """Extrapolate each coarse temperature to the fine centre's normal."""
+    if not len(hanging):
+        return None
+    i, j, axis = mesh.faces[hanging].T
+    tangential = 1-axis
+    xy = mesh.centers
+    delta = xy[j, tangential] - xy[i, tangential]
+    del xy
+    return sum(sp.diags(delta * (tangential == a)) @ op
+               for a, op in enumerate(gradient_operators(mesh, rows=i)))
+
+
 class Network:
     """Steady fixed-material problem with optional prescribed side temperatures.
 
@@ -114,28 +232,17 @@ class Network:
         self.Q = _sources(problem, mesh, self.C.shape)
         self.g, self.fixed = _boundary(problem.board, mesh, links, side_temperature)
         self.rhs = (self.Q + self.fixed).ravel()
-        idx = np.arange(self.C.size).reshape(self.C.shape)
-        i, j, axis = mesh.faces.T
-        via_i, via_j, via_g = links.vias
-        upper, lower = links.layer_pairs.T
-        self.start = np.r_[idx[:, i].ravel(), idx[upper].ravel(), via_i]
-        self.end = np.r_[idx[:, j].ravel(), idx[lower].ravel(), via_j]
-        self.G = np.r_[(links.foil + links.substrate).ravel(), links.vertical.ravel(), via_g]
-        self.K = conductance_matrix(self.start, self.end, self.G, self.g.ravel())
+        i, j, _ = mesh.faces.T
+        self.start, self.end, self.G = _edge_arrays(links, mesh.faces)
+        self.K = _stack_matrix(self.start, self.end, self.G, self.g, links)
         from stage_archive import current
         archive = current()
         if archive is not None:
             archive.assembly(self)
             self._stage_capture = True
         self.hanging = np.flatnonzero(mesh.size[i] > mesh.size[j])
-        # Extrapolate coarse T to the normal through the fine centre.
         # The resulting extra temperature drop is applied only on the RHS.
-        h = self.hanging
-        tangential = 1-axis[h]
-        xy = mesh.centers
-        delta = xy[j[h], tangential] - xy[i[h], tangential]
-        self.correction = sum(sp.diags(delta * (tangential == a)) @ op[i[h]]
-                              for a, op in enumerate(gradient_operators(mesh))) if h.size else None
+        self.correction = _correction_operator(mesh, self.hanging)
 
     def correction_flux(self, theta):
         extra = np.zeros_like(self.G)

@@ -3,19 +3,49 @@ import numpy as np
 import scipy.sparse as sp
 
 
-def gradient_operators(mesh):
-    """Inverse-distance-squared weighted fit to face-neighbour differences."""
+def gradient_operators(mesh, rows=None):
+    """Face-neighbour fits for all leaves or just the requested leaf IDs.
+
+    Each operator maps n leaf values to len(rows) derivatives. Repeated IDs
+    share one fit and are returned in request order. Keep global columns and
+    the original directed face order so both reductions match the full CSR.
+    """
     i, j, _ = mesh.faces.T
-    rows, cols = np.r_[i, j], np.r_[j, i]
     xy = mesh.centers
-    d = xy[cols] - xy[rows]
+    n = len(xy)
+    if rows is None:
+        m = n
+        source, cols = np.r_[i, j], np.r_[j, i]
+        local = source
+    else:
+        ids = np.asarray(rows)
+        if ids.ndim != 1 or (ids.size and ids.dtype.kind not in 'iu'):
+            raise ValueError('Expected a vector of gradient leaf IDs')
+        if not ids.size:
+            return tuple(sp.csr_matrix((0, n)) for _ in range(2))
+        if ids.min() < 0 or ids.max() >= n:
+            raise IndexError('Gradient leaf outside mesh')
+        selected, inverse = np.unique(ids, return_inverse=True)
+        m = len(selected)
+        lookup = np.full(n, -1, dtype=np.int32 if n <= np.iinfo(np.int32).max else np.intp)
+        lookup[selected] = np.arange(m, dtype=lookup.dtype)
+        left, right = lookup[i] >= 0, lookup[j] >= 0
+        source = np.r_[i[left], j[right]]
+        cols = np.r_[j[left], i[right]]
+        local = lookup[source]
+        del lookup, left, right
+    d = xy[cols] - xy[source]
     weighted = d / (d*d).sum(axis=1, keepdims=True)
-    normal = np.zeros((len(xy), 2, 2))
-    np.add.at(normal, rows, weighted[:, :, None] * d[:, None, :])
+    normal = np.zeros((m, 2, 2))
+    np.add.at(normal, local, weighted[:, :, None] * d[:, None, :])
     # Pseudoinverse recovers the resolved direction on one-cell-wide strips.
-    coef = np.einsum('nij,nj->ni', np.linalg.pinv(normal)[rows], weighted)
-    return tuple(sp.csr_matrix((np.r_[v, -v], (np.r_[rows, rows], np.r_[cols, rows])),
-                               shape=(len(xy), len(xy))) for v in coef.T)
+    coef = np.einsum('nij,nj->ni', np.linalg.pinv(normal)[local], weighted)
+    del normal, weighted, d, xy
+    operators = tuple(sp.csr_matrix((np.r_[v, -v], (np.r_[local, local], np.r_[cols, source])),
+                                    shape=(m, n)) for v in coef.T)
+    if rows is None or np.array_equal(ids, selected):
+        return operators
+    return tuple(op[inverse] for op in operators)
 
 
 def gradients(mesh, values):
