@@ -456,9 +456,11 @@ def preflight(d, out, iterative=False, topology_only=False):
         audit.before_mesh(d, circuit, thermal_board=(p, artwork), topology_only=topology_only)
 
 
-def solve_case(d, kind, out, iterative=False):
-    out.update(sources_W=sum(r[-1] for r in d['sources']), requested_mesh=kind,
-               request_sha256=hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())
+def request_digest(d):
+    return hashlib.sha256(json.dumps(d, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def conditions(d):
     # Compare the actual physical configuration in addition to the graph
     # hashes. Exclude only the numerical choices varied by this study.
     physical = {k: v for k, v in d.items() if k not in (
@@ -466,7 +468,12 @@ def solve_case(d, kind, out, iterative=False):
     if 'electrical' in d:
         physical['electrical'] = {k: v for k, v in d['electrical'].items() if k not in (
             'thermal_mode', 'adaptive_mesh', 'fine_cell_mm')}
-    out['conditions'] = physical
+    return physical
+
+
+def solve_case(d, kind, out, iterative=False):
+    out.update(sources_W=sum(r[-1] for r in d['sources']), requested_mesh=kind,
+               request_sha256=request_digest(d), conditions=conditions(d))
     if 'electrical' not in d:
         ctx = engine.prepare(d)
         inspect_grid(ctx, d, out, False)
@@ -488,6 +495,14 @@ def solve_case(d, kind, out, iterative=False):
     return audit.field
 
 
+def restrict_uniform(fine, shape, *, extensive=False):
+    """Restrict 2x2 equal areas. Add power and average temperature rise."""
+    k, y, x = shape
+    require(fine.shape == (k, y*2, x*2), 'Unexpected reference refinement')
+    blocks = fine.reshape(k, y, 2, x, 2)
+    return blocks.sum(axis=(2, 4)) if extensive else blocks.mean(axis=(2, 4))
+
+
 def compare(test, reference, a, b):
     for key in ('conditions', 'thermal_sha256', 'thermal_pixel_mm', 'thermal_topology', 'dc_topology',
                 'dc_sha256', 'dc_nodes', 'dc_branches', 'sources_W'):
@@ -498,8 +513,7 @@ def compare(test, reference, a, b):
     if test['requested_mesh'] == 'coarse':
         # Restrict the fine solution over the same physical coarse control
         # volumes. Also report both native peaks to expose averaging losses.
-        require(b.shape == (len(a), a.shape[1]*2, a.shape[2]*2), 'Unexpected reference refinement')
-        b = b.reshape(len(a), a.shape[1], 2, a.shape[2], 2).mean(axis=(2, 4))
+        b = restrict_uniform(b, a.shape)
         pitch *= 2
     require(a.shape == b.shape, 'Misaligned full-board fields')
     delta = a-b

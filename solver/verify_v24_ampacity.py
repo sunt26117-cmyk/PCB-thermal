@@ -3,7 +3,10 @@
 --archive docs/handoff/desktop/ampacity-150C.json   read historical trials only
 --engineering --report E.json                     dense patch vs patch (100 µm DC)
 --engineering --candidate edge --report E.json    original vs edge (100 µm shared)
---formal --preflight --report P.json              check the split-raster budget
+--engineering-grid fine --report E.json           one audited search only, no certification
+--formal --preflight --report P.json              check both mesh budgets
+--formal --rated-only --report R.json             10 A uniform diagnostics only
+--checkpoints DIR [--grid coarse|fine]            save/reuse audited 10 A stages
 --formal --report F.json                          50 µm DC, 25 µm thermal, edge
 --self-test                                       small generated Gerbers only
 --self-test --candidate patch                     include both mixed-raster searches
@@ -23,6 +26,7 @@ import time
 import numpy as np
 
 import verify_v24_accuracy as v24
+import verify_v24_reference as reference
 from electrical.coupling import _run_electrical_impl
 from pcbthermal import fvm, memory
 from verify_v24_accuracy import GATES, Unverified, require
@@ -111,6 +115,9 @@ def request(kind, *, engineering=False, candidate='edge', rated=False, tiny=Fals
 class TrialAudit(v24.Audit):
     """Use the production search and the V24 projection/energy checks unchanged."""
 
+    components = None
+    on_trial = None
+
     def dc_input(self, d):
         return d if d['rasterMM'] == .1 else super().dc_input(d)
 
@@ -146,6 +153,16 @@ class TrialAudit(v24.Audit):
                 require(not patch.get('active') and bool(edge.get('active')) == cfg['source_edge_detail'],
                         f'Unexpected edge or patch fallback: {edge}')
         super().prepared(ctx, circuit)
+        if self.components is not None:
+            # Capture the accepted endpoint projection, including the final
+            # JouleLoad.capture call. Do not perform a second DC solve.
+            scatter = circuit.load
+
+            def capture(*args):
+                self.last_heat, watts = scatter(*args)
+                return self.last_heat, watts
+
+            circuit.load = capture
         self.projections = 0
         self.worst_projection = 0.
 
@@ -185,20 +202,22 @@ class TrialAudit(v24.Audit):
             require(abs(row['copper_W']) <= GATES['projection_W']
                     and abs(row['input_W']-out['sources_W']) <= GATES['projection_W'],
                     'Zero-current trial changed background dissipation')
+        if self.components is not None:
+            reference.decompose(self, ctx, load, self.components)
         del out['checking_current_A']
+        if self.on_trial is not None:
+            self.on_trial()
 
 
-def solve(d, kind, out):
+def solve(d, kind, out, *, components=None, on_trial=None):
     cfg = d['electrical']
     require(len(d['sources']) == 6 and (d['width'] != 100. or all(s[-1] == 1. for s in d['sources'])),
             'Expected six fixed MOS sources')
-    physical = {k: value for k, value in d.items() if k not in
-                ('cell', 'files', 'edge', 'drill', 'silkscreen', 'report', 'parts', 'electrical')}
-    physical['electrical'] = {k: value for k, value in cfg.items() if k not in
-                              ('thermal_mode', 'adaptive_mesh', 'fine_cell_mm')}
-    out.update(requested_mesh=kind, conditions=physical, sources_W=sum(s[-1] for s in d['sources']),
+    out.update(requested_mesh=kind, conditions=v24.conditions(d), sources_W=sum(s[-1] for s in d['sources']),
                requested_adaptive=cfg['adaptive_mesh'])
     audit = TrialAudit(d, out, iterative=True)
+    audit.components = components
+    audit.on_trial = on_trial
     e = _run_electrical_impl(d, _verification=audit)['electrical']
     require(not fvm.pardiso_stats()['fallbacks'], 'Unexpected Pardiso fallback')
     out['max_projection_error_W'] = audit.worst_projection
@@ -213,6 +232,37 @@ def solve(d, kind, out):
     return audit.field
 
 
+def single_search(grid, report, save, *, tiny=False):
+    """Audit one engineering grid in isolation, outside the formal decision path."""
+    require(grid in ('coarse', 'fine', 'edge', 'patch'), 'Unknown engineering grid')
+    uniform = grid in ('coarse', 'fine')
+    kind = grid if uniform else 'smart'
+    d = request(kind, engineering=not uniform, candidate='edge' if uniform else grid, tiny=tiny)
+    digest = v24.solver_digest()
+    row = dict(status='running', request_sha256=v24.request_digest(d))
+    report.update(suite='single_engineering_grid', engineering_grid=grid, cases={grid: row},
+                  formal_pass=False, ampacity_verified=False, reference_stable=None,
+                  solver_sha256=digest, board_sha256=None if tiny else v24.BOARD_SHA,
+                  max_A=d['electrical']['search']['max_A'], limit_C=d['nonlinear']['tLimitC'], gates=GATES,
+                  reason='Single-grid engineering estimate only. No reference or candidate acceptance.')
+    save()
+    start = time.monotonic()
+
+    def progress():
+        row['seconds'] = time.monotonic()-start
+        save()
+
+    try:
+        solve(d, kind, row, on_trial=progress)
+        require(v24.solver_digest() == digest, 'Solver changed during engineering search')
+    except Exception:
+        row['status'] = 'incomplete'
+        raise
+    finally:
+        progress()
+    return 'diagnostic_only'
+
+
 def engineering_metrics(cases, fields, candidate):
     baseline, test = cases['baseline'], cases['smart']
     if candidate == 'patch':
@@ -225,30 +275,42 @@ def engineering_metrics(cases, fields, candidate):
     return v24.compare(test, dict(baseline, cell_mm=[.1, .1]), fields['smart'], fields['baseline'])
 
 
-def study(report, save, *, engineering=False, candidate='edge', preflight=False, tiny=False):
+def study(report, save, *, engineering=False, candidate='edge', preflight=False, tiny=False,
+          rated_only=False, checkpoints=None, grid=None):
     """Stop before the long searches when budget or reference stability fails."""
     start_digest = None if tiny else v24.solver_digest()
     report.update(solver_sha256=start_digest, suite='engineering' if engineering else 'full',
                   candidate=candidate, board_sha256=None if tiny else v24.BOARD_SHA,
                   reference_stable=None, gates=GATES, cases={}, max_A=100., limit_C=40. if tiny else 150.)
+    blocked = None
     if not engineering:
+        report.update(rated_only=rated_only, checkpoints=str(checkpoints) if checkpoints else None)
+    if not engineering and not rated_only:
         report.update(stage='preflight', preflight={})
-        v24.preflight(request('fine', tiny=tiny), report['preflight'], iterative=True)
+        d = request('fine', tiny=tiny)
+        if tiny or preflight:
+            v24.preflight(d, report['preflight'], iterative=True)
+        else:
+            reference.preflight(d, report['preflight'], start_digest)
         cost = report['preflight']['smart_minimum']
-        if cost['min_estimated_bytes'] >= cost['budget_bytes']:
-            raise memory.MemoryGuardError(f'Adaptive mesh exceeds budget before halo and balancing: {cost}')
+        report['uniform_preflight'] = 'complete'
+        report['smart_budget_refused'] = cost['min_estimated_bytes'] >= cost['budget_bytes']
+        if report['smart_budget_refused']:
+            blocked = 'Adaptive mesh exceeds budget before halo and balancing'
+            report['smart_budget_reason'] = blocked
         if preflight:
+            if blocked:
+                raise memory.MemoryGuardError(blocked)
             return 'preflight_only'
         save()
 
-    def run_case(kind, *, rated=False):
+    def run_case(kind):
         gc.collect()
-        label = ('rated_' if rated else '')+kind
-        report['stage'] = label
-        row = report['rated_cases' if rated else 'cases'][kind] = dict(status='running')
+        report['stage'] = kind
+        row = report['cases'][kind] = dict(status='running')
         save()
         begin = time.monotonic()
-        d = request(kind, engineering=engineering, candidate=candidate, rated=rated, tiny=tiny)
+        d = request(kind, engineering=engineering, candidate=candidate, tiny=tiny)
         try:
             values = solve(d, kind, row)
             require(tiny or start_digest == v24.solver_digest(), 'Solver code changed during the study')
@@ -269,15 +331,44 @@ def study(report, save, *, engineering=False, candidate='edge', preflight=False,
                       reason='Engineering raster pair only, no independent uniform reference')
         return 'diagnostic_only'
 
-    report['rated_cases'] = {}
+    rated_cases = report['rated_cases'] = {}
     refs = ('coarse', 'fine')
-    rated = {kind: run_case(kind, rated=True) for kind in refs}
+    rated = {}
+    for kind in ((grid,) if grid else refs):
+        gc.collect()
+        report['stage'] = 'rated_'+kind
+        rated_cases[kind] = dict(status='running')
+        save()
+        d = request(kind, rated=True, tiny=tiny)
+        try:
+            if tiny:
+                values = {}
+                values['rise_K'] = solve(d, kind, rated_cases[kind], components=values)
+            else:
+                rated_cases[kind], values = reference.run_case(kind, d, start_digest, checkpoints, check_summary)
+                require(v24.solver_digest() == start_digest, 'Solver changed during the study')
+            rated[kind] = values
+        except Exception:
+            rated_cases[kind]['status'] = 'incomplete'
+            raise
+        finally:
+            save()
+    if grid:
+        report['reason'] = 'Single uniform grid only. Reference convergence not evaluated'
+        return 'diagnostic_only'
+    report['stage'] = 'rated_comparison'
     rated_report = report['rated'] = dict(suite='full', rated_only=True)
-    v24.evaluate(report['rated_cases'], rated, rated_report)
-    del rated
-    if not rated_report['reference_stable']:
-        report['reference_stable'] = False
+    status = v24.evaluate(rated_cases, {k: v['rise_K'] for k, v in rated.items()}, rated_report)
+    rated_report['attribution'] = reference.attribution(rated)
+    del rated, values
+    report['reference_stable'] = rated_report['reference_stable']
+    if rated_only:
+        return status
+    if not report['reference_stable']:
         raise Unverified('10 A uniform references exceed the V24 limits. Ampacity search skipped')
+    if blocked:
+        report['stage'] = 'smart_budget'
+        raise memory.MemoryGuardError(blocked)
     fields = {kind: run_case(kind) for kind in refs}
     report['references_only'] = True
     require(v24.evaluate(cases, fields, report) == 'references_only', 'Uniform search failed')
@@ -302,15 +393,20 @@ def execute(args):
     try:
         if args.archive:
             status = archive(args.archive, report)
+        elif getattr(args, 'engineering_grid', None):
+            status = single_search(args.engineering_grid, report, save)
         else:
             status = study(report, save, engineering=args.engineering, candidate=args.candidate,
-                           preflight=args.preflight)
+                           preflight=args.preflight, rated_only=args.rated_only,
+                           checkpoints=args.checkpoints, grid=args.grid)
     except (Unverified, ValueError, MemoryError, KeyError, TypeError, OSError) as exc:
         budget = isinstance(exc, MemoryError) or v24.budget_refusal(exc)
-        report.update(reason=str(exc) or type(exc).__name__, budget_refused=budget)
+        report.update(reason=str(exc) or type(exc).__name__, budget_refused=budget or report.get('smart_budget_refused', False))
         status = 'unverified' if budget or isinstance(exc, Unverified) or args.archive else 'failed'
+    peaks = [row.get('peak_rss_bytes') for row in report.get('rated_cases', {}).values() if not row.get('resumed')]
+    peaks.extend((memory.peak_rss_bytes(), report.get('preflight', {}).get('peak_rss_bytes')))
     report.update(status=status, formal_pass=status == 'pass', ampacity_verified=status == 'pass',
-                  peak_rss_bytes=memory.peak_rss_bytes())
+                  peak_rss_bytes=max((p for p in peaks if p is not None), default=None))
     save()
     print(status, args.report or report.get('ampacity', ''), report.get('reason', ''))
     return {'failed': 1, 'unverified': 2}.get(status, 0)
@@ -322,13 +418,23 @@ def main():
     group.add_argument('--archive', type=Path)
     group.add_argument('--formal', action='store_true')
     group.add_argument('--engineering', action='store_true')
+    group.add_argument('--engineering-grid', choices=('coarse', 'fine', 'edge', 'patch'),
+                       help='Independent 150 °C engineering search on one grid. Cannot certify V24.')
     group.add_argument('--self-test', action='store_true')
     parser.add_argument('--report', type=Path)
-    parser.add_argument('--preflight', action='store_true')
+    phase = parser.add_mutually_exclusive_group()
+    phase.add_argument('--preflight', action='store_true')
+    phase.add_argument('--rated-only', action='store_true', help='Only 10 A uniform grids, no adaptive preflight or search')
+    parser.add_argument('--checkpoints', type=Path, help='Directory for validated 10 A grid checkpoints')
+    parser.add_argument('--grid', choices=('coarse', 'fine'), help='One 10 A stage, requires --rated-only and --checkpoints')
     parser.add_argument('--candidate', choices=('patch', 'edge'))
     args = parser.parse_args()
     if (args.candidate and not (args.engineering or args.self_test)) or (args.preflight and not args.formal):
         parser.error('--candidate is for --engineering or --self-test, --preflight is for --formal')
+    if (args.rated_only or args.checkpoints or args.grid) and (not args.formal or args.preflight):
+        parser.error('Reference stages require --formal without --preflight')
+    if args.grid and not (args.rated_only and args.checkpoints):
+        parser.error('--grid requires --rated-only and --checkpoints')
     if args.self_test:
         from verify_v24_ampacity_tests import self_test
         self_test(include_patch=args.candidate == 'patch')
