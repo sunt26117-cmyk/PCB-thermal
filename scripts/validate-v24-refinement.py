@@ -38,8 +38,25 @@ def frozen(root, grid):
     check(result.get('thermal_within_gates') is True,
           'Refusing validation: the prior 0/10/35 A thermal gates were not met')
     target = result['target']
+    if target > 7:
+        resume = Path(__file__).with_name('continue-v24-registered.py')
+        code = resume.read_bytes().replace(b'\r\n', b'\n')
+        check(result.get('resumed_run') == 52611879309
+              and result.get('resumed_sha256') == '29dad7de03c9d096af2bc2d25c35217cca983cb75e75120ee19c17515558d6e4'
+              and result.get('continuation_sha256') in [hashlib.sha256(s).hexdigest() for s in
+                                                         (code, code.replace(b'\n', b'\r\n'))],
+              'Unverified R7 checkpoint or changed continuation')
+        for previous in range(6, target):
+            folder = root/f'r{previous}'
+            check(result['rounds'][str(previous)] == {
+                name: digest(folder/name) for name in ('plan.json', 'geometry.npz', 'compare.json')
+            }, 'Changed previous grid')
+            parent = load(folder/'compare.json')
+            child = load(root/f'r{previous+1}'/'plan.json')
+            check(not parent['thermal_within_gates'] and parent['digests'] == child['lineage']['previous'],
+                  'Unexpected parent for the refinement')
     code = REFINER.read_bytes().replace(b'\r\n', b'\n')
-    check(target in (6, 7) and result['status'] == 'diagnostic_only'
+    check(target in (6, 7, 8, 9) and result['status'] == 'diagnostic_only'
           and result['formal_pass'] is result['ampacity_verified'] is False
           and result['gates'] == ref.v24.GATES and result['solver_sha256'] == ref.SOLVER
           and result['source_run'] == ref.RUN and result['commit'] == ref.PIN

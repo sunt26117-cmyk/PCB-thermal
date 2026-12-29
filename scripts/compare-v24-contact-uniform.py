@@ -269,7 +269,7 @@ def main():
     parser.add_argument('--uniform-source', type=Path)
     parser.add_argument('--registered', type=Path, help='R5 artifact root or a registered refinement output root')
     parser.add_argument('--uniform', type=Path, help='Uniform artifact directory')
-    parser.add_argument('--round', type=int, choices=(5, 6, 7))
+    parser.add_argument('--round', type=int, choices=(5, 6, 7, 8, 9))
     parser.add_argument('--pitch-um', type=int, choices=(50, 100))
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()

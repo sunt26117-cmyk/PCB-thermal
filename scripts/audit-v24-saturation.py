@@ -1,7 +1,7 @@
 """Read-only native-volume audit of the registered V24 cold fields.
 
 --source PINNED --round 5 --input REGISTERED --out NEW.json
---source PINNED --round 6|7 --input REPLAY --out NEW.json
+--source PINNED --round 6|7|8|9 --input REPLAY --out NEW.json
 Only the 0/10/35 A pair is read. The 0.8 K marking margin changes no gate.
 """
 import argparse
@@ -34,7 +34,7 @@ def read(root, number):
         result = load(root/'comparison.json')
         code = REFINER.read_bytes().replace(b'\r\n', b'\n')
         origin['script_sha256'] = result['script_sha256']
-        check(number <= result['target'] <= 7 and result['gates'] == ref.v24.GATES
+        check(number <= result['target'] <= 9 and result['gates'] == ref.v24.GATES
               and all(result[k] == v for k, v in {**origin, **DIAGNOSTIC}.items())
               and origin['script_sha256'] in [hashlib.sha256(s).hexdigest() for s in
                                                (code, code.replace(b'\n', b'\r\n'))], 'Unexpected replay')
@@ -171,7 +171,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source', required=True, type=Path)
     p.add_argument('--input', type=Path)
-    p.add_argument('--round', type=int, choices=(5, 6, 7))
+    p.add_argument('--round', type=int, choices=(5, 6, 7, 8, 9))
     p.add_argument('--out', type=Path)
     p.add_argument('--self-test', action='store_true')
     args = p.parse_args()

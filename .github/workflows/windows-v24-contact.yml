@@ -8,6 +8,10 @@ on:
         description: Replay the pinned R5 fields and refine up to twice using all three loads
         type: boolean
         default: false
+      continue_r7:
+        description: With refine, resume the verified R7 fields for up to two more cold pairs
+        type: boolean
+        default: false
       holdout:
         description: With refine, validate the frozen grid at 20 and 36 A and repeat both searches after a pass
         type: boolean
@@ -133,13 +137,26 @@ jobs:
       - run: python -m pip install -r pinned/desktop/requirements.txt
       - run: python -B scripts/refine-v24-registered.py --source pinned --self-test
       - uses: actions/download-artifact@v4
+        if: inputs.continue_r7 != true
         with:
           github-token: ${{ github.token }}
           run-id: 52600209776
           pattern: registered-*
           path: prior
       - name: Refine with the union of all 0, 10 and 35 A discrepancies
+        if: inputs.continue_r7 != true
         run: python -B scripts/refine-v24-registered.py --source pinned --prior prior --out replay --round 7
+      - uses: actions/download-artifact@v4
+        if: inputs.continue_r7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52611879309
+          pattern: replay-*
+          merge-multiple: true
+          path: prior
+      - name: Check the R7 lineage and native fields and continue the original cold refinement
+        if: inputs.continue_r7
+        run: python -B scripts/continue-v24-registered.py --source pinned --prior prior --out replay
       - uses: actions/upload-artifact@v4
         if: always()
         with:
