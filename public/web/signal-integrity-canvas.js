@@ -1,5 +1,5 @@
 import {
-  CHART_SERIES, boardTransform, clamp, finite, formatValue, lowerBound, nearestSample,
+  CHART_SERIES, boardTransform, clamp, finite, formatValue, lowerBound, nearestSample, timeTicks,
 } from './signal-integrity-core.js';
 
 const boardColors = {
@@ -267,6 +267,7 @@ export function paintWave(canvas, result, range, enabled, thresholds, cursor, ex
   ctx.fillText('mV', left - 7, 14);
   ctx.textAlign = 'center';
   const divisions = width < 530 ? 4 : 6;
+  const { ticks, caption } = timeTicks(start, end, divisions);
   for (let index = 0; index <= divisions; index++) {
     const instant = start + (end - start) * index / divisions;
     const px = x(instant);
@@ -274,10 +275,9 @@ export function paintWave(canvas, result, range, enabled, thresholds, cursor, ex
     ctx.moveTo(px, top);
     ctx.lineTo(px, height - bottom);
     ctx.stroke();
-    const unit = end < 1500 ? 'ns' : 'µs';
-    const shown = unit === 'ns' ? instant : instant / 1000;
-    ctx.fillText(formatValue(shown, 3), px, height - 25);
-    if (index === divisions / 2) ctx.fillText(unit, px, height - 8);
+    const halfWidth = ctx.measureText(ticks[index]).width / 2;
+    ctx.fillText(ticks[index], clamp(px, halfWidth, width - halfWidth - 1), height - 25);
+    if (index === divisions / 2) ctx.fillText(caption, px, height - 8);
   }
 
   ctx.save();

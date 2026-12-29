@@ -75,6 +75,46 @@ test('real two-pin RC association tracks the chosen receiver side and exports A/
   assert.throws(() => capacitanceSplit(-.01, 1), /非负/);
 });
 
+test('board selection keeps overrides by net and binds π shunts to opposite nets with one reference', () => {
+  const { data, state } = fixture();
+  const previous = { ...state, sources: [{ name: 'W', frequency_kHz: '25', phase_deg: -90, delay_ns: '100' }] };
+  const next = boardScenario({ ...data, aggressors: ['U','W'] }, previous,
+    { frequency_kHz: '', phase_deg: 0, delay_ns: 0 }, {}, ['frequency_kHz','phase_deg','delay_ns'], []);
+  const cfg = multiConfig('20', next.sources, []);
+  assert.ok(!('frequency_kHz' in cfg.sources[0]));
+  assert.deepEqual([cfg.sources[1].frequency_kHz,cfg.sources[1].phase_deg,cfg.sources[1].delay_ns], [25,-90,100]);
+
+  const links = state.board.chains[0].links;
+  links.push({ kind: 'C', ref: 'C3', from_pin: 'C3_2', to_pin: 'C3_1', to_net: 'GND' });
+  const r = links[0];
+  r.pins.push({ id: 'C5_1' });
+  r.neighbors.push({ kind: 'C', ref: 'C5', from_pin: 'C5_1', to_pin: 'C5_2', to_net: 'GND' });
+  r.neighbors.push({ kind: 'C', ref: 'C6', from_pin: 'C6_1', to_pin: 'C6_2', to_net: 'AGND' });
+  const rec = state.receivers[0];
+  rec.filter_enabled = true;
+  bindResistor(state.board, rec, 'R5');
+  Object.assign(rec, { filter_ohm: 100, capacitor: 'C4', filter_pF: 1000, receiver_pin: 'P5_3' });
+  assert.deepEqual(componentChoices(state.board, rec).opposite.map(row => row.ref), ['C5']);
+  for (const ref of ['C3','C4','C6','stale']) {
+    rec.extra_capacitor = ref;
+    assert.throws(() => boardRun(state, true, true), /另一侧/);
+  }
+  rec.extra_capacitor = 'C5';
+  assert.throws(() => boardRun(state, true, true), /电容值/);
+  rec.filter_extra_pF = '220';
+  rec.receiver_pin = 'C5_1';
+  assert.throws(() => boardRun(state, true, true), /接收脚/);
+  rec.receiver_pin = 'P5_3';
+  const ready = boardRun(state, true, true);
+  assert.equal(ready.provenance.receivers[0].rc.extra_capacitor.ground_pad, 'C5_2');
+  const filtered = multiConfig(20, state.sources, ready.receivers).receivers[0];
+  assert.deepEqual([filtered.filter_cap_side, filtered.filter_pF, filtered.filter_extra_pF], ['source', 1000, 220]);
+  rec.receiver_pin = 'P3_1';
+  assert.equal(boardRun(state, true, true).receivers[0].filter_cap_side, 'input');
+  bindResistor(state.board, rec, '');
+  assert.deepEqual([rec.extra_capacitor,rec.filter_extra_pF], ['', '']);
+});
+
 test('signed loop and high-impedance probe map require matching nets, polarity and separate confirmation', () => {
   const { state } = fixture();
   const endpoints = { start: 'a', end: 'b', return_start: 'g1', return_end: 'g2' };

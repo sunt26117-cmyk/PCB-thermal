@@ -6,7 +6,7 @@ export const WAVE_FIELDS = [
   ['current_rise_ns', '电流上升', 'ns', 50, 0.001],
   ['current_fall_ns', '电流下降', 'ns', 50, 0.001],
   ['delay_ns', '电流边沿延迟', 'ns', 0],
-  ['frequency_kHz', 'PWM 频率', 'kHz', 20, 0.001],
+  ['frequency_kHz', 'PWM 频率', 'kHz', 20, 0.001, 100000],
   ['duty_pct', 'PWM 占空比', '%', 50, 0.001, 99.999],
   ['cm_pF', '耦合电容 Cm', 'pF', 0.2, 0],
   ['mutual_nH', '有符号互感 M', 'nH', 0.2],
@@ -15,6 +15,13 @@ export const WAVE_FIELDS = [
   ['input_pF', '接收端电容 Cin', 'pF', 20, 0.00001],
   ['limit_mV', '绝对值阈值', 'mV', 50, 0.000000001],
   ['sample_ns', '采样时刻', 'ns', 50, 0],
+];
+
+export const FILTER_FIELDS = [
+  ['filter_ohm', '串联电阻 Rf', 'Ω', 100, 0, 1e7],
+  ['filter_pF', '对地电容 Cf', 'pF', 1000, 0, 1e7],
+  ['filter_extra_pF', '串阻另一侧对地电容', 'pF', 0, 0, 1e7],
+  ['coupling_before_pct', '串阻前互容占比', '%', 100, 0, 100],
 ];
 
 export const WAVE_SERIES = [
@@ -39,7 +46,8 @@ export const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
 export function formatValue(value, digits = 3) {
   if (!finite(value)) return '—';
-  if (value !== 0 && Math.abs(value) < 10 ** -digits) return value.toExponential(2);
+  if (value === 0) return '0';
+  if (Math.abs(value) < 10 ** -digits) return value.toExponential(2);
   return value.toLocaleString('zh-CN', { maximumFractionDigits: digits });
 }
 
@@ -62,10 +70,27 @@ export function waveRange(config, period, mode, tau = 0, showTail = false) {
 
 export function zoomRange(range, factor, anchor, period) {
   const [left, right] = range;
-  const width = clamp((right - left) / factor, period * 1e-9, period);
+  // A picosecond edge preset can already be narrower than the usual
+  // wheel limit on a long joint cycle. Zooming in must never widen it.
+  const minWidth = Math.min(right - left, period * 1e-9);
+  const width = clamp((right - left) / factor, minWidth, period);
   const fraction = (anchor - left) / (right - left);
   const start = clamp(anchor - width * fraction, 0, period - width);
   return [start, start + width];
+}
+
+// Local windows near the end of a long joint cycle need an offset, otherwise
+// rounding large absolute times can give several tick marks the same label.
+export function timeTicks(start, end, divisions) {
+  const span = end - start;
+  const offset = start > 4 * span ? start : 0;
+  const [unit, scale] = span >= 1.5e9 ? ['s', 1e9] : span >= 1.5e6 ? ['ms', 1e6]
+    : span >= 1500 ? ['µs', 1000] : ['ns', 1];
+  const interval = span / divisions / scale;
+  const digits = clamp(1 - Math.floor(Math.log10(interval)), 3, 9);
+  const ticks = Array.from({ length: divisions + 1 },
+    (_, i) => formatValue((start - offset) / scale + i * interval, digits));
+  return { ticks, caption: offset ? unit + ' · 起点 ' + formatValue(offset, 6) + ' ns' : unit };
 }
 
 export function lowerBound(values, target) {

@@ -1,47 +1,54 @@
-import { CHART_SERIES, WAVE_FIELDS, finite, formatValue, nearestSample } from './signal-integrity-core.js';
+import { CHART_SERIES, FILTER_FIELDS, WAVE_FIELDS, finite, formatValue, nearestSample, zoomRange } from './signal-integrity-core.js';
 import { graphFraction, paintWave } from './signal-integrity-canvas.js';
 import { createSignalDownloads } from './si-export.js';
 import { assignLoop, assignReturns, bindResistor, boardRun, boardScenario, capacitanceSplit,
   checkReturns, componentChoices, loopTarget, missingTerms } from './si-board-links.js';
 
 const MAX_COUNT = 6;
-const SOURCE_KEYS = ['swing_V', 'current_A', 'duty_pct', 'rise_ns', 'fall_ns',
+const SOURCE_KEYS = ['swing_V', 'current_A', 'duty_pct', 'phase_deg', 'rise_ns', 'fall_ns',
   'current_rise_ns', 'current_fall_ns', 'delay_ns'];
 const RECEIVER_KEYS = ['receiver_ohm', 'input_pF', 'limit_mV', 'sample_ns'];
 const PAIR_KEYS = ['cm_pF', 'mutual_nH', 'transfer_mOhm'];
-const FIELDS = new Map(WAVE_FIELDS.map(field => [field[0], field]));
-for (const field of [
+const FIELDS = new Map([...WAVE_FIELDS, ...FILTER_FIELDS,
   ['phase_deg', '相位延后', '°', 0, -360, 360],
-  ['filter_ohm', '串联电阻 Rf', 'Ω', 100, 0],
-  ['filter_pF', '外加电容 Cf', 'pF', 1000, 0],
-  ['coupling_before_pct', '串阻前互容占比', '%', 100, 0, 100],
-]) FIELDS.set(field[0], field);
+].map(field => [field[0], field]));
 
 const fmt = (value, unit, digits = 4) => finite(value) ? formatValue(value, digits) + ' ' + unit : '—';
 const defaults = keys => Object.fromEntries(keys.map(key => [key, FIELDS.get(key)[3]]));
-const makeSource = index => ({ name: '施扰' + index, ...defaults([...SOURCE_KEYS, 'phase_deg']) });
+const makeSource = index => ({ name: '施扰' + index, frequency_kHz: '', ...defaults(SOURCE_KEYS) });
 const makeReceiver = (index, couplings) => ({
-  name: '受扰' + index, ...defaults(RECEIVER_KEYS), ...defaults(['filter_ohm', 'filter_pF']),
+  name: '受扰' + index, ...defaults(RECEIVER_KEYS), ...defaults(['filter_ohm', 'filter_pF', 'filter_extra_pF']),
   filter_enabled: false, filter_cap_side: 'input', couplings,
 });
+
 const makePair = initial => ({
   ...Object.fromEntries(PAIR_KEYS.map(key => [key, initial ? FIELDS.get(key)[3] : 0])),
   coupling_before_pct: 100,
 });
 
+function sourceFrequency(source) {
+  const value = source.frequency_kHz;
+  return value == null || value === '' ? undefined : Number(value);
+}
+
 export function multiConfig(frequency, sources, receivers) {
   return {
     action: 'waveform', frequency_kHz: Number(frequency), periodic: true,
-    sources: sources.map(source => ({
-      name: source.name.trim(),
-      ...Object.fromEntries([...SOURCE_KEYS, 'phase_deg'].map(key => [key, Number(source[key])])),
-    })),
+    sources: sources.map(source => {
+      const override = sourceFrequency(source);
+      return {
+        name: source.name.trim(),
+        ...(override === undefined ? {} : { frequency_kHz: override }),
+        ...Object.fromEntries(SOURCE_KEYS.map(key => [key, Number(source[key])])),
+      };
+    }),
     receivers: receivers.map(receiver => ({
       name: receiver.name.trim(),
       ...Object.fromEntries(RECEIVER_KEYS.map(key => [key, Number(receiver[key])])),
       ...(receiver.filter_enabled ? {
         filter_ohm: Number(receiver.filter_ohm), filter_pF: Number(receiver.filter_pF),
         filter_cap_side: receiver.filter_cap_side,
+        ...(Number(receiver.filter_extra_pF) ? { filter_extra_pF: Number(receiver.filter_extra_pF) } : {}),
       } : {}),
       couplings: receiver.couplings.map(pair => ({
         ...Object.fromEntries(PAIR_KEYS.map(key => [key, Number(pair[key])])),
@@ -49,6 +56,19 @@ export function multiConfig(frequency, sources, receivers) {
       })),
     })),
   };
+}
+
+// The returned period is the common repeat interval, which can be much longer
+// than an individual PWM cycle. Zoom at an absolute time in that interval.
+export function multiWindow(sources, row, mode) {
+  if (mode === 'cycle') return [0, row.period_ns];
+  const longest = Math.max(...sources.map(source => Math.max(
+    source.rise_ns, source.fall_ns, source.current_rise_ns, source.current_fall_ns,
+  )));
+  const span = Math.min(row.period_ns, longest * 7);
+  const center = mode === 'sample' ? row.sample_ns : row.peak_ns;
+  const start = Math.max(0, Math.min(row.period_ns - span, center - span * 0.35));
+  return [start, start + span];
 }
 
 function element(tag, text, className) {
@@ -65,10 +85,10 @@ function button(text, callback) {
   return control;
 }
 
-function field(key, object, optional = false) {
+function field(key, object, optional = false, title = '') {
   const [, label, unit, , min, max] = FIELDS.get(key);
   const wrapper = element('label', '', 'si-field');
-  const span = element('span', label + ' ');
+  const span = element('span', (title || label) + ' ');
   span.append(element('small', unit));
   const input = document.createElement('input');
   input.type = 'number';
@@ -149,9 +169,10 @@ function warnings(target, messages) {
 export function initSignalMulti({ pane, run, onEdit }) {
   pane.innerHTML =
     '<form class="si-panel si-multi-form" novalidate><div class="si-panel-head"><h3>多路 PWM 配置</h3></div>' +
-    '<p data-manual class="si-help">同频 PWM 周期稳态，最多 6 路施扰与 6 个受扰端。初值仅作演示。选择网名不会自动提取寄生参数，新增支路的耦合量默认为零。</p>' +
+    '<p data-manual class="si-help">最多 6 路施扰与 6 个受扰端。初值仅作演示。选择网名不会自动提取寄生参数，新增支路的耦合量默认为零。</p>' +
     '<div data-board-info></div><div data-return-map></div>' +
     '<div class="si-fields" data-settings></div><datalist id="si-multi-net-list"></datalist>' +
+    '<p class="si-help">各源频率留空时跟随默认值。相位和电流延迟按各自周期计算。异频时，采样和越限统计覆盖一个联合周期。</p>' +
     '<div class="si-panel-head"><h4>施扰源</h4><button type="button" class="si-button" data-add-source>添加施扰源</button></div>' +
     '<div data-sources></div>' +
     '<div class="si-panel-head"><h4>受扰端</h4><button type="button" class="si-button" data-add-receiver>添加受扰端</button></div>' +
@@ -191,7 +212,9 @@ export function initSignalMulti({ pane, run, onEdit }) {
   const active = new Set(CHART_SERIES.map(([key]) => key));
   const expanded = new WeakMap([[sources[0], true], [receivers[0], true]]);
 
-  query('[data-settings]').append(field('frequency_kHz', settings));
+  const clockMode = element('span', '', 'si-help');
+  clockMode.style.alignSelf = 'end';
+  query('[data-settings]').append(field('frequency_kHz', settings, false, '默认 PWM 频率'), clockMode);
 
   function accordion(object, fallback, remove, children) {
     const details = element('details', '', 'si-multi-item');
@@ -213,6 +236,7 @@ export function initSignalMulti({ pane, run, onEdit }) {
     cfg = null;
     selected = 0;
     cursor = null;
+    range = null;
     query('[data-summary]').replaceChildren();
     query('[data-detail]').replaceChildren();
     query('[data-cursor]').replaceChildren();
@@ -223,6 +247,7 @@ export function initSignalMulti({ pane, run, onEdit }) {
   }
 
   function edit(event) {
+    if (event?.target?.dataset?.field === 'frequency_kHz') updatePairLabels();
     clear();
     onEdit();
     if (board && !event?.target?.dataset?.confirm) {
@@ -295,7 +320,11 @@ export function initSignalMulti({ pane, run, onEdit }) {
       if (key === 'resistor') bindResistor(board, receiver, value);
       else {
         receiver[key] = value;
-        if (key === 'capacitor') receiver.filter_pF = '';
+        if (key === 'capacitor') {
+          receiver.filter_pF = '';
+          receiver.extra_capacitor = '';
+        }
+        if (key === 'capacitor' || key === 'extra_capacitor') receiver.filter_extra_pF = '';
       }
       edit();
       drawEditors();
@@ -309,11 +338,18 @@ export function initSignalMulti({ pane, run, onEdit }) {
     inputs.append(choice('接收脚' + (receiver.filter_enabled ? ' · B 侧' : '（可选）'), 'receiver_pin',
       pins.map(p => [p.id, p.id + ' · ' + p.net]), receiver.receiver_pin, value => select('receiver_pin', value)));
     if (!receiver.filter_enabled) return [inputs];
-    inputs.append(choice('对参考网的电容', 'capacitor', info.capacitors.map(c => [c.ref, partName(c)]),
+    const capName = c => c.ref + ' · ' + c.net + ' → ' + c.to_net;
+    inputs.append(choice('对参考网的电容 Cf', 'capacitor', info.capacitors.map(c => [c.ref, capName(c)]),
       receiver.capacitor, value => select('capacitor', value)),
       field('filter_ohm', receiver), field('filter_pF', receiver));
+    if (info.opposite.length) {
+      inputs.append(choice('另一侧对地电容 · π 型', 'extra_capacitor', info.opposite.map(c => [c.ref, capName(c)]),
+        receiver.extra_capacitor, value => select('extra_capacitor', value), '不加，保留 RC'));
+      if (info.extra) inputs.append(field('filter_extra_pF', receiver));
+    }
     const path = info.a && info.b ? 'A · ' + info.a + ' → ' + info.r.ref + ' → B · ' + info.b +
-      (info.c ? '，' + info.c.ref + ' 接 ' + (info.c.net === info.b ? 'B' : 'A') + ' 侧' : '') : '选择真实串阻、接收脚及回地电容。';
+      [info.c, info.extra].filter(Boolean).map(c => '，' + c.ref + ' 接 ' + (c.net === info.b ? 'B' : 'A') + ' 侧').join('')
+      : '选择真实串阻、接收脚及回地电容。';
     const notes = [inputs, element('p', path + ' 请核对串阻用途并填写实际阻容值，勿把上拉当串阻。', 'si-help')];
     if (info.truncated) notes.push(element('p', '候选焊盘过多，列表已截断。', 'si-notice'));
     return notes;
@@ -389,7 +425,8 @@ export function initSignalMulti({ pane, run, onEdit }) {
       }, update => {
         const fields = element('div', '', 'si-fields');
         fields.append(nameField(source, '施扰网名／标签', () => { update(); updatePairLabels(); }, !!board),
-          ...[...SOURCE_KEYS, 'phase_deg'].map(key => field(key, source)));
+          field('frequency_kHz', source, true, '单独频率'),
+          ...SOURCE_KEYS.map(key => field(key, source)));
         return board ? [initialLabel(source), fields] : [fields];
       });
       section.querySelector('.si-multi-remove').disabled = !!board || sources.length <= 1;
@@ -415,9 +452,20 @@ export function initSignalMulti({ pane, run, onEdit }) {
   }
 
   function updatePairLabels() {
+    const frequencies = sources.map(source => sourceFrequency(source) ?? Number(settings.frequency_kHz));
+    const mixed = new Set(frequencies).size > 1;
+    clockMode.textContent = frequencies.some(v => !finite(v) || v <= 0) ? '请检查频率'
+      : mixed ? '异频 · 联合周期稳态'
+      : (sources.length === 1 ? '单路 · ' : '同频 · ') + fmt(frequencies[0], 'kHz', 8);
+    query('[data-sources]').querySelectorAll('details').forEach((section, index) => {
+      section.querySelector('[data-field="frequency_kHz"]').placeholder = '默认 ' + settings.frequency_kHz;
+      section.querySelector('summary span').textContent = (sources[index].name.trim() || '施扰源') +
+        ' · ' + fmt(frequencies[index], 'kHz', 8);
+    });
     for (const heading of pane.querySelectorAll('[data-source-index]')) {
-      const source = sources[Number(heading.dataset.sourceIndex)];
-      heading.textContent = (source.name.trim() || '施扰源') + ' → 该接收端';
+      const index = Number(heading.dataset.sourceIndex);
+      heading.textContent = (sources[index].name.trim() || '施扰源') +
+        (mixed ? ' · ' + fmt(frequencies[index], 'kHz', 8) : '') + ' → 该接收端';
     }
   }
 
@@ -437,7 +485,7 @@ export function initSignalMulti({ pane, run, onEdit }) {
       drawEditors();
     };
     const switchLabel = element('label', '', 'si-check');
-    switchLabel.append(filter, document.createTextNode('接收端 RC 滤波对比'));
+    switchLabel.append(filter, document.createTextNode('接收端 RC / π 型滤波对比'));
     const layout = [fields, switchLabel];
     if (board) {
       layout.unshift(initialLabel(receiver));
@@ -449,9 +497,9 @@ export function initSignalMulti({ pane, run, onEdit }) {
       select.append(new Option('B · 接收侧', 'input'), new Option('A · 源侧', 'source'));
       select.value = receiver.filter_cap_side;
       select.oninput = () => { receiver.filter_cap_side = select.value; };
-      position.append(element('span', '外加电容位置'), select);
-      circuit.append(field('filter_ohm', receiver), field('filter_pF', receiver), position);
-      layout.push(circuit, element('p', '信号源 → 源内阻 → A → Rf → B（接收端）。Cin 固定在 B。互容占比 100% 表示全部在 A，0% 表示全部在 B。', 'si-help'));
+      position.append(element('span', 'Cf 位置'), select);
+      circuit.append(field('filter_ohm', receiver), position, field('filter_pF', receiver), field('filter_extra_pF', receiver));
+      layout.push(circuit, element('p', '信号源 → 源内阻 → A → Rf → B（接收端）。Cin 固定在 B。另一侧电容填 0 可试算单侧 RC，两侧都接电容可试算 C-R-C π 型。互容占比 100% 表示全部在 A，0% 表示全部在 B。', 'si-help'));
     }
     const pairs = element('div', '', 'si-multi-pairs');
     for (let index = 0; index < sources.length; index++) {
@@ -479,7 +527,8 @@ export function initSignalMulti({ pane, run, onEdit }) {
     const extra = (row.contributions ?? []).map((entry, index) => {
       const key = 'source_' + index;
       chart[key] = entry.signal_mV;
-      return [key, entry.name, sourceColors[index]];
+      const label = result.mixed_frequency ? entry.name + ' · ' + fmt(entry.frequency_kHz, 'kHz', 8) : entry.name;
+      return [key, label, sourceColors[index]];
     });
     return { row: chart, extra };
   }
@@ -488,24 +537,15 @@ export function initSignalMulti({ pane, run, onEdit }) {
     if (pane.hidden) return;
     const { row, extra } = graphData();
     const receiver = cfg?.receivers[selected];
-    range = null;
-    if (row && mode === 'cycle') range = [0, row.period_ns];
-    if (row && mode === 'peak') {
-      const edges = cfg.sources.map(source => Math.max(
-        source.rise_ns, source.fall_ns, source.current_rise_ns, source.current_fall_ns,
-      ));
-      const span = Math.max(...edges) * 7;
-      const end = Math.min(row.period_ns, row.peak_ns + span * 0.65);
-      const start = Math.max(0, end - span);
-      range = [start, end];
-    }
     paintWave(canvas, row, range, active, { limit: receiver?.limit_mV, sample: row?.sample_ns }, cursor, extra);
     const values = query('[data-cursor]');
     if (row && finite(cursor)) {
       const index = nearestSample(row.time_ns, cursor);
-      values.textContent = fmt(row.time_ns[index], 'ns') + ' · 合计 ' + fmt(row.total_mV[index], 'mV');
+      values.textContent = [fmt(row.time_ns[index], 'ns'), '合计 ' + fmt(row.total_mV[index], 'mV'),
+        ...extra.filter(([key]) => active.has(key)).map(([key, label]) => label + ' ' + fmt(row[key][index], 'mV')),
+      ].join(' · ');
     } else {
-      values.textContent = row ? '指针移入图中可读取采样点。' : '';
+      values.textContent = row ? '滚轮缩放，移入图中可读取合计及勾选的各路贡献。' : '';
     }
   }
 
@@ -543,10 +583,11 @@ export function initSignalMulti({ pane, run, onEdit }) {
       fmt(row.tau_ns, 'ns'), fmt(row.peak_ns, 'ns'), fmt(row.first_exceeded_ns, 'ns'), fmt(row.sample_ns, 'ns'),
     ]]);
     if (row.contributions?.length) {
-      table(output, ['施扰源', '单源贡献绝对峰值', '峰值时刻'], row.contributions.map(source => [
-        source.name, fmt(source.peak_abs_mV, 'mV'), fmt(source.peak_ns, 'ns'),
+      table(output, ['施扰源', '频率', '周期数', '贡献绝对峰值', '峰值时刻', '采样贡献'], row.contributions.map((source, i) => [
+        (i + 1) + ' · ' + source.name, fmt(source.frequency_kHz, 'kHz', 8), String(source.cycles),
+        fmt(source.peak_abs_mV, 'mV'), fmt(source.peak_ns, 'ns'), fmt(source.sample_mV, 'mV'),
       ]));
-      output.append(element('p', '各源峰值可能发生在不同时刻，合计波形按每个时刻的带符号贡献求和。', 'si-help'));
+      output.append(element('p', 'CSV 中各源编号与表格一致。合计波形按同一时刻的带符号贡献求和。', 'si-help'));
     }
     if (row.baseline_mV?.length) {
       table(output, ['滤波对照', '未滤波', '已滤波'], [
@@ -559,10 +600,9 @@ export function initSignalMulti({ pane, run, onEdit }) {
       output.append(element('p', '绝对峰值降幅 ' + fmt(row.peak_reduction_pct, '%'), 'si-help'));
     }
     warnings(output, row.warnings);
-    output.append(createSignalDownloads(cfg, { action: 'waveform', ...row }));
-    cursor = null;
+    output.append(createSignalDownloads(cfg, { action: 'waveform', mixed_frequency: result.mixed_frequency, ...row }));
     buildLegend();
-    paint();
+    setWindow(mode);
   }
 
   function show(data, config) {
@@ -572,7 +612,10 @@ export function initSignalMulti({ pane, run, onEdit }) {
     result = data;
     cfg = config;
     const summary = query('[data-summary]');
-    summary.replaceChildren();
+    const interval = data.mixed_frequency ? '联合周期' : 'PWM 周期';
+    summary.replaceChildren(element('p', interval + ' ' + fmt(data.period_ns, 'ns') +
+      ' · 峰值、越限累计取完整周期，采样时刻从 t = 0 起算。', 'si-help'));
+    tools.querySelector('[data-interval="cycle"]').textContent = data.mixed_frequency ? '完整联合周期' : '全周期';
     table(summary, ['受扰端', '绝对峰值', '采样电压', '越限累计'], data.receivers.map((row, index) => [
       button(row.name, () => showReceiver(index)), fmt(row.peak_abs_mV, 'mV'),
       fmt(row.sample_mV, 'mV'), fmt(row.over_limit_ns, 'ns'),
@@ -585,18 +628,29 @@ export function initSignalMulti({ pane, run, onEdit }) {
     showReceiver(0);
   }
 
-  for (const [value, text] of [['cycle', '全周期'], ['peak', '峰值局部']]) {
-    const control = button(text, () => {
-      mode = value;
-      cursor = null;
-      for (const candidate of tools.querySelectorAll('button')) {
-        candidate.setAttribute('aria-pressed', String(candidate === control));
-      }
-      paint();
-    });
-    control.setAttribute('aria-pressed', String(mode === value));
+  function setWindow(value) {
+    mode = value;
+    range = multiWindow(cfg.sources, result.receivers[selected], mode);
+    cursor = null;
+    for (const control of tools.querySelectorAll('[data-interval]')) {
+      control.setAttribute('aria-pressed', String(control.dataset.interval === mode));
+    }
+    paint();
+  }
+
+  for (const [value, text] of [['cycle', '全周期'], ['peak', '峰值局部'], ['sample', '采样局部']]) {
+    const control = button(text, () => setWindow(value));
+    control.dataset.interval = value;
     tools.append(control);
   }
+  canvas.addEventListener('wheel', event => {
+    if (!range) return;
+    event.preventDefault();
+    const anchor = range[0] + graphFraction(canvas, event.clientX) * (range[1] - range[0]);
+    range = zoomRange(range, event.deltaY < 0 ? 1.4 : 1 / 1.4, anchor, result.period_ns);
+    for (const control of tools.querySelectorAll('[data-interval]')) control.setAttribute('aria-pressed', 'false');
+    paint();
+  }, { passive: false });
   query('[data-add-source]').onclick = () => {
     if (sources.length >= MAX_COUNT) return;
     const source = makeSource(++nextSource);
@@ -676,7 +730,7 @@ export function initSignalMulti({ pane, run, onEdit }) {
 
   function applyBoard(data) {
     const next = boardScenario(data, current(), makeSource(1), makeReceiver(1, []),
-      [...SOURCE_KEYS, 'phase_deg'], RECEIVER_KEYS);
+      [...SOURCE_KEYS, 'frequency_kHz'], RECEIVER_KEYS);
     if (board && !window.confirm('更新板图参数将替换现有支路、回路、共地及 RC 选择。继续吗？')) return false;
     if (!original) original = structuredClone({ ...current(), frequency: settings.frequency_kHz });
     load(next);

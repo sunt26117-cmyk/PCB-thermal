@@ -1,6 +1,6 @@
 import {
   CHART_SERIES, GROUND_ROLES, WAVE_FIELDS, WAVE_SERIES, boardHit, boardTransform, clamp,
-  finite, formatValue, nearestSample, netBounds, portValue, waveRange, zoomRange,
+  FILTER_FIELDS, finite, formatValue, nearestSample, netBounds, portValue, waveRange, zoomRange,
 } from './signal-integrity-core.js';
 import { createBoardPainter, graphFraction, paintWave } from './signal-integrity-canvas.js';
 import { createSignalDownloads } from './si-export.js';
@@ -16,11 +16,6 @@ const WAVE_GROUPS = [
   ['PWM 激励', ['swing_V', 'current_A', 'frequency_kHz', 'duty_pct']],
   ['边沿与采样', ['rise_ns', 'fall_ns', 'current_rise_ns', 'current_fall_ns', 'delay_ns', 'sample_ns']],
   ['耦合与负载', ['cm_pF', 'mutual_nH', 'transfer_mOhm', 'receiver_ohm', 'input_pF', 'limit_mV']],
-];
-const FILTER_FIELDS = [
-  ['filter_ohm', '串联电阻 Rf', 'Ω', 100, 0],
-  ['filter_pF', '外加电容 Cf', 'pF', 1000, 0],
-  ['coupling_before_pct', '串阻前互容占比', '%', 100, 0, 100],
 ];
 const fmt = (value, unit, digits) => finite(value) ? formatValue(value, digits) + ' ' + unit : '—';
 const emptyChoice = '尚未选择';
@@ -178,14 +173,14 @@ function buildDialog() {
             keys.map(key => numericField(WAVE_FIELDS.find(field => field[0] === key))).join('') +
           '</div></fieldset>').join('') +
         '<label class="si-check"><input type="checkbox" name="periodic" checked>周期稳态</label>' +
-        '<fieldset class="si-filter"><legend>接收端 RC 滤波对比</legend>' +
+        '<fieldset class="si-filter"><legend>接收端 RC / π 型滤波对比</legend>' +
           '<label class="si-check"><input type="checkbox" name="filter_enabled">显示滤波前后对照</label>' +
           '<div id="si-filter-fields" hidden><div class="si-fields">' + FILTER_FIELDS.map(numericField).join('') +
-          '<label class="si-field"><span>外加电容位置</span><select name="filter_cap_side">' +
+          '<label class="si-field"><span>Cf 位置</span><select name="filter_cap_side">' +
           '<option value="input">B · 接收侧</option><option value="source">A · 源侧</option>' +
           '</select></label></div>' +
           '<p class="si-help si-filter-topology">信号源 → 源内阻 → A → Rf → B（接收端）</p>' +
-          '<p class="si-help">Cin 固定在 B 对接收地。100% 表示互容在 A，0% 表示在 B，中间值按比例分配；Rf 为零时两节点相同。请按电路分段和实测或估算参数设置。</p></div>' +
+          '<p class="si-help">Cin 固定在 B。另一侧电容填 0 可试算单侧 RC，两侧都接电容可试算 C-R-C π 型。Rf 为零时两节点合并。互容占比 100% 表示全部在 A，0% 表示全部在 B。</p></div>' +
         '</fieldset>' +
         '<div class="si-action"><button class="si-button si-primary" id="si-wave-run">计算瞬态</button></div>' +
         '<div id="si-wave-status" class="si-notice" role="status"></div>' +
@@ -1248,6 +1243,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     for (const [key] of WAVE_FIELDS) config[key] = waveForm.elements[key].valueAsNumber;
     if (waveForm.elements.filter_enabled.checked) {
       for (const [key] of FILTER_FIELDS) config[key] = waveForm.elements[key].valueAsNumber;
+      if (!config.filter_extra_pF) delete config.filter_extra_pF;
       config.filter_cap_side = waveForm.elements.filter_cap_side.value;
     }
     const source = state.segmentSource;

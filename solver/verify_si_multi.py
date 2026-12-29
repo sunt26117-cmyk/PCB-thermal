@@ -26,7 +26,7 @@ TABLES = [
 AMPLITUDES = np.array([[24.,5.],[-12.,3.],[10.,-2.]])
 
 
-def reference(times, receiver, links, baseline=False, active=None):
+def reference(times, receiver, links, baseline=False, active=None, tables=TABLES):
     """Solve KCL in node voltages, not partial fractions or receiver poles.
 
     Independently propagate three columns (capacitive, inductive, common).
@@ -40,8 +40,9 @@ def reference(times, receiver, links, baseline=False, active=None):
     mutual = np.array([x['mutual_nH'] for x in links])
     transfer = np.array([x['transfer_mOhm'] for x in links])
     source_side = receiver['filter_cap_side'] == 'source'
-    ca = ma.sum() + (cf if source_side else 0.)
-    cb = mb.sum() + cin + (0. if source_side else cf)
+    second = 0. if baseline else receiver.get('filter_extra_pF', 0.)
+    ca = ma.sum() + (cf if source_side else second)
+    cb = mb.sum() + cin + (second if source_side else cf)
     if rf and ca:
         # Conductance matrix in inverse ohms, capacitance in pF, time in ns.
         g = np.array([[1/r+1/rf,-1/rf],[-1/rf,1/rf]])
@@ -54,9 +55,9 @@ def reference(times, receiver, links, baseline=False, active=None):
         cap = np.array([ca+cb])
         incident = cm[None,:]
     matrix = -1000*g/cap[:,None]
-    breaks = sorted({t for pair in TABLES for shape in pair for t,_ in shape})
+    breaks = sorted({t for pair in tables for shape in pair for t,_ in shape})
     data = np.array([[np.interp(breaks,*zip(*shape)) for shape in pair]
-                     for pair in TABLES])*AMPLITUDES[:,:,None]
+                     for pair in tables])*AMPLITUDES[:,:,None]
     if active is not None:
         data[np.arange(len(data)) != active] = 0.
     segments = []
@@ -84,7 +85,7 @@ def reference(times, receiver, links, baseline=False, active=None):
         return state,solutions
 
     end,_ = cycle(np.zeros((len(cap),3)))
-    start = np.linalg.solve(np.eye(len(cap))-expm(matrix*200.),end)
+    start = np.linalg.solve(np.eye(len(cap))-expm(matrix*breaks[-1]),end)
     final,solutions = cycle(start)
     np.testing.assert_allclose(start,final,atol=1e-8,rtol=0.)
     samples = np.zeros((3,len(times)))
@@ -165,23 +166,28 @@ def solve(cfg):
     return rows
 
 
-def compare_reference(cfg, rows):
+def compare_reference(cfg, rows, tables=TABLES):
     for r,out in zip(cfg['receivers'],rows):
         t = np.array(out['time_ns'])
-        components,metrics = reference(t,r,r['couplings'])
-        base,raw = reference(t,r,r['couplings'],True)
+        components,metrics = reference(t,r,r['couplings'],tables=tables)
+        base,raw = reference(t,r,r['couplings'],True,tables=tables)
         for key,expected in zip(('capacitive_mV','inductive_mV','common_mV'),components):
             np.testing.assert_allclose(out[key],expected,atol=1e-7,rtol=1e-10)
         np.testing.assert_allclose(out['total_mV'],components.sum(axis=0),atol=1e-7,rtol=1e-10)
         np.testing.assert_allclose(out['baseline_mV'],base.sum(axis=0),atol=1e-7,rtol=1e-10)
         for index,source in enumerate(out['contributions']):
-            single,branch = reference(t,r,r['couplings'],active=index)
+            single,branch = reference(t,r,r['couplings'],active=index,tables=tables)
             np.testing.assert_allclose(source['signal_mV'],single.sum(axis=0),atol=1e-7,rtol=1e-10)
             np.testing.assert_allclose(source['peak_abs_mV'],abs(branch['peak_mV']),atol=1e-7)
         metrics['sample_mV'] = components[:,t==r['sample_ns']].sum()
         metrics['baseline_peak_abs_mV'] = abs(raw['peak_mV'])
         metrics['baseline_over_limit_ns'] = raw['over_limit_ns']
+        metrics['baseline_sample_mV'] = base[:,t==r['sample_ns']].sum()
+        metrics['baseline_first_exceeded_ns'] = raw['first_exceeded_ns']
         for key,expected in metrics.items():
+            if expected is None:
+                assert out[key] is None
+                continue
             np.testing.assert_allclose(out[key],expected,atol=1e-7,rtol=1e-9,err_msg=key)
         print(r['name'],'max nodal difference mV',np.max(np.abs(out['total_mV']-components.sum(axis=0))),
               'peak mV/ns',out['peak_mV'],out['peak_ns'],'over ns',out['over_limit_ns'])
@@ -288,6 +294,91 @@ def matrix_limits():
     print('6 x 6 simultaneous sources/receivers and omitted filters OK')
 
 
+def mixed_frequency():
+    from signal_integrity.waveform import solve_waveform
+    # V now repeats every 400 ns. Its 324 degree phase starts the voltage
+    # edge at 360 ns and the delayed current edge at 377 ns, both wrapping.
+    cfg = config()
+    cfg['sources'][1]['frequency_kHz'] = 2500.
+    def twice(pair):
+        return [shape+[(t+200,v) for t,v in shape[1:]] for shape in pair]
+    table_v = ([(0,1),(80,1),(90,0),(360,0),(385,1),(400,1)],
+               [(0,1),(97,1),(118,0),(377,0),(389,1),(400,1)])
+    tables = [twice(TABLES[0]),table_v,twice(TABLES[2])]
+    for r in cfg['receivers']:
+        r.update(sample_ns=391.25,filter_extra_pF=17.5)
+    report = solve_waveform(cfg)
+    assert report['mixed_frequency'] and report['period_ns']==400.
+    assert [s['cycles'] for s in report['sources']]==[2,1,2]
+    assert [s['period_ns'] for s in report['sources']]==[200.,400.,200.]
+    rows = solve(cfg)
+    compare_reference(cfg,rows,tables)
+    for r in rows:
+        assert r['period_ns']==400. and r['peak_ns']>200.
+        assert all(all(branch[k]==v for k,v in source.items())
+                   for branch,source in zip(r['contributions'],report['sources']))
+    # Verify C-R-C side selection and the unchanged unfiltered reference.
+    switched = deepcopy(cfg)
+    for r in switched['receivers']:
+        r['filter_pF'],r['filter_extra_pF'] = r['filter_extra_pF'],r['filter_pF']
+        r['filter_cap_side'] = 'input' if r['filter_cap_side']=='source' else 'source'
+    assert solve(switched) == rows
+    bare = deepcopy(cfg)
+    for r in bare['receivers']:
+        for key in ('filter_ohm','filter_pF','filter_extra_pF','filter_cap_side'):
+            del r[key]
+    for raw,row in zip(solve(bare),rows):
+        for metric in ('peak_abs_mV','sample_mV','first_exceeded_ns','over_limit_ns','settling_1pct_ns'):
+            np.testing.assert_allclose(row['baseline_'+metric],raw[metric],atol=1e-8)
+    print('Mixed 5 / 2.5 / 5 MHz, separate shunt capacitors, late peak and periodic sample OK')
+
+
+def decimal_periods():
+    from signal_integrity.waveform import solve_waveform
+    cfg = config()
+    assert solve_waveform(cfg)['mixed_frequency'] is False
+    redundant = deepcopy(cfg)
+    redundant['sources'][1]['frequency_kHz'] = 5000.
+    assert solve_waveform(redundant)==solve_waveform(cfg)
+    # Unused default must have no effect on the beat. 19.8/20 kHz repeat
+    # after 99/100 cycles, respectively, and never just after a 20 kHz period.
+    for src,f in zip(cfg['sources'],[19.8,20.,19.8]):
+        src['frequency_kHz'] = f
+    cfg['receivers'] = cfg['receivers'][:1]
+    cfg['receivers'][0]['sample_ns'] = 5_000_000.
+    r = solve_waveform(cfg)
+    assert r['period_ns']==5_000_000. and [s['cycles'] for s in r['sources']]==[99,100,99]
+    row = r['receivers'][0]
+    np.testing.assert_allclose(row['sample_mV'],row['total_mV'][0],atol=1e-7)
+    for src in cfg['sources']:
+        src['frequency_kHz'] = 20.
+    cfg['receivers'][0]['sample_ns'] = 50_000.
+    r = solve_waveform(cfg)
+    assert not r['mixed_frequency'] and r['period_ns']==50_000.
+    print('Explicit same-rate sources and exact decimal beat OK')
+
+
+def separated_timescales():
+    # At 1 and 1.5 Hz the leading edges coincide at 0. The first falling edge
+    # of the slower source is isolated. Subtracting absolute double times near t=2 s would lose
+    # significant digits of the 1 ps ramps, biasing their integrated charge.
+    from signal_integrity.waveform import solve_waveform
+    cfg = config()
+    cfg['sources'] = cfg['sources'][:2]
+    for s,f in zip(cfg['sources'],(.001,.0015)):
+        s.update(frequency_kHz=f,swing_V=24.,current_A=0.,rise_ns=.001,fall_ns=.001,
+                 delay_ns=0.,phase_deg=0.,duty_pct=50.)
+    cfg['receivers'] = cfg['receivers'][:1]
+    link = dict(cm_pF=.2,mutual_nH=0.,transfer_mOhm=0.)
+    cfg['receivers'][0].update(couplings=[link,link],receiver_ohm=1000.,input_pF=45.,
+                               filter_ohm=0.,filter_pF=0.,sample_ns=500_000_000.001)
+    out = solve_waveform(cfg)['receivers'][0]
+    v = 1000*.2*24/.001*(-math.expm1(-.001/45.4))
+    np.testing.assert_allclose([out['max_mV'],out['min_mV'],out['sample_mV']],
+                               [2*v,-v,-v],rtol=1e-12)
+    print('1 ps edges in a 2 s beat, induced mV',out['max_mV'],out['min_mV'])
+
+
 def invalid():
     from signal_integrity.waveform import solve_waveform
     def reject(c):
@@ -303,10 +394,14 @@ def invalid():
         reject(dict(cfg,**bad))
     for path,field,value in [
         (('sources',0),'phase_deg',361.),(('sources',1),'phase_deg',math.nan),
-        (('sources',0),'frequency_kHz',5000.),(('sources',1),'delay_ns',201.),
+        (('sources',0),'frequency_kHz',False),(('sources',0),'frequency_kHz',math.nan),
+        (('sources',0),'frequency_kHz',0.),(('sources',0),'frequency_kHz',100001.),
+        (('sources',1),'frequency_kHz',4999.99),(('sources',1),'delay_ns',201.),
+        (('sources',1),'frequency_kHz',20000.),  # current or voltage edge won't fit
         (('sources',0),'name',' V '),(('receivers',1),'name',''),
         (('receivers',0),'couplings',[]),(('receivers',0),'couplings',[{},None,{}]),
         (('receivers',0),'sample_ns',201.),(('receivers',0),'filter_pF',-1.),
+        (('receivers',0),'filter_extra_pF',-1.),(('receivers',1),'filter_extra_pF',math.inf),
         (('receivers',1,'couplings',0),'coupling_before_pct',100.1),
         (('receivers',1,'couplings',2),'mutual_nH',True),
         (('receivers',0,'couplings',2),'transfer_mOhm',math.inf),
@@ -317,6 +412,14 @@ def invalid():
             obj = obj[key]
         obj[field] = value
         reject(test)
+    # 300 + 301 + 300 cycles fit the source budget but exceed the combined
+    # edge/receiver budget. Reject explicitly, without cropping the trace.
+    excessive = config()
+    for s,f in zip(excessive['sources'],(300.,301.,300.)):
+        s['frequency_kHz'] = f
+    excessive['receivers'] = [dict(excessive['receivers'][0],name=str(j)) for j in range(6)]
+    with np.testing.assert_raises_regex(ValueError,'分段数'):
+        solve_waveform(excessive)
     print('invalid source, phase, frequency, receiver and coupling rejection OK')
 
 
@@ -325,6 +428,9 @@ def checks():
     rows = solve(cfg)
     compare_reference(cfg,rows)
     comparisons(cfg,rows)
+    mixed_frequency()
+    decimal_periods()
+    separated_timescales()
     invalid()
     matrix_limits()
     symmetry_and_limits()

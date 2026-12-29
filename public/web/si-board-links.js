@@ -45,7 +45,7 @@ export function boardScenario(data, previous, sourceDefaults, receiverDefaults, 
     const pins = [...new Set((chain?.endpoints ?? []).map(row => row.pin).filter(Boolean))];
     const endpoint = pins.length === 1 && chain?.pins?.some(pin => pin.id === pins[0]) ? pins[0] : '';
     return { ...base, receiver_pin: endpoint, filter_enabled: false, filter_ohm: '', filter_pF: '',
-      resistor: '', capacitor: '', couplings: sources.map(source => {
+      resistor: '', capacitor: '', extra_capacitor: '', filter_extra_pF: '', couplings: sources.map(source => {
         const here = side(board, source.name, name);
         return { cm_pF: here.cm_pF, mutual_nH: null, transfer_mOhm: null,
           origins: { cm_pF: here.origin, mutual_nH: 'missing', transfer_mOhm: 'missing' } };
@@ -78,17 +78,21 @@ export function componentChoices(board, receiver) {
     }
   }
   const c = capacitors.find(item => item.ref === receiver.capacitor);
+  const opposite = c ? capacitors.filter(item => item.net !== c.net && item.ref !== c.ref) : [];
+  const extra = opposite.find(item => item.ref === receiver.extra_capacitor);
   const pin = pins.find(item => item.id === receiver.receiver_pin);
   const b = pin?.net;
   const a = r && b ? (b === receiver.name ? r.to_net : receiver.name) : null;
-  return { resistors, capacitors, pins, r, c, pin, a, b, truncated: !!(chain?.truncated || r?.truncated) };
+  return { resistors, capacitors, opposite, pins, r, c, extra, pin, a, b, truncated: !!(chain?.truncated || r?.truncated) };
 }
 
 export function bindResistor(board, receiver, ref) {
   receiver.resistor = ref;
   receiver.capacitor = '';
+  receiver.extra_capacitor = '';
   receiver.filter_ohm = '';
   receiver.filter_pF = '';
+  receiver.filter_extra_pF = '';
   const { r, pin } = componentChoices(board, receiver);
   if (!pin) receiver.receiver_pin = '';
   receiver.couplings.forEach((pair, j) => {
@@ -97,20 +101,27 @@ export function bindResistor(board, receiver, ref) {
 }
 
 export function rcBinding(board, receiver) {
-  const { r, c, pin, a, b } = componentChoices(board, receiver);
+  const { r, c, extra, pin, a, b } = componentChoices(board, receiver);
   const fail = msg => requireValue(false, receiver.name + ' · ' + msg);
   if (!r) fail('请核实并选择实际串阻。');
   if (!pin) fail('请选择串阻其中一侧的接收脚。');
   if (!c || !board.reference || c.to_net !== board.reference) fail('缺少接到当前参考网的电容，请核查或关闭 RC 对比。');
-  if (pin.id === c.from_pin) fail('接收脚不能是所选电容的焊盘。');
+  if (pin.id === c.from_pin || pin.id === extra?.from_pin) fail('接收脚不能是所选电容的焊盘。');
   if (![receiver.filter_ohm, receiver.filter_pF].every(v => known(v) && finite(Number(v)) && Number(v) > 0))
     fail('请填写实际串阻与电容值，均须大于 0。');
+  if ((receiver.extra_capacitor || Number(receiver.filter_extra_pF)) && !extra)
+    fail('π 型滤波的第二只电容必须连接串阻另一侧和同一参考网。');
+  if (extra && !(finite(Number(receiver.filter_extra_pF)) && Number(receiver.filter_extra_pF) > 0))
+    fail('请填写串阻另一侧的实际电容值，须大于 0。');
+  const capacitor = part => ({ ref: part.ref, net: part.net, pad: part.from_pin,
+    ground: part.to_net, ground_pad: part.to_pin });
   const upstream = a === receiver.name;
   return {
     A: { net: a, pad: upstream ? r.from_pin : r.to_pin },
     B: { net: b, pad: upstream ? r.to_pin : r.from_pin },
-    receiver: pin, resistor: r.ref, capacitor: { ref: c.ref, net: c.net, pad: c.from_pin,
-      ground: c.to_net, ground_pad: c.to_pin }, filter_cap_side: c.net === b ? 'input' : 'source',
+    receiver: pin, resistor: r.ref, capacitor: capacitor(c),
+    ...(extra ? { extra_capacitor: capacitor(extra) } : {}),
+    filter_cap_side: c.net === b ? 'input' : 'source',
   };
 }
 

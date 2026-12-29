@@ -83,6 +83,14 @@ def filter_checks():
         a = solve(filter_ohm=rf, filter_pF=1000., filter_cap_side='source', coupling_before_pct=0.)
         b = solve(filter_ohm=rf, filter_pF=1000., filter_cap_side='input', coupling_before_pct=100.)
         assert abs(a['sample_mV']-b['sample_mV']) < 1e-8
+    # With a short between A and B, shunts are in parallel. Swapping both
+    # capacitors and their sides also preserves a finite-Rf circuit.
+    both = solve(filter_ohm=0., filter_pF=850., filter_extra_pF=150.)
+    assert both == solve(filter_ohm=0., filter_pF=1000.)
+    assert solve(filter_extra_pF=1000.) == solve(filter_pF=1000.)
+    pi = solve(filter_ohm=100., filter_pF=850., filter_extra_pF=150.)
+    assert pi == solve(filter_ohm=100., filter_pF=150., filter_extra_pF=850., filter_cap_side='source')
+    assert len(pi['pole_ns']) == 2 and pi['settling_1pct_ns'] > both['settling_1pct_ns']
     assert solve(filter_ohm=100., filter_pF=0., cm_pF=0., mutual_nH=0., transfer_mOhm=0.)['peak_reduction_pct'] is None
     print('RC generation, A/B position, unfiltered comparison and interior peak OK')
 
@@ -114,7 +122,7 @@ def multi_checks():
         assert row['peak_abs_mV'] < sum(c['peak_abs_mV'] for c in row['contributions'])
     for invalid in (dict(periodic=False),dict(sources=[first,first]),
                     dict(receivers=[dict(receiver,couplings=[link])]),dict(receivers=[]),
-                    dict(sources=[first]*7),dict(sources=[dict(first,frequency_kHz=10.)])):
+                    dict(sources=[first]*7),dict(sources=[dict(first,frequency_kHz=0.), second])):
         try:
             solve_waveform(dict(cfg,**invalid))
         except ValueError:
@@ -170,7 +178,7 @@ def checks():
     for bad in (dict(rise_ns=0), dict(periodic=1), dict(delay_ns=-1),
                 dict(sample_ns=51000), dict(receiver_ohm=math.nan), dict(cm_pF=-.1),
                 dict(transfer_mOhm=True), dict(frequency_kHz=1e5), dict(duty_pct=0),
-                dict(filter_ohm=-10.), dict(filter_pF=-.1), dict(filter_cap_side='out'),
+                dict(filter_ohm=-10.), dict(filter_pF=-.1), dict(filter_extra_pF=1e8), dict(filter_cap_side='out'),
                 dict(coupling_before_pct=101.)):
         try:
             solve(**bad)

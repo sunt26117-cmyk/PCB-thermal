@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { multiConfig } from './signal-integrity-multi.js';
+import { multiConfig, multiWindow } from './signal-integrity-multi.js';
 import { releaseSegmentFields, segmentCoupling } from './signal-integrity.js';
 import { screenRequest, screenRows, cellEvidence } from './signal-integrity-screen.js';
 import { matchingReturns, returnRequest } from './signal-integrity-returns.js';
 import {
   WAVE_FIELDS, boardHit, boardTransform, nearestSample, netBounds, pointInRings,
-  portValue, waveRange, zoomRange,
+  portValue, timeTicks, waveRange, zoomRange,
 } from './signal-integrity-core.js';
 
 test('multiple receivers on one net preserve their ports and share just one geometric cell', () => {
@@ -133,13 +133,46 @@ test('multi PWM sends a periodic snapshot with receiver-specific RC and signed p
   assert.equal(config.periodic, true);
   assert.equal(config.frequency_kHz, 20);
   assert.equal(config.sources[0].name, 'U');
+  assert.ok(!('frequency_kHz' in config.sources[0]));
   assert.equal(config.sources[0].phase_deg, 120);
   assert.equal(config.receivers[0].filter_cap_side, 'source');
   assert.equal(config.receivers[0].filter_pF, 1000);
+  assert.ok(!('filter_extra_pF' in config.receivers[0]));
   assert.deepEqual(config.receivers[0].couplings[0],
     { cm_pF: .1, mutual_nH: -.2, transfer_mOhm: -.02, coupling_before_pct: 30 });
   assert.equal('filter_pF' in config.receivers[1], false);
   assert.equal('coupling_before_pct' in config.receivers[1].couplings[0], false);
+});
+
+test('multi PWM retains independent frequencies, sampling time and both sides of a C-R-C filter', () => {
+  const u = { name: 'U', frequency_kHz: '', swing_V: 24, current_A: 5, duty_pct: 50, phase_deg: 0,
+    rise_ns: 50, fall_ns: 50, current_rise_ns: 50, current_fall_ns: 50, delay_ns: 0 };
+  const v = { ...u, name: 'V', frequency_kHz: '25', phase_deg: -90, delay_ns: 250 };
+  const pair = { cm_pF: .2, mutual_nH: .1, transfer_mOhm: 2, coupling_before_pct: 60 };
+  const a = { name: 'ADC', receiver_ohm: 1000, input_pF: 20, limit_mV: 50, sample_ns: 190000,
+    filter_enabled: true, filter_ohm: 100, filter_pF: 1000, filter_cap_side: 'input',
+    filter_extra_pF: '330', couplings: [pair, pair] };
+  const cfg = multiConfig('20', [u, v], [a, { ...a, name: 'B', filter_enabled: false }]);
+  v.frequency_kHz = '30';
+  a.filter_extra_pF = '0';
+  assert.deepEqual(cfg.sources.map((row: any) => row.frequency_kHz ?? cfg.frequency_kHz), [20, 25]);
+  assert.deepEqual(cfg.sources.map((row: any) => [row.phase_deg, row.delay_ns]), [[0, 0], [-90, 250]]);
+  assert.equal(cfg.receivers[0].sample_ns, 190000);
+  assert.equal(cfg.receivers[0].filter_extra_pF, 330);
+  assert.ok(!('filter_extra_pF' in cfg.receivers[1]));
+  const updated = multiConfig('40', [u, v], [a]);
+  assert.ok(!('filter_extra_pF' in updated.receivers[0]));
+  assert.deepEqual(updated.sources.map((row: any) => row.frequency_kHz ?? updated.frequency_kHz), [40, 30]);
+
+  const solved = { period_ns: 200000, sample_ns: 190000, peak_ns: 200000 };
+  assert.deepEqual(multiWindow(cfg.sources, solved, 'cycle'), [0, 200000]);
+  assert.deepEqual(multiWindow(cfg.sources, solved, 'peak'), [199650, 200000]);
+  const [a0, a1] = multiWindow(cfg.sources, solved, 'sample');
+  assert.ok(a0 < solved.sample_ns && a1 > solved.sample_ns && a1 - a0 === 350);
+  const magnified = timeTicks(199999.99, 200000, 6);
+  assert.equal(new Set(magnified.ticks).size, 7);
+  assert.match(magnified.caption, /起点/);
+  assert.equal(timeTicks(0, 200000, 6).caption, 'µs');
 });
 
 const rectangle = (x0: number, y0: number, x1: number, y1: number) => [
@@ -181,6 +214,7 @@ test('wave presets focus the real nonuniform axis and extend for filter settling
   assert.equal(waveRange(config, period, 'rise', 1000, true)[1], 5050);
   assert.deepEqual(waveRange({ ...config, periodic: true, delay_ns: period }, period, 'rise', 20), [0, 150]);
   assert.deepEqual(waveRange(config, period, 'cycle', 20), [0, period]);
+  assert.deepEqual(zoomRange([0, 0.007], 2, 0.003, 2e9), [0, 0.007]);
   assert.deepEqual(zoomRange([25, 75], 2, 50, 500), [37.5, 62.5]);
   assert.deepEqual(zoomRange([0, 20], 0.25, 5, 40), [0, 40]);
   assert.equal(nearestSample([0, 0.1, 22, 50, 1993], 38), 3);
