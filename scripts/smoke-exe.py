@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -177,6 +178,10 @@ def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None):
 
 
 if __name__ == '__main__':
+    # A redirected Windows stdout may be cp1252 even when native-info is
+    # UTF-8. Do not turn a successful solve into a log encoding failure.
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='backslashreplace')
     parser = argparse.ArgumentParser()
     parser.add_argument('exe', type=Path)
     parser.add_argument('--bldc-si', action='store_true', help='Run the repository BLDC mutual-inductance case')
