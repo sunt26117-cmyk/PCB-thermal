@@ -62,7 +62,7 @@ def marks(coarse, fine, *, high=2., low=.8, joule=.001, density=False):
 
 
 
-def refine_regions(labels, fields, *, threshold=.8, halo=2):
+def refine_regions(labels, fields, *, threshold=.8, halo=2, existing=None):
     """Select 50 um volumes by native coarse vs four-child temperature error.
 
     The previous pair is an indicator only. Both new trials are independent
@@ -70,21 +70,34 @@ def refine_regions(labels, fields, *, threshold=.8, halo=2):
     """
     delta, _, _, _ = nested_delta(fields['coarse'], fields['fine'])
     require(np.isfinite(threshold) and threshold > 0 and isinstance(halo, int) and halo >= 0
-            and labels.max() <= 5, 'Expected the first A/B/C pair')
+            and (existing is not None or labels.max() <= 5), 'Expected the first A/B/C pair')
     error = abs(delta).max(axis=0)
     hit = error > threshold
     parent = fields['coarse']['parent']
-    selected = hit & (labels.ravel()[parent] == 5)
+    selected = hit & (labels.ravel()[parent] >= 5)
+    if existing is not None:
+        # A severe discrepancy on the second grid receives the full local
+        # refinement regardless of its previous distance from a heat source.
+        selected |= error > GATES['maximum_K']
     boxes = fields['coarse']['bounds'][selected]
     # Sparse union of selected 50 um volumes, never a 12.5 um board raster.
     ny, nx = np.asarray(labels.shape)*10
-    cells = set()
+    cells = set() if existing is None else set(map(tuple, existing))
     for x0, y0, x1, y1 in boxes:
         for y in range(max(0, y0//2-halo), min(ny, (y1+1)//2+halo)):
             cells.update((x, y) for x in range(max(0, x0//2-halo), min(nx, (x1+1)//2+halo)))
     split = np.array(sorted(cells), dtype=np.int32).reshape(-1, 2)
     levels = labels.copy()
-    levels.ravel()[parent[hit]] = 5
+    levels.ravel()[parent[hit]] = np.maximum(levels.ravel()[parent[hit]], 5)
+    if existing is not None:
+        # Move the graded interface off the high-error strip and close
+        # single-cell notches that can move errors to the next coarse face.
+        incident = np.zeros_like(labels, dtype=bool)
+        incident.ravel()[parent[hit]] = True
+        grown = ndimage.maximum_filter(incident, size=3, mode='constant')
+        collar = ndimage.maximum_filter(grown | (levels >= 5), size=3, mode='constant')
+        filled = ndimage.minimum_filter(collar, size=3, mode='constant', cval=1)
+        levels[filled] = np.maximum(levels[filled], 5)
     # One ring of unsplit 50 um neighbours precedes the coarser A/B/C collars.
     for dx, dy in np.ndindex((3, 3)):
         x, y = (split+[dx-1, dy-1]).T
@@ -99,7 +112,7 @@ def refine_regions(labels, fields, *, threshold=.8, halo=2):
     targets = (layer, fields['coarse']['bounds'][sample], delta[layer, sample])
     return levels, split, targets, dict(
         threshold_K=threshold, halo_50um=halo, previous_maximum_K=float(error.max()),
-        hit_xy=int(hit.sum()), hit_A_xy=len(boxes), split_50um=len(split),
+        hit_xy=int(hit.sum()), hit_A_xy=int((hit & (labels.ravel()[parent] >= 5)).sum()), split_50um=len(split),
         split_sha256=v24.fingerprint(split.ravel()), mask_sha256=v24.fingerprint(levels),
         regions={name: int((levels == code).sum()) for name, code in REGIONS.items()})
 
@@ -505,12 +518,62 @@ def board_and_circuit(d, report):
     return p, src, circuit
 
 
-def fixed_inputs(d, mesh, net):
+def block_parent(mesh, net, labels, report):
+    """Compact adjacent cells for PCG only. Never coarsen the solved equation."""
+    # No second owner raster. A key consists of one 0.5 mm macro, one
+    # local cell, and, on the fine strip, one of its four quarter locations.
+    report['parent_budget'] = v24.check_room('block_search_parents', mesh.n*144+32*1024**2)
+    fine = mesh.h == STEPS['fine']
+    width = 20*mesh.scale
+    x, y = (mesh.bounds[:, :2]//width).T
+    macro = y*labels.shape[1]+x
+    level = labels.ravel()[macro]
+    # Cell centres identify the local coarse cell. For B the centres
+    # 1.5,4.5 / 8,12 / 15.5,18.5 lie in the correct 6 / 8 / 6 bins.
+    ox, oy = ((mesh.centers % width)*level[:, None]/width).astype(np.int32).T
+    if not fine:
+        # Pair neighbours in both axes. A+ keeps one aggregate per
+        # original 50 um volume, with all four quarters if it was split.
+        divisor = np.where(level == 10, 1, 2).astype(np.int32)
+        ox, oy = ox//divisor, oy//divisor
+    key = (macro*100+oy*10+ox)*4
+    if fine and mesh.scale == 2:
+        # A 25 um coarse cell has four 12.5 um children. Keep their
+        # quarters distinct from the next coarse cell in the 50 um box.
+        selected = mesh.bounds[:, 2]-mesh.bounds[:, 0] == 1
+        dx, dy = ((mesh.bounds[selected, :2]//2)%2).T
+        key[selected] += 2*dy+dx
+    unique, inverse = np.unique(key, return_inverse=True)
+    groups = len(unique)
+    parent = inverse.astype(np.int32, copy=False)
+    del key, inverse, unique, macro, level, ox, oy, x, y
+    occupancy = np.bincount(parent)
+    require(occupancy.min() >= 1 and occupancy.max() <= 4, 'Invalid geometric aggregate')
+    if fine:
+        require(4*groups == mesh.n, 'Expected four equal children per full-volume aggregate')
+        # Each group must span exactly two child widths in both axes.
+        # The source tiling already excludes overlaps and gaps.
+        for axis in (0, 1):
+            low = np.full(groups, mesh.bounds[:, axis+2].max(), dtype=np.int32)
+            high = np.zeros(groups, dtype=np.int32)
+            np.minimum.at(low, parent, mesh.bounds[:, axis])
+            np.maximum.at(high, parent, mesh.bounds[:, axis+2])
+            require(np.array_equal((high-low)[parent], 2*(mesh.bounds[:, axis+2]-mesh.bounds[:, axis])),
+                    'Invalid 2x2 parent-child match')
+    report.update(aggregation='four_children' if fine else 'local_pairs',
+                  groups_per_layer=groups, max_group_size=int(occupancy.max()))
+    return (np.arange(net.nl, dtype=np.int32)[:, None]*groups+parent).ravel()
+
+
+def fixed_inputs(d, mesh, net, *, labels=None, report=None):
     powers = np.array([row[-1] for row in d['sources']])
     source = ports(mesh, net, d['sources']) @ powers
     probes = ports(mesh, net, d['probes'])
     require(abs(source.sum()-powers.sum()) < GATES['projection_W'], 'Incorrect MOS input')
-    owner = (np.arange(net.nl, dtype=np.int32)[:, None]*int(np.prod(mesh.shape)) + mesh.parent).ravel()
+    if labels is None:
+        owner = (np.arange(net.nl, dtype=np.int32)[:, None]*int(np.prod(mesh.shape)) + mesh.parent).ravel()
+    else:
+        owner = block_parent(mesh, net, labels, report)
     return NS(powers=powers, source=source, probes=probes, owner=owner)
 
 
@@ -577,9 +640,9 @@ def cold_trial(d, circuit, mesh, net, report, fixed, solver, current, *, endpoin
     return theta, q
 
 
-def solve_trial(d, circuit, mesh, net, report):
+def solve_trial(d, circuit, mesh, net, report, labels=None):
     from verify_v24_block_cg import BlockCG
-    fixed = fixed_inputs(d, mesh, net)
+    fixed = fixed_inputs(d, mesh, net, labels=labels, report=report)
     cg = report['linear'] = {}
     gc.collect()
     report['rss_before_cg_bytes'] = memory.process_rss_bytes()
@@ -649,10 +712,10 @@ def prepare_level(labels, baseline, kind, tiny=False, split=None, *, search=Fals
     return d, circuit, mesh, net, report
 
 
-def one_level(labels, baseline, kind, tiny=False, split=None):
+def one_level(labels, baseline, kind, tiny=False, split=None, *, local_groups=False):
     start = time.perf_counter()
     d, circuit, mesh, net, report = prepare_level(labels, baseline, kind, tiny, split)
-    state, watts = solve_trial(d, circuit, mesh, net, report)
+    state, watts = solve_trial(d, circuit, mesh, net, report, labels if local_groups else None)
     report.update(seconds=time.perf_counter()-start, peak_rss_bytes=memory.peak_rss_bytes())
     return dict(bounds=mesh.bounds, parent=mesh.parent, rise_K=state, joule_W=watts), report
 
@@ -807,7 +870,7 @@ def check_fixture(row, base):
             'Checkpoint geometry, loads or heat capacity differ from the uniform pilot')
 
 
-def refinement(directory, labels, baseline, info, tiny, threshold):
+def refine_once(directory, labels, baseline, info, tiny, threshold, split, previous):
     """Read two previous complete 10 A solves solely to define geometry."""
     from verify_v24_reference import identity
     digests = set()
@@ -820,12 +883,36 @@ def refinement(directory, labels, baseline, info, tiny, threshold):
         digests.add(digest)
         expected = dict(identity(kind, d, digest), mask_sha256=info['mask_sha256'],
                         pilot_solver_sha256=info['pilot_solver_sha256'])
-        fields[kind], row = checked_stage(path, labels, expected, d)
+        if previous is not None:
+            expected.update(mask_sha256=previous['mask_sha256'], refinement=previous)
+        fields[kind], row = checked_stage(path, labels, expected, d, split)
         check_fixture(row, baseline[kind])
-    require(len(digests) == 1, 'First block pair came from different solvers')
-    levels, split, targets, detail = refine_regions(labels, fields, threshold=threshold)
-    detail.update(first_solver_sha256=digest, first_mask_sha256=info['mask_sha256'])
+    require(len(digests) == 1, 'Previous block pair came from different solvers')
+    levels, split, targets, detail = refine_regions(labels, fields, threshold=threshold, existing=split)
+    if previous is None:
+        detail.update(first_solver_sha256=digest, first_mask_sha256=info['mask_sha256'])
+    else:
+        detail.update(previous=previous, previous_solver_sha256=digest, close_gaps=True,
+                      extra_collar=1, split_all_above_K=GATES['maximum_K'])
+        require(detail['mask_sha256'] != previous['mask_sha256']
+                or detail['split_sha256'] != previous['split_sha256'],
+                'No changed control volumes at the available resolution')
     return levels, split, targets, detail
+
+
+def prior_paths(directory):
+    return list(directory) if isinstance(directory, (tuple, list)) else [directory]
+
+
+def refinement(directory, labels, baseline, info, tiny, threshold):
+    """Reconstruct previous markings sequentially, keeping prior refinements."""
+    split = previous = None
+    sources = prior_paths(directory)
+    require(len(set(path.resolve() for path in sources)) == len(sources) > 0, 'Invalid refinement sequence')
+    for path in sources:
+        labels, split, targets, previous = refine_once(
+            path, labels, baseline, info, tiny, threshold, split, previous)
+    return labels, split, targets, previous
 
 
 def study(folder, uniform, report, *, grid=None, tiny=False, refine_from=None, threshold=.8, **thresholds):
@@ -838,7 +925,7 @@ def study(folder, uniform, report, *, grid=None, tiny=False, refine_from=None, t
     split = None
     geometry = dict(mask_sha256=info['mask_sha256'], pilot_solver_sha256=info['pilot_solver_sha256'])
     if refine_from is not None:
-        require(not info['density'] and folder.resolve() != refine_from.resolve(),
+        require(not info['density'] and all(folder.resolve() != path.resolve() for path in prior_paths(refine_from)),
                 'Refinement needs an A/B/C first pair and a separate output directory')
         labels, split, targets, detail = refinement(refine_from, labels, baseline, info, tiny, threshold)
         report['refinement'] = detail
@@ -854,7 +941,8 @@ def study(folder, uniform, report, *, grid=None, tiny=False, refine_from=None, t
         if not existing:
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 candidate = Path(tmp) / path.name
-                fields, row = one_level(labels, baseline[kind], kind, tiny, split)
+                local = refine_from is not None and len(prior_paths(refine_from)) >= 2
+                fields, row = one_level(labels, baseline[kind], kind, tiny, split, local_groups=local)
                 require(v24.solver_digest() == digest, 'Solver changed during trial')
                 row.update(identity=expected)
                 write_case(candidate, row, fields)
@@ -869,7 +957,8 @@ def study(folder, uniform, report, *, grid=None, tiny=False, refine_from=None, t
     if not grid:
         report['comparison'] = compare(labels, report['levels'], values)
         if refine_from is not None:
-            report['comparison']['first_pass_cells'] = follow_up(targets, values, labels.shape)
+            name = 'previous_pass_cells' if 'previous' in detail else 'first_pass_cells'
+            report['comparison'][name] = follow_up(targets, values, labels.shape)
     require(v24.solver_digest() == digest, 'Solver changed during block study')
     report.update(status='diagnostic_only', stage='complete')
 
@@ -879,9 +968,22 @@ def check_flux():
     from pcbthermal import fvm
     widths = np.array([1, 2, 3, 5, 10, 10, 5, 3, 2, 1], dtype=np.int32)
     labels = np.minimum(widths[:, None], widths[None, :])
+    cases = {}
+    split = np.array([[45, 46], [42, 42]], dtype=np.int32)
     for kind in STEPS:
         # Includes 25 um coarse and 12.5 um fine control volumes.
-        mesh = rectangle_grid(labels, kind, np.array([[45, 46], [42, 42]], dtype=np.int32))
+        mesh = rectangle_grid(labels, kind, split)
+        cases[kind] = dict(bounds=mesh.bounds, parent=mesh.parent, rise_K=np.zeros((1, mesh.n)))
+        group = block_parent(mesh, NS(nl=1), labels, {})
+        if kind == 'coarse':
+            coarse_owner = mesh.owner
+        else:
+            # Compare the compact aggregate keys to a second, independent
+            # full raster on this small fixture.
+            x, y = (mesh.bounds[:, :2]//mesh.scale).T
+            grouped = coarse_owner[y, x][group.argsort()].reshape(-1, 4)
+            require(np.all(np.ptp(grouped, axis=1) == 0)
+                    and len(np.unique(grouped)) == len(grouped), 'Wrong four-child aggregation')
         i, j, axis = mesh.faces.T
         g = 2.*mesh.width/(mesh.delta[i, axis]+mesh.delta[j, axis])
         correction = deferred_flux(mesh, g[None, :])
@@ -906,6 +1008,15 @@ def check_flux():
                 'Regular no-via assembly changed')
         np.testing.assert_allclose(original.g_amb.ravel(), block.ground, rtol=1.e-12, atol=1.e-15)
         np.testing.assert_allclose(original.C.sum(), report['capacity_J_K'], rtol=1.e-12, atol=0.)
+    # Simulate a newly failed B cell. The next pass must preserve the
+    # original 25 um split and also resolve this new area.
+    previous = cases['coarse']
+    cell = np.flatnonzero(labels.ravel()[previous['parent']] == 3)[0]
+    previous['rise_K'][0, cell] = 1.2
+    new, divided, _, _ = refine_regions(labels, cases, existing=split)
+    require(np.all(new >= labels) and len(divided) > len(split) and
+            set(map(tuple, split)).issubset(set(map(tuple, divided))), 'Lost previous local refinement')
+    rectangle_grid(new, 'fine', divided)
 
 
 def check_split():
@@ -1000,7 +1111,7 @@ if __name__ == '__main__':
     parser.add_argument('--grid', choices=STEPS)
     options = parser.add_mutually_exclusive_group()
     options.add_argument('--density', action='store_true', help='Extra split on selected source and high-error blocks')
-    options.add_argument('--refine-from', type=Path, help='First A/B/C block pair used to mark the second pair')
+    options.add_argument('--refine-from', type=Path, nargs='+', help='Complete block pairs, oldest first')
     parser.add_argument('--report', type=Path)
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()

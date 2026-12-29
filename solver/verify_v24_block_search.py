@@ -24,7 +24,7 @@ import verify_v24_accuracy as v24
 from verify_v24_accuracy import require, GATES
 from verify_v24_ampacity import check_summary, checked_interval, request
 from verify_v24_block_cg import BlockCG
-from verify_v24_blocks import STEPS, cold_trial, fixed_inputs, pilot, prepare_level, refinement
+from verify_v24_blocks import STEPS, cold_trial, fixed_inputs, pilot, prepare_level, refinement, rectangle_grid, block_parent
 
 
 class History:
@@ -143,13 +143,13 @@ def tracked_network(mesh, net, circuit):
               board_size=mesh.n*net.n_board, location=location)
 
 
-def run_search(d, circuit, mesh, net, out, save, *, history=True, inspect=None):
+def run_search(d, circuit, mesh, net, out, save, *, history=True, inspect=None, labels=None):
     """Use the production cold-start current search, voltage and thermal events."""
     cfg = d['electrical']
     require(cfg['action'] == 'ampacity' and len(d['sources']) == 6 and d['runMode'] == 'steady'
             and cfg['current_A'] == 10. and cfg['search']['tolerance_A'] == GATES['current_width_A']
             and (d['width'] != 100. or all(p[-1] == 1. for p in d['sources'])), 'Wrong ampacity fixture')
-    fixed = fixed_inputs(d, mesh, net)
+    fixed = fixed_inputs(d, mesh, net, labels=labels, report=out)
     tracker = tracked_network(mesh, net, circuit)
     out.update(limit_C=d['nonlinear']['tLimitC'], settings=cfg['search'], trials=[], linear={},
                fixed_device_W=float(fixed.source.sum()), history_enabled=history)
@@ -208,7 +208,7 @@ def study(uniform, kind, out, save, *, refine_from=None, history=True):
         labels, split, _, out['refinement'] = refinement(refine_from, labels, baseline, info, False, .8)
     d, circuit, mesh, net, out['mesh'] = prepare_level(labels, baseline[kind], kind, split=split, search=True)
     out['request_sha256'] = v24.request_digest(d)
-    run_search(d, circuit, mesh, net, out, save, history=history)
+    run_search(d, circuit, mesh, net, out, save, history=history, labels=labels)
     require(digest == v24.solver_digest(), 'Solver changed during search')
     out.update(status='diagnostic_only')
 
@@ -222,9 +222,15 @@ def self_test():
     labels[2:6, 2:6] = 2
     labels[3:5, 3:5] = 3
     d, circuit, mesh, net, _ = prepare_level(labels, base, 'coarse', True, search=True)
+    dense = np.full(labels.shape, 5, dtype=np.int32)
+    dense[3:5, 3:5] = 10
+    split = np.array([[39, 40], [41, 39]], dtype=np.int32)
+    fine = rectangle_grid(dense, 'fine', split)
+    grouped = block_parent(fine, net, dense, {})
+    require(np.all(np.bincount(grouped) == 4), 'Incorrect nested PCG grouping')
     outputs, states = [{}, {}], [[], []]
     for history, out in enumerate(outputs):
-        run_search(d, circuit, mesh, net, out, lambda: None, history=bool(history), inspect=states[history].append)
+        run_search(d, circuit, mesh, net, out, lambda: None, history=bool(history), inspect=states[history].append, labels=labels)
         json.dumps(out, allow_nan=False)
         print(out['ampacity'], out['linear']['iterations'], flush=True)
     cold, warm = outputs
@@ -245,7 +251,7 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pilot', type=Path)
-    parser.add_argument('--refine-from', type=Path)
+    parser.add_argument('--refine-from', type=Path, nargs='+')
     parser.add_argument('--grid', choices=STEPS)
     parser.add_argument('--report', type=Path)
     parser.add_argument('--no-history', action='store_true')

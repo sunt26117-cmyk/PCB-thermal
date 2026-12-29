@@ -1,0 +1,314 @@
+name: Windows V24 nested diagnostics
+
+# Public BLDC only. These independent rectangular grids are research data.
+# They do not supersede the uniform reference or certify production accuracy.
+on:
+  workflow_dispatch:
+    inputs:
+      round:
+        type: choice
+        description: Last 10 A refinement pair to audit before the searches
+        default: '4'
+        options: ['3', '4']
+      resume_run_id:
+        type: string
+        description: Optional run ID with 10 A checkpoints on this exact commit
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  ROUND: ${{ inputs.round }}
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PCB_THERMAL_NATIVE_64BIT: '1'
+  PCB_THERMAL_DISABLE_GPU: '1'
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+
+jobs:
+  prepare:
+    runs-on: windows-2022
+    timeout-minutes: 190
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - name: Check the source of optional checkpoints
+        if: inputs.resume_run_id != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR: ${{ inputs.resume_run_id }}
+        run: |
+          if ($env:PRIOR -notmatch '^[1-9][0-9]*$') { throw "Expected a positive GitHub run ID" }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:PRIOR" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne $env:GITHUB_SHA -or
+              $run.event -ne 'workflow_dispatch' -or $run.path -ne '.github/workflows/windows-v24-nested.yml') {
+            throw "Checkpoint run must use this workflow and commit"
+          }
+      - uses: actions/download-artifact@v4
+        if: inputs.resume_run_id != ''
+        with:
+          name: nested-checkpoints
+          path: checkpoints
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify inputs and complete 10 A grids in separate processes
+        timeout-minutes: 165
+        shell: python
+        run: |
+          import hashlib, json, os, subprocess, sys
+          from pathlib import Path
+          target = int(os.environ['ROUND'])
+          assert target in (3, 4)
+          root, out = Path('checkpoints'), Path('evidence')
+          root.mkdir(exist_ok=True)
+          out.mkdir(exist_ok=True)
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f, 'sha256').hexdigest()
+          old = root / 'manifest.json'
+          if old.exists():
+              manifest = json.loads(old.read_bytes())
+              assert manifest['commit'] == os.environ['GITHUB_SHA']
+              files = {p.relative_to(root).as_posix(): digest(p) for p in root.rglob('*.npz')}
+              assert files == manifest['sha256'], 'Damaged checkpoint artifact'
+              print('Restored complete files', sorted(files))
+          def run(name, module, args):
+              path = out / (name+'.json')
+              result = subprocess.run([sys.executable, '-B', 'solver/verify_v24_'+module+'.py',
+                                       *map(str, args), '--report', str(path)])
+              if not path.is_file():
+                  raise RuntimeError(f'{name} ended without a report')
+              data = json.loads(path.read_bytes())
+              print(name, data['status'], data.get('reason',''), 'SHA256', digest(path))
+              for grid, row in data.get('levels', {}).items():
+                  print(grid, 'rows', row['rows'], 'peak C', row['peak_C'], 'W', row['balance_W'],
+                        'peak RSS', row['peak_rss_bytes'], 'resumed', row['resumed'])
+              if 'comparison' in data:
+                  comp = data['comparison']
+                  print('Macro, native, peak K', comp['macro']['maximum_K'],
+                        comp['nested']['maximum_K'], comp['macro']['native_peak_K'])
+              result.check_returncode()
+              assert data['status'] == 'diagnostic_only' and data['formal_pass'] is False
+              return data
+          def stages(prefix, module, args):
+              for grid in ('coarse', 'fine'):
+                  run(f'{prefix}-{grid}', module, [*args,'--grid',grid])
+              return run(prefix, module, args)
+          uniform = root / 'uniform'
+          pilot = stages('uniform','ampacity',['--formal','--rated-only','--checkpoints',uniform])
+          print('Original uniform stability', pilot['reference_stable'])
+          previous = []
+          for index in range(1, target+1):
+              folder = root / f'b{index}'
+              args = ['--pilot',uniform,'--stages',folder]
+              if previous:
+                  args.extend(['--refine-from',*previous])
+              result = stages(f'b{index}','blocks',args)
+              previous.append(folder)
+          comp = result['comparison']
+          assert comp['within_thresholds'] and comp['macro']['maximum_K'] <= 1.
+          assert comp['nested']['maximum_K'] <= 1. and comp['macro']['native_peak_K'] <= 1.
+          assert comp['macro']['capacity_relative'] <= 1.e-10
+      - name: Hash even partially completed evidence
+        if: always()
+        shell: python
+        run: |
+          import hashlib, json, os
+          from pathlib import Path
+          source, out = Path('checkpoints'), Path('evidence')
+          out.mkdir(exist_ok=True)
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f, 'sha256').hexdigest()
+          if source.exists():
+              values = {p.relative_to(source).as_posix(): digest(p) for p in sorted(source.rglob('*.npz'))
+                        if p.parent.parent == source}
+              info = dict(commit=os.environ['GITHUB_SHA'], target=int(os.environ['ROUND']), sha256=values)
+              text = json.dumps(info, indent=2)
+              (source/'manifest.json').write_text(text, encoding='utf8')
+              (out/'manifest.json').write_text(text, encoding='utf8')
+          hashes = {p.name:digest(p) for p in sorted(out.glob('*.json'))}
+          print('Evidence SHA256', hashes)
+          (out/'sha256.json').write_text(json.dumps(hashes, indent=2), encoding='utf8')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nested-checkpoints
+          path: |
+            checkpoints/manifest.json
+            checkpoints/*/*.npz
+          compression-level: 1
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nested-json-prepare
+          path: evidence/*.json
+          overwrite: true
+          if-no-files-found: warn
+
+  search:
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 320
+    strategy:
+      fail-fast: false
+      matrix:
+        grid: [coarse, fine]
+    env:
+      GRID: ${{ matrix.grid }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: nested-checkpoints
+          path: checkpoints
+      - uses: actions/download-artifact@v4
+        with:
+          name: nested-json-prepare
+          path: ratings
+      - name: Rebuild the chosen mesh and bracket 150 C
+        timeout-minutes: 300
+        shell: python
+        run: |
+          import hashlib, json, os, subprocess, sys
+          from pathlib import Path
+          root, out = Path('checkpoints'), Path('search')
+          out.mkdir(exist_ok=True)
+          target, grid = int(os.environ['ROUND']), os.environ['GRID']
+          base = json.loads((Path('ratings') / f'b{target}.json').read_bytes())
+          assert base['comparison']['within_thresholds'] and base['formal_pass'] is False
+          manifest = json.loads((root/'manifest.json').read_bytes())
+          assert manifest['commit'] == os.environ['GITHUB_SHA'] and manifest['target'] == target
+          for p in root.rglob('*.npz'):
+              with p.open('rb') as f:
+                  assert hashlib.file_digest(f,'sha256').hexdigest() == manifest['sha256'][p.relative_to(root).as_posix()]
+          previous = [str(root / f'b{idx}') for idx in range(1, target)]
+          path = out / f'search-{grid}.json'
+          subprocess.run([sys.executable, '-B', 'solver/verify_v24_block_search.py',
+                          '--pilot', str(root/'uniform'), '--refine-from', *previous,
+                          '--grid',grid,'--report',str(path)],check=True)
+          d = json.loads(path.read_bytes())
+          assert d['status']=='diagnostic_only' and not d['formal_pass'] and not d['ampacity_verified']
+          assert d['grid']==grid and d['search_status']=='bracketed'
+          assert d['refinement']==base['refinement'] and d['solver_sha256']==base['solver_sha256']
+          for key in ('thermal_sha256','dc_sha256','thermal_topology','dc_topology','control_volumes','rows'):
+              assert d['mesh'][key] == base['levels'][grid][key], key
+          bound = d['ampacity']
+          assert bound['limit_C']==150. and bound['lower_C']<=150.<bound['upper_C']
+          assert 0.<bound['width_A']<=.01 and abs(d['fixed_device_W']-6.)<=1.e-12
+          ts = d['trials']
+          assert [row['current_A'] for row in ts[:2]]==[0.,10.] and ts[0]['copper_W']==0.
+          assert all(t['resolved'] and t['source_powers_W']==[1.]*6 for t in ts)
+          assert all(max(t['residual_W'],t['balance_W'],t['deferred_change_W'])<=1.e-6 for t in ts)
+          assert all(max(t['max_projection_error_W'],t['endpoint_projection_W'])<=1.e-12 for t in ts)
+          assert all(h['status']==0 and h['residual_W']<=h['limit_W'] for h in d['linear']['history'])
+          print('10 A peak repeat difference K', abs(ts[1]['peak_C']-base['levels'][grid]['peak_C']))
+          print('Bracket',grid,bound,'trials',len(ts),'peak RSS',d['peak_rss_bytes'])
+      - name: Print and hash completed trials even on interruption
+        if: always()
+        shell: python
+        run: |
+          import hashlib, json
+          from pathlib import Path
+          out = Path('search')
+          out.mkdir(exist_ok=True)
+          digests = {}
+          for p in out.glob('search-*.json'):
+              data = p.read_bytes()
+              digests[p.name] = hashlib.sha256(data).hexdigest()
+              try:
+                  d = json.loads(data)
+              except ValueError:
+                  print('Incomplete report',p)
+                  continue
+              print(p,d['status'],d.get('reason',''),d.get('ampacity',{}))
+              for row in d.get('trials',[]):
+                  print(row['current_A'],'A',row['peak_C'],'C',row['status'],'balance W',row['balance_W'])
+          (out/'sha256.json').write_text(json.dumps(digests,indent=2),encoding='utf8')
+          print('SHA256',digests)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nested-json-${{ matrix.grid }}
+          path: search/*.json
+          overwrite: true
+          if-no-files-found: warn
+
+  compare:
+    needs: search
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nested-json-*
+          path: reports
+      - name: Compare independent brackets on the same physical inputs
+        shell: python
+        run: |
+          from pathlib import Path
+          import hashlib, json, os
+          def read(job, name):
+              root = Path('reports') / f'nested-json-{job}'
+              raw = (root / name).read_bytes()
+              digest = hashlib.sha256(raw).hexdigest()
+              assert digest == json.loads((root/'sha256.json').read_bytes())[name]
+              return json.loads(raw),digest
+          target = int(os.environ['ROUND'])
+          pilot, ph = read('prepare',f'b{target}.json')
+          a, ah = read('coarse','search-coarse.json')
+          b, bh = read('fine','search-fine.json')
+          assert a['solver_sha256']==b['solver_sha256']==pilot['solver_sha256']
+          assert a['refinement']==b['refinement']==pilot['refinement']
+          for k in ('thermal_sha256','dc_sha256','conditions','thermal_topology','dc_topology'):
+              assert a['mesh'][k]==b['mesh'][k],k
+          lo, hi = 'lower_A','upper_A'
+          x, y = a['ampacity'], b['ampacity']
+          worst = max(abs(x[lo]/y[hi]-1),abs(x[hi]/y[lo]-1))
+          result = dict(status='diagnostic_only',formal_pass=False,ampacity_verified=False,
+                        commit=os.environ['GITHUB_SHA'],round=target,solver_sha256=a['solver_sha256'],
+                        rated_comparison=pilot['comparison'],coarse=x,fine=y,current_worst_relative=worst,
+                        within_two_percent=worst<=.02,sha256=dict(rated=ph,coarse=ah,fine=bh))
+          path=Path('comparison.json')
+          path.write_text(json.dumps(result,allow_nan=False,indent=2),encoding='utf8')
+          digest=hashlib.sha256(path.read_bytes()).hexdigest()
+          Path('comparison.sha256').write_text(f'{digest}  comparison.json\n',encoding='utf8')
+          print('Coarse',x,'Fine',y,'Worst relative',worst,'SHA256',digest)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+              f.write(f'### Independent BLDC nested-grid diagnostic, round {target}\n\n')
+              f.write(f'Coarse {x[lo]:.8f}–{x[hi]:.8f} A, fine {y[lo]:.8f}–{y[hi]:.8f} A. ')
+              f.write(f'Worst interval difference {worst:.4%}. Formal V24 remains unverified.\n')
+          assert worst<=.02, 'Nested current sensitivity exceeds two percent'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nested-comparison
+          path: comparison.*
+          overwrite: true
+          if-no-files-found: warn
