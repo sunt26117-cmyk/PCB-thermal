@@ -547,8 +547,49 @@ class RasterTopology:
         units_n = normal_coord / p
         units_lo = lo_t / p
         aligned_n = np.abs(units_n - np.rint(units_n)) * p <= tol
-        one = (aligned_n & (np.abs(units_lo - np.rint(units_lo)) * p <= tol) &
-               (np.abs(width_t - p) <= tol))
+        aligned = aligned_n & (np.abs(units_lo - np.rint(units_lo)) * p <= tol)
+        one = aligned & (np.abs(width_t - p) <= tol)
+
+        # A wider grid-aligned face crosses a run of raster edges. Group by
+        # the actual clipped span, keeping gathers bounded even for long
+        # runs. Transpose Y faces so both orientations use [tangent, normal].
+        wide = aligned & (width_t > 1.5*p)
+        if wide.any():
+            wide &= np.abs(width_t - np.rint(width_t / p)*p) <= tol
+            pixel_budget = 1 << 17
+            for a, selected, nt, nn in ((0, a0, self.ny, self.nx), (1, a1, self.nx, self.ny)):
+                faces = np.flatnonzero(wide & selected)
+                for start in range(0, len(faces), 32768):
+                    ids = faces[start:start + 32768]
+                    normal = np.rint(units_n[ids]).astype(np.intp)
+                    t0, t1 = units_lo[ids], (lo_t[ids] + width_t[ids]) / p
+                    lo = np.clip(np.floor(t0 + 1e-12), 0, nt).astype(np.intp)
+                    hi = np.clip(np.ceil(t1 - 1e-12), 0, nt).astype(np.intp)
+                    lengths = np.where((normal > 0) & (normal < nn), hi - lo, 0)
+                    # Huge individual runs retain the streaming scalar path.
+                    wide[ids[lengths > pixel_budget]] = False
+                    for length in np.unique(lengths):
+                        if not 0 < length <= pixel_budget:
+                            continue
+                        group = np.flatnonzero(lengths == length)
+                        batch = pixel_budget // length
+                        for first in range(0, len(group), batch):
+                            g = group[first:first + batch]
+                            u = normal[g, None]
+                            v = lo[g, None] + np.arange(length)
+                            # Keep original endpoint roundoff and add in pixel
+                            # order, including any partial edge intervals.
+                            span = np.minimum(t1[g, None], v + 1.) - np.maximum(t0[g, None], v)
+                            np.maximum(span, 0., out=span)
+                            for k in range(self.layers):
+                                lab = self.labels[k] if a == 0 else self.labels[k].T
+                                blocked = self.blocked_x[k] if a == 0 else self.blocked_y[k].T
+                                left = lab[v, u - 1]
+                                allow = (left > 0) & (left == lab[v, u]) & ~blocked[v, u - 1]
+                                values = np.where(allow, span, 0.)
+                                np.add.accumulate(values, axis=1, out=values)
+                                out[k, ids[g]] = values[:, -1] * p
+        other = np.flatnonzero(~(one | wide))
         for k in range(self.layers):
             lab = self.labels[k]
             bx = self.blocked_x[k]
@@ -580,8 +621,8 @@ class RasterTopology:
                     upper = lab[r, c]
                     allow = (lower > 0) & (lower == upper) & ~by[r - 1, c]
                     out[k, ids[v]] = np.where(allow, width_t[ids[v]], 0.0)
-            # General path for wider or unaligned faces.
-            for f in np.flatnonzero(~one).tolist():
+            # General path for unaligned faces and oversized runs.
+            for f in other.tolist():
                 a = int(axis[f])
                 if a == 0:
                     u = units_n[f]
