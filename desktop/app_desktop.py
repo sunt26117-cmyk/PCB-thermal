@@ -28,8 +28,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if __package__:
+    from . import project_library
     from .runtime_status import RuntimeTelemetrySampler, working_set_bytes
 else:
+    import project_library
     from runtime_status import RuntimeTelemetrySampler, working_set_bytes
 
 # Enable 64-bit native solver headroom before importing solver modules
@@ -955,6 +957,20 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 return
             self._send_bytes(HTTPStatus.OK, content, ctype)
 
+        def _read_body(self, limit: int, size_error: str = "Payload too large") -> bytes | None:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                return None
+            if length < 0 or length > limit:
+                self.close_connection = True
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": size_error})
+                return None
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            return raw_body if len(raw_body) == length else None
+
         def do_POST(self) -> None:
             if not self._is_allowed_loopback_request():
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host or origin"})
@@ -970,6 +986,14 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 return
 
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith("/api/projects/"):
+                op = parsed.path[len("/api/projects/"):]
+                raw = self._read_body(MAX_BODY_BYTES if op == 'save' else 64 * 1024,
+                                      "工程库请求过大，请减少附带的仿真数据")
+                if raw is not None:
+                    status, reply = project_library.handle_request(op, raw)
+                    self._send_bytes(status, reply, "application/json; charset=utf-8")
+                return
             if not parsed.path.startswith("/api/solve/"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
                 return
@@ -991,19 +1015,9 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Unknown solver action: {action}"})
                 return
 
-            try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
-                return
-
             limit = 64 * 1024**2 if action == 'ecu-step' else MAX_BODY_BYTES
-            if length < 0 or length > limit:
-                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Payload too large"})
-                return
-
-            raw_body = self.rfile.read(length) if length > 0 else b""
-            if len(raw_body) != length:
+            raw_body = self._read_body(limit)
+            if raw_body is None:
                 return
 
             try:

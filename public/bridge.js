@@ -86,6 +86,7 @@ async function detectNativeBackend() {
     nativeBackend = String(info.backend || 'SciPy 64-bit');
     window.__NATIVE_DESKTOP__ = true;
     window.__SOLVER_CAPS__ = info.capabilities || { cpus: info.cpus };
+    window.dispatchEvent?.(new Event('pcb-desktop-ready'));
     setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
     hideServerOnlyElements();
     return true;
@@ -227,6 +228,21 @@ function restartEngine() {
 }
 
 window.getActiveSolverJobId = () => (nativeMode ? activeSolveJobId : null);
+
+// Project I/O belongs to the desktop host. It must not replace the solver's
+// active abort controller, progress state or mesh review job.
+window.desktopProjectRequest = async (operation, data = {}) => {
+  if (!nativeMode) throw Error('本地工程库需要桌面版');
+  const response = await fetch('/api/projects/' + encodeURIComponent(operation), {
+    method: 'POST', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BLDC-Thermal-Desktop',
+      'X-Desktop-Token': nativeToken },
+    body: JSON.stringify(data),
+  });
+  const body = await response.json();
+  if (!response.ok) throw Object.assign(Error(body.error || '本地工程操作失败'), { status: response.status });
+  return body;
+};
 
 window.readDesktopStatus = async (signal, jobId = '') => {
   if (!nativeMode) return null;

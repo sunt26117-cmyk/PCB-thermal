@@ -12,6 +12,7 @@ test('mesh preview and resume use their own authenticated requests while cancell
   const fetch = async (path: string, opts: any) => {
     requests.push({ path, opts });
     if (path === '/api/native-info') return Response.json({ native: true, token: 'test-session' });
+    if (path === '/api/projects/list') return Response.json({ items: [] });
     if (path === '/api/solve/run') {
       return new Promise<Response>((_, reject) => {
         opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
@@ -48,6 +49,10 @@ test('mesh preview and resume use their own authenticated requests while cancell
   });
   await assert.rejects(api.resumeDesktopMesh('current', 'one'), { status: 409 });
   await assert.rejects(api.readDesktopMesh('current', 'one'), { status: 409 });
+  await api.desktopProjectRequest('list');
+  assert.equal(requests.at(-1)?.opts.headers['X-Desktop-Token'], 'test-session');
+  assert.equal(requests.at(-1)?.opts.headers['X-Requested-With'], 'BLDC-Thermal-Desktop');
+  assert.equal(requests.at(-1)?.opts.headers['X-Solver-Job'], undefined);
   assert.equal(api.getActiveSolverJobId(), 'current');
   api.restartThermalEngine();
   await assert.rejects(original, /计算已停止/);

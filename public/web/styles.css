@@ -524,7 +524,7 @@ summary:focus-visible {
   color: var(--text-primary);
 }
 
-.cae-popover[hidden] {
+.cae-popover[hidden], #projectMenuPopover [hidden] {
   display: none !important;
 }
 

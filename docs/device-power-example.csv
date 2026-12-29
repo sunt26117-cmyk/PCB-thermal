@@ -1,0 +1,4 @@
+Ref,Temperature_C,Power_W,TempNode
+Q1_UH,25,0.6,Pad
+Q1_UH,85,0.8,Pad
+Q1_UH,125,1.1,Pad

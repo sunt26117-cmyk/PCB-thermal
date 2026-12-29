@@ -8,6 +8,7 @@ import { initSignalMulti } from './signal-integrity-multi.js';
 import { initScreen, cellEvidence } from './signal-integrity-screen.js';
 import { initReturns } from './signal-integrity-returns.js';
 import { renderLocalField } from './si-local-field.js';
+import { formValues, restoreForm, resolveBoardInputs, signalSummary, validateSignalDraft } from './si-project.js';
 
 const NET_ROLES = [
   ['aggressor', '施扰网'], ['victim', '受扰网'], ['ground', '共地网'],
@@ -276,7 +277,7 @@ function renderTable(container, headings, rows) {
   container.append(table);
 }
 
-export function initSignalIntegrity({ button, request, getBoard, getProject, hasBoard, cancel }) {
+export function initSignalIntegrity({ button, request, getBoard, getProject, hasBoard, cancel, onDraftChange, onSave }) {
   const dialog = buildDialog();
   document.body.append(dialog);
   const find = selector => dialog.querySelector(selector);
@@ -292,6 +293,28 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     screen: 0, returns: 0, field: 0 };
   let working = null;
   let reloadBoard = false;
+  let configured = false, pendingBoard = null, restoring = false, summary = '', stale = false;
+  let localField = {};
+  const description = find('.si-header p');
+  const subtitle = description.textContent;
+  description.setAttribute('role', 'status');
+  let noticeTimer;
+  function showSummary() {
+    clearTimeout(noticeTimer);
+    description.textContent = summary ? (stale ? '参数已变更 · 上次分析 ' : '上次分析 · ') + summary : subtitle;
+  }
+  function quiet(action) {
+    const previous = restoring;
+    restoring = true;
+    try { return action(); } finally { restoring = previous; }
+  }
+  function edited() {
+    if (restoring) return;
+    configured = true;
+    stale = Boolean(summary);
+    showSummary();
+    onDraftChange?.();
+  }
   const state = {
     tab: null, board: null, layer: 0, camera: null,
     selection: { aggressor: '', victim: '', ground: '' },
@@ -306,6 +329,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     onEdit() {
       if (working?.kind === 'multi') cancelWork();
       setStatus('multi');
+      edited();
     },
   });
   function discard(kind) {
@@ -325,6 +349,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   function screenChanged(kind) {
     discard(kind);
     if (kind === 'screen' && id('screen-origin').childElementCount) invalidate('pair');
+    edited();
   }
   function bringToMulti(data, statusKey) {
     if (working) return;
@@ -487,6 +512,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       portValue(state.ports[role], state.copperPoints[role]));
     id('wave-run').disabled = Boolean(working);
     id('multi-run').disabled = Boolean(working);
+    if (id('save-project')) id('save-project').disabled = Boolean(working);
     id('cancel').hidden = !working;
     drawBoard();
   }
@@ -494,6 +520,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   function resetSection() {
     discard('field');
     releaseSegment();
+    localField = {};
     state.sectionIndex = null;
     state.refreshSection = null;
     id('er').value = '';
@@ -562,6 +589,14 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       if (!result || typeof result !== 'object') throw new Error('求解器未返回有效结果。');
       setStatus(statusKey);
       receive(result);
+      const text = signalSummary(config, result);
+      if (text && token === generation[kind]) {
+        configured = true;
+        summary = text.slice(0, 150);
+        stale = false;
+        showSummary();
+        onDraftChange?.();
+      }
     } catch (error) {
       if (token === generation[kind]) setStatus(statusKey, error?.message || '求解请求失败，请重试。', 'error');
     } finally {
@@ -573,21 +608,30 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
 
   function inspect() {
     if (working || !haveBoard()) return;
-    clearBoard();
+    if (state.board) {
+      pendingBoard = configured ? boardDraft() : null;
+      quiet(clearBoard);
+    }
     return solve('inspect', { action: 'inspect' }, data => {
       if (!(data.width_mm > 0 && data.height_mm > 0) || !Array.isArray(data.layers) || !data.layers.length) {
         throw new Error('没有可显示的铜层。请检查 Gerber 配置。');
       }
       state.board = data;
-      screen.reset(data);
-      returns.reset(data);
       refreshHighlights();
-      multi.refreshNets(nets());
       fitBoard();
       setStatus('inspect', nets().length
         ? '已读取 ' + data.layers.length + ' 层、' + nets().length + ' 个可信网。'
         : '未识别可信网名。请在工程中导入带网名的飞针或焊盘资料。', nets().length ? '' : 'warn');
       appendWarning(id('inspect-warnings'), data.warnings);
+      quiet(() => {
+        screen.reset(data);
+        returns.reset(data);
+        multi.refreshNets(nets());
+        if (pendingBoard) {
+          restoreBoard(pendingBoard);
+          pendingBoard = null;
+        }
+      });
     });
   }
 
@@ -642,6 +686,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     }
     if (net && !getNet(net)?.layers?.includes(state.layer)) switchLayer(getNet(net)?.layers?.[0]);
     renderBoardControls();
+    edited();
   }
 
   function openScreenPair(cfg, cell) {
@@ -652,6 +697,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     setNet('victim', cell.victim);
     id('reference').value = cfg.reference;
     id('distance').value = String(cfg.distance_mm);
+    edited();
     id('pick').value = 'aggressor';
     const origin = id('screen-origin');
     const note = document.createElement('details');
@@ -670,6 +716,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     if (location) state.copperPoints[role] = location;
     invalidate('ground');
     renderBoardControls();
+    edited();
   }
 
   function locateNet(role) {
@@ -765,6 +812,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     showSegmentSource();
     invalidate('wave');
     setTab('wave');
+    edited();
     waveForm.scrollTop = 0;
     setStatus('wave', '已带入单段 Cm 和带符号互感。请按实际电路填写激励、共地、负载和采样参数。', 'warn');
   }
@@ -862,6 +910,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       renderLocalField(detail, s, x, cfg, selector.selectedIndex, getProject ?? (() => null), {
         run: (request, receive) => solve('field', request, receive),
         invalidate: () => discard('field'),
+        inputs: localField,
       });
       detail.append(status);
     }
@@ -874,6 +923,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       describe(true);
     };
     selector.onchange = () => {
+      localField = {};
       id('er').value = '';
       id('direction').value = '';
       id('stack-confirmed').checked = false;
@@ -882,6 +932,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       else id('section-options').open = true;
       state.overlay = null;
       drawBoard();
+      edited();
     };
     describe();
     appendWarning(block, extra);
@@ -964,6 +1015,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       context.append(actionButton('将直流转移电阻带入瞬态', () => {
         setGroundTransfer(data.transfer_mOhm);
         setTab('wave');
+        edited();
         setStatus('wave', '已带入共地直流转移电阻。PWM 电流与其他参数可另行输入。');
       }));
       output.append(context);
@@ -1102,18 +1154,54 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
 
   id('close').onclick = () => dialog.close();
   id('cancel').onclick = cancelWork;
+  if (onSave) {
+    let saving = false;
+    const save = actionButton('保存工程', async () => {
+      if (working || saving) return;
+      saving = true;
+      try {
+        if (!configured) edited();
+        const meta = await onSave();
+        if (meta) {
+          clearTimeout(noticeTimer);
+          description.textContent = '工程已保存到本地' + (meta.name ? ' · ' + meta.name : '');
+          noticeTimer = setTimeout(showSummary, 2500);
+        }
+      } catch (error) {
+        clearTimeout(noticeTimer);
+        description.textContent = '保存失败 · ' + error.message;
+      } finally {
+        saving = false;
+      }
+    });
+    save.id = 'si-save-project';
+    save.title = '保存工程 (Ctrl+S)';
+    id('cancel').before(save);
+    // Running a calculation disables the focused button. Chromium then sends
+    // shortcuts to the body, even though this modal remains open.
+    document.addEventListener('keydown', event => {
+      if (!dialog.open || document.querySelector('.pl-dialog[open]') ||
+          (event.target !== document.body && !dialog.contains(event.target))) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) save.click();
+      }
+    }, { capture: true });
+  }
   dialog.addEventListener('close', () => { if (!dialog.open) cancelWork(); });
   for (const eventName of ['keydown', 'keyup', 'keypress']) {
     dialog.addEventListener(eventName, event => event.stopPropagation());
   }
-  button.addEventListener('click', () => {
+  function open() {
     if (dialog.open) return;
     dialog.showModal();
     setTab(state.tab ?? (haveBoard() ? 'board' : 'wave'));
     renderBoardControls();
     reloadBoard = haveBoard() && !state.board;
     maybeInspect();
-  });
+  }
+  button.addEventListener('click', open);
   for (const control of list('[data-tab]')) {
     control.onclick = () => setTab(control.dataset.tab);
     control.onkeydown = event => {
@@ -1135,9 +1223,14 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   for (const select of list('[data-net]')) select.onchange = () => setNet(select.dataset.net, select.value);
   for (const select of list('[data-port]')) select.onchange = () => setPort(select.dataset.port, select.value);
   for (const control of list('[data-locate]')) control.onclick = () => locateNet(control.dataset.locate);
-  id('reference').onchange = () => invalidate('pair');
-  id('distance').oninput = () => invalidate('pair');
-  id('er').oninput = id('direction').onchange = id('stack-confirmed').onchange = () => state.refreshSection?.();
+  id('reference').onchange = id('distance').oninput = () => { invalidate('pair'); edited(); };
+  id('pair-output').addEventListener('input', event => {
+    if (event.target.matches('input')) edited();
+  });
+  id('er').oninput = id('direction').onchange = id('stack-confirmed').onchange = () => {
+    state.refreshSection?.();
+    edited();
+  };
   id('pair').onclick = () => {
     if (!id('er').validity.valid) id('section-options').open = true;
     if (!id('er').reportValidity()) return;
@@ -1159,6 +1252,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     if (event.target.matches('input')) {
       invalidate('ground');
       renderBoardControls();
+      edited();
     }
   };
   groundForm.onsubmit = event => {
@@ -1227,6 +1321,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     if (event.target.name === 'transfer_mOhm') state.transferApplied = false;
     if (event.target.name === 'filter_enabled') syncFilterFields();
     invalidate('wave');
+    edited();
   };
   id('wave-defaults').onclick = () => {
     state.segmentSource = null;
@@ -1235,6 +1330,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     syncFilterFields();
     state.transferApplied = false;
     invalidate('wave');
+    edited();
   };
   waveForm.onsubmit = event => {
     event.preventDefault();
@@ -1287,21 +1383,113 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     zoomWave(event.deltaY < 0 ? 1.28 : 1 / 1.28, graphFraction(plotCanvas, event.clientX));
   }, { passive: false });
 
-  const resize = new ResizeObserver(paintVisible);
-  resize.observe(boardCanvas);
-  resize.observe(plotCanvas);
-  screen.reset(null);
-  returns.reset(null);
-  resetSection();
-  syncFilterFields();
-  drawWave();
-  return {
-    reset() {
+  function boardDraft() {
+    return {
+      layer: state.layer,
+      matrix: id('matrices').hidden ? null : id('screen-pane').hidden ? 'returns' : 'screen',
+      selection: state.selection, ports: state.ports, copperPoints: state.copperPoints,
+      reference: id('reference').value, distance: id('distance').value,
+      sectionIndex: state.sectionIndex, er: id('er').value, direction: id('direction').value,
+      localField, screen: screen.getDraft(), returns: returns.getDraft(),
+    };
+  }
+
+  function restoreBoard(saved) {
+    const { selection, reference, ports, copperPoints, unmatched } = resolveBoardInputs(saved, state.board);
+    Object.assign(state, { selection, ports, copperPoints });
+    renderBoardControls();
+    id('reference').value = reference;
+    id('distance').value = saved.distance ?? '1.5';
+    if (!unmatched) {
+      state.sectionIndex = Number.isInteger(saved.sectionIndex) ? saved.sectionIndex : null;
+      id('er').value = saved.er ?? '';
+      id('direction').value = saved.direction ?? '';
+      localField = saved.localField ?? {};
+    } else {
+      releaseSegment();
+      if (state.transferApplied) setGroundTransfer(null);
+    }
+    const lostScreen = screen.restoreDraft(saved.screen);
+    const lostPorts = returns.restoreDraft(saved.returns);
+    switchLayer(saved.layer);
+    if (unmatched || lostScreen || lostPorts) {
+      stale = Boolean(summary);
+      showSummary();
+      setStatus('inspect', '有已保存的信号网络或端点未在当前板图中找到，请重新核对。', 'warn');
+    } else if (['screen','returns'].includes(saved.matrix)) matrixMode(saved.matrix);
+  }
+
+  function getDraft() {
+    if (!configured) return null;
+    const link = state.segmentSource;
+    return structuredClone({
+      version: 1, tab: state.tab, summary, stale, wave: formValues(waveForm), ground: formValues(groundForm),
+      transferApplied: state.transferApplied, multi: multi.getDraft(),
+      board: state.board ? boardDraft() : pendingBoard,
+      segment: link ? {
+        previous: link.previous, fields: link.fields, config: link.config,
+        segment: { layer: link.segment.layer, length_mm: link.segment.length_mm },
+      } : null,
+    });
+  }
+
+  function restoreDraft(raw) {
+    validateSignalDraft(raw);
+    const saved = raw ? structuredClone(raw) : null;
+    quiet(() => {
       cancelWork();
       clearBoard();
       invalidate('wave');
+      configured = !!saved;
+      pendingBoard = saved?.board ?? null;
+      summary = typeof saved?.summary === 'string' ? saved.summary.slice(0, 160) : '';
+      stale = !!saved?.stale;
+      showSummary();
+      state.waveConfig = null;
+      state.waveWindow = 'rise';
+      state.showTail = false;
+      id('wave-tail').setAttribute('aria-pressed', 'false');
+      for (const el of list('[data-series]')) {
+        el.checked = true;
+        activeSeries.add(el.dataset.series);
+      }
+      id('section-options').open = false;
+      restoreForm(waveForm, saved?.wave);
+      restoreForm(groundForm, saved?.ground);
+      syncFilterFields();
+      state.transferApplied = !!saved?.transferApplied;
+      state.segmentSource = saved?.segment ?? null;
+      showSegmentSource();
+      multi.restoreDraft(saved?.multi);
+      setStatus('multi');
+      setTab(['wave','multi','board'].includes(saved?.tab) ? saved.tab : haveBoard() ? 'board' : 'wave');
+      reloadBoard = haveBoard();
+      renderBoardControls();
+    });
+    maybeInspect();
+  }
+
+  const resize = new ResizeObserver(paintVisible);
+  resize.observe(boardCanvas);
+  resize.observe(plotCanvas);
+  quiet(() => {
+    screen.reset(null);
+    returns.reset(null);
+    resetSection();
+  });
+  syncFilterFields();
+  drawWave();
+  return {
+    getDraft, restoreDraft, validateDraft: validateSignalDraft, open, isOpen: () => dialog.open,
+    reset() {
+      cancelWork();
+      if (configured && state.board) pendingBoard = boardDraft();
+      quiet(clearBoard);
+      invalidate('wave');
       multi.clear();
       setStatus('multi');
+      stale = Boolean(summary);
+      showSummary();
       reloadBoard = haveBoard();
       maybeInspect();
     },

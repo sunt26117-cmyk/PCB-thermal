@@ -244,8 +244,9 @@ export function initUiShell(ctx) {
   document.addEventListener('click', () => closeAllPopovers());
 
   const quickSave = el('btnQuickSave');
+  const saveProject = () => el(window.__NATIVE_DESKTOP__ ? 'btnSaveLocalProject' : 'btnSaveProject')?.click();
   if (quickSave) {
-    quickSave.onclick = () => el('btnSaveProject')?.click();
+    quickSave.onclick = saveProject;
   }
 
   // Keep header busy pulse synced to #cancelWork visibility
@@ -377,12 +378,14 @@ export function initUiShell(ctx) {
     if (solveMode === 'thermal') {
       if (elCfg.enabled) {
         elCfg.enabled = false;
+        store.emit('mode');
         syncFormFromState();
       }
     } else {
       if (!elCfg.enabled || elCfg.action !== solveMode) {
         elCfg.enabled = true;
         elCfg.action = solveMode;
+        store.emit('mode');
         syncFormFromState();
       }
     }
@@ -811,7 +814,10 @@ export function initUiShell(ctx) {
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      el('btnSaveProject')?.click();
+      // Numeric controls commit on change (blur), before the snapshot.
+      if (isTyping) e.target.blur();
+      if (e.shiftKey && window.__NATIVE_DESKTOP__) el('btnSaveAsProject')?.click();
+      else saveProject();
       return;
     }
     if (isTyping) return;

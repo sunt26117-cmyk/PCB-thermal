@@ -5,6 +5,8 @@ import { drawViaHistory, filterVias, importedViaSummary, parseViaHistoryIndices,
   viaHistory, viaHistoryMoment, viaPeaks } from './via-inspector.js';
 import { editPadGroup, validatePackagePaths } from './source-pads.js';
 import { StateStore } from './state.js';
+import { boardThumbnail, createProjectLibrary } from './project-library.js';
+import { createProjectLibraryUI } from './project-library-ui.js';
 import { createMeshReview, decodeThermalMesh, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 import './electrical-panel.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, fmtResidualW,
@@ -46,6 +48,9 @@ import {
   getPackageName,
   normalizeCauerPackage,
   parsePowerCsv,
+  parsePowerTable,
+  lookupPower,
+  totalHeatPower,
   shuntPowerInput,
   parseRdsOnTable,
   rdsTableText,
@@ -126,6 +131,8 @@ let desktopPollTimer = 0;
 let desktopPollInFlight = false;
 let desktopPollBound = false;
 let recoveryTimer = 0;
+let projectLibrary = null;
+let signalPanel = null;
 let playTimer = 0;
 let solverRecommendation = null;
 let meshPreview = null;
@@ -825,6 +832,21 @@ async function updateRecoveryStatus() {
   }
 }
 
+function scheduleRecovery() {
+  clearTimeout(recoveryTimer);
+  const owner = store.state.project;
+  recoveryTimer = setTimeout(async () => {
+    if (owner !== store.state.project) return;
+    try {
+      const json = projectLibrary ? JSON.stringify(projectLibrary.snapshot(false)) : store.serializeProject();
+      await saveRecovery(json);
+      await updateRecoveryStatus();
+    } catch {
+      $('btnRecoverProject').title = '本地自动保存失败，请手动保存或导出工程 JSON';
+    }
+  }, 450);
+}
+
 function showToast(msg, ms = 3200) {
   const el = $('statusToast');
   if (!el) return;
@@ -942,6 +964,8 @@ function setupSignalIntegrity() {
   };
   const panel = initSignalIntegrity({
     button, request,
+    onDraftChange: () => projectLibrary?.changed(),
+    onSave: () => projectLibrary.save(),
     hasBoard: () => Boolean(store.state.project.files?.length),
     getBoard: () => store.state.board,
     getProject: () => store.state.project,
@@ -951,15 +975,23 @@ function setupSignalIntegrity() {
       if (window.getActiveSolverJobId?.() === job) window.restartThermalEngine?.();
     },
   });
-  // A project may be reloaded from disk or replaced by an import in place.
+  // Do not discard a signal analysis for an unrelated heater or probe edit.
+  const signature = p => JSON.stringify([p.w, p.h, p.layers, p.thick, p.cu, p.gaps, p.ambient,
+    p.viaWall, p.vias, p.pth]);
   let files = store.state.project.files;
+  let previous = signature(store.state.project);
   store.subscribe((state, channel) => {
-    if (channel === 'project-loaded' || files !== state.project.files ||
-        channel === 'geometry' || channel === 'project') {
+    if (channel === 'project-loaded' || files !== state.project.files) {
       files = state.project.files;
-      panel?.reset();
+      previous = signature(state.project);
+      if (channel !== 'project-loaded') panel.restoreDraft(null);
+    } else if (channel === 'geometry' || channel === 'project') {
+      const next = signature(state.project);
+      if (next !== previous) panel.reset();
+      previous = next;
     }
   });
+  return panel;
 }
 
 function setupEcu() {
@@ -1011,6 +1043,9 @@ function setupEcu() {
 function buildSolverPayload(overrides = {}, preview = false) {
   const explicitMesh = Boolean(overrides.electrical?.thermal_mode);
   const p = store.state.project;
+  if (!preview && !window.__NATIVE_DESKTOP__ && p.nonlinear?.enabled &&
+      Object.values(p.nonlinear.powerModels || {}).some(m => m?.kind === 'power_table' && m.enabled !== false))
+    throw Error('该工程使用逐点功耗表，请在新版桌面求解器中计算');
   // Convert Cauer package array (legacy 2-stage or 1-6 stage { name, stages }) -> { [name]: [[R1, C1], ...] }
   const pkgDict = buildCauerSolverDict(p.sources, p.packages);
   const packagePaths = validatePackagePaths(p);
@@ -1752,12 +1787,7 @@ function computeResultSummary(res, fieldData, project) {
     hasCauerTj,
   });
 
-  const nlPowers = res.nonlinear_log?.final_powers_W;
-  const srcP = nlPowers
-    ? nlPowers.reduce((a, b) => a + b, 0)
-    : (res.power_W || []).reduce((a, b) => a + b, 0);
-  const copperP = Number(res.electrical?.copper_W || 0);
-  const totalP = srcP + copperP;
+  const totalP = totalHeatPower(res, project.sources.length);
 
   return {
     maxBoardC,
@@ -3177,7 +3207,9 @@ function renderSourcesTable() {
       const [name, l, x, y, a, c, pw] = row;
       const isSel = sel?.kind === 'source' && sel?.index === idx;
       const pm = pmMap[name];
-      const pmLabel = pm && pm.enabled ? (pm.kind === 'mos_split' ? 'MOS' : pm.kind === 'beta' ? 'β' : 'α') : '恒定';
+      const pmLabel = pm && pm.enabled !== false
+        ? (pm.kind === 'mos_split' ? 'MOS' : pm.kind === 'power_table' ? '查表' : pm.kind === 'beta' ? 'β' : 'α') : '恒定';
+      const byTable = p.nonlinear?.enabled && pmLabel === '查表';
       const pkg = pkgBySource.get(name);
       const multiport = Object.hasOwn(p.packagePaths || {}, name);
       const injLabel = multiport ? '结·多端' : pkg ? `结·${pkg.stages.length}阶` : '铜皮';
@@ -3191,7 +3223,8 @@ function renderSourcesTable() {
           <td><button type="button" class="btn btn-locate locate-src-btn" data-idx="${idx}" title="在画布居中高亮定位 ${escName}" aria-label="定位热源 ${escName}">${LOCATE_SVG}</button></td>
           <td><input class="name-in src-f" data-col="0" value="${escName}">
             ${p.sourcePads[name]?.length ? `<button type="button" class="btn btn-xs edit-source-pads" data-idx="${idx}">${p.sourcePads[name].length} 焊盘</button>` : ''}</td>
-          <td><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}" style="width:52px;"></td>
+          <td><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}" style="width:52px;"
+            ${byTable ? 'readonly title="已启用温度功耗表。此数值仅为关闭模型后的恒定功耗，实际功耗见求解结果。"' : ''}></td>
           <td><button type="button" class="${injCls}" data-name="${escName}" title="${escapeHtml(injTitle)}">${injLabel}</button></td>
           <td><input type="number" class="src-f" data-col="1" min="1" max="${p.layers}" value="${l}" style="width:36px;"></td>
           <td><button type="button" class="btn btn-xs edit-pm-btn" data-name="${escName}">${pmLabel}</button></td>
@@ -4034,6 +4067,35 @@ function renderResultTabs() {
   } else {
     const flux = res.data.boundary_flux?.[st.view.momentIdx]?.[st.view.caseIdx] || null;
     const nl = res.data.nonlinear_log;
+    const sourceNames = (res.data.ports || []).filter(port => port.role === 'source').map(port => port.name);
+    const loadSummary = (loads) => loads.map((v, i) => {
+      const name = sourceNames[i] ?? (i < st.project.sources.length ? st.project.sources[i][0] : '铜耗');
+      return `${escapeHtml(name)} ${Number(Number(v).toPrecision(5))} W`;
+    }).join(' · ');
+    const tableEntries = Object.entries(nl?.table_feedback || {});
+    const pulsePeaks = Object.entries(nl?.transient?.table_peaks || nl?.table_peaks || {});
+    const referenceOk = nl?.steady_reference?.converged ?? nl?.converged;
+    const lookupHtml = tableEntries.length ? `
+      <div class="sub-box">
+        <div class="sub-box-title">器件功耗查表 · ${res.data.runMode === 'steady' ? '稳态' : '持续稳态参考'}${referenceOk ? '' : '（未收敛）'}</div>
+        <table class="mini-table" id="powerTableResult">
+          <thead><tr><th>器件</th><th>反馈点</th><th>查表温度 (°C)</th><th>功耗 (W)</th><th>取值</th></tr></thead>
+          <tbody>${tableEntries.map(([name, row]) => `<tr>
+            <td>${escapeHtml(name)}</td><td>${row.node === 'Junction' ? '结温' : '焊盘'}</td>
+            <td>${Number(row.temperature_C).toFixed(3)}</td><td>${Number(Number(row.power_W).toPrecision(6))}</td>
+            <td>${row.clamped ? '<strong style="color:var(--warn-text)">表外取端点</strong>' : '表内'}</td>
+          </tr>`).join('')}</tbody>
+        </table>
+        ${pulsePeaks.length ? `<div class="sub-box-title">瞬态峰值功耗 · 计算步采样</div>
+          <table class="mini-table" id="powerTablePeaks">
+            <thead><tr><th>器件</th><th>时刻 (s)</th><th>反馈温度 (°C)</th><th>功耗 (W)</th></tr></thead>
+            <tbody>${pulsePeaks.map(([name,row]) => `<tr>
+              <td>${escapeHtml(name)}</td><td>${Number(Number(row.sample_s).toPrecision(6))}</td>
+              <td>${Number(row.temperature_C).toFixed(3)}${row.clamped ? '（表外）' : ''}</td>
+              <td>${Number(Number(row.power_W).toPrecision(6))}</td></tr>`).join('')}</tbody>
+          </table>` : ''}
+        ${nl.transient_end_powers_W ? `<div class="note-hint">最后时间步平均功耗 · ${loadSummary(nl.transient_end_powers_W)}</div>` : ''}
+      </div>` : '';
     const fluxHtml = flux
       ? `
         <div class="sub-box">
@@ -4071,8 +4133,9 @@ function renderResultTabs() {
             内存统计：${escapeHtml(topMem.summary)}<br>
             稳态 Picard · ${res.data.submodel ? '粗板与局部各项最大值 · ' : ''}轮次 ${nl.iterations} · 末轮 ΔT=${nl.max_dT_K.toPrecision(4)} K · ΔP=${nl.rel_dP_pct.toPrecision(4)}% · 稳态收支误差=${nl.balance_pct.toPrecision(4)}%<br>
             ${res.data.submodel ? '粗板' : '整板'}稳态换热 · h_top=${nl.eff_h?.h_top_eff?.toFixed(2) ?? '—'}, h_bot=${nl.eff_h?.h_bot_eff?.toFixed(2) ?? '—'} W/(m²·K)<br>
-            稳态功耗 (W): [${(nl.final_powers_W || []).map((v, i) => `${st.project.sources[i]?.[0]}:${v.toFixed(2)}`).join(', ')}]
+            稳态功耗 · ${loadSummary(nl.final_powers_W || [])}
           </div>
+          ${lookupHtml}
           ${transientRow('整板', nl.transient)}
           <div class="note-hint">${(res.data.notes || []).map(escapeHtml).join('<br>')}</div>
         </div>
@@ -4580,8 +4643,13 @@ function renderElectricalResults() {
       elCfg.return_mode ? `回流 ${elCfg.return_mode}` : null,
     ].filter(Boolean);
     const trials = Array.isArray(amp.trials) ? amp.trials : [];
+    const hasTables = trials.some(t => t.table_feedback);
+    const tableWarning = trials.some(t => Object.values(t.table_feedback || {}).some(row => row.clamped)
+      || t.power_warnings?.length);
     ampHtml = `
       <div class="el-banner ${ampBannerCls}">
+        ${hasTables ? '<div>器件按固定负载 P(T) 查表。试算电流通过温度影响器件功耗，未调整器件的负载基准。</div>' : ''}
+        ${tableWarning ? '<div>部分试算超出功耗表范围或有温漂提示，请先复核工况与实测数据。</div>' : ''}
         ${amp.fixed_ratio ? `<strong>固定比例联合反推 · 仅适用于本次组合与曲线</strong>
           <div>${amp.networks.map(n => `${escapeHtml(n.name)} 基准 ${Number(n.rated_A)} A${isBracketed ? ' → 允许标称 ' + Number(n.allowable_A) + ' A' : ''}`).join(' · ')}</div>
           <div>下列区间与试算电流均指主网络标称值。</div>` : ''}
@@ -4599,7 +4667,7 @@ function renderElectricalResults() {
         trials.length
           ? `<div class="mini-table-wrap" style="max-height:115px;">
               <table class="mini-table">
-                <thead><tr><th>#</th><th>试算 I (A)</th><th>峰值 (°C)</th><th>限值 (°C)</th><th>压降 (mV)</th><th>是否越限</th><th>状态</th></tr></thead>
+                <thead><tr><th>#</th><th>试算 I (A)</th><th>峰值 (°C)</th><th>限值 (°C)</th><th>压降 (mV)</th>${hasTables ? '<th>稳态参考查表功耗 (W)</th>' : ''}<th>是否越限</th><th>状态</th></tr></thead>
                 <tbody>
                   ${trials
                     .map(
@@ -4609,6 +4677,8 @@ function renderElectricalResults() {
                         <td class="mono">${t.peak_C != null ? Number(t.peak_C).toFixed(2) : '—'}</td>
                         <td class="mono">${t.limit_C != null ? Number(t.limit_C).toFixed(1) : '—'}</td>
                         <td class="mono">${t.max_drop_mV != null ? Number(t.max_drop_mV).toFixed(2) : '—'}</td>
+                        ${hasTables ? `<td>${Object.entries(t.table_feedback || {}).map(([name, row]) =>
+                          `${escapeHtml(name)} ${Number(Number(row.power_W).toPrecision(5))}${row.clamped ? '（表外）' : ''}`).join('<br>') || '—'}</td>` : ''}
                         <td class="mono" style="color:${t.exceeded ? '#b91c1c' : '#15803d'};">${t.resolved ? (t.exceeded ? '超限' : '通过') : '未收敛'}</td>
                         <td>${escapeHtml(t.status || '')}</td>
                       </tr>`
@@ -4955,6 +5025,11 @@ function openCauerModal(sourceName, defaultOrder = 4) {
 
 function openPowerModelModal(sourceName) {
   const p = store.state.project;
+  // The frozen browser bundle predates absolute P(T) tables.
+  const desktop = !!window.__NATIVE_DESKTOP__;
+  $('pmMeasuredMode').querySelector('[value=table]').disabled = !desktop;
+  $('pmKind').querySelector('[value=power_table]').disabled = !desktop;
+  if (!desktop) $('pmMeasuredMode').value = 'fit';
   const sel = $('pmSrcSelect');
   sel.innerHTML = p.sources
     .map((s) => `<option value="${escapeHtml(s[0])}" ${s[0] === sourceName ? 'selected' : ''}>${escapeHtml(s[0])} (基准 ${Number(s[6])} W)</option>`)
@@ -4969,7 +5044,7 @@ function loadSinglePowerModelForm(name) {
   const baseP = src ? Number(src[6]) : 4.0;
   const pm = p.nonlinear.powerModels?.[name];
 
-  $('pmKind').value = pm && pm.enabled ? pm.kind : 'off';
+  $('pmKind').value = pm && pm.enabled !== false ? pm.kind : 'off';
   $('pmNode').value = pm?.tempNode || 'Junction';
   $('pmTRef').value = pm?.tRef ?? 25;
   renderPmParamFields(baseP, pm);
@@ -4985,15 +5060,36 @@ function updatePowerFeedbackNote() {
       ? '此器件未绑定封装，求解时将采用焊盘加权温度。需要结温反馈时请配置 Cauer 或多热路模型。' : '';
 }
 
+function previewPowerTable() {
+  const out = $('pmTablePreview');
+  try {
+    const points = parsePowerTable($('pmPowerTable').value);
+    const { watts, clamped } = lookupPower(points, $('pmTestTemperature').valueAsNumber);
+    out.textContent = `${Number(watts.toPrecision(6))} W · ${clamped ? '表外，取端点' : points.length + ' 个实测点'}`;
+  } catch (err) {
+    out.textContent = err.message;
+  }
+}
+
 function renderPmParamFields(baseP, pm) {
   const kind = $('pmKind').value;
   const grid = $('pmParamsGrid');
   const krWrap = $('pmKrWrap');
   krWrap.style.display = kind === 'mos_split' ? 'flex' : 'none';
   $('pmKrTable').value = rdsTableText(pm);
+  const table = kind === 'power_table';
+  const staged = store.state.project.runMode === 'multistage';
+  $('pmTRef').closest('.field').style.display = table && !staged ? 'none' : '';
+  $('pmTableWrap').style.display = table ? 'flex' : 'none';
+  $('pmScheduleNote').hidden = !staged;
+  $('pmPowerTable').value = Array.isArray(pm?.powerTable)
+    ? pm.powerTable.map(row => Array.isArray(row) ? row.join(', ') : '').join('\n') : '';
   updatePowerFeedbackNote();
 
-  if (kind === 'off') {
+  if (table) {
+    grid.replaceChildren();
+    previewPowerTable();
+  } else if (kind === 'off') {
     grid.innerHTML = '<div class="note-hint" style="grid-column:1/-1;">当前器件采用恒定功耗。</div>';
   } else if (kind === 'alpha') {
     grid.innerHTML = `
@@ -5031,6 +5127,11 @@ function showGerberReport(lines, open = false) {
 
 async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSample = false } = {}) {
   if (store.state.busy) return showToast('当前任务完成后再导入 Gerber');
+  try {
+    if (projectLibrary && !await projectLibrary.canLeave()) return;
+  } catch (error) {
+    return showToast(error.message, 5000);
+  }
   const seq = ++previewSeq; // Invalidate any in-flight older preview immediately
   showGerberReport([]);
   try {
@@ -5087,6 +5188,8 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     }
     if (seq !== previewSeq) return;
 
+    const replacingBoard = p.files?.length || p.sources.length || p.probes.length || p.ecu || signalPanel?.getDraft();
+    if (replacingBoard) projectLibrary?.newBoard(displayName);
     // 3. Atomically replace project Gerber + wipe ALL previous board results, components & hardware
     store.clearResult({ clearBoard: true });
     store.updateView({ selectedComponentRef: null, componentSearch: '' });
@@ -5175,24 +5278,83 @@ function bindEvents() {
 
   const load = async (raw, label) => {
     if (store.state.busy) throw Error('当前任务仍在运行');
+    if (raw) validateProjectFile(raw);
+    if (raw?.ecu?.enabled && !window.__NATIVE_DESKTOP__) throw Error('含启用的 STEP 外壳，请在 Windows 桌面版打开');
+    signalPanel?.validateDraft?.(raw?.workspace?.signal);
     stopTimelinePlayback();
-    validateProjectFile(raw);
-    if (raw.ecu?.enabled && !window.__NATIVE_DESKTOP__) throw Error('含启用的 STEP 外壳，请在 Windows 桌面版打开');
-    const hasSavedSim = Boolean(raw.savedSimulation && raw.savedSimulation.data);
+    clearTimeout(recoveryTimer);
     store.loadProject(raw);
+    signalPanel?.restoreDraft(raw?.workspace?.signal ?? null);
     showGerberReport([]);
-    $('gerberStatus').textContent = raw.files?.length ? `工程含 ${raw.files.length} 个 Gerber 铜层` : '手动矩形板';
+    $('gerberStatus').textContent = raw?.files?.length ? `工程含 ${raw.files.length} 个 Gerber 铜层` : '手动矩形板';
+    $('hoverBadge2D').textContent = 'L1 · 就绪';
+    $('pickBadge3D').textContent = '3D · 就绪';
+    $('workOutcome').textContent = '';
+    $('verifyHost').textContent = '';
+    $('inCompSearch').value = store.state.view.componentSearch = '';
     syncMomentAndCaseSelectors();
     syncFormFromState();
+    refreshRunButtonLabel();
+    switchResultTab(raw?.savedElectrical ? 'electrical' : 'curves');
     await refreshPreview({ resetCamera: true });
-    showToast(hasSavedSim ? `${label}（已恢复保存的仿真云图与选点曲线）` : label);
+    const { result, electricalRuntime } = store.state;
+    const detail = result.stale || electricalRuntime.stale ? '上次结果已过期，请重新求解'
+      : result.fieldData ? '已恢复温度场和曲线'
+      : result.data || electricalRuntime.data ? '已恢复结果摘要，完整云图需重新求解' : '';
+    showToast(detail ? label + ' · ' + detail : label);
   };
+
+  const external = (raw, label, name) => projectLibrary
+    ? projectLibrary.external(raw, label, name) : load(raw, label);
+  const showError = err => showToast(err.message, 5500);
+  const local = action => () => Promise.resolve().then(action).catch(showError);
+  $('btnProjectLibrary').onclick = local(() => projectLibrary.show());
+  $('btnNewLocalProject').onclick = local(() => projectLibrary.create());
+  $('btnSaveLocalProject').onclick = local(() => projectLibrary.save());
+  $('btnSaveAsProject').onclick = local(() => projectLibrary.save(true));
+
+  function setupLibrary() {
+    if (projectLibrary) return;
+    // This stylesheet and storage API are desktop-only.
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = '/web/project-library.css';
+    document.head.append(css);
+    for (const id of ['btnProjectLibrary','btnNewLocalProject','btnSaveLocalProject','btnSaveAsProject',
+      'projectLibraryDivider']) $(id).hidden = false;
+    $('btnSaveProject').textContent = '导出工程 JSON…';
+    $('btnSaveAsProject').title = 'Ctrl+Shift+S';
+    const title = document.title;
+    projectLibrary = createProjectLibrary({
+      store, request: window.desktopProjectRequest, createUI: createProjectLibraryUI,
+      panel: signalPanel, load, notify: showToast, recover: scheduleRecovery,
+      thumbnail: () => store.state.board && boardThumbnail($('canvas2d')),
+      onStatus(name, dirty, saving) {
+        const caption = (dirty ? '* ' : '') + name;
+        document.title = caption + ' · ' + title;
+        $('btnProjectMenu').textContent = dirty ? '工程 * ▾' : '工程 ▾';
+        $('btnProjectMenu').title = caption;
+        $('btnQuickSave').title = saving ? '正在保存…' : '保存到本地 (Ctrl+S) · ' + caption;
+        $('btnSaveLocalProject').disabled = saving;
+        $('btnSaveAsProject').disabled = saving;
+      },
+    });
+    window.addEventListener('beforeunload', event => {
+      if (!projectLibrary.dirty()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    });
+  }
+  // setupSignalIntegrity runs immediately after bindEvents in the same tick.
+  if (window.__NATIVE_DESKTOP__) queueMicrotask(setupLibrary);
+  else window.addEventListener('pcb-desktop-ready', setupLibrary, { once: true });
+
   $('btnRecoverProject').onclick = async () => {
     try {
       const saved = await readRecovery();
       if (!saved) throw Error('没有可恢复的副本');
       if (!window.confirm(`恢复 ${new Date(saved.savedAt).toLocaleString('zh-CN')} 的本地工程？`)) return;
-      await load(JSON.parse(saved.project), '已恢复本地工程');
+      await external(JSON.parse(saved.project), '已恢复本地工程', '恢复的工程');
     } catch (err) {
       showToast('恢复失败 · ' + err.message, 5000);
     }
@@ -5203,7 +5365,7 @@ function bindEvents() {
     if (!f) return;
     try {
       const obj = JSON.parse(await f.text());
-      await load(obj, `已打开工程 ${f.name}`);
+      await external(obj, `已打开工程 ${f.name}`, f.name.replace(/\.json$/i, '').slice(0, 120));
     } catch (err) {
       showToast('打开工程失败: ' + err.message, 5000);
     }
@@ -5211,6 +5373,13 @@ function bindEvents() {
   };
 
   $('btnSaveProject').onclick = () => {
+    if (projectLibrary) {
+      try {
+        projectLibrary.exportFile();
+        showToast('已导出当前工程 JSON');
+      } catch (error) { showError(error); }
+      return;
+    }
     saveRecovery(store.serializeProject({ includeSimulation: false })).then(updateRecoveryStatus).catch(() => {});
     const hasResult = Boolean(store.state.result.data);
     const payloadStr = store.serializeProject({ includeSimulation: true });
@@ -5241,19 +5410,7 @@ function bindEvents() {
     }
   };
 
-  $('btnResetDemo').onclick = async () => {
-    if (store.state.busy) return;
-    stopTimelinePlayback();
-    store.loadProject(null);
-    showGerberReport([]);
-    $('gerberStatus').textContent = '拖放 Gerber + 钻孔 ZIP';
-    $('hoverBadge2D').textContent = 'L1 · 就绪';
-    $('pickBadge3D').textContent = '3D · 就绪';
-    syncMomentAndCaseSelectors();
-    syncFormFromState();
-    await refreshPreview({ resetCamera: true });
-    showToast('已恢复默认 4 层 BLDC 三相桥示例');
-  };
+  $('btnResetDemo').onclick = local(() => external(null, '已恢复默认 4 层 BLDC 三相桥示例', 'BLDC 三相桥示例'));
 
   $('btnGuide').onclick = () => $('dlgGuide').showModal();
 
@@ -5809,7 +5966,7 @@ function bindEvents() {
     e.target.value = '';
   };
   $('btnApplyPowerCsv').onclick = () => {
-    const parsed = parsePowerCsv($('txtPowerCsv').value);
+    const parsed = parsePowerCsv($('txtPowerCsv').value, $('pmMeasuredMode').value);
     const p = store.state.project;
     const names = new Set(p.sources.map(row => row[0]));
     for (const ref of Object.keys(parsed.models)) {
@@ -5827,6 +5984,7 @@ function bindEvents() {
     p.nonlinear.enabled = true;
     p.mode = 'load';
     const fitLines = Object.entries(parsed.models).map(([ref, m]) => {
+      if (m.kind === 'power_table') return `${ref} 查表 · ${m.powerTable.length} 点 · ${m.tempNode === 'Pad' ? '焊盘' : '结温'}`;
       const slope = m.kind === 'beta' ? `β=${m.beta} W/K` : `α=${m.alpha}/K`;
       const fit = m.r2 !== undefined ? `，R²=${m.r2}` : '';
       return `${ref} P0=${m.p0} W，${slope}，${m.tempNode}${fit}`;
@@ -5836,10 +5994,12 @@ function bindEvents() {
     }`;
     store.markProjectDirty();
     syncFormFromState();
+    if (!Object.hasOwn(parsed.models, $('pmSrcSelect').value)) $('pmSrcSelect').value = Object.keys(parsed.models)[0];
     loadSinglePowerModelForm($('pmSrcSelect').value);
     showToast(`已导入 ${count} 个器件 P(T) 模型并启用非线性求解`);
   };
   $('pmSrcSelect').onchange = () => loadSinglePowerModelForm($('pmSrcSelect').value);
+  $('pmPowerTable').oninput = $('pmTestTemperature').oninput = previewPowerTable;
   $('pmNode').onchange = updatePowerFeedbackNote;
   $('pmKind').onchange = () => {
     const name = $('pmSrcSelect').value;
@@ -5853,14 +6013,27 @@ function bindEvents() {
     if (kind === 'off') {
       delete p.nonlinear.powerModels[name];
     } else {
-      if (!Number.isFinite($('pmTRef').valueAsNumber)) return showToast('请填写参考温度');
+      const tRef = $('pmTRef').valueAsNumber;
+      if (!Number.isFinite(tRef) && (kind !== 'power_table' || p.runMode === 'multistage'))
+        return showToast('请填写参考温度');
       const model = {
         enabled: true,
         kind,
         tempNode: $('pmNode').value,
-        tRef: $('pmTRef').valueAsNumber,
+        tRef: Number.isFinite(tRef) ? tRef : 25,
       };
-      if (kind === 'alpha') {
+      if (kind === 'power_table') {
+        try {
+          model.powerTable = parsePowerTable($('pmPowerTable').value);
+          if (p.runMode === 'multistage') {
+            const ref = lookupPower(model.powerTable, tRef);
+            if (ref.clamped || ref.watts <= 0) throw Error('多阶段工况需要表内参考温度，且对应功耗须大于零');
+          }
+        } catch (err) {
+          $('pmTablePreview').textContent = err.message;
+          return;
+        }
+      } else if (kind === 'alpha') {
         model.p0 = Number($('pmP0').value);
         model.alpha = Number($('pmAlpha').value);
       } else if (kind === 'beta') {
@@ -6857,7 +7030,10 @@ function bindEvents() {
       add('h2', '热源铜皮/焊盘与过孔校验');
       report.sourceAudit.forEach((pt) => {
         const wTxt = (pt.warnings || []).length ? ` · ⚠ ${pt.warnings.join('、')}` : '';
-        add('p', `${pt.name} (L${pt.layer}, ${pt.powerW ?? '—'} W) · 铜覆盖 ${(Number(pt.raw ?? 0) * 100).toFixed(1)}% / 网格 ${(Number(pt.fill ?? 0) * 100).toFixed(1)}% · ${pt.copperOnly ? '仅铜焊盘' : '几何面'} · 过孔 ${pt.via_count ?? 0}${wTxt}`);
+        const row = report.nonlinear_log?.table_feedback?.[pt.name];
+        const watts = row ? `稳态参考 ${row.node === 'Junction' ? '结温' : '焊盘'} ${Number(row.temperature_C).toFixed(2)} °C · ${Number(Number(row.power_W).toPrecision(6))} W${row.clamped ? '（表外取端点）' : ''}`
+          : `${pt.power_W ?? pt.powerW ?? '—'} W`;
+        add('p', `${pt.name} (L${pt.layer}, ${watts}) · 铜覆盖 ${(Number(pt.raw ?? 0) * 100).toFixed(1)}% / 网格 ${(Number(pt.fill ?? 0) * 100).toFixed(1)}% · ${pt.copperOnly ? '仅铜焊盘' : '几何面'} · 过孔 ${pt.via_count ?? 0}${wTxt}`);
       });
     }
     const windows = report.submodel_windows || (report.submodel ? [report.submodel] : []);
@@ -7147,7 +7323,7 @@ function init() {
     // Inert controls still respond to programmatic .click() from editor shortcuts.
     if (event.key.toLowerCase() !== 'f' || event.ctrlKey || event.metaKey) event.stopImmediatePropagation();
   }, { capture: true });
-  setupSignalIntegrity();
+  signalPanel = setupSignalIntegrity();
   setupEcu();
   if ($('btnSpToggle')) {
     $('btnSpToggle').onclick = () => {
@@ -7195,13 +7371,7 @@ function init() {
     }
     if (['geometry', 'project', 'project-loaded', 'electrical', 'result-cleared'].includes(channel)) syncSolverRecommendation();
     if (state.electricalRuntime.stale && viaSource) renderElectricalResults();
-    if (!['geometry', 'project'].includes(channel)) return;
-    clearTimeout(recoveryTimer);
-    recoveryTimer = setTimeout(() => {
-      saveRecovery(store.serializeProject()).then(updateRecoveryStatus).catch(() => {
-        $('btnRecoverProject').title = '本地自动保存失败，可使用「保存工程」导出副本';
-      });
-    }, 450);
+    if (!projectLibrary && ['geometry', 'project'].includes(channel)) scheduleRecovery();
   });
   syncViaDiameters(store.state);
   syncFormFromState();

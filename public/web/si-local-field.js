@@ -19,7 +19,7 @@ export function receiverSensitivity(value, slew, swing, resistance, cin, cf) {
   return { ramp_ns, before, after };
 }
 
-function receiverPanel(out, data) {
+function receiverPanel(out, data, inputs) {
   const panel = document.createElement('details');
   panel.className = 'si-chain';
   panel.innerHTML = '<summary>可选 · 一阶接收支路对比</summary>' +
@@ -33,8 +33,12 @@ function receiverPanel(out, data) {
     '<p class="si-help">仅给本段电容注入的扰动峰值幅度。忽略三维端部、共地、互感、钳位与重复跳变。请另核对整网、正常信号建立时间和采样门限。</p>';
   out.append(panel);
   const fields = [...panel.querySelectorAll('input')];
+  fields.forEach((field, i) => { field.value = inputs.receiver?.[i] ?? ''; });
   const results = panel.querySelector('[role="status"]');
-  panel.oninput = () => results.replaceChildren();
+  panel.oninput = () => {
+    inputs.receiver = fields.map(field => field.value);
+    results.replaceChildren();
+  };
   panel.querySelector('button').onclick = () => {
     results.replaceChildren();
     if (!fields.every(field => field.reportValidity())) return;
@@ -66,12 +70,17 @@ export function renderLocalField(detail, segment, extraction, cfg, index, getPro
     '<p class="si-help"></p><button type="button" class="si-button">计算此段电场</button><div aria-live="polite"></div>';
   detail.append(box);
   const [dk, slew] = box.querySelectorAll('input');
+  const inputs = controls.inputs ?? {};
+  dk.value = inputs.er ?? '';
+  slew.value = inputs.slew ?? '';
   const out = box.lastElementChild;
   const p = getProject();
   box.querySelectorAll('p')[1].textContent = '当前介厚（mm） ' + (p?.gaps?.join(' / ') || '未填写') +
     '　铜厚（μm） ' + (p?.cu?.join(' / ') || '未填写') + '。请核对生产叠层。';
   let revision = 0;
   for (const input of [dk, slew]) input.oninput = () => {
+    inputs.er = dk.value;
+    inputs.slew = slew.value;
     revision++;
     controls.invalidate();
     out.replaceChildren();
@@ -109,7 +118,7 @@ export function renderLocalField(detail, segment, extraction, cfg, index, getPro
         }
         line('截面网格、沿线切片和窗口各自末两档，Cm 与 Cvv 最大相对变化 ' +
           (100 * data.worst_change).toFixed(2) + '%。这是数值敏感性，未包括三维端部误差。');
-        if (data.slew_V_ns > 0) receiverPanel(out, data);
+        if (data.slew_V_ns > 0) receiverPanel(out, data, inputs);
         else line('如需一阶接收支路对比，请填写正的边沿幅值并重新计算。');
       }
       for (const msg of data.warnings || []) line(msg);

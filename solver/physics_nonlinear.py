@@ -1,4 +1,6 @@
 """Electro-thermal nonlinear coupling, natural convection, radiation, and copper k(T)."""
+from bisect import bisect_right
+from operator import itemgetter
 import numpy as np
 from pcbthermal.geometry import coverage_fraction
 
@@ -94,6 +96,50 @@ def eval_piecewise_kr(T_C, table):
     return 1.0
 
 
+def validate_power_table(name, model):
+    """Check once, before any steady iteration or transient substep."""
+    try:
+        points = np.asarray(model.get('powerTable'))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{name} 的温度功耗表格式错误') from exc
+    if (points.ndim != 2 or points.shape[1] != 2 or len(points) < 2
+            or points.dtype.kind not in 'iuf' or not np.isfinite(points).all()
+            or not (points[1:, 0] > points[:-1, 0]).all()
+            or not ((points[:, 0] >= -273.15) & (points[:, 0] <= 2000.)).all()
+            or not ((points[:, 1] >= 0.) & (points[:, 1] <= 5000.)).all()):
+        raise ValueError(f'{name} 的温度功耗表需要至少两行，温度严格递增且在 −273.15 至 2000 °C 内，功耗在 0 至 5000 W 内')
+    if model.get('tempNode', 'Junction') not in ('Junction', 'Pad'):
+        raise ValueError(f'{name} 的温度功耗表只能使用结温或焊盘温度')
+
+
+def lookup_power(table, temperature):
+    """Absolute watts at the specified load. Never extrapolate beyond measurements."""
+    if temperature <= table[0][0]:
+        return float(table[0][1])
+    if temperature >= table[-1][0]:
+        return float(table[-1][1])
+    hi = bisect_right(table, temperature, key=itemgetter(0))
+    t0, p0 = table[hi-1]
+    t1, p1 = table[hi]
+    return p0 + (p1-p0) * ((temperature-t0)/(t1-t0))
+
+
+def table_feedback(sources, models, temperatures, powers, aux):
+    """Report the actual last lookup, excluding the extra distributed Joule load."""
+    rows = {}
+    for i, source in enumerate(sources):
+        name = source[0]
+        model = models.get(name) or {}
+        if model.get('kind') != 'power_table' or not model.get('enabled', True):
+            continue
+        points = model['powerTable']
+        tj = model.get('tempNode', 'Junction') == 'Junction' and 'Tj_' + name in aux
+        temp = float(temperatures[i])
+        rows[name] = dict(node='Junction' if tj else 'Pad', temperature_C=temp,
+                          power_W=float(powers[i]), clamped=not points[0][0] <= temp <= points[-1][0])
+    return rows
+
+
 def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_idx, ambient_C, *,
                           scheduled_W=None, transient=False):
     """Compute P(T) and feedback temperatures.
@@ -129,7 +175,23 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
         kind = model.get('kind', 'alpha')
         t_ref = float(model.get('tRef', 25.0))
         dT = T_fb - t_ref
-        if kind == 'beta':
+        if kind == 'power_table':
+            table = model['powerTable']
+            lo, hi = table[0][0], table[-1][0]
+            p_val = lookup_power(table, T_fb)
+            if not lo <= T_fb <= hi:
+                where = '瞬态' if transient else '稳态'
+                warnings.append(f'{name} {where}反馈温度超出温度功耗表 [{lo:g}, {hi:g}] °C，已使用端点功耗，请补充该温区实测数据')
+            if scheduled_W is not None:
+                # Absolute stages specify watts at Tref. Only the relative
+                # temperature dependence is transferable to another stage.
+                ref = lookup_power(table, t_ref)
+                if not lo <= t_ref <= hi or ref <= 0.:
+                    raise ValueError(f'{name} 多阶段功耗需要表内的参考温度，且对应功耗必须大于零')
+                p_val = target * (p_val / ref)
+                if not 0. <= p_val <= 5000.:
+                    raise ValueError(f'{name} 多阶段查表功耗超出 0 至 5000 W')
+        elif kind == 'beta':
             p0 = float(model.get('p0', base_p)) if scheduled_W is None else target
             beta = float(model.get('beta', 0.0))
             p_val = p0 + beta * dT

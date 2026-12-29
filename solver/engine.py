@@ -26,6 +26,8 @@ from physics_nonlinear import (
     build_tim_occlusion_masks,
     eval_component_powers,
     has_nonlinear,
+    table_feedback,
+    validate_power_table,
 )
 
 # Binary transfer slot read by worker.js after dispatch()
@@ -487,6 +489,8 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
         vals([cfg.get('maxIter', 50)], 1, 1000)
         check(int(cfg.get('maxIter', 50)) == cfg.get('maxIter', 50), '迭代上限必须为整数')
         for ref, model in (cfg.get('powerModels') or {}).items():
+            if model.get('enabled', True) and model.get('kind') == 'power_table':
+                validate_power_table(ref, model)
             for key in ('alpha', 'beta', 'tRef', 'p0', 'pCond', 'pSw', 'pOther'):
                 if key in model:
                     check(np.isfinite(float(model[key])), '功耗参数必须为有限数值')
@@ -1178,6 +1182,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             feedback_temps_C=[round(float(x), 3) for x in fb_temps],
             eff_h=eff_h_info,
         )
+        lookups = table_feedback(d['sources'], p_models, fb_temps, final_powers, aux_map)
+        if lookups:
+            nl_log['table_feedback'] = lookups
     else:
         steady = factor(K, border).solve(Q)
 

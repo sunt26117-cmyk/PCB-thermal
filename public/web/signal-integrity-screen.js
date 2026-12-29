@@ -216,7 +216,7 @@ function renderClosure(result, cfg, data) {
       (flip ? '通过核对的组合中互感有正有负，请复核真实闭合路径。' : ''), flip ? 'si-review' : 'si-help'));
 }
 
-function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
+function renderCapacitance(output, cfg, data, board, run, transfer, changed, savedLoop) {
   if (data.action !== 'board_caps' || data.reference !== cfg.reference || data.er !== cfg.er ||
       !['aggressors','victims'].every(key => JSON.stringify(cfg[key]) === JSON.stringify(data[key]))) {
     throw Error('当前网对或介质与计算结果不一致，请重新提取。');
@@ -266,7 +266,8 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
     const box = node('div');
     const net = node('select');
     net.setAttribute('aria-label',label + '回路');
-    choices(net, names.map(name => ({label:name,value:name})), '选择网络', names[0]);
+    const saved = savedLoop?.reference === cfg.reference ? savedLoop[key] : null;
+    choices(net, names.map(name => ({label:name,value:name})), '选择网络', saved?.net ?? names[0]);
     const portBox = node('div');
     const row = rows[key] = {};
     function drawPins() {
@@ -282,6 +283,9 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
     row.net = net;
     net.onchange = () => { invalidate(); drawPins(); };
     drawPins();
+    if (saved && net.value === saved.net) {
+      for (const key of ['start', 'end', 'return_start', 'return_end']) row[key].value = saved[key] || '';
+    }
     box.append(node('h4',label + '回路'),net,portBox);
     fields.append(box);
   }
@@ -295,6 +299,10 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
   }
   const mesh = setting('细网格间距', 1, .25, 1.5);
   const contact = setting('接触直径', .35, .05, 5);
+  if (savedLoop?.reference === cfg.reference) {
+    mesh.value = savedLoop.mesh_mm;
+    contact.value = savedLoop.contact_mm;
+  }
   const consent = node('label',null,'si-check');
   const allow = node('input');
   allow.type = 'checkbox';
@@ -325,6 +333,12 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
   loop.append(fields, node('p','粗网格间距为细网格的两倍。两回路分别按 0.5、1、1.5 mm 高度对照，仅带入 1 mm 基准。','si-help'),
     consent,calculate,result);
   output.append(loop);
+  return () => ({
+    reference: cfg.reference, mesh_mm: mesh.value, contact_mm: contact.value,
+    ...Object.fromEntries(Object.entries(rows).map(([key, row]) => [
+      key, Object.fromEntries(Object.entries(row).map(([name, input]) => [name, input.value])),
+    ])),
+  });
 }
 
 export function initScreen({ pane, run, changed, openPair, locate, pick, onCount, transfer }) {
@@ -355,6 +369,7 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
   const output = el('output');
   const reasons = pane.querySelector('#si-suggestion-reasons');
   let board, sources = [], contacts = [], busy = false;
+  let readLoop = null;
   const victimNames = () => unique(contacts.map(c => c.net));
   const net = name => board?.nets.find(n => n.name === name);
   const request = () => screenRequest(sources, contacts, reference.value, distance.valueAsNumber);
@@ -367,6 +382,7 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
     onCount(sources.length, victimNames().length);
   }
   function clearResult() {
+    readLoop = null;
     changed('screen');
     output.replaceChildren(node('h3', '网对筛查'), node('p',
       '选择接收脚和施扰源，或先载入候选再核对。矩阵按接收网分行、施扰源分列。', 'si-help'));
@@ -444,6 +460,8 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
   el('clear').onclick = clear;
   function reset(data) {
     board = data;
+    for (const key of ['er', 'pitch']) el(key).value = el(key).defaultValue;
+    reasons.open = false;
     clear();
     const suggestions = data?.suggestions ?? {};
     const list = key => (suggestions[key] ?? []).filter(item => net(item.net));
@@ -470,7 +488,9 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
     if (!cfg?.reference || busy || !el('er').reportValidity() || !el('pitch').reportValidity()) return;
     Object.assign(cfg, {action:'board_caps', er:el('er').valueAsNumber, pitch_mm:el('pitch').valueAsNumber});
     output.replaceChildren();
-    run('screen', cfg, data => renderCapacitance(output, cfg, data, board, run, transfer, changed));
+    run('screen', cfg, data => {
+      readLoop = renderCapacitance(output, cfg, data, board, run, transfer, changed, readLoop?.());
+    });
   };
   el('run').onclick = () => {
     const cfg = request();
@@ -478,7 +498,35 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
     output.replaceChildren();
     run('screen', cfg, data => renderGrid(output, cfg, data, openPair, locate));
   };
-  return { reset, add, busy(value) { busy = value; sync(); } };
+  function restoreDraft(saved) {
+    if (!saved) return;
+    let lost = false;
+    const exists = name => {
+      if (net(name)) return true;
+      lost = true;
+      return false;
+    };
+    const pin = (name, id) => {
+      if (!id) return '';
+      if (net(name)?.pins?.some(p => p.id === id)) return id;
+      lost = true;
+      return '';
+    };
+    if (!Array.isArray(saved.sources) || !Array.isArray(saved.contacts) ||
+        saved.sources.length > 6 || saved.contacts.length > 6) throw Error('筛查网对数量无效');
+    sources = saved.sources.filter(exists);
+    reference.value = saved.reference && exists(saved.reference) ? saved.reference : '';
+    contacts = saved.contacts.filter(c => exists(c.net)).map(c => ({
+      net: c.net, pin: pin(c.net, c.pin), reference_pin: pin(reference.value, c.reference_pin),
+    }));
+    for (const key of ['distance', 'er', 'pitch']) el(key).value = saved[key] ?? el(key).defaultValue;
+    draw();
+    if (!lost && saved.loop) readLoop = () => saved.loop;
+    return lost;
+  }
+  return { reset, add, busy(value) { busy = value; sync(); }, restoreDraft,
+    getDraft: () => structuredClone({ sources, contacts, reference: reference.value, distance: distance.value,
+      er: el('er').value, pitch: el('pitch').value, loop: readLoop?.() ?? null }) };
 }
 
 export { node, button, choices, pinSelect };

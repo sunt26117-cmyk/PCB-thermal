@@ -326,12 +326,59 @@ export function computeHeatsinkEquivalent({
   };
 }
 
+function sortedPowerPoints(points) {
+  if (points.length < 2) throw Error('温度功耗表至少需要两个温度点');
+  if (points.some(([t, p]) => !Number.isFinite(t) || t < -273.15 || t > 2000 ||
+      !Number.isFinite(p) || p < 0 || p > 5000)) {
+    throw Error('温度须在 −273.15 至 2000 °C 内，功耗须在 0 至 5000 W 内');
+  }
+  points.sort((a, b) => a[0] - b[0]);
+  if (points.some(([t], i) => i && points[i-1][0] === t)) throw Error('同一器件不能重复填写同一温度');
+  return points;
+}
+
+/** Two columns for a single component, as pasted from a spreadsheet. */
+export function parsePowerTable(text) {
+  const points = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(/\s*[,;，]\s*|\s+/);
+    if (!points.length && parts.length === 2 && /^(temperature_c|temp_c|t_c|温度)/i.test(parts[0])
+        && /^(power_w|p_w|功率|功耗)/i.test(parts[1])) continue;
+    if (parts.length !== 2 || !parts.every(v => v && Number.isFinite(Number(v))))
+      throw Error('每行请填写温度 (°C) 和功耗 (W)，用逗号或制表符分隔');
+    points.push(parts.map(Number));
+  }
+  return sortedPowerPoints(points);
+}
+
+/** Live preview mirrors the solver's piecewise interpolation and endpoint hold. */
+export function lookupPower(points, temperature) {
+  if (!Number.isFinite(temperature)) throw Error('请输入试算温度');
+  const first = points[0], last = points[points.length - 1];
+  if (temperature <= first[0]) return { watts: first[1], clamped: temperature < first[0] };
+  if (temperature >= last[0]) return { watts: last[1], clamped: temperature > last[0] };
+  const i = points.findIndex(([t]) => t > temperature);
+  const [a, x] = points[i-1], [b, y] = points[i];
+  return { watts: x + (y - x) * ((temperature - a) / (b - a)), clamped: false };
+}
+
+export function totalHeatPower(data, deviceCount) {
+  const loads = data.nonlinear_log?.final_powers_W;
+  // Coupled Picard appends one distributed copper load after all components.
+  // Older snapshots may report it only under electrical.copper_W.
+  const sum = (loads || data.power_W || []).reduce((a, b) => a + b, 0);
+  if (loads?.length > deviceCount) return sum;
+  return sum + Number(data.electrical?.copper_W || 0);
+}
+
 /**
  * Parse temperature-dependent power CSV in either:
  *  - Parameter table format: Ref,P0_W,Tref_C,Alpha_per_K,TempNode (or Slope_W_per_K)
- *  - Measured points format: Ref,Temperature_C,Power_W (OLS linear fit per Ref)
+ *  - Measured points format: Ref,Temperature_C,Power_W (lookup or legacy fit)
  */
-export function parsePowerCsv(text) {
+export function parsePowerCsv(text, measuredMode = 'fit') {
   const cleaned = String(text || '').replace(/^\uFEFF/, '');
   if (!cleaned.trim()) return { format: 'empty', models: {}, warnings: ['CSV 内容为空'] };
 
@@ -344,7 +391,7 @@ export function parsePowerCsv(text) {
 
   // Keep empty fields, including leading and trailing tabs. Collapsing
   // delimiters turns an absolute W/K slope into a relative coefficient.
-  const splitRow = (line) => line.split(/[,\t;]/).map((s) => s.trim());
+  const splitRow = (line) => line.split(/[,\t;，]/).map((s) => s.trim());
   const headers = splitRow(lines[0]).map((h) => h.toLowerCase());
 
   const findCol = (aliases) => {
@@ -354,8 +401,8 @@ export function parsePowerCsv(text) {
   };
 
   const refIdx = findCol(['ref', 'name', '器件', '热源', 'designator']);
-  const tempIdx = findCol(['temperature_c', 'temp_c', 'temp', '温度']);
-  const powerIdx = findCol(['power_w', 'power', 'p_w', '功耗']);
+  const tempIdx = findCol(['temperature_c', 'temp_c', 't_c', 'temp', '温度']);
+  const powerIdx = findCol(['power_w', 'power', 'p_w', '功耗', '功率']);
   const p0Idx = findCol(['p0_w', 'p0', 'pref']);
   const trefIdx = findCol(['tref_c', 'tref']);
   const alphaIdx = findCol(['alpha_per_k', 'alpha', '温漂系数']);
@@ -413,16 +460,21 @@ export function parsePowerCsv(text) {
     return { format: 'params', models, warnings };
   }
 
-  // Format B: Measured (Ref, Temperature_C, Power_W) points -> OLS linear fit
+  // Reject the entire table for a malformed component. Dropping one row
+  // could otherwise interpolate across a missing knee in the loss curve.
   if (refIdx >= 0 && tempIdx >= 0 && powerIdx >= 0) {
     const groups = new Map();
+    const rejected = new Set();
     for (let i = 1; i < lines.length; i++) {
       const cols = splitRow(lines[i]);
       const ref = cols[refIdx];
       const T = Number(cols[tempIdx]);
       const P = Number(cols[powerIdx]);
       if (!ref || !cols[tempIdx] || !cols[powerIdx] || !Number.isFinite(T) || !Number.isFinite(P) || P < 0) {
-        warnings.push(`第 ${i + 1} 行数据格式无效已跳过`);
+        if (measuredMode === 'table' && ref) {
+          rejected.add(ref);
+          warnings.push(`第 ${i + 1} 行数据无效，已跳过 ${ref} 的整张表`);
+        } else warnings.push(`第 ${i + 1} 行数据格式无效已跳过`);
         continue;
       }
       if (!groups.has(ref)) groups.set(ref, []);
@@ -430,9 +482,19 @@ export function parsePowerCsv(text) {
     }
 
     for (const [ref, pts] of groups.entries()) {
+      if (rejected.has(ref)) continue;
       const tempNode = pts[0][2];
       if (!tempNode || pts.some(p => p[2] !== tempNode)) {
         warnings.push(`${ref} 的实测点须统一使用 Pad 或 Junction，已跳过`);
+        continue;
+      }
+      if (measuredMode === 'table') {
+        try {
+          const powerTable = sortedPowerPoints(pts.map(([t, p]) => [t, p]));
+          models[ref] = { enabled: true, kind: 'power_table', tempNode, tRef: 25, powerTable };
+        } catch (err) {
+          warnings.push(`${ref} ${err.message}，已跳过`);
+        }
         continue;
       }
       if (pts.length < 2) {

@@ -102,6 +102,13 @@ function pickDefaultMomentIndex(data) {
   return nMoments - 1;
 }
 
+// Keep scalar diagnostics and per-rail results, never binary pixel fields.
+function electricalSnapshot(data) {
+  const { fields, network, ...summary } = data;
+  if (Array.isArray(summary.networks)) summary.networks = summary.networks.map(electricalSnapshot);
+  return summary;
+}
+
 export class StateStore {
   constructor() {
     this.state = createInitialState();
@@ -454,6 +461,8 @@ export class StateStore {
       useEcuSettings(migrated);
     }
     delete migrated.savedSimulation;
+    delete migrated.savedElectrical;
+    delete migrated.workspace;
     this.state.projectRevision++;
     this.state.project = migrated;
     this.state.history = { undo: [], redo: [] };
@@ -465,6 +474,13 @@ export class StateStore {
     this.state.view.timelineSyncBound = Boolean(migrated.timelineSyncBound);
     if (savedSim && typeof savedSim === 'object' && savedSim.data) {
       this.restoreSavedSimulation(savedSim);
+    }
+    const saved = rawObj?.savedElectrical;
+    if (['dc', 'ampacity'].includes(saved?.action) && saved.data && typeof saved.data === 'object') {
+      Object.assign(this.state.electricalRuntime, {
+        action: saved.action, data: electricalSnapshot(saved.data),
+        stale: Boolean(saved.stale), solvedAt: saved.solvedAt || '已加载',
+      });
     }
     this.emit('project-loaded');
   }
@@ -521,20 +537,26 @@ export class StateStore {
     return true;
   }
 
-  serializeProject({ includeSimulation = false, maxFieldBytes = 24 * 1024 * 1024 } = {}) {
+  projectSnapshot({ includeSimulation = false, maxFieldBytes = 24 * 1024 * 1024 } = {}) {
     const out = {
       ...this.state.project,
       electrical: serializeElectricalConfig(this.state.project.electrical),
       timelineSyncBound: Boolean(this.state.view.timelineSyncBound),
     };
+    const runtime = this.state.electricalRuntime;
+    if (includeSimulation && runtime.data && ['dc', 'ampacity'].includes(runtime.action)) {
+      out.savedElectrical = {
+        action: runtime.action, data: electricalSnapshot(runtime.data),
+        stale: runtime.stale, solvedAt: runtime.solvedAt,
+      };
+    }
     if (includeSimulation && this.state.result.data) {
       const res = this.state.result;
       const cleanData = { ...res.data };
       delete cleanData.fieldData;
       // Never persist derived electrical pixel masks or dense Float32 maps in project JSON
       if (cleanData.electrical && typeof cleanData.electrical === 'object') {
-        const { fields: _f, network: _n, ...elMeta } = cleanData.electrical;
-        cleanData.electrical = elMeta;
+        cleanData.electrical = electricalSnapshot(cleanData.electrical);
       }
       const f32 = res.fieldData;
       const includeField = f32 instanceof Float32Array && f32.byteLength > 0 && f32.byteLength <= maxFieldBytes;
@@ -558,6 +580,11 @@ export class StateStore {
         fieldDataB64: includeField ? encodeFloat32Base64(f32) : '',
       };
     }
+    return out;
+  }
+
+  serializeProject(options) {
+    const out = this.projectSnapshot(options);
     return JSON.stringify(out, null, out.ecu ? 0 : 2);
   }
 }

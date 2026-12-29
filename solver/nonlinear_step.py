@@ -4,7 +4,7 @@ import scipy.sparse as sp
 
 from pcbthermal import fvm, memory
 import progress
-from physics_nonlinear import apply_nonlinear_state, eval_component_powers
+from physics_nonlinear import apply_nonlinear_state, eval_component_powers, table_feedback
 from thermal_ports import Bordered, extend
 
 
@@ -305,6 +305,8 @@ class PicardStepper:
         self._probing = False
         self._pending_accept = None
         self._power_warnings = ()
+        self._table_models = {name: m for name, m in (self.cfg.get('powerModels') or {}).items()
+                              if m.get('kind') == 'power_table' and m.get('enabled', True)}
         self._accelerator = None
         self._owns_accelerator = tree_backend is None
         self._last_backend_sig = None
@@ -369,7 +371,7 @@ class PicardStepper:
             self.system = K, C, Q, ground, border, cross
         # Multistage tables specify absolute W. Pulse and PWM scale the full model.
         absolute = self.data.get('runMode') == 'multistage'
-        power, _, warnings = eval_component_powers(self.data['sources'], self.cfg.get('powerModels'),
+        power, feedback, warnings = eval_component_powers(self.data['sources'], self.cfg.get('powerModels'),
                                             temp, self.unit, self.aux, self.ambient,
                                             scheduled_W=scale if absolute else None, transient=True)
         if not absolute:
@@ -377,7 +379,7 @@ class PicardStepper:
         if forced is not None:
             indices, values = forced
             power[indices] = values
-        self._power_warnings = warnings if warnings and np.any(power) else ()
+        self._power_warnings = warnings if warnings and np.any(scale) else ()
         hanging = signature = None
         K, C, Q, ground, border, cross = self.system
         rhs = Q @ power
@@ -389,7 +391,7 @@ class PicardStepper:
             heat, watts = self.joule(state, scale)
             rhs[:len(heat)] += heat
             power = np.append(power, watts)
-        return K, C, rhs, ground, border, power, cross, hanging, signature
+        return K, C, rhs, ground, border, power, cross, hanging, signature, feedback
 
     def _drop_probe(self):
         if self._probe_slot is not None:
@@ -656,7 +658,7 @@ class PicardStepper:
         for iteration in range(1, max(1, int(cfg.get('maxIter', 50))) + 1):
             self.log['iterations'] += 1
             film_state = (1 - weight) * before + weight * guess
-            K, C, source, ground, border, power, cross, hanging, signature = self._assemble(film_state, scale, forced)
+            K, C, source, ground, border, power, cross, hanging, signature, feedback = self._assemble(film_state, scale, forced)
             # Solve for the temperature increment to avoid cancellation at very small dt.
             rhs = source - K @ before[idx]
             if cross is not None:
@@ -749,6 +751,16 @@ class PicardStepper:
                     budget = meter(source, average, film_state[self.boundary], storage)
                 log = self.log
                 log['steps'] += 1
+                if self._table_models and not self._probing and np.any(scale):
+                    # Keep O(devices) data. Replacing the dict also lets the
+                    # adaptive clock roll back a rejected step by shallow copy.
+                    peaks = log.get('table_peaks', {})
+                    readings = table_feedback(self.data['sources'], self._table_models, feedback, power, self.aux)
+                    updates = {name: dict(row, sample_s=float(start + weight * dt))
+                               for name, row in readings.items()
+                               if row['power_W'] > peaks.get(name, {}).get('power_W', 0.)}
+                    if updates:
+                        log['table_peaks'] = {**peaks, **updates}
                 if self._power_warnings and not self._probing:
                     # The adaptive clock snapshots log with a shallow copy.
                     # Replace, never append to a list shared with a rejected step.

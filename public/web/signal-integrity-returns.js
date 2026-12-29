@@ -1,5 +1,6 @@
 import { formatValue } from './signal-integrity-core.js';
 import { createSignalDownloads } from './si-export.js';
+import { formValues, restoreForm } from './si-project.js';
 import { node, button, choices, pinSelect } from './signal-integrity-screen.js';
 
 export function returnRequest(net, drives, probes, settings) {
@@ -165,5 +166,31 @@ export function initReturns({ pane, run, changed, transfer }) {
       '请选择实际回流网');
     resetPorts();
   }
-  return { reset, busy(value) { busy = value; sync(); } };
+  function restoreDraft(saved) {
+    if (!saved) return;
+    restoreForm(form, saved.values);
+    net.value = saved.net || '';
+    const pins = board?.nets.find(n => n.name === net.value)?.pins ?? [];
+    let lost = !!saved.net && !net.value;
+    function rows(entries, build, max) {
+      if (!Array.isArray(entries) || !entries.length || entries.length > max) throw Error('共地矩阵端口数量无效');
+      return entries.map(row => {
+        const out = build();
+        for (const key of Object.keys(out)) {
+          if (key === 'current_A') out.current_A = Number.isFinite(row[key]) ? row[key] : '';
+          else if (row[key]) {
+            if (pins.some(p => p.id === row[key])) out[key] = row[key];
+            else lost = true;
+          }
+        }
+        return out;
+      });
+    }
+    drives = rows(saved.drives, newDrive, 16);
+    probes = rows(saved.probes, newProbe, 64);
+    draw();
+    return lost;
+  }
+  return { reset, busy(value) { busy = value; sync(); }, restoreDraft,
+    getDraft: () => structuredClone({ net: net.value, values: formValues(form), drives, probes }) };
 }

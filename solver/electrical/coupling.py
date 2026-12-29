@@ -482,6 +482,12 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         if _verification is not None:
             _verification.trial(ctx, load, result, summary)
         if not report:
+            if log.get('table_feedback'):
+                summary['table_feedback'] = log['table_feedback']
+                if transient.get('table_peaks'):
+                    summary['table_peaks'] = transient['table_peaks']
+                if transient.get('power_warnings'):
+                    summary['power_warnings'] = transient['power_warnings']
             return summary
         thermal_ctx = dict(
             net=ctx['net'],

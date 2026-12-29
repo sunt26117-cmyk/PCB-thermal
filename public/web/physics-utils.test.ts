@@ -7,6 +7,9 @@ import {
   checkThicknessClosure,
   computeHeatsinkEquivalent,
   parsePowerCsv,
+  parsePowerTable,
+  lookupPower,
+  totalHeatPower,
   shuntPowerInput,
   parseRdsOnTable,
   thermalInputs,
@@ -136,6 +139,42 @@ Q1_UH,125,6.0`;
   assert.ok(r2.models.Q1_UH.r2 > 0.9999);
   assert.equal(r2.models.Q1_UH.validMinC, 25);
   assert.equal(r2.models.Q1_UH.validMaxC, 125);
+});
+
+test('absolute P(T) lookup keeps nonlinear points, node, nonmonotonic losses and endpoints', () => {
+  const table = parsePowerTable('温度，功耗\n125，1.1\n25\t0.6\n85, 0.8\n150,0');
+  assert.deepEqual(table, [[25,.6],[85,.8],[125,1.1],[150,0]]);
+  assert.deepEqual(lookupPower(table, 25), {watts:.6,clamped:false});
+  assert.deepEqual(lookupPower(table, 85), {watts:.8,clamped:false});
+  assert.ok(Math.abs(lookupPower(table, 100).watts - .9125) < 1.e-12);
+  assert.deepEqual(lookupPower(table, 155), {watts:0,clamped:true});
+  assert.deepEqual(lookupPower(table, -10), {watts:.6,clamped:true});
+  for (const s of ['', '0,1', '0,1\n0,2', '20,1\n25,-1', '25,NaN\n50,1',
+    '25,0\n50,', '25,1\n50,1,2','-300,0\n50,1','25,1\n50,5001'])
+    assert.throws(() => parsePowerTable(s));
+  const csv = '器件,温度,功率,反馈节点\nQ,80,0.8,焊盘\nQ,0,0,Pad\nQ,120,1.4,Pad\nR,0,1,结温\nR,50,.3,Tj';
+  const { models, warnings } = parsePowerCsv(csv, 'table');
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(models.Q.powerTable, [[0,0],[80,.8],[120,1.4]]);
+  assert.equal(models.Q.kind, 'power_table');
+  assert.equal(models.Q.tempNode, 'Pad');
+  assert.equal(models.R.tempNode, 'Junction');
+  assert.throws(() => shuntPowerInput(7,3,models.Q));
+  for (const bad of ['Q,5,,Pad', 'Q,25,-1,Pad', 'Q,0,3,Pad', 'Q,3,1,Tj']) {
+    const partial = parsePowerCsv(csv + '\n' + bad, 'table');
+    assert.deepEqual(Object.keys(partial.models), ['R']);
+    assert.ok(partial.warnings.length);
+  }
+  assert.equal(parsePowerCsv('Ref,P0_W,Beta\nQ,0.3,0.002', 'table').models.Q.kind, 'beta');
+});
+
+test('coupled total includes distributed Joule heat exactly once', () => {
+  const electrical = {copper_W: .5};
+  for (const loads of [[1,2,.5], [1,2]]) {
+    assert.equal(totalHeatPower({nonlinear_log:{final_powers_W: loads}, electrical}, 2), 3.5);
+  }
+  assert.equal(totalHeatPower({power_W:[1.5,2]}, 2), 3.5);
+  assert.equal(totalHeatPower({nonlinear_log:{final_powers_W:[.5]}, electrical}, 0), .5);
 });
 
 test('power imports retain empty columns, feedback nodes and low-power coefficients', () => {

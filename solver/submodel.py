@@ -31,7 +31,7 @@ from thermal_ports import extend
 from pcbthermal import fvm, gerber, copper, memory
 from pcbthermal.geometry import part_weights
 from pcbthermal.model import Problem, Dielectric, ImportedCopper
-from physics_nonlinear import apply_nonlinear_state, eval_component_powers, has_nonlinear
+from physics_nonlinear import apply_nonlinear_state, eval_component_powers, has_nonlinear, table_feedback
 from nonlinear_step import (
     PicardStepper,
     solve_steady_picard,
@@ -1415,6 +1415,7 @@ def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
     out = {}
     out.update(steady_peak=observer.steady_peak, steady_probes=solved['steady'][0], t=[], probes_t=[], aux_t=[],
                solved_ports=solved['ports'])
+    out['table_feedback'] = (solved.get('nonlinear_log') or {}).get('table_feedback', {})
     if mode != 'steady':
         out.update(t=solved['t'], probes_t=[row[0] for row in solved['z']],
                    transient_board_peak_C=observer.transient_peak.board,
@@ -1498,13 +1499,13 @@ def _run_local_submodel_pass(
                 net_f, base_state_f, T_layers_C, sub_d, master_board=master_board,
                 shell_in_C=shell_in_steady_C, air_C=amb + global_res['steady_aux'].get('Air', 0.0)
             )
-            powers_sub, _, _ = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
+            powers_sub, temps, warnings = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
             # Re-assemble and re-factorize K_II on every Picard iteration (Rule #1!)
             K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
             Q_I = (Q_sys @ powers_sub)[idx_I]
             rhs = Q_I - K_IB @ theta_B_steady
             theta_I_new = fvm.direct_solve(K_II, rhs)
-            return dict(theta_new=theta_I_new, powers=powers_sub, Q_I=Q_I)
+            return dict(theta_new=theta_I_new, powers=powers_sub, Q_I=Q_I, fb_temps=temps, power_warnings=warnings)
 
         def _local_picard_conv(relaxed_theta_I, _powers, dT, dP, step_info):
             nonlocal picard
@@ -1536,6 +1537,9 @@ def _run_local_submodel_pass(
                 tol_T, tol_P, budget['error_W'], budget['input_W'],
             )
         picard['peak_C'] = pic_res['peak_C']
+        picard['power_warnings'] = pic_res['info']['power_warnings']
+        picard['table_feedback'] = table_feedback(sub_d['sources'], p_models, pic_res['info']['fb_temps'],
+                                                  steady_powers_sub, aux_map)
         picard['thermal_status'] = pic_res['status']
         if is_fuse_status(pic_res['status']) or pic_res['status'] == 'non_finite':
             picard['converged'] = False
@@ -2480,6 +2484,14 @@ def _run_submodel_ui_pure(d, sub_cfg):
             if extra['status'] != 'converged' and not is_fuse_status(log['status']):
                 log['status'] = extra['status']
             log['final_powers_W'] = main['power_W']
+            for i in other['window']['in_source_indices']:
+                name = d['sources'][i][0]
+                if name in extra.get('table_feedback', {}):
+                    log.setdefault('table_feedback', {})[name] = extra['table_feedback'][name]
+                    peaks = log.setdefault('table_peaks', {})
+                    peaks.pop(name, None)
+                    if name in extra.get('table_peaks', {}):
+                        peaks[name] = extra['table_peaks'][name]
         if part.get('verdict') == 'undetermined' or (part.get('verdict') == 'exceeded' and main.get('verdict') == 'pass'):
             main['verdict'] = part['verdict']
             main['verdict_label'] = part['verdict_label']
@@ -2670,6 +2682,18 @@ def _pack_window(d, raw, include_global=True):
             eff_h=global_res.get('eff_h_steady') or {},
             final_powers_W=[round(v, 4) for v in final_powers],
         )
+        lookups = {**global_res.get('table_feedback', {}), **local_res['picard'].get('table_feedback', {})}
+        if lookups:
+            nl_log['table_feedback'] = lookups
+            if run_mode != 'steady':
+                coarse = (global_res.get('transient') or {}).get('table_peaks', {})
+                fine = (local_res.get('transient') or {}).get('table_peaks', {})
+                local_names = local_res['picard'].get('table_feedback', {})
+                nl_log['table_peaks'] = {**{k:v for k,v in coarse.items() if k not in local_names}, **fine}
+            for block in (local_res['picard'], global_res.get('transient'), local_res.get('transient')):
+                for warning in (block or {}).get('power_warnings', ()):
+                    if warning not in raw['notes']:
+                        raw['notes'].append(warning)
 
     t_lim = float((d.get('nonlinear') or {}).get('tLimitC', 175.0))
     has_tj = any(nm.startswith('Tj_') for nm in aux_names)
