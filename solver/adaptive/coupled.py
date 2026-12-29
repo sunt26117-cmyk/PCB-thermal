@@ -85,6 +85,7 @@ class CoupledNetwork(Network):
         self.display = None
         self._fixed_faces = None
         self._mapped_faces = None
+        self.aggregate_steady = False
 
     def finalize_fixed_pulse(self):
         """Retain just the hanging-face data for a single, already mapped pulse.
@@ -106,9 +107,13 @@ class CoupledNetwork(Network):
         # Shell and ECU extensions still route them to separate nodes.
         if not self.boundary.enclosed:
             self.boundary.air = self.boundary.radiation = None
-        # thermal_ports.extend starts every trial by calling net.K.tocsc().
-        # Own exactly that representation, after retiring the assembly arrays.
-        self.K = self.K.tocsc()
+        # The board-only PCG path consumes the original CSR on every trial.
+        # All other callers still use the CSC produced by thermal_ports.extend.
+        if self.aggregate_steady:
+            self.K = self.K.tocsr()
+            self.K.sort_indices()
+        else:
+            self.K = self.K.tocsc()
         # Only the new private thermal copy is retired. The original DC
         # topology remains owned by the circuit through all Picard trials.
         if hasattr(self.mesh, 'patch_status'):
@@ -171,7 +176,31 @@ class CoupledNetwork(Network):
         self.boundary = Boundary(self, data, pads)
         self.g_heatsink = self.boundary.sink
         self.g_amb = self.boundary.ground
-        self.K += sp.diags((self.g_amb-self.g).ravel(), format='csr')
+        # The assembled links already passed the per-component anchor test.
+        # Only a finite nonnegative diagonal addition preserves that proof.
+        # A reduced contact or an external thermal port still needs a rescan.
+        self.anchors_preserved = bool(self.aggregate_steady and np.isfinite(self.g_amb).all()
+                                      and np.all(self.g_amb >= self.g))
+        if self.aggregate_steady and not self.anchors_preserved:
+            # When a film weakens, positive vertical links through a connected
+            # stack and a positive ground per column give a cheaper proof.
+            layers = self.C.shape[0]
+            pairs = self.links.layer_pairs
+            graph = sp.csr_matrix((np.ones(len(pairs)), pairs.T), shape=(layers, layers))
+            self.anchors_preserved = bool(
+                np.isfinite(self.g_amb).all() and np.all(self.g_amb >= 0)
+                and np.all(self.g_amb.sum(axis=0) > 0) and np.all(self.links.vertical > 0)
+                and sp.csgraph.connected_components(graph, directed=False, return_labels=False) == 1)
+        if self.aggregate_steady:
+            # The private pre-mapping Laplacian owns a positive diagonal.
+            # Updating existing slots saves a full CSR copy on large boards.
+            diagonal = self.K.diagonal()
+            if not np.all(diagonal > 0) or not np.isfinite(diagonal).all():
+                raise ValueError('聚合稳态热矩阵缺少正对角元')
+            diagonal += (self.g_amb-self.g).ravel()
+            self.K.setdiag(diagonal)
+        else:
+            self.K += sp.diags((self.g_amb-self.g).ravel(), format='csr')
         self.g = self.g_amb
 
 
@@ -319,6 +348,33 @@ def _via_targets(cfg, vias, max_extra, meta):
     return tuple((vias[i].x, vias[i].y, radius * 1e-3) for i in ids)
 
 
+def aggregate_eligible(problem, d):
+    """A fixed, bare, board-only steady load with a shared 64-bit CSR."""
+    el = d.get('electrical') or {}
+    cfg = d.get('adaptive_mesh') or el.get('adaptive_mesh') or {}
+    nl = d.get('nonlinear') or {}
+    supported = (cfg.get('aggregate_steady') is True and cfg.get('solver') == 'cg'
+            and np.dtype(np.intp).itemsize == 8 and d.get('mode') == 'load'
+            and d.get('runMode') == 'steady' and d.get('fields') is False
+            and el.get('thermal_mode') == 'smart' and el.get('action') in ('coupled', 'ampacity')
+            and (d.get('environment') or {}).get('mode', 'bare') == 'bare'
+            and not any(d.get(k) for k in ('packages', 'packagePaths', 'heatsinkBlocks', 'pads', 'ecu'))
+            and not el.get('save_stage_data') and not cfg.get('source_patch_detail')
+            and not nl.get('autoNaturalConv') and not (nl.get('radiation') or {}).get('enabled')
+            and not (nl.get('copperK') or {}).get('enabled')
+            and not problem.board.mesh_rings and problem.board.h_top + problem.board.h_bottom > 0)
+    if not supported:
+        return False
+    from .aggregation import aligned_rectangle
+    level, extra = cfg.get('max_level', 2), cfg.get('max_extra_level', 2)
+    if not isinstance(level, int) or not 0 <= level <= 8 or extra not in (0, 1, 2):
+        return False
+    fine, _ = raster_fine_cells(problem, d['cell'], level, extra, coarse=cfg.get('coarse_raster', True))
+    extent = np.array([problem.board.width, problem.board.height])
+    base = np.maximum(1, np.ceil(extent/(fine*.001) - 1e-10).astype(np.int64))
+    return bool(aligned_rectangle(tuple(base[::-1]), extent/base, 1 << level))
+
+
 def mesh_costs(problem, d, circuit, info):
     """Use the same pre-assembly accounting for V24 and the live solver."""
     board = problem.board
@@ -333,6 +389,14 @@ def mesh_costs(problem, d, circuit, info):
     if d.get('fields') is not False and not d.get('checkOnly'):
         overhead += info['nx']*info['ny']*board.layers*48
     per_node = 1152 + 24*len(d['sources'])
+    if aggregate_eligible(problem, d):
+        # Stage estimate for one CSR and one unit array. This path avoids
+        # the CSC/CG copies, level-zero AMG copy and boxed heat capacities.
+        # Per node, allow 3 x 128 B for the graph, diagonal update and
+        # sparse assembly, 256 B for links, 256 B for thermal vectors.
+        # Mesh, copper and circuit reservations are unchanged. Check actual
+        # process RSS again before constructing and using the coarse solver.
+        per_node = 3*128 + 256 + 256 + 8*len(d['sources'])
     if (nl.get('copperK') or {}).get('enabled'):
         per_node += 512  # copper link work arrays and sparse Laplacian
     layers = board.layers + sum(laminate.n_for_gap(dz, *laminate.parameters())-1
@@ -469,6 +533,14 @@ def prepare(problem, d, circuit, info, artwork):
             info.setdefault('notes', []).append('热源局部重采样未启用，沿用原网格。'+reason)
     if detail:
         meta['source_edge_detail'] = mesh.source_edge_detail
+    aggregate = aggregate_eligible(problem, d)
+    if aggregate:
+        from .aggregation import aligned_rectangle
+        if (not aligned_rectangle(mesh.shape, mesh.pitch, mesh.root_size)
+                or mesh.cover is not None or mesh.face_aperture is not None
+                or (mesh.omitted_faces is not None and np.size(mesh.omitted_faces))
+                or mesh.residual_multi_island):
+            raise ValueError('聚合稳态要求方形像素、完整矩形板域和无残余铜岛的对齐网格')
     stage('tree', '统计整板参考自由度')
     residual_message = residual_tier_check(mesh, getattr(circuit, 'net_tier', 'power'))
     if residual_message:
@@ -534,6 +606,11 @@ def prepare(problem, d, circuit, info, artwork):
             info.setdefault('notes', []).append(f'内存预算限制，过孔局部加密实际额外等级为 {mesh.extra_level}')
     stage('budget', '计算共享边铜宽并装配热矩阵')
     net = CoupledNetwork(problem, mesh, iterative, (info['ny'], info['nx']))
+    if cfg.get('aggregate_steady') is True:
+        net.aggregate_steady = aggregate
+        meta['aggregate_steady'] = net.aggregate_steady
+        if not net.aggregate_steady:
+            meta['aggregation_reason'] = 'requires_fixed_bare_steady_cg'
     if (not iterative and solver == 'auto' and cg_est < limit and el.get('large_board_cpu') is True
             and not enclosed and not path_count and not d.get('heatsinkBlocks')):
         # Restored CPU projects need not have the older fast_pulse_cpu switch
@@ -546,6 +623,10 @@ def prepare(problem, d, circuit, info, artwork):
             meta.update(solver='cg', auto_reason='large_pulse_amgcl')
     stage('assembly', '映射边界与器件热源')
     net.attach_boundary(d, pads)
+    if net.aggregate_steady:
+        meta['anchors_preserved'] = net.anchors_preserved
+        if net.boundary.enclosed or net.boundary.variable or net.boundary.law is not None:
+            raise ValueError('聚合稳态仅支持固定裸板热导和边界')
     unit, probes = _ports(net, d, info)
     stage('ports', '映射电网络功耗')
     meta.update(candidate_nodes=net.C.size, dof_ratio=net.C.size/meta["reference_nodes"])

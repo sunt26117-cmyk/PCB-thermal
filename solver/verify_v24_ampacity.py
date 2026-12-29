@@ -178,6 +178,12 @@ class TrialAudit(v24.Audit):
         if self.smart:
             mesh = net.mesh
             x, y = (mesh.origin[cell]+.5*mesh.size[cell])*mesh.pitch*1000
+            if d['electrical']['adaptive_mesh'].get('aggregate_steady'):
+                preconditioner = result.get('cg_preconditioner') or {}
+                out['preconditioner'] = preconditioner
+                require(net.aggregate_steady and preconditioner.get('smoother') == 'aggregation'
+                        and preconditioner.get('method') == 'amg' and not preconditioner.get('fallback'),
+                        'Required fixed aggregation preconditioner was not used')
         else:
             row, col = divmod(cell, net.nx)
             x, y = (col+.5)*net.dx*1000, (row+.5)*net.dy*1000

@@ -827,6 +827,7 @@ def _large_steady_cpu_stats(d, context, observer):
     # GPU and automatic selections apply to the transient solver. Steady
     # iterations are CPU-only, independent of those pulse settings.
     if (cfg.get('large_board_cpu') is not True or d.get('runMode') != 'steady'
+            or getattr(net, 'aggregate_steady', False)
             or observer is not None or context.get('joule') is None
             or not hasattr(net, 'mesh') or not net.iterative):
         return None
@@ -1002,7 +1003,17 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         apply_nonlinear_state(net, base_state, T0_layers, d)
 
     def build_system(Q_board_unit, power_vec=None):
-        K_sys, C_sys, Q_sys, amb_g, aux_idx, bdr = extend(net, d, Q_board_unit.copy(), info)
+        if getattr(net, 'aggregate_steady', False):
+            # Shared immutable board columns. The matrix product below owns
+            # the mutable RHS. No package, block or shell rows were requested.
+            from adaptive.coupled import aggregate_eligible
+            if not aggregate_eligible(net.problem, d) or not net.iterative or net._mapped_faces is None:
+                raise ValueError('分层聚合仅可用于已映射的固定裸板稳态 CG')
+            K_sys, C_sys, Q_sys = net.K, net.C.ravel(), Q_board_unit
+            amb_g, aux_idx, bdr = net.g_amb.ravel(), [], 0
+            info['aux_names'] = []
+        else:
+            K_sys, C_sys, Q_sys, amb_g, aux_idx, bdr = extend(net, d, Q_board_unit.copy(), info)
         if power_vec is not None:
             Q_col = Q_sys @ power_vec.reshape(-1, 1)
         elif d['mode'] == 'load':
@@ -1045,7 +1056,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 and K.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8):
             context['thermal_factor'].begin_fixed_steady()
     # Check that every active thermal connected component has at least one dissipation anchor.
-    if not np.all(ambient_g > 0):
+    anchored = (adaptive and getattr(net, 'aggregate_steady', False)
+                and getattr(net, 'anchors_preserved', False) and not border and K is net.K)
+    if not anchored and not np.all(ambient_g > 0):
         if adaptive:
             _, component = sp.csgraph.connected_components(K, directed=False)
             check(np.all(np.bincount(component, weights=ambient_g) > 0),

@@ -9,7 +9,7 @@ on:
         description: Grid to run
         default: all
         type: choice
-        options: [all, coarse, fine, edge, patch, paired-patch, paired-edge]
+        options: [all, coarse, fine, edge, patch, paired-patch, paired-edge, matched]
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ permissions:
 jobs:
   search:
     runs-on: windows-2022
-    timeout-minutes: 180
+    timeout-minutes: ${{ matrix.grid == 'matched' && 335 || 180 }}
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +40,32 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - run: python -m pip install -r desktop/requirements.txt
+      - name: Check compact assembly, symmetry, guard failures and two independent searches
+        if: matrix.grid == 'matched'
+        shell: pwsh
+        run: |
+          python -B solver/verify_compact_assembly.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_aggregation.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_v24_aggregate.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_v24_aggregate.py --output matched
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.grid == 'matched'
+        with:
+          name: v24-matched
+          path: matched/*.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.grid == 'matched'
+        with:
+          name: v24-matched-fields
+          path: matched/*.npy
+          if-no-files-found: warn
       - name: Check the trial audit and run the production current search
+        if: matrix.grid != 'matched'
         shell: pwsh
         run: |
           python -B solver/verify_v24_ampacity.py --self-test
@@ -52,6 +77,7 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Require a bounded interval with audited load and thermal balance
+        if: matrix.grid != 'matched'
         shell: python
         run: |
           import json, os
@@ -72,7 +98,7 @@ jobs:
           if paired:
               print('Paired engineering criteria', report['engineering_pass'], report['candidate_vs_baseline'])
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && matrix.grid != 'matched'
         with:
           name: v24-${{ matrix.grid }}
           path: v24-${{ matrix.grid }}.json

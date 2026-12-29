@@ -5,6 +5,7 @@ import subprocess
 import sys
 from time import process_time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import scipy.sparse as sp
@@ -13,7 +14,8 @@ from adaptive import assembly
 from adaptive.coupled import CoupledNetwork
 from adaptive.quadtree import Mesh, build
 from adaptive.recovery import gradient_operators
-from pcbthermal import memory
+from electrical.barrel import BarrelModel
+from pcbthermal import copper, memory
 from pcbthermal.model import Problem
 from stage_archive import matrix_hash
 
@@ -85,8 +87,8 @@ def check_anchors():
         with np.testing.assert_raises_regex(ValueError, 'Unanchored'):
             method(links, faces, ground)
     ground[2, 3] = 2.
-    for u, v in [([], []), ([0], [16]), ([0, 0], [16, 16]), ([0], [6])]:
-        # Single parallel link, repeated barrels and a non-column link.
+    for u, v in [([], []), ([0], [16]), ([0, 0], [16, 16]), ([0], [6]), ([0, 0], [0, 0])]:
+        # Single parallel link, repeated barrels, a non-column link and self-loops.
         links.vias = (np.array(u, dtype=int), np.array(v, dtype=int), np.arange(1., len(u)+1))
         expected = reference(links, faces, ground)
         actual = compact(links, faces, ground)
@@ -100,6 +102,68 @@ def check_anchors():
     print('PASS disconnected anchors, coincident links, cross-column fallback and invalid conductances')
 
 
+def check_parallel_order():
+    """Repeated, reversed and dielectric-parallel links with disparate weights."""
+    cells = 12
+    faces = np.column_stack((np.arange(cells-1), np.arange(1, cells), np.zeros(cells-1, dtype=int)))
+    rng = np.random.default_rng(731)
+    for count in (2, 3, 16, 97):
+        i, j = [], []
+        for a, b, column in ((0, 4, 3), (4, 0, 3), (0, 1, 3), (2, 3, 11), (6, 3, 0)):
+            i.extend([a*cells+column]*count)
+            j.extend([b*cells+column]*count)
+        order = rng.permutation(len(i))
+        via = (np.array(i)[order], np.array(j)[order], 10.**rng.uniform(-19., -1., len(i)))
+        links = fixture(cells, faces, via)
+        ground = np.zeros_like(links.capacity)
+        ground[0] = .001
+        expected = reference(links, faces, ground)
+        with patch.object(assembly, 'conductance_matrix', side_effect=AssertionError('whole graph')):
+            compare(expected, compact(links, faces, ground))
+    print('PASS repeated via sums in both directions and on dielectric links')
+
+
+def _barrel_map(net):
+    """Project each barrel load through the same records used by the DC solver."""
+    mesh, p = net.mesh, net.problem
+    layers = p.board.layers
+    rows, barrels = [], []
+    for k, via in enumerate(p.vias):
+        pixel = np.floor([via.x, via.y]/mesh.pitch).astype(int)
+        inside = (mesh.origin <= pixel) & (pixel < mesh.origin+mesh.size[:, None])
+        cell, = np.flatnonzero(inside.all(axis=1))
+        rows.extend(cell+np.arange(layers)*len(mesh.size))
+        barrels.append((k, via, k*layers+np.arange(layers)))
+    size = len(rows)
+    mapping = sp.csr_matrix((np.ones(size), (rows, np.arange(size))), shape=(net.C.size, size))
+    circuit = SimpleNamespace(mapping=mapping, barrels=barrels, foil_count=0, size=size)
+    wall = BarrelModel(circuit, net)
+    np.testing.assert_allclose(circuit.mapping.sum(axis=0), 1., atol=1.e-12, rtol=0.)
+    return matrix_hash(circuit.mapping), wall.h, wall.gap, wall.contact
+
+
+def check_pixel_footprints():
+    """A local 25 um refinement leaves the other hole on 100 um cells."""
+    p = Problem.new(3.2, 2., 4)
+    p.imported = copper.imported_from_rasters(np.full((4, 80, 128), 255, dtype=np.uint8), .025)
+    p.add_via(1.4, .85, .25)
+    p.add_via(.35, .35, .1)
+    m = build(p, .2, 1, 2, allow_coarse_raster=True, via_targets=((.35e-3, .35e-3, .125e-3),))
+    with patch.object(assembly, '_stack_matrix',
+                      lambda i, j, g, ground, links: assembly.conductance_matrix(i, j, g, ground.ravel())):
+        original = CoupledNetwork(p, m, True, m.shape)
+    with patch.object(assembly, 'conductance_matrix', side_effect=AssertionError('whole graph')):
+        net = CoupledNetwork(p, m, True, m.shape)
+    vi, vj, _ = net.links.vias
+    pairs = len(set(zip(vi, vj)))
+    assert 0 < pairs < len(vi) and len(net.links.via_records) == 2
+    compare((original.start, original.end, original.G, original.K), (net.start, net.end, net.G, net.K))
+    for old, new in zip(_barrel_map(original), _barrel_map(net)):
+        np.testing.assert_array_equal(old, new)
+    print('PASS repeated pixel footprints and barrel map', net.C.size, 'rows,',
+          len(vi), 'via links,', pairs, 'unique pairs, K', matrix_hash(net.K))
+
+
 def measure(mode):
     n = 350
     cells = n*n
@@ -108,14 +172,36 @@ def measure(mode):
                              np.r_[ids[:, 1:].ravel(), ids[1:].ravel()],
                              np.repeat([0, 1], n*(n-1))))
     via = np.arange(0, cells, 400)
-    links = fixture(cells, faces, (via, via+cells, np.full(len(via), .02)))
+    repeated = mode in ('via_full', 'via_stream')
+    if repeated:
+        # Synthetic four-leaf footprints, 16 pixel contributions per leaf.
+        # All six pairs of copper layers share the same 307 footprints.
+        pixels = np.repeat(via, 64) + np.tile(np.repeat(np.arange(4), 16), len(via))
+        a, b = np.triu_indices(4, 1)
+        weights = np.random.default_rng(43).uniform(.5, 1.5, (len(via), 64))
+        weights *= .02/weights.sum(axis=1, keepdims=True)
+        vias = ((a[:, None]*cells+pixels).ravel(), (b[:, None]*cells+pixels).ravel(),
+                np.tile(weights.ravel(), len(a)))
+    else:
+        vias = (via, via+cells, np.full(len(via), .02))
+    links = fixture(cells, faces, vias)
     ground = np.zeros_like(links.capacity)
     ground[0] = .001
     start = process_time()
-    i, j, g, matrix = (compact if mode == 'compact' else reference)(links, faces, ground)
+    if repeated:
+        # The old duplicate fallback already used int32 endpoints. Isolate
+        # just the change in matrix assembly, in separate fresh processes.
+        i, j, g = assembly._edge_arrays(links, faces)
+        if mode == 'via_full':
+            matrix = assembly.conductance_matrix(i, j, g, ground.ravel())
+        else:
+            with patch.object(assembly, 'conductance_matrix', side_effect=AssertionError('whole graph')):
+                matrix = assembly._stack_matrix(i, j, g, ground, links)
+    else:
+        i, j, g, matrix = (compact if mode == 'compact' else reference)(links, faces, ground)
     elapsed = process_time()-start
     peak = memory.peak_rss_bytes()
-    print(json.dumps(dict(method=mode, nodes=ground.size, links=len(g), nnz=matrix.nnz,
+    print(json.dumps(dict(method=mode, nodes=ground.size, links=len(g), via_links=len(vias[0]), nnz=matrix.nnz,
                           index_bytes=i.nbytes+j.nbytes, peak_bytes=peak, cpu_s=elapsed,
                           matrix_hash=matrix_hash(matrix))))
 
@@ -228,8 +314,10 @@ def benchmark(modes):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bench', action='store_true')
+    parser.add_argument('--bench-vias', action='store_true', help='Compare repeated vias in fresh processes')
     parser.add_argument('--q3', action='store_true', help='Also check the real Q3 raster in the repository')
-    parser.add_argument('--child', choices=('reference', 'compact', 'full', 'selected'), help=argparse.SUPPRESS)
+    parser.add_argument('--child', choices=('reference', 'compact', 'full', 'selected', 'via_full', 'via_stream'),
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.child in ('full', 'selected'):
         measure_gradients(args.child)
@@ -238,9 +326,13 @@ if __name__ == '__main__':
     else:
         board_cases()
         check_anchors()
+        check_parallel_order()
+        check_pixel_footprints()
         check_gradients()
         if args.q3:
             check_q3()
         if args.bench:
             benchmark(('reference', 'compact'))
             benchmark(('full', 'selected'))
+        if args.bench_vias:
+            benchmark(('via_full', 'via_stream'))

@@ -54,6 +54,49 @@ def _edge_arrays(links, faces):
     return start, end, g
 
 
+def _parallel_via_sums(i, j, g, via, cells, blocks):
+    """Recover the original directed CSR sums for repeated via endpoints.
+
+    A footprint can visit the same pair of leaves several times. The full
+    graph sums duplicate entries in each directed row before adding its
+    transpose. CSR column sorting can reorder ties, so that sum depends on
+    the *entire* outgoing row, including its XY and dielectric neighbours.
+    """
+    u, v = i[via:], j[via:]
+    if not len(u):
+        return None
+    n = len(blocks)*cells
+    keys = np.minimum(u, v).astype(np.int64)*n + np.maximum(u, v)
+    pairs, counts = np.unique(keys, return_counts=True)
+    repeated = pairs[counts > 1]
+    if not len(repeated):
+        return None
+    a, b = np.divmod(repeated, n)
+    del keys, pairs, counts, repeated
+    source, target = np.r_[a, b], np.r_[b, a]
+    values = np.empty(len(source), dtype=g.dtype)
+    # Even on a dense via array, only rebuild outgoing rows of one layer.
+    # Filtering preserves the original COO order and all column numbers.
+    for k, (outgoing, _) in enumerate(blocks):
+        first = k*cells
+        hit = (source >= first) & (source < first+cells)
+        if not hit.any():
+            continue
+        rows, local = np.unique(source[hit], return_inverse=True)
+        wanted = np.zeros(cells, dtype=bool)
+        wanted[rows-first] = True
+        pieces = []
+        for part in outgoing:
+            take = wanted[i[part]-first]
+            pieces.append(part.start + np.flatnonzero(take) if isinstance(part, slice) else part[take])
+        keep = np.concatenate(pieces)
+        row = np.searchsorted(rows, i[keep])
+        directed = sp.csr_matrix((g[keep], (row, j[keep])), shape=(len(rows), n))
+        values[hit] = np.asarray(directed[local, target[hit]]).ravel()
+        del directed, keep, row, pieces
+    return a, b, values[:len(a)] + values[len(a):]
+
+
 def _stack_matrix(i, j, g, ground, links):
     """Stream one layer of CSR rows at a time, using the shared XY graph.
 
@@ -68,11 +111,8 @@ def _stack_matrix(i, j, g, ground, links):
     pairs = links.layer_pairs
     vi, vj, _ = links.vias
     # Keep the general assembly for shallow boards and unusual via graphs.
-    # With distinct via pairs, at most one via and one dielectric link
-    # coincide. More parallel terms need the reference summation order.
     if (layers < 4 or not cells or len(pairs) != layers-1 or
-            (len(vi) and (np.any(vi % cells != vj % cells) or
-                          len(np.unique(vi.astype(np.int64)*n + vj)) != len(vi)))):
+            (len(vi) and (np.any(vi % cells != vj % cells) or np.any(vi == vj)))):
         return conductance_matrix(i, j, g, ground.ravel())
     chain = sp.csr_matrix((np.ones(len(pairs)), pairs.T), shape=(layers, layers))
     if sp.csgraph.connected_components(chain, directed=False, return_labels=False) != 1:
@@ -85,16 +125,7 @@ def _stack_matrix(i, j, g, ground, links):
         raise ValueError('Unanchored thermal component')
     del xy, labels
 
-    capacity = n + 2*len(g)
-    dtype = np.int32 if capacity <= np.iinfo(np.int32).max else np.int64
-    indices = np.empty(capacity, dtype=dtype)
-    data = np.empty(capacity, dtype=g.dtype)
-    indptr = np.empty(n+1, dtype=dtype)
-    indptr[0] = 0
-    local = np.arange(cells+1, dtype=dtype)
-
-    def row_block(k):
-        first = k*cells
+    def edge_blocks(k):
         planar = slice(k*faces, (k+1)*faces)
         from_k = [planar]
         to_k = [planar]
@@ -106,12 +137,35 @@ def _stack_matrix(i, j, g, ground, links):
                 to_k.append(slice(a, a+cells))
         from_k.append(via + np.flatnonzero(vi//cells == k))
         to_k.append(via + np.flatnonzero(vj//cells == k))
+        return from_k, to_k
+
+    blocks = [edge_blocks(k) for k in range(layers)]
+    parallel = _parallel_via_sums(i, j, g, via, cells, blocks)
+    capacity = n + 2*len(g)
+    dtype = np.int32 if capacity <= np.iinfo(np.int32).max else np.int64
+    indices = np.empty(capacity, dtype=dtype)
+    data = np.empty(capacity, dtype=g.dtype)
+    indptr = np.empty(n+1, dtype=dtype)
+    indptr[0] = 0
+    local = np.arange(cells+1, dtype=dtype)
+
+    def row_block(k):
+        first = k*cells
+        from_k, to_k = blocks[k]
         rows = np.concatenate([i[b] for b in from_k] + [j[b] for b in to_k])
         rows -= first
         cols = np.concatenate([j[b] for b in from_k] + [i[b] for b in to_k])
         values = np.concatenate([g[b] for b in from_k + to_k])
         adj = sp.csr_matrix((values, (rows, cols)), shape=(cells, n))
         del rows, cols, values
+        if parallel is not None:
+            # Replace only existing entries, before computing the diagonal.
+            # A single via plus a dielectric link needs no special handling.
+            u, v, sums = parallel
+            for source, target in ((u, v), (v, u)):
+                hit = (source >= first) & (source < first+cells)
+                if hit.any():
+                    adj[source[hit]-first, target[hit]] = sums[hit]
         degree = np.asarray(adj.sum(axis=1)).ravel()
         diag = sp.csr_matrix((degree + ground[k], first + local[:-1], local), shape=adj.shape)
         return diag - adj

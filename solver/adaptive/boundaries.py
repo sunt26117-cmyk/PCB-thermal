@@ -292,6 +292,30 @@ class FrozenFactor:
             pass
 
     def _setup_amg(self, matrix):
+        if not self.border and getattr(self.net, 'aggregate_steady', False):
+            # Guard the live footprint at every phase of the reduced setup.
+            # An unavailable or invalid coarse operator cannot change K.
+            from .aggregation import build
+            report = self.cg_info['aggregation'] = {}
+            try:
+                self.preconditioner = build(self.net, matrix, report)
+                self.cg_info.update(method='amg', smoother='aggregation',
+                                    setup_s=report['setup_s'], setup_peak_bytes=report['setup_peak_bytes'])
+            except InvalidThermalOperator:
+                self.close()
+                raise
+            except (ImportError, MemoryError, RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+                self.preconditioner = None
+                self.cg_info['fallback'] = 'aggregation_unavailable'
+                report['reason'] = str(exc)[:200]
+            if self.preconditioner is None:
+                safe, check = memory.check_desktop_budget(
+                    'aggregation_jacobi', memory.process_rss_bytes() + 112*matrix.shape[0])
+                report['jacobi_budget'] = check
+                if not safe:
+                    self.close()
+                    raise memory.MemoryGuardError('聚合与对角 CG 均超出内存预算')
+            return
         # Reserve hierarchy, setup workspaces and the retained finest operator.
         required = memory.process_rss_bytes() + 160*matrix.nnz + 192*matrix.shape[0]
         ok, check = memory.check_desktop_budget('amg_setup', required)
@@ -609,7 +633,7 @@ class FrozenFactor:
         with fvm.mkl_threads(1):
             if not trial and not self.cg_info:
                 self.cg_info['method'] = 'jacobi'
-                if large:
+                if large or getattr(self.net, 'aggregate_steady', False):
                     self._setup_amg(matrix)
                 if self.preconditioner is None:
                     self.cg_info['method'] = 'jacobi'

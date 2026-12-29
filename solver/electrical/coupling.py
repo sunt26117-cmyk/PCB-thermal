@@ -360,6 +360,19 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         # All electrical networks have already projected their barrel records.
         # Ampacity repeats solve_prepared on this map without remapping it.
         meta['compact_steady'] = ctx['net'].finalize_fixed_steady()
+        if getattr(ctx['net'], 'aggregate_steady', False):
+            if not meta['compact_steady']:
+                from pcbthermal import memory
+                raise memory.MemoryGuardError('未能释放稳态四叉树装配缓存')
+            # Mapping and the independent geometry audit have consumed the
+            # thermal labels. Never release the DC topology or its masks.
+            mesh = ctx['net'].mesh
+            private = getattr(circuit, '_verification_thermal_topology', None)
+            if (private is not None and getattr(mesh, 'raster_topology', None) is private
+                    and private is not circuit.topology.raster_topology):
+                del circuit._verification_thermal_topology
+                mesh.raster_topology = None
+            del private
     if progress.is_active():
         progress.emit_now(
             thermal_mesh=mesh_mode,
