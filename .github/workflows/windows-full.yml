@@ -1,0 +1,200 @@
+name: Windows x64 full build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: '1'
+      PYTHONUNBUFFERED: '1'
+      PCB_THERMAL_NATIVE_64BIT: '1'
+      PCB_THERMAL_DISABLE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path windows-full/evidence | Out-Null
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -r desktop/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --only-binary=:all: --no-deps --target windows-full/cuda -r desktop/requirements-gpu.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --only-binary=:all: --target windows-full/cad -r desktop/requirements-cad.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python -VV | Set-Content -Encoding utf8 windows-full/evidence/python.txt
+          git rev-parse HEAD | Set-Content -Encoding utf8 windows-full/evidence/source.txt
+          python -m pip list --format=freeze | Set-Content -Encoding utf8 windows-full/evidence/python-packages.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip list --path windows-full/cuda --format=freeze | Set-Content -Encoding utf8 windows-full/evidence/cuda-packages.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip list --path windows-full/cad --format=freeze | Set-Content -Encoding utf8 windows-full/evidence/cad-packages.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and exercise the native CPU libraries
+        shell: cmd
+        working-directory: desktop/amgcl
+        run: |
+          set "REV=99a44ca31adb3434c043e35838d824e642b77de5"
+          git init -q amgcl || exit /b 1
+          git -C amgcl fetch --depth=1 https://github.com/ddemidov/amgcl.git %REV% || exit /b 1
+          git -C amgcl checkout --detach %REV% || exit /b 1
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DAMGCL_NO_BOOST /DNDEBUG /I amgcl /LD amg_cpu.cpp /Fe:amg_cpu.dll || exit /b 1
+          cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DNDEBUG /LD raster_cpu.cpp /Fe:raster_cpu.dll || exit /b 1
+          git -C amgcl rev-parse HEAD > "../../windows-full/evidence/amgcl-revision.txt" || exit /b 1
+          python -B smoke.py > "../../windows-full/evidence/amgcl-smoke.txt" 2>&1
+          set "SMOKE_EXIT=%ERRORLEVEL%"
+          type "../../windows-full/evidence/amgcl-smoke.txt"
+          exit /b %SMOKE_EXIT%
+      - name: Exercise large CPU matrices and automatic time stepping
+        shell: pwsh
+        run: |
+          python -B solver/verify_large_steady_cpu.py --dll desktop/amgcl/amg_cpu.dll --threads 2 2>&1 |
+            Tee-Object -FilePath windows-full/evidence/native-steady.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_large_pulse_cpu.py --dll desktop/amgcl/amg_cpu.dll 2>&1 |
+            Tee-Object -FilePath windows-full/evidence/native-pulse.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package the full EXE and verify bundled files
+        shell: pwsh
+        run: |
+          Remove-Item Env:PCB_THERMAL_AMGX_ROOT -ErrorAction SilentlyContinue
+          python -B scripts/package-windows.py full --amgcl-root desktop/amgcl --cuda-root windows-full/cuda --cad-root windows-full/cad --output windows-full/release 2>&1 |
+            Tee-Object -FilePath windows-full/evidence/package.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check the bundle layout and record SHA-256
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+
+          root = Path('windows-full')
+          exe = root / 'release' / 'BLDC_PCB_Thermal_v1.0.exe'
+          contents = {name.replace('\\', '/').lower() for name in CArchiveReader(str(exe)).toc}
+          required = {
+              'amgcl/amg_cpu.dll',
+              'amgcl/raster_cpu.dll',
+              'cad/ocp/ocp.cp312-win_amd64.pyd',
+              'nvidia/cu12/bin/cudss64_0.dll',
+              'vendor/three/build/three.module.js',
+              'webview/lib/microsoft.web.webview2.core.dll',
+              'webview/lib/microsoft.web.webview2.winforms.dll',
+              'webview/lib/runtimes/win-x64/native/webview2loader.dll',
+              'pythonnet/runtime/python.runtime.dll',
+              'clr_loader/ffi/dlls/amd64/clrloader.dll',
+          }
+          if missing := required - contents:
+              raise RuntimeError(f'Missing bundle entries: {sorted(missing)}')
+          if any(Path(name).name == 'amgxsh.dll' for name in contents):
+              raise RuntimeError('AMGX must remain external')
+          if not any(Path(name).name.startswith('mkl_rt') and name.endswith('.dll') for name in contents):
+              raise RuntimeError('MKL runtime missing from the EXE')
+          with exe.open('rb') as binary:
+              digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+          (exe.parent / 'SHA256SUMS.txt').write_text(f'{digest}  {exe.name}\n', encoding='ascii')
+          report = dict(commit=os.environ['GITHUB_SHA'], executable=exe.name, bytes=exe.stat().st_size,
+                        sha256=digest, archive_verified=True, amgx_external=True)
+          (root / 'evidence' / 'bundle.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+          print(json.dumps(report))
+      - name: Smoke test the frozen launcher over loopback
+        shell: pwsh
+        run: |
+          Remove-Item Env:PCB_THERMAL_AMGX_ROOT, Env:PCB_THERMAL_CUDA_ROOT, Env:PCB_THERMAL_AMGCL_ROOT, Env:PCB_THERMAL_CAD_ROOT, Env:PYPARDISO_MKL_RT -ErrorAction SilentlyContinue
+          python -B scripts/smoke-exe.py windows-full/release/BLDC_PCB_Thermal_v1.0.exe --bldc-si --large-cpu windows-full/evidence/bldc-pulse.json 2>&1 |
+            Tee-Object -FilePath windows-full/evidence/exe-smoke.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise the frozen CPU solvers at eligible thread counts
+        shell: pwsh
+        run: |
+          Remove-Item Env:PCB_THERMAL_AMGCL_ROOT, Env:PYPARDISO_MKL_RT -ErrorAction SilentlyContinue
+          $exe = (Resolve-Path windows-full/release/BLDC_PCB_Thermal_v1.0.exe).Path
+          $run = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path -Wait -PassThru -ArgumentList '--cpu-check --repeats 2 --report windows-full/evidence/frozen-cpu.json --summary-file windows-full/evidence/frozen-cpu.txt'
+          if ($run.ExitCode -ne 0) { exit $run.ExitCode }
+          Get-Content windows-full/evidence/frozen-cpu.txt
+          $report = Get-Content -Raw windows-full/evidence/frozen-cpu.json | ConvertFrom-Json
+          if ($report.runtime_environment -ne 'windows' -or $report.status -ne 'passed') { throw 'Frozen CPU check failed' }
+          $direct = @($report.samples | Where-Object route -eq 'direct')
+          if (!$direct.Count) { throw 'Missing frozen direct solves' }
+          foreach ($row in $direct) {
+            if ($row.backend -ne 'MKL-Pardiso' -or $row.mkl_pool_limit -ne $row.threads) { throw 'Frozen Pardiso check failed' }
+          }
+          $native = @($report.samples | Where-Object { $_.route -eq 'iterative' -and $_.cpu_profile.native_threads -ge 4 })
+          if (!$native.Count) {
+            Write-Host 'Runner did not admit a four-thread AMGCL team; the isolated DLL smoke and frozen load check still run.'
+          }
+          foreach ($row in $native) {
+            if ($row.backend -ne 'amgcl' -or $row.fallback -or $row.native.threads -ne $row.threads) { throw 'Frozen AMGCL check failed' }
+          }
+      - name: Start the packaged native window in WebView2
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $locations = @("HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$id", "HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$id")
+          $versions = @(Get-ItemPropertyValue -Path $locations -Name pv -ErrorAction SilentlyContinue | Where-Object { $_ -and $_ -ne '0.0.0.0' })
+          if (!$versions.Count) {
+            $bootstrapper = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
+            $signature = Get-AuthenticodeSignature $bootstrapper
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {
+              throw 'Unexpected WebView2 installer signature'
+            }
+            $setup = Start-Process -FilePath $bootstrapper -Wait -PassThru -ArgumentList '/silent /install'
+            if ($setup.ExitCode -ne 0) { throw "WebView2 setup exited with $($setup.ExitCode)" }
+          }
+          $exe = (Resolve-Path windows-full/release/BLDC_PCB_Thermal_v1.0.exe).Path
+          $run = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path -Wait -PassThru -ArgumentList '--webview-check windows-full/evidence/webview.json'
+          Get-Content windows-full/evidence/webview.json
+          $report = Get-Content -Raw windows-full/evidence/webview.json | ConvertFrom-Json
+          if ($run.ExitCode -ne 0 -or $report.status -ne 'passed' -or $report.renderer -ne 'edgechromium' -or
+              !$report.native -or $report.layer -ne 'L4' -or $null -eq $report.peak_C -or ![double]::IsFinite($report.peak_C)) {
+            throw 'Native WebView2 smoke failed'
+          }
+      - name: Import a STEP solid and run the packaged UI in Edge
+        shell: pwsh
+        run: |
+          python -m pip install playwright
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/smoke-full-ui.py windows-full/release/BLDC_PCB_Thermal_v1.0.exe --cad-root windows-full/cad --out windows-full/evidence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload the verified EXE and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-full
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            windows-full/release/BLDC_PCB_Thermal_v1.0.exe
+            windows-full/release/check_multicore.cmd
+            windows-full/release/SHA256SUMS.txt
+            windows-full/evidence/
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-full-diagnostics
+          if-no-files-found: ignore
+          path: windows-full/evidence/

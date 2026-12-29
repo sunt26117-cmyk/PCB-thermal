@@ -54,6 +54,13 @@ jobs:
           assert env == 'windows'
       - run: python -B desktop/verify_project_library.py
       - run: python -B desktop/verify_runtime.py
+      - run: python -B desktop/verify_desktop_amgx.py
+      - name: Check CPU settings, simulated GPU fallback and layer selection
+        run: |
+          python -B desktop/verify_acceleration_ui.py --out validation
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B desktop/verify_layer_ui.py --out validation
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Save and reopen simulations with the Windows desktop backend
         if: success() || failure()
         run: python -B desktop/verify_project_ui.py --out validation
@@ -117,7 +124,7 @@ jobs:
           print(platform.platform(), sys.version)
           assert runtime_environment() == 'windows'
           suites = ['power_table', 'thermal_inputs', 'scheduled_power', 'electrical',
-                    'excellon', 'slot_thermal', 'slot_electrical', 'raster_tree',
+                    'excellon', 'slot_thermal', 'slot_electrical', 'si_slots', 'raster_tree',
                     'steady_recycle', 'core', 'submodel']
           failed = []
           for suite in suites:

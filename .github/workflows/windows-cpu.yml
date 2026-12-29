@@ -28,7 +28,15 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
       - run: python -m pip install -r desktop/requirements.txt
+      # Never certify a prebuilt ZIP from another revision.
+      - run: npm run build:desktop
+      - run: npm run check:desktop-kit
       - name: Build native CPU libraries from pinned headers
         shell: cmd
         working-directory: desktop/amgcl
@@ -42,6 +50,8 @@ jobs:
           cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DNDEBUG /LD raster_cpu.cpp /Fe:raster_cpu.dll || exit /b 1
           python smoke.py
       - run: python -B solver/verify_cpu_policy.py
+      - run: python -B solver/verify_large_steady_cpu.py --dll desktop/amgcl/amg_cpu.dll --threads 2
+      - run: python -B solver/verify_large_pulse_cpu.py --dll desktop/amgcl/amg_cpu.dll
       - run: python -B desktop/verify_cpu_benchmark.py
       - run: python -B desktop/verify_runtime.py
       - name: Check actual process affinity on Windows
