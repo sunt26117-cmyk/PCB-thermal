@@ -4,6 +4,12 @@ name: Windows V24 fixed-raster uniform grids
 # Neither fixed-current evaluation nor spatial comparisons certify ampacity.
 on:
   workflow_dispatch:
+    inputs:
+      sweep:
+        description: Uniform reference pitches in micrometres
+        type: choice
+        options: [original, fine_pair]
+        default: original
 
 permissions:
   contents: read
@@ -21,11 +27,11 @@ env:
 jobs:
   solve:
     runs-on: windows-2022
-    timeout-minutes: 270
+    timeout-minutes: 345
     strategy:
       fail-fast: false
       matrix:
-        pitch: [250, 125, 100]
+        pitch: ${{ fromJSON(inputs.sweep == 'fine_pair' && '[100,50]' || '[250,125,100]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +42,8 @@ jobs:
           architecture: x64
       - run: python -m pip install -r desktop/requirements.txt
       - run: python -m pip check
+      - run: python -B solver/verify_v24_uniform_grid.py
+      - run: python -B solver/verify_v24_uniform_cg.py
       - run: python -B solver/verify_v24_uniform.py --self-test
       - name: Cold 0 A, 10 A and 35 A solves on one uniform grid
         run: python -B solver/verify_v24_uniform.py --pitch-um ${{ matrix.pitch }} --current-A 35 --out measurement
@@ -70,11 +78,19 @@ jobs:
           pattern: v24-uniform-*
       - run: python -B solver/verify_v24_uniform_compare.py --self-test
       - name: Compare copper-layer control volumes on the same physical area
+        if: inputs.sweep != 'fine_pair'
         run: >-
           python -B solver/verify_v24_uniform_compare.py
           --uniform-250 grids/v24-uniform-250
           --uniform-125 grids/v24-uniform-125
           --uniform-100 grids/v24-uniform-100
+          --report uniform-comparison.json
+      - name: Compare the 100 and 50 micrometre control volumes
+        if: inputs.sweep == 'fine_pair'
+        run: >-
+          python -B solver/verify_v24_uniform_compare.py
+          --uniform-100 grids/v24-uniform-100
+          --uniform-50 grids/v24-uniform-50
           --report uniform-comparison.json
       - uses: actions/upload-artifact@v4
         if: always()

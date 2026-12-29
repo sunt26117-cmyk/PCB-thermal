@@ -18,6 +18,7 @@ import numpy as np
 from verify_v24_accuracy import GATES, Unverified, require
 
 PITCHES = (250, 125, 100)
+FINE_PAIR = (100, 50)
 CURRENTS = (0, 10, 35)
 # Bounds of verify_v24_patch's 6 mm window and the historical 0.50 mm
 # control volume at (44.75, 50.25) in verify_v24_q3_mechanism, in microns.
@@ -181,7 +182,8 @@ def _check_layout(fields, shape, pitch):
     ny, nx = shape
     bounds, parent = fields['bounds'], fields['parent']
     require(bounds.shape == (ny*nx, 4) and parent.shape == (ny*nx,) and bounds.dtype.kind in 'iu'
-            and parent.dtype.kind in 'iu' and pitch in PITCHES and nx*pitch % 500 == ny*pitch % 500 == 0,
+            and parent.dtype.kind in 'iu' and pitch in (*PITCHES, 50)
+            and nx*pitch % 500 == ny*pitch % 500 == 0,
             'Invalid grid layout or pitch')
     step, macro_width = pitch//25, nx*pitch//500
     x = np.arange(nx)*step
@@ -256,22 +258,24 @@ def _load(folder, pitch, *, tiny):
 
 def study(folders, *, tiny=False):
     """Keep only the native temperature fields between artifact reads."""
+    pitches = tuple(sorted(folders, reverse=True))
+    require(pitches in (PITCHES, FINE_PAIR), 'Expected the three original grids or the 100/50 um pair')
     reports, fields, hashes = {}, {}, {}
     shared = ('solver_sha256', 'request_sha256', 'board_sha256', 'conditions', 'thermal_sha256', 'thermal_topology',
               'via_rim_sha256', 'via_geometry_sha256', 'block_rim_sha256', 'heater_rim_changes',
               'dc_sha256', 'dc_topology', 'dc_nodes', 'dc_branches',
               'thermal_pixel_mm', 'dc_pixel_mm', 'sources_W', 'stack_layers')
-    for pitch in PITCHES:
+    for pitch in pitches:
         report, fields[pitch], hashes[str(pitch)] = _load(folders[pitch], pitch, tiny=tiny)
         reports[pitch] = report
-        first = reports[PITCHES[0]]
+        first = reports[pitches[0]]
         for key in shared:
             require(report[key] == first[key], f'Different {key} at {pitch} um')
     ambient = first['conditions']['ambient']
     comparisons, focus_cells = [], []
     for index, current in enumerate(CURRENTS):
         sites = {} if tiny else {'historical_Q3': (1, Q3_CELL)}
-        for coarse, fine in combinations(PITCHES, 2):
+        for coarse, fine in combinations(pitches, 2):
             a, b = reports[coarse], reports[fine]
             capacity = abs(a['capacity_J_K']/b['capacity_J_K']-1.)
             require(capacity <= GATES['capacity_relative'], 'Heat capacity changed across grids')
@@ -286,7 +290,7 @@ def study(folders, *, tiny=False):
             sites[f'worst_{coarse}_{fine}'] = (spot['layer'], (x, y, x+coarse, y+coarse))
         for name, (layer, box) in sites.items():
             focus_cells.append(dict(current_A=current, site=name, layer=layer, bounds_xyxy_um=list(box),
-                                    grids=[_focus(fields[p][index], p, layer, box, ambient) for p in PITCHES]))
+                                    grids=[_focus(fields[p][index], p, layer, box, ambient) for p in pitches]))
     return dict(status='diagnostic_only', formal_pass=False, ampacity_verified=False, reference_stable=None,
                 method='Coarse minus area-mean fine, piecewise constant per cell. No grid is ground truth.',
                 percentile='Linear P95 of absolute differences over all equal-area target copper samples.',
@@ -299,7 +303,7 @@ def study(folders, *, tiny=False):
                 block_rim_sha256=first['block_rim_sha256'], heater_rim_changes=first['heater_rim_changes'],
                 scope='Uniform grids only. Older block studies may use different heater and via contacts.',
                 ambient_C=ambient, sources_W=first['sources_W'],
-                artifact_sha256=hashes, capacity_J_K={str(p): reports[p]['capacity_J_K'] for p in PITCHES},
+                artifact_sha256=hashes, capacity_J_K={str(p): reports[p]['capacity_J_K'] for p in pitches},
                 comparisons=comparisons, focus_cells=focus_cells)
 
 
@@ -351,6 +355,11 @@ def self_test():
         for pitch, folder in folders.items():
             run(folder, pitch, current=35., tiny=True)
         result = study(folders, tiny=True)
+        fine = {100: folders[100], 50: Path(root)/'50'}
+        run(fine[50], 50, current=35., tiny=True)
+        pair = study(fine, tiny=True)
+        require(len(pair['comparisons']) == 3 and pair['formal_pass'] is False
+                and tuple(pair['capacity_J_K']) == ('100', '50'), 'Wrong uniform comparison pair')
         require(len(result['comparisons']) == 9 and result['status'] == 'diagnostic_only'
                 and not result['formal_pass'] and not result['ampacity_verified'], 'Wrong diagnostic scope')
         json.dumps(result, allow_nan=False)
@@ -369,25 +378,25 @@ def self_test():
             except Unverified:
                 continue
             raise AssertionError('Damaged or incompatible grid accepted')
-    print('PASS nine tiny artifact comparisons and rejection of stale SHA and inconsistent geometry')
+    print('PASS twelve tiny artifact comparisons and rejection of stale SHA and inconsistent geometry')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for pitch in PITCHES:
+    for pitch in (*PITCHES, 50):
         parser.add_argument(f'--uniform-{pitch}', type=Path, metavar='DIR')
     parser.add_argument('--report', type=Path)
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
-    folders = {p: getattr(args, f'uniform_{p}') for p in PITCHES}
+    folders = {p: path for p in (*PITCHES, 50) if (path := getattr(args, f'uniform_{p}'))}
     if args.self_test:
         if args.report or any(folders.values()):
             parser.error('--self-test takes no input or output files')
         self_test()
         return 0
     target = args.report
-    if not target or not all(folders.values()):
-        parser.error('Supply all three extracted artifact directories and a new --report path')
+    if not target or tuple(folders) not in (PITCHES, FINE_PAIR):
+        parser.error('Supply grids 250/125/100 or 100/50 and a new --report path')
     if target.exists() or any(target.resolve().is_relative_to(d.resolve()) for d in folders.values()):
         parser.error('The report must be a new file outside the input directories')
     try:

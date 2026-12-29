@@ -321,8 +321,9 @@ class WellTable:
         return self.sheet[layer, self.owner[i, j]]
 
 
-def wells(problem, mesh, stack):
-    grid = WellTable(mesh, stack.full)
+def well_footprints(problem, mesh, sheet):
+    """Keep one normalized spatial footprint and one reduced layer matrix per hole."""
+    grid = WellTable(mesh, sheet)
     records = {}
     parts, _ = viawell.build(problem, problem.board.gap_thicknesses(), grid, grid, UM, UM,
                              *grid.shape[::-1], 0., point_map=False, records=records)
@@ -342,6 +343,11 @@ def wells(problem, mesh, stack):
         require(abs(weights.sum()-1.) < 1.e-12, 'Via footprint transfer failed')
         blocks.append((ids, np.zeros_like(ids), weights, G))
         records[key] = ((ids, None, weights), *records[key][1:])
+    return blocks, records
+
+
+def wells(problem, mesh, stack):
+    blocks, records = well_footprints(problem, mesh, stack.full)
     # Same rank-one footprint energy as pcbthermal.fvm.Network._assemble.
     # Each layer pair contributes four dense footprint products. Bound the
     # temporary triplets and CSR conversion before expanding those products.
@@ -494,7 +500,8 @@ def ports(mesh, net, rows):
         ids = np.flatnonzero(length.min(axis=1) > 1.e-12)
         overlap = length[ids].prod(axis=1)
         require(abs(overlap.sum()-w*h) < 1.e-9, f'Incomplete rectangle {name}')
-        entries.append(sparse.csr_matrix((overlap/overlap.sum(), (ids+(layer-1)*mesh.n, np.zeros_like(ids))),
+        # A single sparse column needs two pointers, independent of the number of board nodes.
+        entries.append(sparse.csc_matrix((overlap/overlap.sum(), (ids+(layer-1)*mesh.n, np.zeros_like(ids))),
                                          shape=(net.K.shape[0], 1)))
     result = sparse.hstack(entries, format='csc')
     require(abs(np.asarray(result.sum(axis=0))-1).max() <= 1.e-12, 'Unnormalized sources or probes')

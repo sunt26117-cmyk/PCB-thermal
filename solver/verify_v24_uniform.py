@@ -19,8 +19,10 @@ import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from types import SimpleNamespace as NS
 
 import numpy as np
+from scipy import sparse
 
 from pcbthermal import memory, viawell
 from source_pads import mark_envelopes
@@ -34,7 +36,7 @@ from verify_v24_reference import identity
 
 
 # Number of pieces along one side of the indicated macro cell.
-LAYOUT = {250: (2, 'coarse'), 125: (2, 'fine'), 100: (5, 'coarse')}
+LAYOUT = {250: (2, 'coarse'), 125: (2, 'fine'), 100: (5, 'coarse'), 50: (5, 'fine')}
 FIELDS = ('bounds', 'parent', 'mos_W', 'rise_K', 'joule_W')
 SCHEMA = 'v24-uniform-1'
 
@@ -87,13 +89,83 @@ def physical_audit(d, p, src, report):
                   heater_rim_changes=int(np.count_nonzero(actual != bare)))
 
 
-def prepare(d, pitch, report):
+def compact_barrels(bare, parts, n, report):
+    """Apply each g (w_i - w_j)(w_i - w_j)^T without expanding dense footprints."""
+    from verify_v24_uniform_cg import CompactK
+    cols, data, ptr = [], [], [0]
+    expanded = 0
+    for ids, _, weights, G in parts:
+        require(ids.size and ids.min() >= 0 and ids.max() < n
+                and (weights >= 0.).all() and abs(weights.sum()-1.) < 1.e-12
+                and np.isfinite(G).all(), 'Invalid barrel contact')
+        for i, j in zip(*np.nonzero(np.triu(G, 1) > 0)):
+            cols.extend([ids+int(i)*n, ids+int(j)*n])
+            v = math.sqrt(G[i, j])*weights
+            data.extend([v, -v])
+            ptr.append(ptr[-1]+2*len(ids))
+            expanded += 4*len(ids)**2
+    touched, local = np.unique(np.concatenate(cols).astype(np.int32), return_inverse=True)
+    U = sparse.csr_matrix((np.concatenate(data), local.ravel().astype(np.int32), np.array(ptr, np.int32)),
+                          shape=(len(ptr)-1, len(touched)))
+    require(U.has_canonical_format and np.max(abs(U @ np.ones(len(touched)))) < 1.e-12,
+            'Barrel matrix must preserve a constant field')
+    report.update(base_nnz=int(bare.nnz), barrel_rows=U.shape[0], barrel_columns=U.shape[1],
+                  barrel_nnz=int(U.nnz), expanded_barrel_terms=expanded,
+                  nnz_definition='stored entries in XY/Z CSR plus compressed barrel factors')
+    return CompactK(bare, touched, U)
+
+
+def check_contacts(net, report):
+    require(sorted(net.records) == list(range(report['n_vias'])), 'Missing contact records')
+    actual = np.array([net.records[k][3] for k in range(report['n_vias'])])
+    require(v24.fingerprint(actual) == report['via_rim_sha256'], 'Assembled contacts differ from the audit')
+
+
+def compact_grid(d, p, src, circuit, report, start):
+    """Same 50 um equations as the rectangular FVM. Only the storage and PCG change."""
+    from verify_v24_uniform_grid import grid
+    mesh, bare, ground, sheet = grid(p, src, 2, report)
+    parts, records = blocks.well_footprints(p, mesh, sheet)
+    del sheet
+    ny, nx = report['shape']
+    require((ny, nx) == mesh.shape and nx % 5 == 0 and ny % 5 == 0 and mesh.n == ny*nx
+            and bare.shape[0] % mesh.n == 0 and bare.shape == (ground.size, ground.size)
+            and ground.ndim == 1, 'Unsupported compact stack')
+    K = compact_barrels(bare, parts, mesh.n, report)
+    zero = np.broadcast_to(0., ground.shape)
+    net = NS(K=K, ground=ground, correction=lambda state: zero, records=records,
+             nl=K.shape[0]//mesh.n, n_board=p.board.layers)
+    report.update(rows=int(K.shape[0]), nnz=int(K.nnz), n_vias=len(records))
+    check_contacts(net, report)
+    require(abs(report['capacity_J_K']/report['raw_capacity_J_K']-1.) < GATES['capacity_relative'],
+            'Compact grid capacity differs from the raw copper and laminate')
+    report['projection_budget'] = v24.check_room('uniform_50_projection', 32*K.shape[0]+96*1024**2)
+    blocks.map_electrical(circuit, p, mesh, net, report)
+    del mesh.owner
+    # The 5x5 projection only defines a preconditioner. The physical equation
+    # and the DC temperature feedback both operate on the full resolution.
+    mesh.shape = (ny//5, nx//5)
+    x = np.arange(nx, dtype=np.int32)//5
+    y = np.arange(ny, dtype=np.int32)//5
+    mesh.parent = (y[:, None]*mesh.shape[1]+x).ravel()
+    fixed = blocks.fixed_inputs(d, mesh, net)
+    report.update(control_volumes=mesh.n, max_neighbor_ratio=1., aggregation='5x5',
+                  groups_per_layer=mesh.n//25, layers=net.n_board, stack_layers=net.nl,
+                  assembly_s=perf_counter()-start-report['import_s'])
+    print(report['rows'], 'rows,', report['nnz'], 'stored entries', flush=True)
+    return circuit, mesh, net, fixed, slice(None)
+
+
+def prepare(d, pitch, report, *, expanded_test=False):
     start = perf_counter()
     p, src, circuit = blocks.board_and_circuit(d, report)
     physical_audit(d, p, src, report)
     report['import_s'] = perf_counter()-start
     ny, nx = report['shape']
     count = ny*nx
+    require(not expanded_test or count <= 20000, 'Expanded validation is restricted to the tiny board')
+    if pitch == 50 and not expanded_test:
+        return compact_grid(d, p, src, circuit, report, start)
     code, level = LAYOUT[pitch]
     labels = np.full((round(d['height']*2), round(d['width']*2)), code, dtype=np.int32)
     require(blocks.grid_size(labels, level) == (count, 1), 'Incorrect macro tiling')
@@ -107,6 +179,7 @@ def prepare(d, pitch, report):
             and np.all(mesh.delta == step) and len(mesh.faces) == 2*count-ny-nx,
             'Nonuniform, incomplete or mis-scaled reference mesh')
     net = blocks.assemble(p, mesh, src, report)
+    check_contacts(net, report)
     require(abs(report['capacity_J_K']/report['raw_capacity_J_K']-1.) < GATES['capacity_relative'],
             'Capacity differs from the input copper and laminate')
     blocks.map_electrical(circuit, p, mesh, net, report)
@@ -128,8 +201,13 @@ def prepare(d, pitch, report):
     return circuit, mesh, net, fixed, order
 
 
-def solve(d, pitch, report, values):
-    circuit, mesh, net, fixed, order = prepare(d, pitch, report)
+def solve(d, pitch, report, values, *, expanded_test=False):
+    prepared = prepare(d, pitch, report, expanded_test=expanded_test)
+    return solve_prepared(d, report, values, *prepared, compact=pitch == 50 and not expanded_test)
+
+
+def solve_prepared(d, report, values, circuit, mesh, net, fixed, order, *, compact=False, parent=None):
+    """Run the same cold trials and endpoint audits for each independently prepared grid."""
     tracker = tracked_network(mesh, net, circuit)
     size = (len(values), net.n_board, mesh.n)
     # Hold all saved copper fields in FP64. No history vectors are recycled.
@@ -140,13 +218,21 @@ def solve(d, pitch, report, values):
         return a.reshape(net.nl, -1)[:net.n_board]
 
     bounds = mesh.bounds[order]
-    parent = (bounds[:, 1]//20)*round(d['width']*2)+bounds[:, 0]//20
-    fields = dict(bounds=bounds, parent=parent, mos_W=np.take(board(fixed.source), order, axis=1),
+    if parent is None:
+        parent = (bounds[:, 1]//20)*round(d['width']*2)+bounds[:, 0]//20
+    else:
+        require(parent.shape == (mesh.n,), 'Invalid nested parent count')
+        parent = parent[order]
+    fields = dict(bounds=bounds, parent=parent, mos_W=np.ascontiguousarray(board(fixed.source)[:, order]),
                   rise_K=np.empty(size), joule_W=np.empty(size))
     linear = report['linear'] = {}
     gc.collect()
     report['rss_before_cg_bytes'] = memory.process_rss_bytes()
-    with closing(BlockCG(net.K, fixed.owner, report=linear)) as solver:
+    if compact:
+        from verify_v24_uniform_cg import CompactCG as solver_class
+    else:
+        solver_class = BlockCG
+    with closing(solver_class(net.K, fixed.owner, report=linear)) as solver:
         for i, current in enumerate(values):
             start = perf_counter()
             first = linear['solves']
@@ -172,25 +258,36 @@ def solve(d, pitch, report, values):
     return fields
 
 
-def audit_trial(d, report, fields, i, first):
+def audit_trial(d, report, fields, i, first, *, nested=False):
     row = report['trials'][i]
     cfg = d['nonlinear']
     check_summary(row, cfg['tLimitC'], d['width'], d['height'], len(d['cu']))
     rise, q = fields['rise_K'][i], fields['joule_W'][i]
     current, copper = row['current_A'], row['copper_W']
     hot = row['hot']
-    pitch = report['pitch_um']/1000
-    ix, iy = [int(hot[k]/pitch) for k in ('x_mm', 'y_mm')]
-    ny, nx = report['shape']
-    require(0 <= ix < nx and 0 <= iy < ny and all(hot[k] == row['thermal_hotspot'][k] for k in hot)
-            and math.isclose(hot['x_mm'], (ix+.5)*pitch, abs_tol=1.e-10, rel_tol=0)
-            and math.isclose(hot['y_mm'], (iy+.5)*pitch, abs_tol=1.e-10, rel_tol=0)
-            and rise[hot['layer']-1, iy*nx+ix] == rise.max()
+    if nested:
+        # The nested field remains in native cell order. The trial also
+        # selects the first maximum in that order, including exact ties.
+        layer, cell = np.unravel_index(rise.argmax(), rise.shape)
+        box = fields['bounds'][cell]
+        x, y = (box[:2]+box[2:])*(.5*report['bounds_unit_mm'])
+        require(layer+1 == hot['layer'], 'Wrong nested hotspot layer')
+    else:
+        pitch = report['pitch_um']/1000
+        ix, iy = [int(hot[k]/pitch) for k in ('x_mm', 'y_mm')]
+        ny, nx = report['shape']
+        require(0 <= ix < nx and 0 <= iy < ny, 'Uniform hotspot outside board')
+        x, y, cell = (ix+.5)*pitch, (iy+.5)*pitch, iy*nx+ix
+    require(all(hot[k] == row['thermal_hotspot'][k] for k in hot)
+            and math.isclose(hot['x_mm'], x, abs_tol=1.e-10, rel_tol=0)
+            and math.isclose(hot['y_mm'], y, abs_tol=1.e-10, rel_tol=0)
+            and rise[hot['layer']-1, cell] == rise.max()
             and row['peak_C'] == float(rise.max()+d['ambient']), 'Wrong native peak or location')
     require(0. <= row['max_dT_K'] <= cfg['tolT'] and 0. <= row['rel_dP'] <= cfg['tolP']
             and 0 < row['iterations'] == row['linear_solves'] <= cfg['maxIter']
             and row['projections'] == row['iterations']+1
-            and row['deferred_change_W'] == row['max_unbalanced_flux_W'] == 0.
+            and 0. <= row['deferred_change_W'] <= (GATES['balance_W'] if nested else 0.)
+            and 0. <= row['max_unbalanced_flux_W'] <= (GATES['projection_W'] if nested else 0.)
             and all(0. <= row[k] <= GATES['balance_W'] for k in ('balance_W', 'residual_W'))
             and all(0. <= row[k] <= GATES['projection_W'] for k in ('max_projection_error_W', 'endpoint_projection_W')),
             'Nonlinear, conservation or projection checks failed')
@@ -240,9 +337,18 @@ def validate(d, pitch, report, fields, *, tiny):
             and abs(report['capacity_J_K']/report['raw_capacity_J_K']-1.) < GATES['capacity_relative'],
             'Unexpected thermal stack, conductance, capacity or mapping')
     linear = report['linear']
+    factor = 5 if pitch == 50 else 2
+    method = 'jacobi_pcg' if report['rows'] < 4096 else 'block_amg_pcg'
+    if pitch == 50:
+        method = 'compact_amg_pcg'
+        require(report['nnz'] == report['base_nnz']+report['barrel_nnz']
+                and report['barrel_rows'] > 0 and report['barrel_columns'] > 0
+                and 0 < report['barrel_nnz'] <= report['expanded_barrel_terms'],
+                'Invalid compressed barrel storage')
     require(linear['rows'] == report['rows'] and linear['nnz'] == report['nnz']
-            and linear['coarse_rows']*4 == report['rows']
-            and linear['method'] == ('jacobi_pcg' if report['rows'] < 4096 else 'block_amg_pcg')
+            and linear['coarse_rows']*factor**2 == report['rows']
+            and report['aggregation'] == f'{factor}x{factor}'
+            and linear['method'] == method
             and linear['iterations'] == sum(t['linear_iterations'] for t in report['trials']),
             'Invalid PCG setup or history')
     bounds, parent = fields['bounds'], fields['parent']
@@ -355,6 +461,15 @@ def self_test():
                         for face in report['faces_by_layer']), 'Missing mixed-face exercise')
         require(len(fingerprints) == 1 and np.ptp(capacities)/capacities[0] < GATES['capacity_relative'],
                 'Changed physical inputs between uniform grids')
+        # Check the full coupled solution against the expanded via stamps,
+        # alternate ordering and 2x2 aggregates on the same 50 um fixture.
+        d = request('fine', tiny=True, rated=True)
+        expanded = dict(trials=[], shape=dimensions(d, 50))
+        reference = solve(d, 50, expanded, currents(35.), expanded_test=True)
+        for key, tol in dict(bounds=0., parent=0., mos_W=1.e-14, rise_K=1.e-6, joule_W=1.e-10).items():
+            np.testing.assert_allclose(reference[key], fields[key], rtol=0., atol=tol)
+        require(expanded['via_rim_sha256'] == report['via_rim_sha256']
+                and expanded['nnz'] > report['nnz'], 'Expected identical contacts and reduced storage')
         fields['bounds'][0, 0] += 1
         try:
             validate(request('fine', tiny=True, rated=True), pitch, report, fields, tiny=True)
@@ -370,7 +485,7 @@ def self_test():
             require('checksum' in str(exc), 'Unexpected validation failure')
         else:
             raise AssertionError('Changed archive was accepted')
-    print('V24 uniform self-test passed on three generated two-layer grids.')
+    print('V24 uniform self-test passed on four generated two-layer grids.')
 
 
 def main():
