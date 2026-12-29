@@ -2373,6 +2373,9 @@ function syncElectricalForm() {
   const forceCg = Boolean(window.__NATIVE_DESKTOP__ && smartPulse && ($('elFastPulseCpu').checked || $('elTreeGpu').checked));
   $('elAdaptiveSolverPanel').style.display = adaptive ? 'flex' : 'none';
   $('elLoadFocusPanel').hidden = !smartPulse;
+  $('elSourceEdgePanel').hidden = !(window.__NATIVE_DESKTOP__ && p.files?.length
+    && ['smart','region'].includes(mode) && ['coupled','ampacity'].includes($('selElAction').value));
+  $('elSourceEdge').checked = el.adaptive_mesh?.source_edge_detail === true;
   $('elLoadFocus').disabled = (el.transient_backend === 'gpu' && !$('elTreeGpuExtended').checked) || $('elRefineVias').checked;
   $('elLoadFocus').checked = !$('elLoadFocus').disabled && el.adaptive_mesh?.load_focus === true;
   $('elLoadFocusNote').textContent = $('elLoadFocus').disabled
@@ -2398,6 +2401,7 @@ function syncElectricalForm() {
     smart: '按铜损热点、过孔和几何特征自动加密。加密密集时可能回退整板细算。',
     region: '左下角为原点。矩形内增加基础级加密，区外仍自动细化，不裁剪电网。密集时可能回退整板细算。',
   }[mode];
+  if (window.__NATIVE_DESKTOP__) $('inElPixelMm').step = '0.005';
   $('inElPixelMm').value = el.pixel_mm ?? 0.1;
   $('inElCellMm').value = el.cell_mm ?? 0.2;
   $('inElRho').value = Number(((el.rho_ohm_m ?? 1.724e-8) * 1e9).toFixed(3));
@@ -4425,6 +4429,9 @@ function renderElectricalResults() {
     el.adaptive_mesh?.load_focus ? { label: '工况分区', val: el.adaptive_mesh.load_focus.active
       ? `已启用 · ${el.performance.thermal_nodes.toLocaleString()} 个板内节点`
       : (el.adaptive_mesh.load_focus.reason || '沿用原网格') } : null,
+    el.adaptive_mesh?.source_edge_detail ? { label: '热源铜边', val: el.adaptive_mesh.source_edge_detail.active
+      ? `${el.adaptive_mesh.source_edge_detail.promoted_cells.toLocaleString()} 个基础格细化至 ${+(1000 * el.adaptive_mesh.source_edge_detail.native_mm).toFixed(2)} μm`
+      : (el.adaptive_mesh.source_edge_detail.reason || '沿用原网格') } : null,
     el.thermal_mesh === 'quadtree'
       ? { label: '自适应线性求解', val: adaptiveResultSolver(el) }
       : null,
@@ -6331,6 +6338,12 @@ function bindEvents() {
     $('elLoadFocus').onchange = (event) => {
       const el = ensureElectrical();
       el.adaptive_mesh = { ...el.adaptive_mesh, load_focus:event.target.checked };
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
+    $('elSourceEdge').onchange = (event) => {
+      const el = ensureElectrical();
+      el.adaptive_mesh = { ...el.adaptive_mesh, source_edge_detail:event.target.checked };
       store.markProjectDirty();
       syncElectricalForm();
     };

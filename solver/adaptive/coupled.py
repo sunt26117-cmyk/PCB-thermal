@@ -84,6 +84,7 @@ class CoupledNetwork(Network):
             raise ValueError('四叉树热容无效')
         self.display = None
         self._fixed_faces = None
+        self._mapped_faces = None
 
     def finalize_fixed_pulse(self):
         """Retain just the hanging-face data for a single, already mapped pulse.
@@ -92,11 +93,37 @@ class CoupledNetwork(Network):
         This private net is never remapped or used for a k(T) update.
         K and the correction operator are identical for native and CPU fallback.
         """
-        if self._fixed_faces is not None or self.boundary.law is not None or self.boundary.variable:
+        # This marker also opts into the native bordered-pulse memory checks.
+        self._retain_mapped_faces()
+        self._fixed_faces = self._mapped_faces
+
+    def finalize_fixed_steady(self):
+        """Keep K and the projected loads for all current trials on this board."""
+        self._retain_mapped_faces()
+        if self._mapped_faces is None:
+            return False
+        # On a bare, fixed-film board, g_amb already contains both films.
+        # Shell and ECU extensions still route them to separate nodes.
+        if not self.boundary.enclosed:
+            self.boundary.air = self.boundary.radiation = None
+        # thermal_ports.extend starts every trial by calling net.K.tocsc().
+        # Own exactly that representation, after retiring the assembly arrays.
+        self.K = self.K.tocsc()
+        return True
+
+    def _retain_mapped_faces(self):
+        if self._mapped_faces is not None or self.boundary.law is not None or self.boundary.variable:
             return
+        # Lateral edges are layer-major and precede vertical and via links.
+        # Take along the face axis to avoid a full (layers, hanging) index map.
+        shape = self.links.foil.shape
+        count = self.links.foil.size
+
+        def retain(values):
+            return np.take(values[:count].reshape(shape), self.hanging, axis=1)
+
         try:
-            edges = self.hanging + np.arange(self.nl)[:, None]*self.links.foil.shape[1]
-            self._fixed_faces = (self.start[edges].ravel(), self.end[edges].ravel(), self.G[edges])
+            self._mapped_faces = (retain(self.start).ravel(), retain(self.end).ravel(), retain(self.G))
         except MemoryError:
             return  # The original tables are still usable.
         # CoupledNetwork uses unit columns from _ports and the independent
@@ -115,8 +142,8 @@ class CoupledNetwork(Network):
         # Touch hanging faces only, without a full horizontal and vertical flux buffer.
         t = state[:self.C.size].reshape(self.C.shape)
         jump = (self.correction @ t.T).T
-        if self._fixed_faces is not None:
-            source, target, conductance = self._fixed_faces
+        if self._mapped_faces is not None:
+            source, target, conductance = self._mapped_faces
             flux = (jump*conductance).ravel()
             return (np.bincount(target, flux, minlength=self.C.size)
                     - np.bincount(source, flux, minlength=self.C.size))
@@ -393,11 +420,14 @@ def prepare(problem, d, circuit, info, artwork):
         from pcbthermal.native_raster import desktop_kernels
         kernels = desktop_kernels()
         meta['raster_cpu'] = kernels.log if kernels is not None else {'fallback': 'not_available'}
+    detail = {'source_edge_detail': True} if cfg.get('source_edge_detail') is True else {}
     mesh = build(problem, fine*(1 << level), level, cfg.get('halo', 2), seeds,
                  max_leaves=max_leaves, refine_radius=radius*1e-3, contact_boxes=boxes,
                  artwork=artwork, raster_topology=shared_topology, via_targets=via_targets,
                  max_extra_level=max_extra, allow_coarse_raster=bool(copper.resolve(None, problem)),
-                 load_focus=focus, raster_kernels=kernels)
+                 load_focus=focus, raster_kernels=kernels, **detail)
+    if detail:
+        meta['source_edge_detail'] = mesh.source_edge_detail
     stage('tree', '统计整板参考自由度')
     residual_message = residual_tier_check(mesh, getattr(circuit, 'net_tier', 'power'))
     if residual_message:
@@ -432,8 +462,9 @@ def prepare(problem, d, circuit, info, artwork):
     if (ok_full and ref_dof['nx']*ref_dof['ny']*board.layers < 650000 and
             (ratio >= .85 or (coverage >= .70 and ratio >= .70 and direct >= baseline))):
         meta.update(reason='dense_refinement', budget_checks=budget_checks)
-        if meta.get('load_focus', {}).get('active'):
-            meta['load_focus'].update(active=False, reason='加密区域过密，已回退至整板细网格')
+        for feature in ('load_focus', 'source_edge_detail'):
+            if meta.get(feature, {}).get('active'):
+                meta[feature].update(active=False, reason='加密区域过密，已回退至整板细网格')
         return None, meta
     solver = cfg.get('solver', 'auto')
     if solver not in ('auto', 'cg', 'direct'):

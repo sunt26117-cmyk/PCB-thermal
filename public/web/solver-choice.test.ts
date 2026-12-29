@@ -53,6 +53,42 @@ test('load focus requires explicit opt-in on a smart non-GPU coupled pulse', () 
   assert.equal(flag(), true);
 });
 
+test('source edge detail is opt-in for desktop Gerber smart or region solves only', () => {
+  const p = { ...project(), files:[{}], w:100, h:100, runMode:'steady' };
+  const el = p.electrical;
+  Object.assign(el, { action:'coupled', ports:[
+    { name:'A', layer:1, x_mm:1, y_mm:1, w_mm:.2, h_mm:.2 },
+    { name:'B', layer:1, x_mm:2, y_mm:2, w_mm:.2, h_mm:.2 },
+  ] });
+  const flag = () => buildElectricalPayload(p).adaptive_mesh?.source_edge_detail;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __NATIVE_DESKTOP__:true } });
+    assert.equal(flag(), undefined);
+    Object.assign(el.adaptive_mesh, {source_edge_detail:'true'});
+    assert.equal(flag(), undefined);
+    Object.assign(el.adaptive_mesh, {source_edge_detail:true});
+    assert.equal(serializeElectricalConfig(el).adaptive_mesh.source_edge_detail, true);
+    assert.equal(flag(), true);
+    assert.equal(buildElectricalPayload(p, 'ampacity').adaptive_mesh.source_edge_detail, true);
+    assert.equal(buildElectricalPayload(p, 'dc').adaptive_mesh, undefined);
+    Object.assign(el, { thermal_mode:'region', region_mm:[30,30,6,6] });
+    assert.equal(flag(), true);
+    Object.assign(el, { thermal_mode:'legacy' });
+    el.adaptive_mesh.enabled = true;
+    assert.equal(flag(), undefined);
+    Object.assign(el, { thermal_mode:'smart' });
+    p.files = [];
+    assert.equal(flag(), undefined);
+    p.files = [{}];
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{} });
+    assert.equal(flag(), undefined);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
 test('GPU extension and load focus require explicit flags on a native smart pulse', () => {
   const p = project();
   const el = p.electrical;

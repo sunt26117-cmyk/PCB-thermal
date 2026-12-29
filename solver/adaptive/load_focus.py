@@ -82,7 +82,8 @@ def _uniform(rt, blocked, y, x, ny, nx):
     return ok
 
 
-def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data, max_level):
+def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data, max_level,
+         *, keep_native=None):
     """Return per-quadrant targets (negative = untouched), or keep baseline."""
     if (rt is None or not hasattr(circuit, 'mask') or circuit.mask.shape != rt.foil.shape
             or not 3. <= fine/rt.pitch <= 4.01 or not np.any(circuit.mask)
@@ -140,6 +141,10 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
             y, x = all_y[start:start+4096], all_x[start:start+4096]
             coords = np.column_stack(((x+.5)*dx, (y+.5)*dy))
             ok = (x > 0) & (x < nx-1) & (y > 0) & (y < ny-1)
+            # Keep all four quadrants at the native pitch, including the
+            # uniform halo on either side of a protected copper edge.
+            if level == 2 and keep_native is not None:
+                ok &= ~keep_native[y//2, x//2]
             for radius, tree in points:
                 # Test the full rectangular leaf against the protected disk.
                 # If multiple centres are close, keep it unconditionally.

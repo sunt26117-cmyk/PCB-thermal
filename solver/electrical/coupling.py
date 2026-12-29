@@ -349,6 +349,10 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         _verification.prepared(ctx, circuit)
     if meta and 'prepare_seconds' in meta:
         meta['prepare_seconds']['joule_mapping'] = perf_counter() - mapping_start
+    if not probe and d['runMode'] == 'steady' and hasattr(ctx['net'], 'mesh'):
+        # All electrical networks have already projected their barrel records.
+        # Ampacity repeats solve_prepared on this map without remapping it.
+        meta['compact_steady'] = ctx['net'].finalize_fixed_steady()
     if progress.is_active():
         progress.emit_now(
             thermal_mesh=mesh_mode,
@@ -424,8 +428,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
             circuit.set_profile_time(0.)
         data = d if report else dict(d, fields=False)
         load = JouleLoad(circuit, ctx, data, current, event_refine=report)
-        # Only the standalone pulse owns this one-use network. Keep all
-        # assembly data on reusable ampacity/search contexts and probes.
+        # Only the standalone pulse owns this one-use transient network.
         if (report and action == 'coupled' and mode == 'smart' and d['runMode'] == 'pulse'
                 and cfg.get('bordered_amg_cpu') is True and cfg.get('fast_pulse_cpu') is True
                 and cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu')

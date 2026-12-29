@@ -23,6 +23,7 @@ class Interfaces:
     exact_width_faces: tuple = None
     fill: np.ndarray = None          # copper fraction per leaf, rows bottom-up
     via_records: dict = None
+    gray_corners: tuple = ()  # thermal correction at verified native corner endpoints
     raster_contacts: tuple = ()  # one copper half-cell in series with one bare half-cell
 
 
@@ -446,6 +447,114 @@ def add_contact_conductance(out, contacts, thickness, resin, copper_k, reference
         out[layer, ids] += ratio*extra
 
 
+def _gray_corners(mesh, substrate, thickness, resin):
+    """Identify antialias tips backed by a connected corner or straight copper bank.
+
+    A corner has two perpendicular neighbours on the same island and two
+    bare neighbours. A straight edge updates only the normal resistance.
+    Require four native, open faces at the tip. Reject competing islands and all topology repairs
+    in the stencil, including a notch whose banks reconnect elsewhere.
+    """
+    selected = getattr(mesh, 'source_edge_mask', None)
+    if selected is None:
+        return
+    rt = mesh.raster_topology
+    i, j, _ = mesh.faces.T
+    native = mesh.size == 1
+    if mesh.cover is not None:
+        native &= mesh.cover == 1.
+    full = native[i] & native[j]
+    if mesh.face_aperture is not None:
+        full &= mesh.face_aperture == 1.
+    faces = np.flatnonzero(full)
+    if not faces.size:
+        return
+    n = len(native)
+    counts = np.bincount(i[faces], minlength=n) + np.bincount(j[faces], minlength=n)
+    x, y = mesh.origin.T
+    centres = np.flatnonzero((counts == 4) & (x > 0) & (y > 0) &
+                             (x < rt.nx-1) & (y < rt.ny-1) & selected[y//4, x//4])
+    if not len(centres):
+        return
+    for k in rt.source_layers:
+        raw, labels = rt.raw[k], rt.labels[k]
+        gray = raw[y[centres], x[centres]]
+        nodes = centres[(gray > 0) & (gray < 128)]
+        if not len(nodes):
+            continue
+        r, c = y[nodes], x[nodes]
+        left, right = labels[r, c-1], labels[r, c+1]
+        down, up = labels[r-1, c], labels[r+1, c]
+        dc = (right > 0).astype(np.intp) - (left > 0)
+        dr = (up > 0).astype(np.intp) - (down > 0)
+        island = labels[r+dr, c+dc]
+        corner = (dc != 0) & (dr != 0)
+        valid = (island > 0) & (labels[r, c] == 0) & (raw[r+dr, c+dc] == 255)
+        valid &= ((left == 0) | (right == 0)) & ((down == 0) | (up == 0))
+        # A degree-one tip requires a continuous bank over three adjacent
+        # samples and bare resin opposite it. A single point cannot qualify.
+        # A diagonal would move the second sample two cells at a board edge.
+        tx, ty = np.where(corner, 0, -dr), np.where(corner, 0, dc)
+        bank = (labels[r+dr+ty, c+dc+tx] == island) & (labels[r+dr-ty, c+dc-tx] == island)
+        valid &= np.where(corner, (labels[r+dr, c] == island) & (labels[r, c+dc] == island)
+                          & (raw[r-dr, c] == 0) & (raw[r, c-dc] == 0),
+                          bank & (raw[r-dr, c-dc] == 0))
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                a, b = r+dy, c+dx
+                if dy and dx:
+                    # An extra diagonal is allowed only if it is directly
+                    # connected through a backed side in this very stencil.
+                    attached = (dy == dr) | (dx == dc)
+                    valid &= (labels[a, b] == 0) | (attached & (labels[a, b] == island))
+                valid &= ~(rt.cut_pixels[k, a, b] | rt.unresolved_mask[k, a, b])
+                if dx < 1:
+                    valid &= ~rt.blocked_x[k, a, b]
+                if dy < 1:
+                    valid &= ~rt.blocked_y[k, a, b]
+        if not valid.any():
+            continue
+        # Bit 0 selects X-normal faces, bit 1 selects Y-normal faces.
+        normal = np.zeros(n, np.uint8)
+        normal[nodes[valid]] = (dc[valid] != 0).astype(np.uint8) + 2*(dr[valid] != 0)
+        axis = mesh.faces[faces, 2]
+        pick_i = (normal[i[faces]] >> axis) & 1
+        pick_j = (normal[j[faces]] >> axis) & 1
+        hit = (pick_i | pick_j).astype(bool)
+        ids = faces[hit]
+        first = pick_i[hit].astype(bool)
+        tips = np.where(first, i[ids], j[ids])
+        other = np.where(first, j[ids], i[ids])
+        fraction = raw[y[tips], x[tips]].astype(float)/255.
+        coated = labels[y[other], x[other]] > 0
+        bare = substrate[k, ids] + thickness[k]*resin[k]
+        yield k, ids, tips, other, fraction, coated, bare
+
+
+def add_corner_conductance(out, corners, thickness, resin, copper_k, reference=None):
+    """Update a local series resistance only, never the Cu-Cu channel.
+
+    With retained bare sheet B, the last partial pixel has sheet B+F,
+    F = f*t*(k_tip-k_resin). The adjacent sheet S is solid or bare.
+    Subtract the existing 2*B*S/(B+S) from 2*(B+F)*S/(B+F+S).
+    This gives the positive increment below. Selected faces are updated
+    in pairs through the symmetric matrix, with no gray-gray links.
+    """
+    for k, ids, tips, other, f, coated, bare in corners:
+        def increment(kt, ko):
+            partial = f*thickness[k]*(kt-resin[k])
+            sheet = bare + coated*thickness[k]*(ko-resin[k])
+            total = bare+sheet
+            return 2*partial*sheet*sheet/(total*(total+partial))
+        if copper_k.shape[1] == 1:
+            change = increment(copper_k[k, 0], copper_k[k, 0])
+        else:
+            change = increment(copper_k[k, tips], copper_k[k, other])
+        if reference is not None:
+            change -= increment(reference, reference)
+        out[k, ids] += change
+
+
 def apply_cut_rays(mesh, rays, foil, thickness, k, copper_k, foil_copper=None):
     """Put metal and resin in series per ray, then sum in parallel."""
     i, j, _ = mesh.faces.T
@@ -577,6 +686,13 @@ def interfaces(problem, mesh, metal_area=None):
             foil_copper = np.pad(foil_copper, ((0, len(th)), (0, 0)))
     contacts = tuple(_raster_contacts(mesh, substrate, thickness, k)) if has_raster else ()
     add_contact_conductance(foil, contacts, thickness, k, cu_k_full)
+    corners = tuple(_gray_corners(mesh, substrate, thickness, k))
+    add_corner_conductance(foil, corners, thickness, k, cu_k_full)
+    if getattr(mesh, 'source_edge_detail', None) is not None:
+        stats = mesh.source_edge_detail
+        count = sum(len(np.unique(item[2])) for item in corners)
+        stats['corner_pixels'] = sum(len(item[1])//2 for item in corners)-count
+        stats['straight_pixels'] = count-stats['corner_pixels']
     if mesh.face_aperture is not None:
         foil = foil * mesh.face_aperture[None, :]
         foil_copper = foil_copper * mesh.face_aperture[None, :]
@@ -585,4 +701,4 @@ def interfaces(problem, mesh, metal_area=None):
                       np.asarray(pairs, dtype=np.intp).reshape(-1, 2), _exposed(mesh),
                       foil_copper=foil_copper, copper_width=cw,
                       cut_rays_cache=rays, exact_width_faces=exact_span, fill=fill, via_records=via_records,
-                      raster_contacts=contacts)
+                      raster_contacts=contacts, gray_corners=corners)

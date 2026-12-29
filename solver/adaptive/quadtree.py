@@ -991,10 +991,72 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
                 omitted_faces=omitted_faces)
 
 
+def source_edge_targets(problem, rt, base, shape, halo, refine=(), refine_radius=0.):
+    """Optional native copper-edge detail around heat sources on a registered 4:1 raster.
+
+    Base pitch and halo radii are separate. A board thickness of lateral
+    spread is a geometric selection heuristic, not a temperature estimate.
+    Form edge masks only in the requested windows. Include neighbours
+    outside each window in the stencil to make overlapping windows agree.
+    """
+    def empty(reason):
+        return None, dict(active=False, reason=reason)
+
+    ny, nx = shape
+    if (rt is None or (rt.ny, rt.nx) != (4*ny, 4*nx) or
+            abs(rt.y_origin) > 1e-9 or abs(rt.pitch*4e-3-base) > 1e-12 or
+            abs(ny*base-problem.board.height) > 1e-12 or
+            abs(nx*base-problem.board.width) > 1e-12):
+        return empty('需要与基础格对齐的 4 × 4 原始像素')
+    boxes = [(h.polygon.min(axis=0), h.polygon.max(axis=0)) for h in problem.heaters]
+    boxes.extend((np.asarray(point)-refine_radius, np.asarray(point)+refine_radius)
+                 for point in refine)
+    if not boxes:
+        return empty('未指定热源或加密点')
+    pad = max(2*base, problem.board.total_thickness())
+    tile = np.zeros(shape, bool)
+    pad_px = halo+1
+    uncertain = {int(item['layer'])-1 for item in getattr(rt, 'conflicts', ())
+                 if item.get('unresolved') and item.get('kind') == 'gerber_subresolution'}
+    for lo, hi in boxes:
+        left, bottom = np.maximum(0, np.floor((lo-pad)/base)).astype(np.intp)
+        right, top = np.minimum([nx, ny], np.ceil((hi+pad)/base)).astype(np.intp)
+        if right <= left or top <= bottom:
+            continue
+        x0, y0 = max(0, 4*left-pad_px), max(0, 4*bottom-pad_px)
+        x1, y1 = min(rt.nx, 4*right+pad_px), min(rt.ny, 4*top+pad_px)
+        for layer in uncertain:
+            if rt.unresolved_mask[layer, y0:y1, x0:x1].any():
+                raise ValueError(f'第 {layer+1} 层热源窗口存在低于铜图分辨率的 Gerber 特征，'
+                                 '请减小 pixel_mm 并重新核对铜间隙')
+        edge = np.zeros((y1-y0, x1-x0), bool)
+        for plane in rt.foil:
+            crop = plane[y0:y1, x0:x1]
+            dx = crop[:, 1:] != crop[:, :-1]
+            edge[:, 1:] |= dx
+            edge[:, :-1] |= dx
+            dy = crop[1:] != crop[:-1]
+            edge[1:] |= dy
+            edge[:-1] |= dy
+        edge = binary_dilation(edge, np.ones((3, 3), bool), iterations=halo)
+        window = edge[4*bottom-y0:4*top-y0, 4*left-x0:4*right-x0]
+        tile[bottom:top, left:right] |= window.reshape(top-bottom, 4, right-left, 4).any((1, 3))
+    if not tile.any():
+        return empty('热源窗口未触及铜边')
+    # Fill only isolated one-cell holes surrounded by four marked faces.
+    # One simultaneous pass prevents a cascade of new refinement requests.
+    enclosed = (tile[1:-1, :-2] & tile[1:-1, 2:] & tile[:-2, 1:-1]
+                & tile[2:, 1:-1] & ~tile[1:-1, 1:-1])
+    tile[1:-1, 1:-1] |= enclosed
+    return tile, dict(active=True, windows=len(boxes), pad_mm=float(pad*1000),
+                      native_mm=float(rt.pitch), halo=halo, selected_cells=int(tile.sum()),
+                      isolated_cells=int(enclosed.sum()))
+
+
 def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
           refine_radius=0., contact_boxes=(), max_extra_level=2,
           artwork=None, raster_topology=None, allow_coarse_raster=False, via_targets=(), load_focus=None,
-          raster_kernels=None):
+          raster_kernels=None, source_edge_detail=False):
     """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
 
     Resolve imported copper at least at native pixel resolution. An input coverage
@@ -1070,6 +1132,19 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
             local_targets[:nr, :nc] = np.maximum(local_targets[:nr, :nc], rt_targets[:nr, :nc])
         if np.any(local_targets):
             extra_level = max(extra_level, min(allowed_extra, int(local_targets.max())))
+    detail_mask = None
+    if source_edge_detail:
+        detail = dict(active=False, reason='热源铜边加密需要启用双级原始铜图细化')
+        if allowed_extra == 2 and allow_coarse_raster and source is not None and local_targets is not None:
+            detail_mask, detail = source_edge_targets(problem, raster_topology, step_base,
+                                                       local_targets.shape, halo, refine, refine_radius)
+            if detail_mask is not None:
+                original_targets = local_targets
+                original_extra = extra_level
+                local_targets = local_targets.copy()
+                detail['promoted_cells'] = int(np.count_nonzero(local_targets[detail_mask] < 2))
+                local_targets[detail_mask] = 2
+                extra_level = 2
     if via_targets:
         extra_level = allowed_extra
     quadrant_targets = None
@@ -1079,7 +1154,8 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
             from .load_focus import plan
             try:
                 quadrant_targets = plan(raster_topology, local_targets, problem, step_base*1000.,
-                                        circuit, contact_boxes, refine, status, power, data, max_level)
+                                        circuit, contact_boxes, refine, status, power, data, max_level,
+                                        keep_native=detail_mask)
             except (ValueError, MemoryError) as exc:
                 status.update(active=False, reason=str(exc) or '工况分区不可用')
         else:
@@ -1098,6 +1174,9 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 local_targets=local_targets, raster_seed=raster_seed, via_targets=via_targets,
                 quadrant_targets=quadrant_targets,
             )
+            if source_edge_detail:
+                mesh.source_edge_detail = detail
+                mesh.source_edge_mask = detail_mask
             if raster_kernels is not None:
                 mesh.raster_kernels = raster_kernels
             if source is not None and raster_topology is not None and allow_coarse_raster:
@@ -1125,6 +1204,12 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 if quadrant_targets is not None:
                     load_focus[1].update(active=False, reason='触发网格预算保护')
                     quadrant_targets = None
-                extra_level -= 1
+                if detail_mask is not None:
+                    # Retry the unmodified R1-R4 mesh before reducing mandatory detail.
+                    detail = dict(active=False, reason='热源铜边加密超出网格预算，恢复原始目标')
+                    local_targets, detail_mask = original_targets, None
+                    extra_level = allowed_extra if via_targets else original_extra
+                else:
+                    extra_level -= 1
                 continue
             raise

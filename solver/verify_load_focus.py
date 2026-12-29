@@ -148,6 +148,17 @@ def test_uniform_relaxation():
             expected = relaxed if name in ('bare', 'copper') else retained
             assert result[16, x//2] == expected, (level, name, result[16, x//2])
 
+    # One protected base cell takes precedence over all four proposed
+    # quadrant relaxations. The independent uniform bank is still coarsened.
+    protect = np.zeros_like(targets, dtype=bool)
+    protect[8, starts[0]//4] = True
+    status = {}
+    result = plan(rt, targets, problem, 4., circuit, (), (), status, (), {}, 1,
+                  keep_native=protect)
+    assert status['active']
+    assert np.all(result[16:18, starts[0]//2:starts[0]//2+2] == 2)
+    assert result[16, starts[1]//2] == 1
+
     cut[:] = True
     status = {}
     member = SimpleNamespace(mask=circuit.mask, pixel_node=np.array([0]))
@@ -203,6 +214,32 @@ def test_rectangular_topology():
         reject(grid, faces=grid.faces[1:], face_aperture=grid.face_aperture[1:])
 
 
+def test_protected_thermal_edges():
+    from adaptive import coupled
+
+    d = fixture(True)
+    d['electrical']['adaptive_mesh']['source_edge_detail'] = True
+    original = coupled.build
+    checked = []
+
+    def verify_mesh(*args, **kwargs):
+        mesh = original(*args, **kwargs)
+        assert mesh.source_edge_detail['active']
+        x, y = mesh.origin.T
+        marked = mesh.source_edge_mask[y//4, x//4]
+        count = int(mesh.source_edge_mask.sum())
+        assert count > 0 and marked.sum() == 16*count
+        assert np.all(mesh.size[marked] == 1)
+        checked.append(count)
+        return mesh
+
+    with patch.object(coupled, 'build', verify_mesh):
+        meta = engine.run(d)['electrical']['adaptive_mesh']
+    assert meta['load_focus']['active'] and meta['source_edge_detail']['active']
+    assert checked and checked[-1] == meta['source_edge_detail']['selected_cells']
+    print('Protected source cells', checked[-1], 'native leaves', 16*checked[-1])
+
+
 def test_load_focus():
     base, candidate = run(False), run(True)
     a, b = base['electrical'], candidate['electrical']
@@ -253,5 +290,6 @@ def test_load_focus():
 if __name__ == '__main__':
     test_uniform_relaxation()
     test_rectangular_topology()
+    test_protected_thermal_edges()
     test_load_focus()
     print('PASS load-focused quadtree with two rails, two packages and a remote probe')

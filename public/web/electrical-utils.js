@@ -218,6 +218,7 @@ export function normalizeElectrical(raw) {
     adaptive_mesh: {
       enabled: Boolean(raw.adaptive_mesh?.enabled),
       ...(raw.adaptive_mesh?.load_focus === true && { load_focus: true }),
+      ...(raw.adaptive_mesh?.source_edge_detail === true && { source_edge_detail: true }),
       ...(['auto','cg','direct'].includes(raw.adaptive_mesh?.solver) && {solver:raw.adaptive_mesh.solver}),
       ...(Number.isInteger(raw.adaptive_mesh?.max_extra_level) &&
          {max_extra_level: Math.max(0, Math.min(2, raw.adaptive_mesh.max_extra_level))}),
@@ -565,6 +566,8 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
       if (mode !== 'smart' || action !== 'coupled' || project.runMode !== 'pulse'
           || (el.transient_backend === 'gpu' && !out.quadtree_gpu_extended))
         delete out.adaptive_mesh.load_focus;
+      if (!globalThis.window?.__NATIVE_DESKTOP__ || !hasGerber || mode === 'legacy')
+        delete out.adaptive_mesh.source_edge_detail;
       // Native acceleration is available only along the iterative path.
       // Never change the ordinary auto/direct policy for other requests.
       if (out.fast_pulse_cpu || out.quadtree_gpu) out.adaptive_mesh.solver = 'cg';

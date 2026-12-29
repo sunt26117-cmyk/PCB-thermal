@@ -922,6 +922,10 @@
                 <label class="check-label"><input id="elLoadFocus" type="checkbox"> 按电流与器件功耗分区（实验）</label>
                 <p class="note-hint" id="elLoadFocusNote">保留各电网、发热器件、热接触和测点附近的细格，合并远处简单铜边。初算后可在 2D 打开求解网格。</p>
               </div>
+              <div id="elSourceEdgePanel" hidden>
+                <label class="check-label"><input id="elSourceEdge" type="checkbox" aria-describedby="elSourceEdgeNote"> 细化热源附近的铜边（实验）</label>
+                <p class="note-hint" id="elSourceEdgeNote">在器件和铜耗热点附近细化到原图像素，并修正铜边热接触。基础格需与 4 × 4 原图像素对齐。内存不足时优先撤销这项细化。</p>
+              </div>
               <div id="elFinePanel" class="field" style="display:none">
                 <label for="elFineMm">精算步长上限（mm）</label><input id="elFineMm" type="number" min="0.1" max="10" step="any" value="0.5">
               </div>
