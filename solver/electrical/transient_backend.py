@@ -53,6 +53,7 @@ class TransientBackend:
         self.cpu_fallback = None
         self.extended = self.quadtree and extended_quadtree_requested(data)
         self.max_nodes = 700000 if self.extended else 500000
+        self.max_nnz = 6000000
         copper = (data.get('nonlinear') or {}).get('copperK') or {}
         if self.quadtree and copper.get('enabled') and (not self.extended or copper.get('level', 1) != 1):
             eligible = False
@@ -74,6 +75,11 @@ class TransientBackend:
                     self.disable('invalid_amgx_reuse')
                 else:
                     self.stats.update(gpu_solver='amgx', amgx_reuse=mode)
+                    if cfg.get('large_board_amgx') is True:
+                        from .amgx_backend import LARGE_BOARD_LIMITS
+                        self.max_nodes, self.max_nnz = LARGE_BOARD_LIMITS
+                        self.stats.update(large_board_amgx=True, amgx_large_board_active=False,
+                                          max_nodes=self.max_nodes, max_nnz=self.max_nnz)
             elif copper.get('enabled'):
                 self.stats['cudss_refine_reuse'] = True
         if self.enabled and self.extended and cfg.get('cache_gpu_symmetry') is True:
@@ -144,8 +150,12 @@ class TransientBackend:
             n = matrix.shape[0]
             if border:
                 self.disable('bordered_matrix')
-            if self.enabled and not (100000 <= n <= self.max_nodes and 0 < matrix.nnz <= 6000000):
-                self.disable('outside_validated_size_range')
+            if self.enabled and not (100000 <= n <= self.max_nodes and 0 < matrix.nnz <= self.max_nnz):
+                if s.get('large_board_amgx'):
+                    s['size_rejection'] = dict(nodes=n, nnz=matrix.nnz)
+                    self.disable('outside_amgx_large_board_range')
+                else:
+                    self.disable('outside_validated_size_range')
             if self.enabled:
                 rhs = np.asarray(rhs)
                 if rhs.ndim == 2 and rhs.shape[1] == 1:
@@ -156,8 +166,14 @@ class TransientBackend:
                                         or rhs.dtype != np.float64):
                     self.disable('invalid FP64 operands')
             if self.enabled:
+                large_amgx = False
                 try:
                     required = 512*2**20 + 160*(matrix.nnz+n)
+                    if s.get('large_board_amgx'):
+                        from .amgx_backend import large_board_host_bytes, large_board_size
+                        large_amgx = large_board_size(n, matrix.nnz)
+                        if large_amgx:
+                            required = large_board_host_bytes(n, matrix.nnz)
                     if self.extended:
                         # Both the live CPU assembly and the last GPU snapshot
                         # may still be resident during numerical refactorization.
@@ -189,6 +205,8 @@ class TransientBackend:
                         _verify_extended(matrix, rhs, result, s['main'])
                     if result is not None:
                         s['gpu_calls'] += 1
+                        if large_amgx:
+                            s['amgx_large_board_active'] = True
                         s['actual'] = 'mixed' if s['cpu_calls'] else 'gpu'
                         try:
                             import progress

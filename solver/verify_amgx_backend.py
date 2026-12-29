@@ -137,8 +137,8 @@ class Driver:
 
 
 @contextmanager
-def emulate():
-    driver = Driver()
+def emulate(driver=None):
+    driver = Driver() if driver is None else driver
     with patch.object(amgx, '_load', return_value=(driver, driver)), \
             patch.object(amgx, 'Monitor', driver.monitor):
         yield driver

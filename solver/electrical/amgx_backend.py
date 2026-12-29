@@ -14,12 +14,14 @@ from time import perf_counter
 
 import numpy as np
 
-from .cudss_backend import I, MIB, Monitor, P, SymmetryIndex, _cuda_bus, call, check, ref
+from .cudss_backend import I, MIB, Monitor, NoRoom, P, SymmetryIndex, _cuda_bus, call, check, ref
 
 
 MODE_DDI = 8193  # AMGX_mode_dDDI, include/amgx_config.h (device, double, double, int)
 MAX_ITERS = 500
 MAX_LEVELS = 32
+STANDARD_LIMITS = (700000, 6000000)
+LARGE_BOARD_LIMITS = (2000000, 16000000)
 DLLS = ('cudart64_12.dll', 'cublasLt64_12.dll', 'cublas64_12.dll',
         'nvJitLink_120_0.dll', 'cusparse64_12.dll', 'cusolver64_11.dll', 'amgxsh.dll')
 _EXCLUSIVE = threading.Lock()
@@ -53,6 +55,33 @@ def _config(mode):
     # Use return codes. Do not install signal handlers or use AMGX_SAFE_CALL.
     return json.dumps(dict(config_version=2, exception_handling=0, determinism_flag=1,
                            solver=pcg)).encode('ascii')
+
+
+def large_board_size(n, nnz):
+    return n > STANDARD_LIMITS[0] or nnz > STANDARD_LIMITS[1]
+
+
+def large_board_host_bytes(n, nnz):
+    """Additional host working set above the caller's live RSS."""
+    return 768*MIB + 240*(n + nnz)
+
+
+def _setup_bytes(n, nnz, resetup=False):
+    if resetup:
+        return 192*MIB + 48*nnz + 96*n
+    return 320*MIB + 112*nnz + 192*n
+
+
+def _upload_bytes(n, nnz):
+    return 128*MIB + 24*nnz + 32*n
+
+
+def large_board_vram_bytes(n, nnz):
+    """Preflight the initial upload and setup while the graph is still on the host."""
+    # The upload workspace has its own phase guard. Charge the CSR and vector
+    # staging to setup as potentially live, plus the row-scaled solve work.
+    matrix_and_vectors = 24*nnz + 32*n
+    return max(_upload_bytes(n, nnz), matrix_and_vectors + _setup_bytes(n, nnz) + 96*n)
 
 
 def libraries():
@@ -112,6 +141,8 @@ class Session:
     def __init__(self, stats):
         self.stats = stats
         self.mode = stats.setdefault('amgx_reuse', 'resetup')
+        self.large_board = stats.get('large_board_amgx') is True
+        self.limits = LARGE_BOARD_LIMITS if self.large_board else STANDARD_LIMITS
         config = _config(self.mode)
         self.main = stats['main']
         self.symmetry = SymmetryIndex(stats)
@@ -189,6 +220,16 @@ class Session:
               'AMGX CUDA device changed')
         self.monitor.guard(extra)
 
+    def _preflight_large(self, phase, extra):
+        self.stats['amgx_large_vram_required_bytes'] = max(
+            extra, self.stats.get('amgx_large_vram_required_bytes', 0))
+        try:
+            self._guard(extra)
+        except NoRoom as exc:
+            planned_mib = (extra + MIB - 1) // MIB
+            self.stats['amgx_large_vram_rejection'] = dict(phase=phase, required_bytes=extra)
+            raise NoRoom(f'AMGX large-board {phase} preflight needs {planned_mib} MiB: {exc}') from exc
+
     @contextmanager
     def _phase(self, name, extra):
         self._guard(extra)
@@ -200,7 +241,7 @@ class Session:
             self.main[name + '_seconds'] += perf_counter() - start
         self._guard()
 
-    def _update(self, matrix):
+    def _update(self, matrix, large):
         # An interrupted replacement may have updated the device matrix even
         # when the hierarchy could not be refreshed. Never reuse that pair.
         check(not self.updating, 'incomplete AMGX update')
@@ -209,7 +250,7 @@ class Session:
         m.sum_duplicates()
         m.sort_indices()
         n = m.shape[0]
-        check(m.indices.dtype == m.indptr.dtype == np.int32 and 0 < m.nnz <= 6000000,
+        check(m.indices.dtype == m.indptr.dtype == np.int32 and 0 < m.nnz <= self.limits[1],
               'invalid AMGX int32 CSR')
         check(np.isfinite(m.data).all(), 'invalid AMGX matrix values')
         first = self.prev is None
@@ -221,9 +262,15 @@ class Session:
                 return
         self.symmetry.check(m, self.main)
         check(all(a.flags.c_contiguous for a in (m.indptr, m.indices, m.data)), 'invalid CSR layout')
+        resetup = not first and self.mode == 'resetup'
+        setup_bytes = _setup_bytes(n, m.nnz, resetup)
+        if large and not first:
+            replacement_bytes = m.data.nbytes
+            self._preflight_large('resetup' if resetup else 'rebuild',
+                                  max(64*MIB + replacement_bytes, setup_bytes + replacement_bytes + 96*n))
         self.updating = True
         if first:
-            with self._phase('matrix_upload', 128*MIB + m.nnz*24 + n*32):
+            with self._phase('matrix_upload', _upload_bytes(n, m.nnz)):
                 self._call('matrix_upload_all', self.a, n, m.nnz, 1, 1, P(m.indptr.ctypes.data),
                            P(m.indices.ctypes.data), P(m.data.ctypes.data), None)
         else:
@@ -232,12 +279,12 @@ class Session:
         # AMGX 2.5.0 has no cuDSS-style peak query. Budget working matrices
         # and vectors before the native call, and sample throughout with NVML.
         # structure_reuse_levels=0 makes solver_setup discard the old hierarchy.
-        if first or self.mode == 'rebuild':
-            with self._phase('setup', 320*MIB + 112*m.nnz + 192*n):
+        if not resetup:
+            with self._phase('setup', setup_bytes):
                 self._call('solver_setup', self.solver, self.a)
             self.main['setups'] += 1
         else:
-            with self._phase('resetup', 192*MIB + 48*m.nnz + 96*n):
+            with self._phase('resetup', setup_bytes):
                 self._call('solver_resetup', self.solver, self.a)
             self.main['resetups'] += 1
         self.prev = m
@@ -269,11 +316,15 @@ class Session:
     def solve(self, matrix, rhs, probe=False):
         check(not probe, 'AMGX requires a main equation')
         self._guard(64*MIB)
-        n = matrix.shape[0]
-        check(0 < n <= 700000 and matrix.shape == (n, n) and rhs.shape == (n,)
+        n, nnz = matrix.shape[0], matrix.nnz
+        check(0 < n <= self.limits[0] and 0 < nnz <= self.limits[1], 'outside AMGX matrix size range')
+        check(matrix.shape == (n, n) and rhs.shape == (n,)
               and matrix.dtype == rhs.dtype == np.float64 and np.isfinite(rhs).all(),
               'invalid FP64 operands')
-        self._update(matrix)
+        large = large_board_size(n, nnz)
+        if large and self.prev is None:
+            self._preflight_large('setup', large_board_vram_bytes(n, nnz))
+        self._update(matrix, large)
         y = self._solve_zero(np.ascontiguousarray(rhs))
         # PCG tracks a recursive residual. If the full FP64 product disagrees,
         # solve up to two error equations on this very same operator.
