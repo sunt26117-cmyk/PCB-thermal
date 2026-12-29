@@ -148,7 +148,8 @@ def registered_input(args):
               and lineage['script_sha256'] in variants and lineage['solver_sha256'] == ref.SOLVER
               and lineage['commit'] == ref.PIN and lineage['board_sha256'] == ref.v24.BOARD_SHA
               and lineage['geometry_sha256'] == digest(geo) and plan['changed'] is True
-              and plan['threshold_K'] == .8 and plan['halo_50um'] == 2, 'Invalid refinement provenance')
+              and plan['policy'] == ref.POLICY and plan['threshold_K'] == .8
+              and plan['halo_50um'] == 2, 'Invalid refinement provenance')
         with np.load(geo, allow_pickle=False) as f:
             levels, divided = f['labels'], f['split']
         check(levels.shape == labels.shape and divided.shape == (plan['split_50um'], 2)

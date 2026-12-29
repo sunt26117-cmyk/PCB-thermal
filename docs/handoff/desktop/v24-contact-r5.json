@@ -1,0 +1,348 @@
+{
+  "status": "diagnostic_only",
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "solver_sha256": "1072d97dfe66cac725d9c4a5519f9a7d3bc0aa3989a3a8f89e4f6503aa73fbcf",
+  "digests": {
+    "coarse": {
+      "report.json": "99eb402b64b0367cd8ef87063e6e50d7110acba5bec8267578b45fa495db30d0",
+      "search.json": "0820e985376b029c151073b01bc480b4afeb7f7c2225d0b47857f1e43ead2b15",
+      "fields.npz": "977518edf80ee5839c392c7bed0aaa71058f3269bdc49c590280e7b2843eb433"
+    },
+    "fine": {
+      "report.json": "56e0f57f8a4bf1df38168798df4e80f8f9cd7e42ea7c32281138eb6e91a81124",
+      "search.json": "5c0286265c242b0e94db10ed4926f1e193555d817050deb3372aad545102bb21",
+      "fields.npz": "178ac1d81fe2a29f63ab729184e2ffb26034852e394c16b617e8945f13d86f2b"
+    }
+  },
+  "gates": {
+    "maximum_K": 1.0,
+    "native_peak_K": 1.0,
+    "current_worst_relative": 0.02,
+    "capacity_relative": 1e-10,
+    "projection_W": 1e-12,
+    "balance_W": 1e-06,
+    "current_width_A": 0.01
+  },
+  "scope": "Two R5 block grids with heater contacts. Uniform convergence remains independent.",
+  "thermal_within_gates": false,
+  "comparisons": [
+    {
+      "current_A": 0.0,
+      "macro": {
+        "maximum_K": 0.7910613241287479,
+        "p95_K": 0.15339257217657362,
+        "native_peak_K": 0.06020083401348586,
+        "probe_max_K": 0.10825677894251129,
+        "capacity_relative": 0.0,
+        "copper_relative": null,
+        "drop_relative": null
+      },
+      "nested": {
+        "samples": 580480,
+        "maximum_K": 0.8039925750768759,
+        "signed_K": 0.8039925750768759,
+        "worst_at": {
+          "layer": 4,
+          "x_mm": 13.75,
+          "y_mm": 77.25,
+          "size_mm": [
+            0.2,
+            0.2
+          ]
+        },
+        "outside_gate": 0,
+        "outside_gate_xy": 0,
+        "area_p95_K": 0.15488644244864247,
+        "regions": {
+          "A+": {
+            "samples": 197668,
+            "maximum_K": 0.7725546275616537,
+            "outside_gate": 0
+          },
+          "A": {
+            "samples": 159300,
+            "maximum_K": 0.78828746287261,
+            "outside_gate": 0
+          },
+          "B": {
+            "samples": 44712,
+            "maximum_K": 0.8039925750768759,
+            "outside_gate": 0
+          },
+          "C": {
+            "samples": 41632,
+            "maximum_K": 0.780332932875929,
+            "outside_gate": 0
+          },
+          "outer": {
+            "samples": 137168,
+            "maximum_K": 0.7910613241287479,
+            "outside_gate": 0
+          }
+        },
+        "split_25um": {
+          "samples": 119024,
+          "maximum_K": 0.36302498887344825,
+          "outside_gate": 0
+        }
+      },
+      "within_thresholds": true
+    },
+    {
+      "current_A": 10.0,
+      "macro": {
+        "maximum_K": 0.7943567932870508,
+        "p95_K": 0.16100241248093383,
+        "native_peak_K": 0.05476219409418093,
+        "probe_max_K": 0.12741066172134907,
+        "capacity_relative": 0.0,
+        "copper_relative": 0.0002613827243007627,
+        "drop_relative": 0.0002613827250742551
+      },
+      "nested": {
+        "samples": 580480,
+        "maximum_K": 0.7956624734723619,
+        "signed_K": 0.7956624734723619,
+        "worst_at": {
+          "layer": 1,
+          "x_mm": 5.95,
+          "y_mm": 79.55000000000001,
+          "size_mm": [
+            0.1,
+            0.1
+          ]
+        },
+        "outside_gate": 0,
+        "outside_gate_xy": 0,
+        "area_p95_K": 0.16257947389969019,
+        "regions": {
+          "A+": {
+            "samples": 197668,
+            "maximum_K": 0.7710369165186179,
+            "outside_gate": 0
+          },
+          "A": {
+            "samples": 159300,
+            "maximum_K": 0.7956624734723619,
+            "outside_gate": 0
+          },
+          "B": {
+            "samples": 44712,
+            "maximum_K": 0.7847700366666217,
+            "outside_gate": 0
+          },
+          "C": {
+            "samples": 41632,
+            "maximum_K": 0.7913703654004678,
+            "outside_gate": 0
+          },
+          "outer": {
+            "samples": 137168,
+            "maximum_K": 0.7943567932870508,
+            "outside_gate": 0
+          }
+        },
+        "split_25um": {
+          "samples": 119024,
+          "maximum_K": 0.3657184077648523,
+          "outside_gate": 0
+        }
+      },
+      "within_thresholds": true
+    },
+    {
+      "current_A": 35.0,
+      "macro": {
+        "maximum_K": 2.0343735558214036,
+        "p95_K": 0.28553760566578074,
+        "native_peak_K": 0.4166169336882888,
+        "probe_max_K": 0.4205300775849281,
+        "capacity_relative": 0.0,
+        "copper_relative": 0.0006305072553925983,
+        "drop_relative": 0.000630507254873236
+      },
+      "nested": {
+        "samples": 580480,
+        "maximum_K": 2.0343735558214036,
+        "signed_K": 2.0343735558214036,
+        "worst_at": {
+          "layer": 1,
+          "x_mm": 31.75,
+          "y_mm": 81.75,
+          "size_mm": [
+            0.5,
+            0.5
+          ]
+        },
+        "outside_gate": 456,
+        "outside_gate_xy": 451,
+        "area_p95_K": 0.2875436846979511,
+        "regions": {
+          "A+": {
+            "samples": 197668,
+            "maximum_K": 1.204466088738343,
+            "outside_gate": 1
+          },
+          "A": {
+            "samples": 159300,
+            "maximum_K": 1.7723652453484817,
+            "outside_gate": 219
+          },
+          "B": {
+            "samples": 44712,
+            "maximum_K": 1.9052599746647019,
+            "outside_gate": 26
+          },
+          "C": {
+            "samples": 41632,
+            "maximum_K": 1.9838327607032369,
+            "outside_gate": 51
+          },
+          "outer": {
+            "samples": 137168,
+            "maximum_K": 2.0343735558214036,
+            "outside_gate": 159
+          }
+        },
+        "split_25um": {
+          "samples": 119024,
+          "maximum_K": 1.204466088738343,
+          "outside_gate": 1
+        }
+      },
+      "within_thresholds": false
+    }
+  ],
+  "intervals": {
+    "coarse": {
+      "lower_A": 35.56172329667079,
+      "upper_A": 35.56726693650958,
+      "limit_C": 150.0,
+      "upper_event": {
+        "kind": "board",
+        "layer": 1,
+        "x_mm": 27.875,
+        "y_mm": 88.62500000000001,
+        "via_indices_in_cell": [],
+        "time_s": null,
+        "temperature_C": 150.01575015102804,
+        "limit_C": 150.0,
+        "constraint": "temperature",
+        "method": "steady"
+      },
+      "width_A": 0.005543639838791137,
+      "lower_C": 149.9923965163962,
+      "upper_C": 150.01575015102804
+    },
+    "fine": {
+      "lower_A": 35.459651850348386,
+      "upper_A": 35.465188964713406,
+      "limit_C": 150.0,
+      "upper_event": {
+        "kind": "board",
+        "layer": 1,
+        "x_mm": 27.887500000000003,
+        "y_mm": 88.6375,
+        "via_indices_in_cell": [],
+        "time_s": null,
+        "temperature_C": 150.0146034789727,
+        "limit_C": 150.0,
+        "constraint": "temperature",
+        "method": "steady"
+      },
+      "width_A": 0.005537114365019136,
+      "lower_C": 149.9912500287648,
+      "upper_C": 150.0146034789727
+    }
+  },
+  "current_worst_relative": 0.003034860201543088,
+  "current_within_gate": true,
+  "repeat_max_K": {
+    "coarse": [
+      1.7087273818106041e-09,
+      1.0770833114293055e-09
+    ],
+    "fine": [
+      1.5661996144444856e-09,
+      1.5786341123202874e-09
+    ]
+  },
+  "commit": "503709801d18dd2fd399bc7c6ce339c2a9175349",
+  "run": 52600209776,
+  "lanes": {
+    "coarse": {
+      "rows": 1015840,
+      "nnz": 6982728,
+      "control_volumes": 145120,
+      "limit_C": 150.0,
+      "fixed_device_W": 6.0,
+      "search_seconds": 646.1171498000001,
+      "peak_rss_bytes": 1400213504.0,
+      "fixed_s": 201.4950907,
+      "max_balance_W": 2.4133424147976257e-08,
+      "max_projection_W": 3.552713678800501e-15,
+      "search_count": 16,
+      "trials": [
+        {
+          "current_A": 0.0,
+          "peak_C": 94.78499526747706,
+          "balance_W": 7.264411294727324e-11,
+          "copper_W": 0.0,
+          "max_projection_error_W": 0.0
+        },
+        {
+          "current_A": 10.0,
+          "peak_C": 96.58314556222895,
+          "balance_W": 1.2635165136387627e-10,
+          "copper_W": 0.32229103026739675,
+          "max_projection_error_W": 5.551115123125783e-17
+        },
+        {
+          "current_A": 35.0,
+          "peak_C": 147.65901643292932,
+          "balance_W": 5.885270937255882e-09,
+          "copper_W": 4.480796242667987,
+          "max_projection_error_W": 8.881784197001252e-16
+        }
+      ]
+    },
+    "fine": {
+      "rows": 4063360,
+      "nnz": 27805216,
+      "control_volumes": 580480,
+      "limit_C": 150.0,
+      "fixed_device_W": 6.0,
+      "search_seconds": 2547.2360775000006,
+      "peak_rss_bytes": 2500927488.0,
+      "fixed_s": 619.3663968999999,
+      "max_balance_W": 2.2396204002461673e-08,
+      "max_projection_W": 3.552713678800501e-15,
+      "search_count": 16,
+      "trials": [
+        {
+          "current_A": 0.0,
+          "peak_C": 94.72479443346357,
+          "balance_W": 3.7763570048809925e-11,
+          "copper_W": 0.0,
+          "max_projection_error_W": 0.0
+        },
+        {
+          "current_A": 10.0,
+          "peak_C": 96.52838336813477,
+          "balance_W": 6.727973733688941e-11,
+          "copper_W": 0.32237529359988515,
+          "max_projection_error_W": 1.1102230246251565e-16
+        },
+        {
+          "current_A": 35.0,
+          "peak_C": 148.0756333666176,
+          "balance_W": 1.6258241863909006e-08,
+          "copper_W": 4.483623199625797,
+          "max_projection_error_W": 1.7763568394002505e-15
+        }
+      ]
+    }
+  },
+  "comparison_zip_sha256": "76a637a69ca6d0ba7916cd57153b93e51bba6b6668c68555e1529362cc1b7736"
+}

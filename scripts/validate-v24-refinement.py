@@ -55,7 +55,8 @@ def frozen(root, grid):
           and all(lineage[k] == result[k] for k in ('commit', 'source_run', 'solver_sha256',
                                                     'script_sha256', 'board_sha256'))
           and lineage['geometry_sha256'] == files['geometry.npz'] and plan['changed'] is True
-          and plan['threshold_K'] == .8 and plan['halo_50um'] == 2 and plan['currents_A'] == ref.AMPS
+          and plan['policy'] == ref.POLICY and plan['threshold_K'] == .8
+          and plan['halo_50um'] == 2 and plan['currents_A'] == ref.AMPS
           and saved['thermal_within_gates'] is True and saved['comparisons'] == result['comparisons'],
           'Inconsistent final plan or comparison')
     with np.load(stage/'geometry.npz', allow_pickle=False) as archive:

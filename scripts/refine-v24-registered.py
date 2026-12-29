@@ -14,12 +14,14 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import numpy as np
+from scipy import ndimage
 
 PIN = '503709801d18dd2fd399bc7c6ce339c2a9175349'
 SOLVER = '1072d97dfe66cac725d9c4a5519f9a7d3bc0aa3989a3a8f89e4f6503aa73fbcf'
 RUN = 52600209776
 GRIDS = ('coarse', 'fine')
 AMPS = [0., 10., 35.]
+POLICY = 'far-to-100um-then-local-v1'
 
 
 def check(ok, message):
@@ -49,6 +51,53 @@ def write(path, data):
         stream.write('\n')
 
 
+def graded_regions(labels, split, stack):
+    """Promote every marked far-field macro to 100 µm before cutting pixels.
+
+    A 500 µm square covers 400 original pixels. Taking every such square
+    straight to the pixel limit in R6 violated the pinned assembly budget.
+    The test for marking still uses the full signed fields on both grids.
+    """
+    coarse = stack['coarse']
+    delta, _, _, _ = blocks.nested_delta(coarse, stack['fine'])
+    check(np.isfinite(delta).all(), 'Invalid refinement indicator')
+    error = np.max(abs(delta), axis=0)
+    threshold, halo = .8, 2
+    hit = error > threshold
+    parent = coarse['parent']
+    near = labels.ravel()[parent] >= 5
+    # Keep every previous split. Only already dense areas can take the
+    # second jump to 25 µm. A later cold solve decides the next promotion.
+    ny, nx = np.asarray(labels.shape)*10
+    mask = np.zeros((ny, nx), dtype=bool)
+    mask[split[:, 1], split[:, 0]] = True
+    for x, y, u, v in coarse['bounds'][hit & near]:
+        mask[max(y//2-halo, 0):(v+1)//2+halo, max(x//2-halo, 0):(u+1)//2+halo] = True
+    divided = np.argwhere(mask.T).astype(np.int32)
+    incident = np.zeros_like(labels, dtype=bool)
+    incident.ravel()[parent[hit]] = True
+    grown = ndimage.maximum_filter(incident, size=3, mode='constant')
+    collar = ndimage.maximum_filter(grown | (labels >= 5), size=3, mode='constant')
+    filled = ndimage.minimum_filter(collar, size=3, mode='constant', cval=1)
+    levels = labels.copy()
+    levels[filled | incident] = np.maximum(levels[filled | incident], 5)
+    # Preserve a 50 µm support ring and the pinned A/B/C gradation.
+    support = ndimage.maximum_filter(mask, size=3, mode='constant')
+    levels[support.reshape(labels.shape[0], 10, labels.shape[1], 10).any(axis=(1, 3))] = 10
+    for high, low in ((10, 5), (5, 3), (3, 2)):
+        ring = ndimage.maximum_filter(levels >= high, size=3, mode='constant')
+        levels[ring] = np.maximum(levels[ring], low)
+    check(np.all(levels.ravel()[parent[hit & ~near]] >= 5), 'Unrefined far-field target')
+    layer, sample = np.where(abs(delta) > threshold)
+    targets = (layer, coarse['bounds'][sample], delta[layer, sample])
+    info = dict(policy=POLICY, threshold_K=threshold, halo_50um=halo,
+                previous_maximum_K=float(error.max()), hit_xy=int(hit.sum()),
+                hit_A_xy=int((hit & near).sum()), far_promoted_xy=int((hit & ~near).sum()),
+                split_50um=len(divided), **contact.fingerprints(levels, divided),
+                regions={name: int((levels == code).sum()) for name, code in blocks.REGIONS.items()})
+    return levels, divided, targets, info
+
+
 def plan(labels, split, fields):
     # The nested restriction is independent along the leading axis. Stacking
     # the real copper planes gives the exact union without mixing currents.
@@ -57,7 +106,7 @@ def plan(labels, split, fields):
         rises = a['rise_K']
         check(rises.shape[0] == len(AMPS) and rises.shape[2] == len(a['bounds']), 'Missing native trial')
         stack[k] = dict(a, rise_K=rises.reshape(-1, rises.shape[2]))
-    levels, divided, targets, info = blocks.refine_regions(labels, stack, threshold=.8, halo=2, existing=split)
+    levels, divided, targets, info = graded_regions(labels, split, stack)
     check(np.all(levels >= labels), 'Lost a refined macro')
     mask = np.zeros(tuple(np.asarray(labels.shape)*10), dtype=bool)
     mask[divided[:, 1], divided[:, 0]] = True
@@ -70,8 +119,12 @@ def plan(labels, split, fields):
     saturated = np.all(boxes[:, 2:]-boxes[:, :2] == 1, axis=1)
     hard = np.unique(boxes[failed], axis=0)
     for x, y, u, v in hard:
-        check(mask[y//2:(v+1)//2, x//2:(u+1)//2].all() and levels[y//20, x//20] == 10,
-              'Missed an over-limit control volume')
+        old, new = labels[y//20, x//20], levels[y//20, x//20]
+        if old < 5:
+            check(new >= 5, 'Missed an over-limit far-field volume')
+        else:
+            check(mask[y//2:(v+1)//2, x//2:(u+1)//2].all() and new == 10,
+                  'Missed an over-limit dense volume')
     layers = fields['coarse']['rise_K'].shape[1]
     lane, layer = np.divmod(planes, layers)
     grouped = []
@@ -200,6 +253,20 @@ def execute(prior, out, last):
 
 
 def self_test():
+    # A far-field miss must be refined on the first pass, but must not
+    # immediately consume 400 split pixels. Repeated error promotes again.
+    far = np.ones((8, 16), np.int32)
+    cuts = np.empty((0, 2), np.int32)
+    for n in range(2):
+        demo = {}
+        for k in GRIDS:
+            g = blocks.rectangle_grid(far, k, cuts)
+            demo[k] = dict(bounds=g.bounds, parent=g.parent, rise_K=np.zeros((3, 2, g.n)))
+        idx = np.flatnonzero(demo['coarse']['parent'] == 0)[0]
+        demo['coarse']['rise_K'][2, 0, idx] = -1.25
+        far, cuts, _, note = plan(far, cuts, demo)
+        check(note['far_promoted_xy'] == 1-n and far[0, 0] == (5, 10)[n]
+              and (len(cuts) > 0) == bool(n), 'Wrong far-field refinement stage')
     # Geometry indicators only. Include opposite signs, distinct trial/layer
     # locations and one already saturated pixel on the generated strip.
     labels, split = contact.geometry(None, True)
