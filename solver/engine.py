@@ -792,13 +792,17 @@ def _large_pulse_stats(d, context, observer):
     if not supported_size(net.K, large=True):
         stats['fallback'] = 'large_operator_size'
         return stats
+    from adaptive.bordered_amg import enclosure_border
+    border = enclosure_border(d)
     if net.boundary.variable or net.boundary.law is not None:
         # Borrow the actual CSR on every solve. Reuse only the SPD preconditioner.
         stats['variable_copper'] = net.boundary.law is not None
         stats['changing_boundary'] = bool(net.boundary.variable)
+        if border or getattr(net.boundary, 'blocks', None):
+            # Variable operators already bypass the fixed Schur factor. Record
+            # the reason even when no progress listener is connected.
+            stats.setdefault('fallback', 'schur_variable_operator')
     else:
-        from adaptive.bordered_amg import enclosure_border
-        border = enclosure_border(d)
         if (border and cfg.get('bordered_amg_cpu') is not False and
                 'bordered_amg_cpu' not in (cfg.get('cpu_opt_out') or ())):
             stats['schur_border'] = border
@@ -989,6 +993,8 @@ def _amgcl_reason(d, net, joule, observer, stats, border):
         return 'AMGCL 未启用，可用线程少于 4 个'
     if stats.get('fallback') == 'large_operator_size':
         return 'AMGCL 未启用，大板矩阵超过 300 万行或 2400 万非零元，或不符合稀疏矩阵要求'
+    if stats.get('fallback') == 'schur_variable_operator':
+        return 'AMGCL 未启用，附加边界节点的 Schur 补要求固定热边界和铜热导率。本次使用常规 CPU'
     if (border or 0) != stats.get('schur_border', 0):
         if stats.get('gpu_size_fallback'):
             return 'AMGCL 未启用，GPU 超规模转 CPU 不支持附加边界节点'

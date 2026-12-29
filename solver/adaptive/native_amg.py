@@ -101,11 +101,22 @@ def _load_library():
     return _bind(ct.CDLL(str(path), winmode=0x1100))
 
 
+class ThreadLimitChanged(ValueError):
+    """The team chosen for a handle no longer fits the live Windows limit."""
+    def __init__(self, requested, profile):
+        super().__init__('cpu_thread_limit')
+        self.requested = requested
+        self.available = profile['threads']
+        self.reason = profile.get('reason')
+
+
 def _check_threads(threads):
     # A native handle fixes its team size at creation. If affinity or an
     # explicit process limit shrinks, let FrozenFactor fall back safely.
-    if sys.platform == 'win32' and not 1 <= threads <= cpu_profile()['threads']:
-        raise ValueError('cpu_thread_limit')
+    if sys.platform == 'win32':
+        profile = cpu_profile()
+        if not 1 <= threads <= profile['threads']:
+            raise ThreadLimitChanged(threads, profile)
 
 
 def required_bytes(matrix):

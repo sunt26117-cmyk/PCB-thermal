@@ -469,6 +469,54 @@ export function actualAmgRoute(runs) {
     describeNativeRuns([main])].filter(Boolean).join(' · ');
 }
 
+// Older archives may include DLL paths in their errors. Display only known
+// classifications and validated counts, never raw exception text.
+function nativeFallbackReason(run) {
+  const code = run.fallback_code;
+  const raw = typeof run.fallback === 'string' ? run.fallback : '';
+  if (code === 'thread_limit_changed') {
+    const {requested, available, reason} = run.thread_limit || {};
+    const changed = Number.isInteger(requested) && Number.isInteger(available)
+      && requested <= 64 && requested > available && available >= 1;
+    const limit = cpuLimitLabel(reason);
+    return (changed ? `请求 ${requested} 线程，当前上限 ${available} 线程` : '线程上限已变化')
+      + (limit ? '，' + limit : '') + '。检查线程限制后可重新计算';
+  }
+  if (raw === 'cpu_thread_limit') {
+    const limit = cpuLimitLabel(run.cpu?.reason);
+    return (run.large_board ? '可用原生线程不足 2 个' : '可用线程不足 4 个') + (limit ? '，' + limit : '');
+  }
+  const known = {
+    true_residual: '当前矩阵的真实残差未通过校验，已重算当前步',
+    convergence: '达到迭代上限或出现非有限数值，已重算当前步',
+    hierarchy: '多重网格建层失败',
+    operator_changed: '热矩阵结构或固定系数发生变化',
+    solution_rejected: '求解结果未通过迭代次数或残差校验，已重算当前步',
+    handle_busy: '原生求解器正在使用中',
+    native_library: '原生库或其依赖不可用，请检查完整版和 VC++ 运行库',
+    memory_budget: '内存预算不足',
+    allocation: '内存分配失败',
+    schur_residual: '全矩阵残差或热平衡未通过校验',
+    schur_size: '边界或矩阵规模不适用',
+    schur_variable_operator: '附加边界节点的 Schur 补要求固定热边界和铜热导率',
+    steady_border: '稳态附加边界节点',
+    steady_variable_operator: '稳态热矩阵随温度变化',
+    steady_size: '超出大板多核矩阵范围',
+    large_operator_size: '超出大板多核矩阵范围',
+  };
+  if (typeof code === 'string' && Object.hasOwn(known, code)) return known[code];
+  if (Object.hasOwn(known, raw)) return known[raw];
+  if (raw === 'AMGCL solve rejected (-6)') return known.true_residual;
+  if (raw === 'AMGCL solve rejected (-2)') return known.convergence;
+  if (raw === 'AMGCL hierarchy rejected') return known.hierarchy;
+  if (raw.startsWith('AMGCL solution rejected')) return known.solution_rejected;
+  if (/budget/i.test(raw)) return known.memory_budget;
+  if (/residual or balance/i.test(raw)) return known.schur_residual;
+  if (/operator size/i.test(raw)) return known.schur_size;
+  if (code === 'native_error') return '原生求解器运行异常';
+  return '';
+}
+
 function describeNativeRuns(runs) {
   const accelerated = runs.find(run => run.calls > 0);
   const diagonal = runs.find(run => run.diagonal_calls > 0);
@@ -505,16 +553,8 @@ function describeNativeRuns(runs) {
     : `内存紧张降级 ${pauses} 次，恢复多核 ${resumed} 次`);
   if (failed) {
     const method = failed.variable_copper === true ? '温变铜多核' : failed.schur_border > 0 ? 'Schur 补' : 'AMGCL ';
-    const limit = cpuLimitLabel(failed.cpu?.reason);
-    const why = failed.fallback === 'cpu_thread_limit' ?
-      `（${failed.large_board ? '可用原生线程不足 2 个' : '可用线程不足 4 个'}${limit ? '，' + limit : ''}）`
-      : ['large_operator_size','steady_size'].includes(failed.fallback) ? '（超出大板多核矩阵范围）'
-      : failed.fallback === 'steady_border' ? '（稳态附加边界节点）'
-      : failed.fallback === 'steady_variable_operator' ? '（稳态热矩阵随温度变化）'
-      : /budget/i.test(failed.fallback) ? '（内存预算不足）'
-      : /residual or balance/i.test(failed.fallback) ? '（全矩阵残差或热平衡未通过）'
-      : /operator size/i.test(failed.fallback) ? '（边界或矩阵规模不适用）' : '';
-    parts.push(`${accelerated || diagonal ? '部分计算' : method}回退常规 CPU${why}`);
+    const why = nativeFallbackReason(failed);
+    parts.push(`${accelerated || diagonal ? '部分计算' : method}回退常规 CPU${why ? '（' + why + '）' : ''}`);
   }
   return parts.filter(Boolean).join(' · ');
 }

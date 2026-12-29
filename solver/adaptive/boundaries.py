@@ -1,4 +1,5 @@
 """Bare-board and enclosed films and rectangular TIM contacts on a shared XY mesh."""
+import re
 import time
 import numpy as np
 import scipy.sparse as sp
@@ -8,7 +9,7 @@ from pcbthermal import fvm, memory
 from physics_nonlinear import film_coefficients
 from thermal_ports import Bordered
 from .materials import CopperLaw
-from .native_amg import InvalidThermalOperator
+from .native_amg import InvalidThermalOperator, ThreadLimitChanged
 from .projection import rectangle_area
 
 
@@ -175,20 +176,68 @@ class Boundary:
                     heatsink_W=float(sink), T_top_mean_C=float(top), T_bot_mean_C=float(bottom))
 
 
-def _amgcl_failure(exc):
-    """Keep native exceptions (including possible DLL paths) out of live status."""
-    if isinstance(exc, MemoryError):
-        if 'budget' in str(exc).lower():
-            return 'AMGCL 回退，内存预算不足'
-        return 'AMGCL 回退，内存分配失败'
+def _native_reason(exc):
+    """Retain short legacy diagnostics without DLL paths or OS error text."""
+    text = str(exc)
     if isinstance(exc, (OSError, ImportError, AttributeError)):
-        return 'AMGCL 回退，原生库或其依赖不可用'
-    if str(exc) == 'unsupported enclosure operator size':
-        return 'AMGCL 未启用，外壳矩阵规模超出 Schur 补范围'
-    if 'hierarchy rejected' in str(exc):
-        return 'AMGCL 回退，多重网格建层失败'
-    if 'solution rejected' in str(exc) or 'residual or balance rejected' in str(exc):
-        return 'AMGCL 回退，求解结果未通过校验'
+        if text in ('missing DLL', 'AMGCL not bundled', 'AMGCL current operator unavailable'):
+            return text
+        return 'native library unavailable'
+    if re.fullmatch(r'[A-Za-z][A-Za-z0-9 _-]{0,119}', text) or re.fullmatch(
+            r'(?:AMGCL|diagonal CG) (?:solve |solution |trial )?rejected '
+            r'\(-?[0-9]+(?:, (?:[0-9.eE+-]+|inf|nan) W)?\)', text):
+        return text
+    return type(exc).__name__
+
+
+def _amgcl_code(exc):
+    """Classify known failures for both live progress and saved results."""
+    if isinstance(exc, ThreadLimitChanged):
+        return 'thread_limit_changed'
+    if isinstance(exc, MemoryError):
+        return 'memory_budget' if 'budget' in str(exc).lower() else 'allocation'
+    if isinstance(exc, (OSError, ImportError, AttributeError)):
+        return 'native_library'
+    text = str(exc)
+    if text.startswith('AMGCL solution rejected'):
+        return 'solution_rejected'
+    return {
+        'AMGCL solve rejected (-2)': 'convergence',
+        'AMGCL solve rejected (-4)': 'operator_changed',
+        'AMGCL solve rejected (-6)': 'true_residual',
+        'AMGCL solve rejected (-7)': 'handle_busy',
+        'AMGCL operator changed': 'operator_changed',
+        'current operator layout changed': 'operator_changed',
+        'AMGCL hierarchy rejected': 'hierarchy',
+        'unsupported enclosure operator size': 'schur_size',
+        'enclosure full residual or balance rejected': 'schur_residual',
+    }.get(text, 'native_error')
+
+
+def _amgcl_failure(exc):
+    """Keep exception text out of live status, including possible DLL paths."""
+    if isinstance(exc, ThreadLimitChanged):
+        return (f'AMGCL 回退，请求 {exc.requested} 线程，当前上限 {exc.available} 线程。'
+                '本次改用常规 CPU，检查线程限制后可重新计算')
+    code = _amgcl_code(exc)
+    reason = {
+        'memory_budget': '内存预算不足',
+        'allocation': '内存分配失败',
+        'native_library': '原生库或其依赖不可用，请检查完整版和 VC++ 运行库',
+        'hierarchy': '多重网格建层失败',
+        'solution_rejected': '求解结果未通过迭代次数或残差校验',
+        'convergence': '达到迭代上限或出现非有限数值',
+        'true_residual': '当前矩阵的真实残差未通过校验',
+        'operator_changed': '热矩阵结构或固定系数发生变化',
+        'handle_busy': '原生求解器正在使用中',
+        'schur_size': '外壳矩阵规模超出 Schur 补范围',
+        'schur_residual': '全矩阵残差或热平衡未通过校验',
+    }.get(code)
+    if code in ('memory_budget', 'allocation'):
+        # The guarded multicore diagonal retry may still succeed.
+        return f'AMGCL 回退，{reason}'
+    if reason:
+        return f'AMGCL 回退，{reason}。改用常规 CPU 重算当前步'
     return f'AMGCL 回退，运行异常（{type(exc).__name__}）'
 
 
@@ -387,6 +436,7 @@ class FrozenFactor:
         self._progress_signature = None
         stats.pop('diagonal_active', None)
         stats.pop('fallback', None)
+        stats.pop('fallback_code', None)
         stats.pop('memory_ready', None)
         stats.pop('memory_paused', None)
         stats['memory_retry'] = True
@@ -408,7 +458,7 @@ class FrozenFactor:
         except (OSError, RuntimeError, ValueError, MemoryError, FloatingPointError) as exc:
             self.short_step = False
             stats['short_retries'] = stats.get('short_retries', 0) + 1
-            stats['last_short_rejection'] = str(exc)[:120]
+            stats['last_short_rejection'] = _native_reason(exc)
         else:
             stats['short_calls'] = stats.get('short_calls', 0) + 1
             stats['short_iterations'] = stats.get('short_iterations', 0) + it
@@ -535,7 +585,10 @@ class FrozenFactor:
             except (OSError, ImportError, AttributeError, RuntimeError, ValueError, MemoryError,
                     np.linalg.LinAlgError, FloatingPointError) as exc:
                 # Rebuild on CPU, including the ordinary PyAMG memory check.
-                stats['fallback'] = str(exc)[:160] or type(exc).__name__
+                stats.update(fallback=_native_reason(exc), fallback_code=_amgcl_code(exc))
+                if isinstance(exc, ThreadLimitChanged):
+                    stats['thread_limit'] = dict(requested=exc.requested, available=exc.available,
+                                                 reason=exc.reason)
                 stats.pop('memory_retry', None)
                 if isinstance(exc, MemoryError):
                     stats['memory_paused'] = True
@@ -550,7 +603,7 @@ class FrozenFactor:
                 self.history_step = None
                 if progress.is_active():
                     progress.emit_now(adaptive_solver='cg', adaptive_fallback=None,
-                                      amgcl_reason=_amgcl_failure(exc))
+                                      native_threads=None, amgcl_reason=_amgcl_failure(exc))
             else:
                 if stats.pop('memory_retry', False):
                     stats['memory_resumes'] = stats.get('memory_resumes', 0) + 1

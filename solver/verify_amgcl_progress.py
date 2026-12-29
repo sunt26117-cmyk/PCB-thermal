@@ -105,6 +105,81 @@ def check_factors():
         factor.close()
 
 
+def check_native_failures():
+    # A failed native call must retry this same RHS, retain a safe reason, and
+    # leave a genuinely invalid operator fatal. No hierarchy is constructed.
+    matrix = NS(shape=(869664, 869664), nnz=6013702)
+    rhs, initial = object(), object()
+    events = []
+    with progress.progress_scope(events.append, min_interval_s=0), progress.task_scope('et_transient'), \
+            patch.object(boundaries.fvm, 'mkl_threads', return_value=nullcontext()), \
+            patch.object(native_amg, 'FixedAMG') as native, \
+            patch.object(boundaries.FrozenFactor, '_cg_once', return_value='retry') as cpu:
+        progress.enter_phase('transient')
+        progress.emit_now(adaptive_solver='cg', actual_backend='cpu')
+        factor = boundaries.FrozenFactor(NS(iterative=True), 0)
+        for error, code, label in (
+                (RuntimeError('AMGCL solve rejected (-6)'), 'true_residual', '真实残差'),
+                (RuntimeError('AMGCL solve rejected (-2)'), 'convergence', '迭代上限'),
+                (RuntimeError('AMGCL hierarchy rejected'), 'hierarchy', '建层失败'),
+                (OSError(r'C:\Users\private\amg_cpu.dll'), 'native_library', '运行库')):
+            factor.native_stats = stats = dict(threads=8, calls=0, large_board=True)
+            native.return_value.solve.side_effect = error
+            assert factor._cg(matrix, rhs, initial) == 'retry'
+            cpu.assert_called_with(matrix, rhs, initial, trial=False)
+            assert stats['fallback_code'] == code and label in events[-1]['amgcl_reason']
+            assert 'private' not in json.dumps([stats, events[-1]])
+            assert 'team_samples' not in stats
+
+        factor.native_stats = dict(threads=8, calls=0, large_board=True)
+        native.return_value.solve.side_effect = native_amg.InvalidThermalOperator('invalid thermal operator')
+        cpu.reset_mock()
+        try:
+            factor._cg(matrix, rhs, initial)
+        except native_amg.InvalidThermalOperator:
+            pass
+        else:
+            raise AssertionError('An invalid operator must not fall back')
+        cpu.assert_not_called()
+
+        # A live 8 -> 4 limit still permits 4 on a future handle. It is
+        # distinct from a host that had fewer than two cores at admission.
+        factor.native_stats = stats = dict(threads=8, calls=0, large_board=True,
+                                           cpu=dict(threads=8, reason='desktop_limit'))
+        progress.emit_now(adaptive_solver='cg+amgcl', native_threads=8)
+        with patch.object(native_amg, 'sys', NS(platform='win32')), \
+                patch.object(native_amg, 'cpu_profile', return_value=dict(threads=4, reason='affinity')):
+            native.return_value.solve.side_effect = lambda *_: native_amg._check_threads(8)
+            assert factor._cg(matrix, rhs, initial) == 'retry'
+            native_amg._check_threads(4)
+        assert stats['fallback'] == 'cpu_thread_limit' and stats['fallback_code'] == 'thread_limit_changed'
+        assert stats['thread_limit'] == dict(requested=8, available=4, reason='affinity')
+        assert stats['cpu']['threads'] == 8 and 'actual_threads' not in stats
+        assert events[-1].get('native_threads') is None
+        text = events[-1]['amgcl_reason']
+        assert '请求 8 线程' in text and '当前上限 4 线程' in text and '重新计算' in text
+        assert len(json.dumps(events[-1], ensure_ascii=False).encode()) < 1024
+        factor.close()
+
+
+def check_variable_enclosure():
+    data = dict(runMode='pulse', electrical=dict(thermal_mode='smart', transient_backend='cpu',
+                                                 large_board_cpu=True, auto_time_step=True))
+    net = NS(iterative=True, mesh=object(), K=NS(shape=(869664, 869664), nnz=6013702))
+    ctx = dict(net=net, joule=object())
+    with patch('pcbthermal.cpu_policy.cpu_profile', return_value=dict(native_threads=4)):
+        for variable, law in ((True, None), (False, object()), (True, object())):
+            net.boundary = NS(variable=variable, law=law)
+            assert 'fallback' not in engine._large_pulse_stats(data, ctx, None)
+            enclosed = dict(data, environment=dict(mode='metal'))
+            stats = engine._large_pulse_stats(enclosed, ctx, None)
+            assert stats['fallback'] == 'schur_variable_operator' and 'schur_border' not in stats
+            live = engine._amgcl_reason(enclosed, net, ctx['joule'], None, stats, 3)
+            assert '固定热边界和铜热导率' in live and '未勾选' not in live
+        net.boundary = NS(variable=False, law=None)
+        assert engine._large_pulse_stats(enclosed, ctx, None)['schur_border'] == 3
+
+
 def check_desktop():
     events = []
     job = '00000000-0000-0000-0000-000000000000'
@@ -146,5 +221,7 @@ def check_desktop():
 if __name__ == '__main__':
     check_route()
     check_factors()
+    check_native_failures()
+    check_variable_enclosure()
     check_desktop()
     print('PASS amgcl progress, mocked routing, runtime failures, desktop status and archive')

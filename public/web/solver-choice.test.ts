@@ -593,6 +593,43 @@ test('automatic direct and native thread limits report known causes without echo
   assert.equal(adaptiveResultSolver({adaptive_mesh:{solver:'direct'}}), '直接法');
 });
 
+test('native failures retain their true cause without exposing archived exception text', () => {
+  const pulse = { threads:8, large_board:true, calls:16, steady_calls:16, steady_team_samples:16,
+    steady_min_observed_threads:8, main_team_samples:0 };
+  for (const [fallback, pattern] of [
+    ['AMGCL solve rejected (-6)', /真实残差.*重算当前步/],
+    ['AMGCL solve rejected (-2)', /迭代上限.*非有限数值/],
+    ['AMGCL hierarchy rejected', /建层失败/],
+  ] as const) {
+    const label = actualAmgRoute([{...pulse, fallback}]);
+    assert.match(label, /稳态参考 AMGCL.*最低 8 线程.*主瞬态.*未测到线程样本.*回退常规 CPU/);
+    assert.match(label, pattern);
+  }
+  const failure = { ...pulse, fallback:'C:/Users/private/amg_cpu.dll', fallback_code:'native_library' };
+  const label = actualAmgRoute([failure]);
+  assert.match(label, /原生库.*VC\+\+ 运行库/);
+  assert.doesNotMatch(label, /private/);
+  assert.doesNotMatch(actualAmgRoute([{...failure, fallback_code:'__proto__'}]), /private|object Object/);
+});
+
+test('a reduced live CPU cap is distinct from the initial request and measured team', () => {
+  const run = {threads:8, large_board:true, calls:2, actual_threads:8, cpu:{threads:8, reason:'desktop_limit'},
+    fallback:'cpu_thread_limit', fallback_code:'thread_limit_changed',
+    thread_limit:{requested:8, available:4, reason:'affinity'}};
+  const label = adaptiveResultSolver({native_amg:run});
+  assert.match(label, /AMGCL 8 线程.*回退常规 CPU.*请求 8 线程.*当前上限 4 线程.*进程亲和性.*重新计算/);
+  assert.doesNotMatch(label, /不足 2 个|桌面版线程上限|AMGCL 4 线程/);
+  const malformed = { ...run, thread_limit:{requested:'<script>', available:1, reason:'C:/private'} };
+  assert.doesNotMatch(actualAmgRoute([malformed]), /script|private|不足 2 个/);
+});
+
+test('variable thermal coefficients and an enclosure explain ordinary CPU selection', () => {
+  const native_amg = {large_board:true, calls:0, steady_calls:0, fallback:'schur_variable_operator'};
+  const label = adaptiveResultSolver({cg_preconditioner:{method:'amg'}, performance:{trials:[{native_amg}]}});
+  assert.match(label, /单线程.*Schur 补.*固定热边界和铜热导率/);
+  assert.doesNotMatch(label, /未勾选/);
+});
+
 test('869664 rows and 6013702 nonzeros can use the new guarded CPU route only', () => {
   const probe = { ...quadtree, nodes:869664, nnz:6013702 };
   const project = { runMode:'pulse', electrical:{
