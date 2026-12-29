@@ -1446,12 +1446,12 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
     if load_focus is not None:
         circuit, status, power, data = load_focus
         if extra_level == 2 and not zones and local_targets is not None:
-            from .load_focus import plan
+            from .load_focus import focus_ratio, plan
             try:
                 cfg = data.get('adaptive_mesh') or {}
                 # Keep the established 3–4 pixel route, including its existing fallbacks.
                 balanced = (cfg.get('balanced_focus') is True and raster_topology is not None
-                            and step_base*1000./raster_topology.pitch < 3.)
+                            and focus_ratio(step_base*1000., raster_topology.pitch) < 3.)
                 if balanced and ((data.get('electrical') or {}).get('transient_backend') != 'cpu'
                                  or halo != 2 or via_targets or source_edge_detail or cfg.get('source_patch_detail')):
                     raise ValueError('平衡后合并仅适用于双圈 Halo 的 CPU 网格，不能叠加手动孔或热源局部细化')

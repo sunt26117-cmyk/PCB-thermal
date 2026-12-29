@@ -5,11 +5,26 @@ merges complete base siblings after construction. Each layer over a
 candidate block must be uniformly bare or solid copper
 throughout the original raster and agree with its corrected island label.
 """
+import math
+
 import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter
 from scipy.spatial import cKDTree
 
 from pcbthermal import memory
+
+
+def focus_ratio(fine, pitch):
+    """Classify pitch limits consistently after the mm -> m -> mm round trip.
+
+    The result is only for selecting the refinement policy. Pixel overlaps,
+    shape alignment and halo distances always use the original dimensions.
+    """
+    ratio = float(fine)/float(pitch)
+    for edge in (2.5, 3., 4.01):
+        if abs(ratio - edge) <= 4*math.ulp(edge):
+            return edge
+    return ratio
 
 
 def _indices(idx, count, span, start, pitch, length):
@@ -183,18 +198,21 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
             or not np.any(circuit.mask)
             or getattr(circuit.topology, 'raster_topology', None) is not rt):
         raise ValueError('仅支持共用原始铜图的双级电热细化')
+    ratio = focus_ratio(fine, rt.pitch)
     if balanced:
         ny, nx = targets.shape
         if max_level != 2:
             raise ValueError('平衡后合并要求普通细化等级 max_level=2')
-        if (not 2.5 <= fine/rt.pitch < 3. or abs(rt.y_origin) > 1.e-9
+        if not 2.5 <= ratio < 3.:
+            raise ValueError(f'基础热格与铜图像素边长比为 {ratio}，平衡后合并要求 2.5 ≤ 比值 < 3')
+        if (abs(rt.y_origin) > 1.e-9
                 or abs(rt.nx*rt.pitch-rt.width) > 1.e-9
                 or abs(problem.board.height*1000.-rt.height) > 1.e-9
                 or abs(problem.board.width*1000.-rt.width) > 1.e-9
                 or abs(ny*fine-rt.height) > 1.e-9 or abs(nx*fine-rt.width) > 1.e-9):
-            raise ValueError('平衡后合并要求铜图和基础格均与板面对齐，且边长比需在 [2.5, 3) 内')
-    elif not 3. <= fine/rt.pitch <= 4.01:
-        raise ValueError('仅支持共用原始铜图的双级电热细化')
+            raise ValueError('平衡后合并要求铜图和基础热格均与板面对齐')
+    elif not 3. <= ratio <= 4.01:
+        raise ValueError(f'基础热格与铜图像素边长比为 {ratio}，普通工况分区要求 3 至 4.01，保留原智能网格')
     if not np.any(targets == 2):
         raise ValueError('没有二级铜图细化')
     extra = 64*2**20 + rt.foil.size*16 + rt.nx*rt.ny*64 + targets.size*24

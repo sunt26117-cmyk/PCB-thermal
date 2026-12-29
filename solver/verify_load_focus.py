@@ -17,7 +17,7 @@ import numpy as np
 
 import engine
 from adaptive import quadtree
-from adaptive.load_focus import _include_disk_halo, _hot_fraction, high_loss_targets, plan
+from adaptive.load_focus import _include_disk_halo, _hot_fraction, _indices, focus_ratio, high_loss_targets, plan
 from pcbthermal.model import Problem
 from verify_submodel import _base_payload, _gerber_rect, _make_outline_gerber, _wrap_gerber
 
@@ -82,6 +82,49 @@ def balanced_fixture(enabled):
         adaptive_mesh=dict(max_level=2, max_extra_level=2, halo=2, solver='cg',
                            load_focus=True, balanced_focus=enabled))
     return d
+
+
+def test_focus_ratio():
+    from electrical.coupling import probe_solver
+    assert 1.2/4/.1 < 3. and focus_ratio(1.2/4, .1) == 3.
+    for edge in (2.5, 3., 4.01):
+        assert focus_ratio(edge, 1.) == edge
+        for delta in (-np.spacing(edge), np.spacing(edge)):
+            assert focus_ratio(edge+4*delta, 1.) == edge
+            assert focus_ratio(edge+5*delta, 1.) == edge+5*delta
+
+    d = balanced_fixture(False)
+    default = probe_solver(d)['load_focus']
+    assert not default['active'] and '边长比' in default['reason'] and '2.5' in default['reason']
+
+    # The 0.1 mm copper gap lies inside one nominal 0.3 mm cell. At
+    # exactly 3:1, even the opt-in flag must keep the ordinary slot guard.
+    d['cell'] = 1.2
+    d['files'][0]['text'] = _wrap_gerber([_gerber_rect(.5, 2.4, 4.5, 3.6),
+                                         _gerber_rect(6., 1., 6.4, 9.), _gerber_rect(6.5, 1., 9.6, 9.)])
+    cfg = d['electrical']['adaptive_mesh']
+    cfg['balanced_focus'] = True
+    slotted = probe_solver(d)['load_focus']
+    assert not slotted['active'] and '开槽板' in slotted['reason']
+    d.pop('drill')
+    d['edge']['text'] = _make_outline_gerber([(0, 0), (16, 0), (16, 10), (0, 10)])
+    first = probe_solver(d)
+    assert first['mesh'] == 'quadtree' and first['load_focus']['active']
+    assert first['load_focus']['relaxed_level_2'] > 0 and first['load_focus']['relaxed_level_0'] == 0
+    cfg['balanced_focus'] = False
+    second = probe_solver(d)
+    assert first['load_focus'] == second['load_focus'] and first['overlay'] == second['overlay']
+    d['cell'] = 1.1999
+    below = probe_solver(d)
+    assert not below['load_focus']['active'] and '边长比' in below['load_focus']['reason']
+    assert below['nodes'] > second['nodes']
+
+    # The actual fitted Y pitch is 10/34 mm. Require every positive-area
+    # intersection, including partial pixels, using integer endpoint math.
+    for count in (34, 68):
+        rows = _indices(np.arange(count), count, 10., 0., .1, 100)
+        for i, row in enumerate(rows):
+            assert set(row) == set(range(i*100//count, ((i+1)*100+count-1)//count))
 
 
 def test_balanced_protection():
@@ -665,6 +708,7 @@ if __name__ == '__main__':
     test_uniform_relaxation()
     test_rectangular_topology()
     test_protected_thermal_edges()
+    test_focus_ratio()
     test_balanced_protection()
     test_balanced_fallback()
     test_balanced_focus()
