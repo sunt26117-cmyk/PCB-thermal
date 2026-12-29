@@ -12,14 +12,48 @@ import math
 
 import numpy as np
 from scipy import ndimage
-import scipy.sparse as sp
-from scipy.sparse.csgraph import connected_components
 import shapely
 from shapely import STRtree, LineString, Polygon, box as shapely_box
 from shapely.ops import unary_union
 
 from . import copper, geometry
 from .geometry import axis_segments_blocked_by_rings, points_in_rings
+
+
+def _label_plane(foil, blocked_x, blocked_y, output):
+    """Subdivide a blocked-edge plane without materializing a pixel graph.
+
+    Even/even sites are conductor pixels. An intervening site exists iff both
+    endpoints conduct and their shared face is open. Odd/odd sites stay empty,
+    so no new corner connections are possible. Each inserted site follows
+    one of its endpoints in scan order, preserving the original island order.
+    """
+    structure = ndimage.generate_binary_structure(2, 1)
+    if not (blocked_x.any() or blocked_y.any()):
+        return ndimage.label(foil, structure, output=output)
+    h, w = foil.shape
+    grid = np.zeros((2*h-1, 2*w-1), dtype=bool)
+    grid[::2, ::2] = foil
+    grid[::2, 1::2] = foil[:, :-1] & foil[:, 1:] & ~blocked_x
+    grid[1::2, ::2] = foil[:-1] & foil[1:] & ~blocked_y
+    components, count = ndimage.label(grid, structure)
+    output[:] = components[::2, ::2]
+    return count
+
+
+def label_foil(foil, blocked_x, blocked_y):
+    """Four-neighbour, edge-aware labels before or after PTH removal.
+
+    Work on one layer at a time. Only via barrels can join different layers.
+    """
+    labels = np.empty(foil.shape, np.int32)
+    total = 0
+    for layer, bx, by, target in zip(foil, blocked_x, blocked_y, labels, strict=True):
+        count = _label_plane(layer, bx, by, target)
+        if total and count:
+            np.add(target, total, out=target, where=target != 0)
+        total += count
+    return labels, total
 
 
 @dataclass
@@ -142,40 +176,7 @@ class RasterTopology:
         self.unresolved_mask[k, r, c] = True
 
     def _labels_from_foil(self, foil):
-        labels = np.zeros(foil.shape, np.int32)
-        offset = 0
-        for k in range(self.layers):
-            active = np.flatnonzero(foil[k])
-            if not active.size:
-                continue
-            node_id = np.full((self.ny, self.nx), -1, dtype=np.int32)
-            node_id.ravel()[active] = np.arange(active.size, dtype=np.int32)
-            rows_e, cols_e = [], []
-            if self.nx > 1:
-                ok_x = foil[k, :, :-1] & foil[k, :, 1:] & ~self.blocked_x[k]
-                ry, rx = np.nonzero(ok_x)
-                if ry.size:
-                    rows_e.append(node_id[ry, rx])
-                    cols_e.append(node_id[ry, rx + 1])
-            if self.ny > 1:
-                ok_y = foil[k, :-1, :] & foil[k, 1:, :] & ~self.blocked_y[k]
-                ry, rx = np.nonzero(ok_y)
-                if ry.size:
-                    rows_e.append(node_id[ry, rx])
-                    cols_e.append(node_id[ry + 1, rx])
-            if rows_e:
-                r_arr = np.concatenate(rows_e)
-                c_arr = np.concatenate(cols_e)
-                n_act = active.size
-                adj = sp.csr_matrix((np.ones(len(r_arr), dtype=np.int8), (r_arr, c_arr)),
-                                    shape=(n_act, n_act))
-                n_comp, comp = connected_components(adj, directed=False)
-            else:
-                n_comp = active.size
-                comp = np.arange(n_comp, dtype=np.int32)
-            labels[k].ravel()[active] = comp + (offset + 1)
-            offset += int(n_comp)
-        return labels
+        return label_foil(foil, self.blocked_x, self.blocked_y)[0]
 
     # ------------------------------------------------------------------
     # Gray / sub-pixel adjudication
@@ -655,47 +656,64 @@ class RasterTopology:
         xs, ys = self.pixel_centres()
         bc = np.clip((xs / step_base_mm).astype(np.intp), 0, nx_b - 1)
         br = np.clip((ys / step_base_mm).astype(np.intp), 0, ny_b - 1)
-        all_ids = (br[:, None] * nx_b + bc[None, :]).ravel()
-        total_per_cell = np.bincount(all_ids, minlength=nx_b * ny_b)
-        max_label = int(self.labels.max()) if self.labels.size else 0
-        mult = max_label + 1
-        for k in range(self.layers):
-            foil = self.foil[k]
-            if not np.any(foil):
+        if not bc.size or not br.size:
+            return target
+
+        # Centre bins are monotone but can skip cells. Reduce contiguous runs,
+        # not nominal pixel blocks: this also retains clipped/partial end bins.
+        cols = np.r_[0, np.flatnonzero(bc[1:] != bc[:-1]) + 1]
+        rows = np.r_[0, np.flatnonzero(br[1:] != br[:-1]) + 1, self.ny]
+        limits = np.iinfo(self.labels.dtype)
+        single = cols.size == self.nx and rows.size == self.ny + 1
+        stripe_rows = max(1, (1 << 19) // self.nx)  # 2 MiB per int32 input stripe
+
+        def grouped(op, values, starts):
+            if cols.size != self.nx:
+                values = op.reduceat(values, cols, axis=1)
+            if starts.size != values.shape[0]:
+                values = op.reduceat(values, starts, axis=0)
+            return values
+
+        for k, foil in enumerate(self.foil):
+            if not foil.any():
                 continue
-            rr, cc = np.nonzero(foil)
-            cell = br[rr] * nx_b + bc[cc]
-            copper_per_cell = np.bincount(cell, minlength=nx_b * ny_b)
-            cut = (copper_per_cell > 0) & (copper_per_cell < total_per_cell)
-            if np.any(cut):
-                target.ravel()[cut] = np.maximum(target.ravel()[cut], 1)
-            # R1: number of distinct positive labels per base cell.
-            labels = self.labels[k][rr, cc]
-            pairs = (cell.astype(np.int64) * mult + labels.astype(np.int64))
-            uniq = np.unique(pairs)
-            cells_with_label = uniq // mult
-            label_counts = np.bincount(cells_with_label, minlength=nx_b * ny_b)
-            multi = label_counts > 1
-            if np.any(multi):
-                target.ravel()[multi] = np.maximum(target.ravel()[multi], 2)
-            # R2: unresolved pixels.
-            ur, uc = np.nonzero(self.unresolved_mask[k])
-            if ur.size:
-                ids = br[ur] * nx_b + bc[uc]
-                target.ravel()[ids] = np.maximum(target.ravel()[ids], 2)
-            # R2: blocked four-neighbour edges (both adjacent base cells).
-            er, ec = np.nonzero(self.blocked_x[k])
-            if er.size:
-                ids_l = br[er] * nx_b + bc[ec]
-                ids_r = br[er] * nx_b + bc[np.minimum(ec + 1, self.nx - 1)]
-                target.ravel()[ids_l] = np.maximum(target.ravel()[ids_l], 2)
-                target.ravel()[ids_r] = np.maximum(target.ravel()[ids_r], 2)
-            er, ec = np.nonzero(self.blocked_y[k])
-            if er.size:
-                ids_l = br[er] * nx_b + bc[ec]
-                ids_u = br[np.minimum(er + 1, self.ny - 1)] * nx_b + bc[ec]
-                target.ravel()[ids_l] = np.maximum(target.ravel()[ids_l], 2)
-                target.ravel()[ids_u] = np.maximum(target.ravel()[ids_u], 2)
+            bx, by, unresolved = self.blocked_x[k], self.blocked_y[k], self.unresolved_mask[k]
+            has_r2 = bx.any() or by.any() or unresolved.any()
+            if single and not has_r2:
+                continue
+            # Bound scratch space by a stripe of complete cell rows. A stripe
+            # may be taller than the budget only for a single very large cell.
+            group = 0
+            while group < rows.size - 1:
+                start = rows[group]
+                limit = start + stripe_rows
+                end = max(group + 1, rows.searchsorted(limit, side='right') - 1)
+                stop = rows[end]
+                starts = rows[group:end] - start
+                ids = np.ix_(br[rows[group:end]], bc[cols])
+                level = target[ids]
+                group = end
+                if not single:
+                    metal = foil[start:stop]
+                    labels = self.labels[k, start:stop]
+                    # Only pixels selected by the original foil mask count.
+                    # Empty groups have lo > hi, one label lo == hi, R1 lo < hi.
+                    lo = grouped(np.minimum, np.where(metal, labels, limits.max), starts)
+                    hi = grouped(np.maximum, np.where(metal, labels, limits.min), starts)
+                    cut = (lo <= hi) & ~grouped(np.logical_and, metal, starts)
+                    np.maximum(level, cut, out=level)
+                    level[lo < hi] = 2
+                if has_r2:
+                    # Mark both endpoints, including edges crossing a stripe.
+                    marked = unresolved[start:stop].copy()
+                    marked[:, :-1] |= bx[start:stop]
+                    marked[:, 1:] |= bx[start:stop]
+                    lower = by[start:stop]
+                    upper = by[max(0, start - 1):stop - 1]
+                    marked[:len(lower)] |= lower
+                    marked[len(marked) - len(upper):] |= upper
+                    level[grouped(np.logical_or, marked, starts)] = 2
+                target[ids] = level
         np.clip(target, 0, int(max_levels), out=target)
         return target
 
@@ -738,27 +756,58 @@ class RasterTopology:
                 kernels.log['islands_fallback'] = type(exc).__name__
         origin = mesh.origin
         size = mesh.size
-        p = self.pitch
         y_origin_m = self.y_origin * 1e-3
         pitch = mesh.pitch
+        pixel = self.pitch * 1e-3
+        sentinel = np.iinfo(self.labels.dtype).max
+        leaf_batch = 1 << 16
+        pixel_batch = 1 << 19  # 2 MiB per gathered int32 block
         count = 0
-        for idx in range(len(size)):
-            x0 = origin[idx, 0] * pitch[0] / (p * 1e-3)
-            x1 = (origin[idx, 0] + size[idx]) * pitch[0] / (p * 1e-3)
-            y0 = (origin[idx, 1] * pitch[1] - y_origin_m) / (p * 1e-3)
-            y1 = ((origin[idx, 1] + size[idx]) * pitch[1] - y_origin_m) / (p * 1e-3)
-            c0, c1 = max(0, int(math.ceil(x0 - 1e-9))), min(self.nx, int(math.floor(x1 + 1e-9)))
-            r0, r1 = max(0, int(math.ceil(y0 - 1e-9))), min(self.ny, int(math.floor(y1 + 1e-9)))
-            if c1 <= c0 or r1 <= r0:
+        for first in range(0, len(size), leaf_batch):
+            # Preserve the original full-pixel inclusion rule, including its
+            # tolerance, before grouping rectangles by actual clipped shape.
+            offset = origin[first:first + leaf_batch]
+            side = size[first:first + leaf_batch]
+            x, y = offset.T
+            c0 = np.maximum(0, np.ceil(x * pitch[0] / pixel - 1e-9).astype(np.intp))
+            c1 = np.minimum(self.nx, np.floor((x + side) * pitch[0] / pixel + 1e-9).astype(np.intp))
+            r0 = np.maximum(0, np.ceil((y * pitch[1] - y_origin_m) / pixel - 1e-9).astype(np.intp))
+            r1 = np.minimum(self.ny, np.floor(((y + side) * pitch[1] - y_origin_m) / pixel + 1e-9).astype(np.intp))
+            h, w = r1 - r0, c1 - c0
+            valid = np.flatnonzero((h > 0) & (w > 0) & ((h > 1) | (w > 1)))
+            if not valid.size:
                 continue
-            multi = False
-            for k in range(self.layers):
-                block = self.labels[k, r0:r1, c0:c1]
-                uniq = np.unique(block[block > 0])
-                if uniq.size >= 2:
-                    multi = True
-                    break
-            count += int(multi)
+            shape = h[valid] * (self.nx + 1) + w[valid]
+            order = np.argsort(shape, kind='stable')
+            keys = shape[order]
+            groups = np.flatnonzero(keys[1:] != keys[:-1]) + 1
+            for ids in np.split(valid[order], groups):
+                nr, nc = h[ids[0]], w[ids[0]]
+                # Keep a single very large leaf as a view, without a large
+                # integer gather or materializing a list of positive pixels.
+                if nr * nc > pixel_batch:
+                    for i in ids:
+                        for labels in self.labels:
+                            part = labels[r0[i]:r1[i], c0[i]:c1[i]]
+                            if part.max() > part.min(where=part > 0, initial=sentinel):
+                                count += 1
+                                break
+                    continue
+                batch = pixel_batch // (nr * nc)
+                for j in range(0, len(ids), batch):
+                    leaves = ids[j:j + batch]
+                    rr = r0[leaves, None, None] + np.arange(nr)[None, :, None]
+                    cc = c0[leaves, None, None] + np.arange(nc)[None, None, :]
+                    multi = np.zeros(leaves.size, dtype=bool)
+                    for labels in self.labels:
+                        # Advanced indexing copies; never mutate topology labels.
+                        block = labels[rr, cc].reshape(leaves.size, -1)
+                        hi = block.max(axis=1)
+                        block[block <= 0] = sentinel
+                        multi |= hi > block.min(axis=1)
+                        if multi.all():
+                            break
+                    count += int(np.count_nonzero(multi))
         return count
 
 

@@ -4,8 +4,6 @@ import math
 
 import numpy as np
 from scipy import ndimage
-import scipy.sparse as sp
-from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 import shapely
 from shapely import Point, STRtree, box as shapely_box
@@ -177,48 +175,8 @@ class Topology:
             self.rims.append(rim)
 
         # D. Edge-aware 4-neighbor connected components.
-        labels = np.zeros(foil.shape, np.int32)
-        if self.blocked_x.any() or self.blocked_y.any():
-            offset = 0
-            for k in range(self.layers):
-                active = np.flatnonzero(foil[k])
-                if not active.size:
-                    continue
-                node_id = np.full((self.ny, self.nx), -1, dtype=np.int32)
-                node_id.ravel()[active] = np.arange(active.size, dtype=np.int32)
-                rows_e, cols_e = [], []
-                if self.nx > 1:
-                    ok_x = foil[k, :, :-1] & foil[k, :, 1:] & ~self.blocked_x[k]
-                    ry, rx = np.nonzero(ok_x)
-                    if ry.size:
-                        rows_e.append(node_id[ry, rx])
-                        cols_e.append(node_id[ry, rx + 1])
-                if self.ny > 1:
-                    ok_y = foil[k, :-1, :] & foil[k, 1:, :] & ~self.blocked_y[k]
-                    ry, rx = np.nonzero(ok_y)
-                    if ry.size:
-                        rows_e.append(node_id[ry, rx])
-                        cols_e.append(node_id[ry + 1, rx])
-                if rows_e:
-                    r_arr = np.concatenate(rows_e)
-                    c_arr = np.concatenate(cols_e)
-                    n_act = active.size
-                    adj = sp.csr_matrix(
-                        (np.ones(len(r_arr), dtype=np.int8), (r_arr, c_arr)),
-                        shape=(n_act, n_act),
-                    )
-                    n_comp, comp = connected_components(adj, directed=False)
-                else:
-                    n_comp = active.size
-                    comp = np.arange(n_comp, dtype=np.int32)
-                labels[k].ravel()[active] = comp + (offset + 1)
-                offset += int(n_comp)
-            count = offset
-        else:
-            # Faces only: neither diagonal corner touching nor overlap across FR-4 conducts.
-            structure = np.zeros((3, 3, 3), bool)
-            structure[1] = ndimage.generate_binary_structure(2, 1)
-            count = ndimage.label(foil, structure, output=labels)
+        from pcbthermal.raster_topology import label_foil
+        labels, count = label_foil(foil, self.blocked_x, self.blocked_y)
 
         self.labels = labels
         self.parent = np.arange(count+1, dtype=np.int32)
