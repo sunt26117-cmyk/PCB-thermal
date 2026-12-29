@@ -10,6 +10,8 @@
 
 --suite full --reference-solver cg --limit-C 150 --max-A 100 --report B.json
                                     uniform reference without LU, unchanged V24 gates
+--suite full --rated-only --reference-solver cg --report rated.json
+                                    10 A on both uniform grids, diagnostics only
 --references-only                   compare only 0.5 and 0.25 mm grids, no certification
 --topology-only                     check VIN and estimate minimum smart mesh size
 
@@ -42,6 +44,7 @@ from pcbthermal import copper, fvm, memory
 from pcbthermal.raster_topology import RasterTopology
 from verify_stage4_v24 import BOARD, MOS, budget_refusal, ports
 from verify_submodel import _base_payload
+from verify_v24_spatial import spatial_metrics
 
 BOARD_SHA = 'cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d'
 DC_MM = .05
@@ -554,6 +557,7 @@ def compare(test, reference, a, b):
         require(test.get(key) == reference.get(key), f'Mismatched {key}')
     require(np.isfinite(a).all() and np.isfinite(b).all(), 'Nonfinite board field')
     pitch = reference['cell_mm'][0]
+    native_fine = b
     if test['requested_mesh'] == 'coarse':
         # Restrict the fine solution over the same physical coarse control
         # volumes. Also report both native peaks to expose averaging losses.
@@ -570,6 +574,9 @@ def compare(test, reference, a, b):
                    native_peak_K=abs(test['peak_C']-reference['peak_C']),
                    probe_max_K=float(abs(np.subtract(test['probes_K'], reference['probes_K'])).max()),
                    capacity_relative=abs(test['capacity_J_K']/reference['capacity_J_K']-1))
+    if test['requested_mesh'] == 'coarse':
+        sources = test.get('conditions', {}).get('sources', [])
+        metrics['spatial'] = spatial_metrics(a, native_fine, delta, pitch, sources)
     if 'dc_sha256' in test:
         metrics.update(copper_relative=abs(test['copper_W']/reference['copper_W']-1),
                        drop_relative=abs(test['drop_mV']/reference['drop_mV']-1))
@@ -623,6 +630,8 @@ def run_child(args, kind, directory):
     field_path = Path(directory)/(kind+'.npy')
     cmd = [sys.executable, '-B', '-X', 'utf8', __file__, '--suite', args.suite, '--child', kind,
            '--field', str(field_path)]
+    if args.rated_only:
+        cmd.append('--rated-only')
     if args.limit_C is not None:
         cmd.extend(['--limit-C', str(args.limit_C)])
     cmd.extend(['--reference-solver', args.reference_solver])
@@ -658,6 +667,14 @@ def evaluate(cases, fields, report):
     report['reference_stable'] = all(sensitivity[k] <= GATES[k] for k in keys if k in sensitivity)
     if sensitivity['capacity_relative'] > GATES['capacity_relative']:
         return 'failed'
+    if report.get('rated_only'):
+        require(suite == 'full' and set(cases) == set(fields) == {'coarse', 'fine'},
+                'Rated study needs exactly two uniform references')
+        for case in cases.values():
+            require(case['status'] == 'complete' and 'ampacity' not in case
+                    and [t['current_A'] for t in case['trials']] == [10.],
+                    'Rated study requires one 10 A trial on each grid')
+        return 'diagnostic_only'
     if suite == 'thermal':
         return 'complete'
     if report.get('references_only'):
@@ -686,7 +703,7 @@ def run(args):
             versions[package] = None
     report = dict(suite=args.suite, preflight_only=args.preflight, topology_only=args.topology_only,
                   reference_solver=args.reference_solver, references_only=args.references_only,
-                  max_A=args.max_A or 40.,
+                  rated_only=args.rated_only, max_A=None if args.rated_only else (args.max_A or 40.),
                   status='running', formal_pass=False, cases=cases,
                   revision=revision, solver_sha256=solver_digest(), versions=versions,
                   board_sha256=hashlib.sha256(BOARD.read_bytes()).hexdigest(),
@@ -697,6 +714,9 @@ def run(args):
                   comparison='All board layer cells at fine pitch, area-conservative smart reconstruction',
                   excitation='VIN alone' if args.suite == 'pilot' else
                   '6 x 1 W' if args.suite == 'thermal' else '6 x 1 W plus VIN')
+    if args.rated_only:
+        report.update(rated_A=10., comparison='Uniform 10 A steady fields only, no ampacity or adaptive solve')
+
     def save(mode='w'):
         with args.report.open(mode, encoding='utf8') as stream:
             json.dump(report, stream, indent=2, ensure_ascii=False, allow_nan=False)
@@ -706,7 +726,8 @@ def run(args):
     try:
         with tempfile.TemporaryDirectory(prefix='v24-accuracy-') as directory:
             for kind in (('fine',) if args.preflight else ('coarse', 'fine', 'smart')):
-                if kind == 'smart' and (args.references_only or args.suite == 'thermal' or 'fine' not in fields):
+                if kind == 'smart' and (args.rated_only or args.references_only or
+                                        args.suite == 'thermal' or 'fine' not in fields):
                     break
                 print('V24', args.suite, kind, flush=True)
                 row, values = run_child(args, kind, directory)
@@ -830,7 +851,10 @@ def self_test():
     x = dict(lower_A=.25, upper_A=.26, limit_C=40.)
     require(current_error(x, x) > .02, 'Equal lower bounds can still have excessive uncertainty')
     json.dumps(cases, allow_nan=False)
-    print('V24 small dual-raster checks passed', json.dumps(report, allow_nan=False))
+    json.dumps(report, allow_nan=False)
+    brief = dict(report, reference_sensitivity={k: v for k, v in report['reference_sensitivity'].items()
+                                               if k != 'spatial'})
+    print('V24 small dual-raster checks passed', json.dumps(brief, allow_nan=False))
 
 
 def main():
@@ -839,6 +863,7 @@ def main():
     task.add_argument('--self-test', action='store_true')
     task.add_argument('--suite', choices=('thermal', 'pilot', 'full'))
     parser.add_argument('--report', type=Path)
+    parser.add_argument('--rated-only', action='store_true', help='10 A uniform grids only, no V24 certification')
     parser.add_argument('--references-only', action='store_true', help='Compare only the uniform references')
     parser.add_argument('--reference-solver', choices=('direct', 'cg'), default='direct',
                         help='Use full uniform FVM with direct or residual-checked CG on the same grid')
@@ -850,6 +875,9 @@ def main():
     parser.add_argument('--child', choices=('coarse', 'fine', 'smart'), help=argparse.SUPPRESS)
     parser.add_argument('--field', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.rated_only and (args.suite != 'full' or args.limit_C is not None or args.max_A is not None
+                            or args.references_only or args.preflight or args.topology_only or args.child == 'smart'):
+        parser.error('--rated-only requires --suite full without ampacity, adaptive or preflight options')
     if args.self_test:
         self_test()
         return 0
