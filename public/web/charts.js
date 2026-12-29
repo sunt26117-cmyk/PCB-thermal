@@ -121,10 +121,13 @@ export function renderColorbar(canvas, ticksEl, colormapName, minC, maxC) {
   ctx.putImageData(img, 0, 0);
 
   const steps = 5;
+  // Small gradients on inner/bottom layers can make every tick round to 25.0.
+  const spacing = (maxC - minC) / (steps - 1);
+  const digits = spacing > 0 ? Math.max(1, Math.min(5, Math.ceil(-Math.log10(spacing) - 1e-9))) : 1;
   const labels = [];
   for (let i = 0; i < steps; i++) {
-    const val = maxC - ((maxC - minC) * i) / (steps - 1);
-    labels.push(`<span>${val.toFixed(1)}</span>`);
+    const val = maxC - spacing * i;
+    labels.push(`<span>${val.toFixed(digits)}</span>`);
   }
   ticksEl.innerHTML = labels.join('');
 }

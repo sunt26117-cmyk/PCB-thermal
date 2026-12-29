@@ -4,6 +4,7 @@ let nativeToken = '';
 let nativeBackend = '';
 let activeAbort = null;
 let activeSolveJobId = null;
+let startingEngine = null;
 
 function setEngineLabel(text, stateClass = '') {
   const el = document.getElementById('offline');
@@ -68,24 +69,61 @@ function bootOffline() {
   };
 }
 
-async function detectNativeBackend() {
+// The optional AMGX check runs only when the expanded GPU settings are used.
+// Never block startup, send a DLL path or compete with the main solver pipe.
+let amgxCheck;
+async function checkAmgx(caps) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 40000);
   try {
-    const ctrl = new AbortController();
-    // The first native request may need to start Python and load SciPy.
-    const timer = setTimeout(() => ctrl.abort(), 15000);
-    const res = await fetch('/api/native-info', {
-      cache: 'no-store',
-      signal: ctrl.signal,
+    const response = await fetch('/api/amgx-status', {
+      headers: { 'X-Desktop-Token': nativeToken }, cache: 'no-store', signal: ctrl.signal,
     });
+    if (!response.ok) throw Error('probe failed');
+    const status = await response.json();
+    caps.amgx = status.amgx === true && status.amgx_status === 'ready';
+    caps.amgx_status = caps.amgx ? 'ready' : status.amgx_status || 'failed';
+  } catch (_) {
+    caps.amgx = false;
+    caps.amgx_status = ctrl.signal.aborted ? 'timeout' : 'failed';
+  } finally {
     clearTimeout(timer);
-    if (!res.ok) return false;
-    const info = await res.json();
+    amgxCheck = null;
+    window.dispatchEvent(new Event('pcb-amgx-ready'));
+  }
+}
+
+async function startupInfo(path, timeout) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    const res = await fetch(path, { cache:'no-store', signal:ctrl.signal });
+    return res.ok ? await res.json() : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function detectNativeBackend() {
+  // /health is served by the launcher and does not wait for the solver
+  // subprocess. Desktop bundles have no Pyodide worker to fall back to.
+  if (!window.__DESKTOP_HOST__) {
+    const health = await startupInfo('/health', 3000).catch(() => null);
+    window.__DESKTOP_HOST__ = health?.service === 'bldc-pcb-thermal-desktop' && health.mode === 'native-64bit';
+  }
+  if (window.__DESKTOP_HOST__) setEngineLabel('正在加载桌面求解器…', 'loading');
+  try {
+    const info = await startupInfo('/api/native-info', window.__DESKTOP_HOST__ ? 120000 : 15000);
     if (!info || !info.native || !info.token) return false;
     nativeMode = true;
     nativeToken = String(info.token);
     nativeBackend = String(info.backend || 'SciPy 64-bit');
     window.__NATIVE_DESKTOP__ = true;
+    window.__DESKTOP_HOST__ = true;
     window.__SOLVER_CAPS__ = info.capabilities || { cpus: info.cpus };
+    if (['pending','busy','no_memory','timeout'].includes(window.__SOLVER_CAPS__.amgx_status)) {
+      window.requestAmgxCheck = () => (amgxCheck ??= checkAmgx(window.__SOLVER_CAPS__));
+    }
     window.dispatchEvent?.(new Event('pcb-desktop-ready'));
     setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
     hideServerOnlyElements();
@@ -215,6 +253,7 @@ function restartEngine() {
     setEngineLabel(`原生 64-bit 就绪 · ${nativeBackend}`, 'ready');
     return;
   }
+  if (startingEngine || window.__DESKTOP_HOST__) return startEngine();
   if (w) {
     try {
       w.terminate();
@@ -296,7 +335,27 @@ document.addEventListener('DOMContentLoaded', () => {
   if (nativeMode) hideServerOnlyElements();
 });
 
-(async () => {
-  const isNative = await detectNativeBackend();
-  if (!isNative) bootOffline();
-})();
+function startEngine() {
+  if (startingEngine) return startingEngine;
+  const retry = document.getElementById('retryDesktopEngine');
+  if (retry) retry.hidden = true;
+  const recovering = Boolean(fail) && window.__DESKTOP_HOST__;
+  fail = '';
+  startingEngine = detectNativeBackend().then(ready => {
+    if (ready) {
+      if (recovering) window.dispatchEvent?.(new Event('pcb-desktop-recovered'));
+    } else if (window.__DESKTOP_HOST__) {
+      fail = '桌面求解器启动失败，请点击「重新连接」后重试。';
+      setEngineLabel('桌面求解器未连接', 'error');
+      if (retry) {
+        retry.hidden = false;
+        retry.onclick = startEngine;
+      }
+    } else {
+      bootOffline();
+    }
+  }).finally(() => { startingEngine = null; });
+  return startingEngine;
+}
+
+startEngine();

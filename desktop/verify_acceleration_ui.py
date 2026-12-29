@@ -1,0 +1,169 @@
+"""Drive the native desktop UI with simulated capability responses, no GPU required."""
+import argparse
+import json
+import os
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+
+import app_desktop as app
+
+
+def cold_request(page, url):
+    """Hold desktop discovery until a saved project has already started a solve."""
+    pending, requests = [], []
+    page.route('**/api/native-info', lambda route: pending.append(route))
+    page.on('request', lambda request: requests.append(request.post_data_json)
+            if request.url.endswith('/api/solve/run') else None)
+    page.goto(url, wait_until='domcontentloaded')
+    page.wait_for_function('window.__DESKTOP_HOST__ && !window.__NATIVE_DESKTOP__')
+    # No large_board_cpu key, as in projects from before the new solver option.
+    board = dict(w=48, h=32, layers=2, sources=[], probes=[], pads=[], cell=2,
+                 runMode='pulse', heat=2, cool=0, steps=4,
+                 electrical=dict(enabled=True, action='coupled', current_A=7,
+                     thermal_mode='smart', transient_backend='cpu', auto_time_step=True,
+                     fast_pulse_cpu=True, fast_auto_step=True,
+                     rects=[dict(layer=1, x_mm=24, y_mm=16, w_mm=24, h_mm=2)],
+                     ports=[dict(role=role, layer=1, x_mm=x, y_mm=16, w_mm=1, h_mm=1)
+                            for role, x in [('in', 13), ('out', 35)]]))
+    page.locator('#fileOpenProject').set_input_files(dict(
+        name='old-cpu.json', mimeType='application/json', buffer=json.dumps(board).encode()))
+    page.wait_for_function("document.getElementById('inElCurrent').value === '7'")
+    start = page.locator('#btnRunSolve')
+    idle = "document.getElementById('workProgress').hidden"
+    start.click()
+    page.locator('#cancelWork').click()
+    page.wait_for_function(idle)
+    start.click()
+    page.locator('#inElCurrent').evaluate("""el => {
+        el.value = '8';
+        el.dispatchEvent(new Event('change', {bubbles:true}));
+    }""")
+    page.wait_for_function(idle)
+    assert len(pending) == 1 and not requests
+    start.click()
+    assert start.is_disabled()
+    with page.expect_response('**/api/solve/run', timeout=30000) as call:
+        pending.pop().continue_()
+    page.unroute('**/api/native-info')
+    assert call.value.ok, call.value.text()
+    page.wait_for_function(idle, timeout=30000)
+    assert len(requests) == 1, len(requests)
+    payload = requests[0]
+    cfg = payload['electrical']
+    assert payload['heat'] == 2 and cfg['current_A'] == 8 and cfg['transient_backend'] == 'cpu'
+    assert all(cfg.get(key) is True for key in
+               ('large_board_cpu', 'fast_pulse_cpu', 'auto_time_step', 'fast_auto_step')), cfg
+    assert cfg['adaptive_mesh']['solver'] == 'cg'
+    for target in ('#electricalResultHost', '#logHost'):
+        text = page.locator(target).text_content()
+        assert '自动时间步' in text and '0.025 K' in text and '超目标' in text, text[:500]
+    print('PASS cold solve waits for capabilities, cancels superseded inputs and reports actual auto steps')
+
+
+def exercise(page, out):
+    def control(name):
+        return page.locator('#' + name)
+
+    def change(name, value):
+        control(name).evaluate("""(el, value) => {
+            el.value = value;
+            el.dispatchEvent(new Event('change', {bubbles:true}));
+        }""", str(value))
+
+    def reveal():
+        control('elSolverAdvanced').evaluate("""el => {
+            const section = document.getElementById('secElectrical');
+            section.open = true;
+            el.open = true;
+        }""")
+
+    page.wait_for_function("window.__NATIVE_DESKTOP__ && !document.getElementById('btnEcu').disabled")
+    change('selRunMode', 'pulse')
+    change('inHeatS', 2)
+    page.locator('[data-solve-mode=coupled]').click()
+    change('elThermalMode', 'smart')
+    reveal()
+    control('elTransientBackend').select_option('cpu')
+    assert control('elLargeBoardCpu').is_checked() and control('elFastPulseCpu').is_checked()
+    control('elAutoStep').check()
+    assert not control('elFastAutoStep').is_checked()
+    control('elFastAutoStep').check()
+    assert '0.025' in control('elTimeStepHint').inner_text()
+    control('elRejectStep').check()
+    assert control('elFastAutoStep').is_disabled() and not control('elFastAutoStep').is_checked()
+    control('elRejectStep').uncheck()
+    control('elLargeBoardCpu').uncheck()
+    control('elLargeBoardCpu').check()
+    control('elLargeBoardPanel').scroll_into_view_if_needed()
+    control('elNativeBackend').screenshot(path=out / 'cpu-options.png')
+    control('elTransientBackend').select_option('gpu')
+    assert not control('elFastAutoStep').is_visible()
+    control('elTreeGpu').check()
+    assert not control('elGpuSolverPanel').is_visible()
+    control('elTreeGpuExtended').check()
+    page.wait_for_function("window.__SOLVER_CAPS__.amgx_status === 'no_memory'")
+    assert control('elAmgxOption').evaluate('el => el.disabled')
+    assert control('elGpuSolver').input_value() == 'cudss'
+    control('elRetryAmgx').click()
+    page.wait_for_function("window.__SOLVER_CAPS__.amgx === true")
+    assert control('elGpuSolver').input_value() == 'cudss'
+    control('elGpuSolver').select_option('amgx')
+    assert control('elLargeAmgx').is_visible() and not control('elLargeAmgx').is_checked()
+    control('elLargeAmgx').check()
+    control('elGpuSolverPanel').screenshot(path=out / 'gpu-options.png')
+    control('elTransientBackend').select_option('cpu')
+    control('elTransientBackend').select_option('gpu')
+    control('elTreeGpu').check()
+    control('elTreeGpuExtended').check()
+    assert control('elGpuSolver').input_value() == 'cudss'
+    assert not control('elLargeAmgxPanel').is_visible()
+    page.locator('[data-solve-mode=ampacity]').click()
+    reveal()
+    assert not control('elLargeBoardPanel').is_visible()
+    assert not control('elTreeGpuPanel').is_visible()
+
+
+def run(browser, out):
+    page = browser.new_page(viewport={'width': 1480, 'height': 1040})
+    errors = []
+    page.on('pageerror', lambda exc: errors.append(str(exc)))
+    page.set_default_timeout(12000)
+    hw = dict(app.cpu_profile(), threads=8, native_threads=8, available=8)
+    with patch.object(app, 'cpu_profile', return_value=hw), patch.object(app, '_amgcl_status', return_value='ready'), \
+            patch.object(app.amgx_runtime, 'initial_status', return_value='pending'), \
+            patch.object(app.amgx_runtime, '_isolated_probe', side_effect=['no_memory', 'ready']) as probe:
+        server, port, runtime = app.start_server()
+        try:
+            runtime.ensure_loaded()
+            url = f'http://127.0.0.1:{port}/'
+            cold_request(page, url)
+            page.goto(url, wait_until='domcontentloaded')
+            exercise(page, out)
+            assert not errors, errors
+            assert probe.call_count == 2
+        except Exception:
+            print('Page errors', errors)
+            page.screenshot(path=out / 'failure.png')
+            raise
+        finally:
+            page.close()
+            server.shutdown()
+    print('PASS desktop controls, default CPU opt-in, fast vs strict, AMGX retry and switch isolation (simulated hardware)')
+
+
+if __name__ == '__main__':
+    from playwright.sync_api import sync_playwright
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--browser')
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    args.out.mkdir(exist_ok=True, parents=True)
+    kwargs = dict(executable_path=args.browser) if args.browser else dict(channel='msedge')
+    with sync_playwright() as pw, tempfile.TemporaryDirectory() as root:
+        browser = pw.chromium.launch(headless=True, args=['--enable-unsafe-swiftshader'], **kwargs)
+        try:
+            with patch.dict(os.environ, LOCALAPPDATA=root):
+                run(browser, args.out)
+        finally:
+            browser.close()

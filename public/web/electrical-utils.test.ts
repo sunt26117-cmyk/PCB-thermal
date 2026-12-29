@@ -41,6 +41,106 @@ test('refinement rectangle clips in mm, keeps odd edges and reverses without cha
   assert.deepEqual(serializeElectricalConfig(el).region_mm, r);
 });
 
+test('smart desktop large CPU route, explicit opt-out and optional fast 2 s stepping', t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const caps = { large_board_cpu:true };
+  Object.defineProperty(globalThis, 'window', {
+    configurable:true, value:{__NATIVE_DESKTOP__:true, __SOLVER_CAPS__:caps}
+  });
+  const p = new StateStore().state.project;
+  Object.assign(p, {runMode:'pulse', heat:2});
+  Object.assign(p.electrical, { action:'coupled', thermal_mode:'smart', transient_backend:'cpu', auto_time_step:true,
+    ports:[5, 25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
+  const solve = (settings = {}, action = 'coupled') => buildElectricalPayload({
+    ...p, electrical:{...p.electrical, ...settings}
+  }, action);
+  assert.equal(solve().large_board_cpu, true);
+  assert.equal(solve().quadtree_gpu, undefined);
+  assert.equal(solve().fast_auto_step, undefined);
+  assert.equal(solve({fast_auto_step:true}).fast_auto_step, true);
+  assert.equal(solve({fast_auto_step:true, reject_over_target:true}).fast_auto_step, undefined);
+  assert.equal(solve({fast_auto_step:true, transient_backend:'gpu'}).fast_auto_step, undefined);
+  assert.equal(solve({fast_auto_step:true, auto_time_step:false}).fast_auto_step, undefined);
+  for (const off of [{large_board_cpu:false}, {large_board_cpu:'true'}, {cpu_opt_out:['fast_pulse_cpu']},
+    {thermal_mode:'board'}]) assert.equal(solve(off).large_board_cpu, undefined);
+  const old = serializeElectricalConfig({ ...p.electrical, large_board_cpu:false });
+  assert.equal(normalizeElectrical(old).large_board_cpu, false);
+  assert.equal(solve({},'ampacity').large_board_cpu, undefined);
+  const adaptive_mesh = { load_focus:true, balanced_focus:true };
+  assert.equal(solve({adaptive_mesh}).adaptive_mesh.balanced_focus, undefined);
+  const gerber = { ...p, files:[{ name:'top.gtl', text:'M02*' }] };
+  const focus = (settings = {}, mode = 'coupled') => buildElectricalPayload({
+    ...gerber, electrical:{ ...p.electrical, adaptive_mesh, ...settings }
+  }, mode).adaptive_mesh?.balanced_focus;
+  assert.equal(focus(), true);
+  assert.equal(focus({},'ampacity'), undefined);
+  assert.equal(focus({transient_backend:'auto'}), undefined);
+  assert.equal(focus({transient_backend:'gpu',quadtree_gpu:true,quadtree_gpu_extended:true}), undefined);
+  for (const choice of [{ load_focus:true }, { load_focus:true, balanced_focus:'true' }, {balanced_focus:true}])
+    assert.equal(focus({ adaptive_mesh:choice }), undefined);
+  const saved = serializeElectricalConfig({ ...p.electrical, adaptive_mesh });
+  assert.equal(normalizeElectrical(saved).adaptive_mesh.balanced_focus, true);
+  p.runMode = 'steady';
+  assert.equal(solve().large_board_cpu, true);
+  assert.equal(solve({fast_auto_step:true}).fast_auto_step, undefined);
+  caps.large_board_cpu = false;
+  assert.equal(solve().large_board_cpu, undefined);
+});
+
+test('AMGX opt-in is portable, cannot leak DLL paths, and never promotes a cuDSS or CPU project', t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const caps = { amgx:false, cudss:true };
+  const desktop = { __NATIVE_DESKTOP__:true, __SOLVER_CAPS__:caps };
+  Object.defineProperty(globalThis, 'window', { configurable:true, value:desktop });
+  const store = new StateStore();
+  const p = store.state.project;
+  p.runMode = 'pulse';
+  Object.assign(p.electrical, { action:'coupled', thermal_mode:'smart', transient_backend:'gpu',
+    quadtree_gpu:true, quadtree_gpu_extended:true, amgx_root:'never persist this',
+    ports:[5, 25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
+  for (const flag of [undefined, false, 'true', 1]) {
+    const saved = serializeElectricalConfig({ ...p.electrical, quadtree_amgx:flag });
+    assert.ok(!('quadtree_amgx' in saved) && !('amgx_root' in saved));
+  }
+  const old = buildElectricalPayload(p);
+  assert.equal(old.transient_backend, 'gpu');
+  assert.equal(old.quadtree_amgx, undefined);
+  p.electrical.quadtree_amgx = true;
+  const saved = store.serializeProject();
+  assert.ok(!saved.includes('never persist this'));
+  const project = migrateProjectV061(JSON.parse(saved));
+  assert.equal(project.electrical.quadtree_amgx, true);
+  const solve = (el = {}, action = 'coupled') =>
+    buildElectricalPayload({...project, electrical:{...project.electrical, ...el}}, action);
+  assert.equal(solve().transient_backend, 'cpu');
+  assert.equal(solve().quadtree_gpu, undefined);
+  assert.equal(solve().quadtree_amgx, undefined);
+  assert.equal(project.electrical.quadtree_amgx, true);
+  caps.amgx = true;
+  assert.equal(solve().quadtree_amgx, true);
+  assert.equal(solve().amgx_reuse, 'resetup');
+  assert.equal(solve().large_board_amgx, undefined);
+  assert.equal(solve({large_board_amgx:true}).large_board_amgx, true);
+  assert.equal(solve({large_board_amgx:1}).large_board_amgx, undefined);
+  assert.equal(solve({large_board_amgx:true, quadtree_amgx:false}).large_board_amgx, undefined);
+  assert.equal(solve().cudss_refine_reuse, undefined);
+  assert.equal(solve({}, 'ampacity').quadtree_amgx, undefined);
+  for (const opt of [{transient_backend:'auto'}, {transient_backend:'cpu'}, {quadtree_gpu:false},
+    {quadtree_gpu_extended:false}, {thermal_mode:'board'}, {quadtree_amgx:'true'}]) {
+    assert.equal(solve(opt).quadtree_amgx, undefined);
+  }
+  desktop.__NATIVE_DESKTOP__ = false;
+  assert.equal(solve().quadtree_amgx, undefined);
+});
+
 test('smart coupled pulse experiments require explicit boolean flags and native GPU selection', () => {
   const store = new StateStore();
   const p = store.state.project;
@@ -417,6 +517,15 @@ test('temperature-dependent copper acceleration needs explicit native CPU opt-in
   assert.equal(opted.reuse_thermal_pattern, true);
   assert.equal(opted.cudss_refine_reuse, true);
   assert.equal(opted.cache_gpu_symmetry, true);
+  const amgx = {...gpu, quadtree_amgx:true};
+  assert.equal(withReuse(amgx).transient_backend, 'cpu');
+  assert.equal(withReuse(amgx).reuse_thermal_pattern, undefined);
+  Object.assign(globalThis.window, { __SOLVER_CAPS__:{ amgx:true } });
+  const amgxReuse = withReuse(amgx);
+  assert.equal(amgxReuse.quadtree_amgx, true);
+  assert.equal(amgxReuse.reuse_thermal_pattern, true);
+  assert.equal(amgxReuse.cache_gpu_symmetry, true);
+  assert.equal(amgxReuse.cudss_refine_reuse, undefined);
   for (const off of [{quadtree_gpu_extended:false}, {auto_time_step:true}, {transient_backend:'auto'},
     {reuse_thermal_pattern:'true'}, {quadtree_gpu:false}]) {
     const result = withReuse({...gpu, ...off});

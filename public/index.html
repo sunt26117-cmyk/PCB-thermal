@@ -33,6 +33,7 @@
         <h1>BLDC PCB Thermal</h1>
         <span class="ver-tag">v1.0</span>
         <span id="headerProjectName" class="header-project-name" hidden></span>
+        <button id="retryDesktopEngine" type="button" class="btn" hidden>重新连接</button>
         <div class="header-status-pill" aria-label="运行状态">
           <span id="offline" class="engine-status" data-state="loading">引擎加载中…</span>
           <span id="nativeMemory" class="header-meta-chip" hidden></span>
@@ -939,6 +940,9 @@
               </div>
               <div id="elLoadFocusPanel" hidden>
                 <label class="check-label"><input id="elLoadFocus" type="checkbox"> 按电流与器件功耗分区（实验）</label>
+                <div id="elBalancedFocusPanel" hidden>
+                  <label class="check-label"><input id="elBalancedFocus" type="checkbox" aria-describedby="elLoadFocusNote"> 网格平衡后合并远处均匀格</label>
+                </div>
                 <p class="note-hint" id="elLoadFocusNote">保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。</p>
               </div>
               <div id="elSourceEdgePanel" hidden>
@@ -1036,23 +1040,41 @@
                 </label>
                 <div id="elNativeBackend" style="display:none">
                   <p class="note-hint" id="elHardwareHint" hidden></p>
+                  <div id="elLargeBoardPanel" hidden>
+                    <label><input id="elLargeBoardCpu" type="checkbox" aria-describedby="elLargeBoardHint"> 大板多核加速（65 万热节点起）</label>
+                    <p class="note-hint" id="elLargeBoardHint"></p>
+                  </div>
                   <label class="field">电热脉冲 · 瞬态热求解
                   <select id="elTransientBackend">
                     <option value="auto">自动选择</option>
                     <option value="cpu">仅 CPU</option>
-                    <option value="gpu">优先 NVIDIA GPU（cuDSS）</option>
+                    <option value="gpu">优先 NVIDIA GPU</option>
                   </select>
                   </label>
                   <p class="note-hint">Windows 固定矩阵可尝试 NVIDIA cuDSS。多卡按可用显存选一张，最多使用约 2 GiB 增量，按容量预留 1.5–3 GiB。驱动、显存或数值检查未通过时使用 CPU。</p>
                   <div id="elTreeGpuPanel" hidden>
                     <label><input id="elTreeGpu" type="checkbox"> 四叉树 GPU（实验）</label>
                     <label><input id="elTreeGpuExtended" type="checkbox"> 扩展到 70 万节点，支持分层温变铜（实验）</label>
+                    <div id="elGpuSolverPanel" hidden>
+                      <label class="field">四叉树 GPU 求解器
+                        <select id="elGpuSolver" aria-describedby="elGpuSolverHint">
+                          <option value="cudss">cuDSS · 直接法（默认）</option>
+                          <option id="elAmgxOption" value="amgx" disabled>AMGX · FP64 迭代法（实验）</option>
+                        </select>
+                      </label>
+                      <p id="elGpuSolverHint" class="note-hint" role="status"></p>
+                      <button id="elRetryAmgx" type="button" class="btn btn-xs" hidden>重新检测 AMGX</button>
+                      <div id="elLargeAmgxPanel" hidden>
+                        <label><input id="elLargeAmgx" type="checkbox"> 允许 AMGX 超过 70 万节点或 600 万非零元（实验）</label>
+                        <p class="note-hint">上限 200 万行、1,600 万非零元。按主存与可用显存提前检查，超出预算时改用 CPU。</p>
+                      </div>
+                    </div>
                     <label><input id="elGpuCpuFallback" type="checkbox"> 固定热矩阵在 GPU 不可用或超规模时尝试多核 CPU 回退</label>
-                    <p class="note-hint">仅用于固定换热边界的智能电热脉冲。常规范围为 10–50 万节点，扩展后为 10–70 万，支持按层平均温度更新铜热导率及工况分区。局部温变铜、超出预算或数值检查失败时使用 CPU。温变铜回退到常规 CPU 求解。</p>
+                    <p class="note-hint">仅用于固定换热边界的智能电热脉冲。常规范围为 10–50 万节点，扩展后为 10–70 万，可按层平均温度更新铜热导率。局部温变铜、超出预算或数值检查失败时使用 CPU。</p>
                   </div>
                   <div id="elPulseReusePanel" hidden>
                     <label><input id="elPulseReuse" type="checkbox" aria-describedby="elPulseReuseHint"> 温变矩阵复用（实验）</label>
-                    <p class="note-hint" id="elPulseReuseHint">复用网格连接，每次仍按当前温度更新热导。GPU 会尝试复用分解，校验失败时重新分解或回退 CPU。</p>
+                    <p class="note-hint" id="elPulseReuseHint">复用网格连接，每次仍按当前温度更新热导。cuDSS 会尝试复用分解，AMGX 单独复用多重网格层级。校验失败时重新求解或回退 CPU。</p>
                   </div>
                   <div id="elFastPulseCpuPanel" hidden>
                     <p class="note-hint">选择「仅 CPU」时，适用工况会勾选多核、二阶平滑和适用的外壳加速。可逐项关闭，初算会保留手动关闭的选项。</p>
@@ -1076,9 +1098,10 @@
                 </div>
                 <div id="elAutoStepPanel" hidden>
                   <label><input id="elAutoStep" type="checkbox"> 自动时间步（实验）</label>
+                  <label id="elFastAutoStepPanel" hidden><input id="elFastAutoStep" type="checkbox"> 快速试算（仅 CPU）</label>
                   <label><input id="elRejectStep" type="checkbox"> 曲率超标时缩步重算（实验）</label>
                   <p class="note-hint">缩步重算需要仅 CPU、固定边界和固定导热率的四叉树。网格回退时请关闭重算。</p>
-                  <p class="note-hint">仅用于电热耦合脉冲。根据已接受步的全场温度曲率指标调整下一步，目标 0.01 K，不保证误差上限。</p>
+                  <p class="note-hint" id="elTimeStepHint">根据已接受步的全场温度曲率调整下一步，默认目标 0.01 K。该指标不能保证温差上限。</p>
                 </div>
               </details>
               <details class="sub-details">
@@ -1169,7 +1192,7 @@
             <button id="tabViewMatrix" type="button" role="tab" aria-selected="false">耦合矩阵</button>
           </div>
 
-          <div id="layerStrip" class="layer-strip" aria-label="铜层切换"></div>
+          <div id="layerStrip" class="layer-strip" role="group" aria-label="铜层切换"></div>
 
           <div class="viewport-controls">
             <select id="selStageBg" aria-label="画布背景" title="切换 2D/3D 画布背景色">

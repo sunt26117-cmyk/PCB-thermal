@@ -11,8 +11,8 @@ import { createProjectLibraryUI } from './project-library-ui.js';
 import { confirmAction, setupDialogs, selectPowerTab, renderCauerDiagram } from './modal.js';
 import { createMeshReview, decodeThermalMesh, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 import './electrical-panel.js';
-import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, fmtResidualW,
-  actualTransientBackend, desktopHardwareLabel, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver, selectTransientBackend,
+import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, autoTimeStepLabel, fmtResidualW,
+  actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver, selectTransientBackend,
   solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings } from './solver-choice.js';
 import { validateProjectFile, saveRecovery, readRecovery, componentCategory, largeThermalPad, nextRegionName, fitRegion } from './project-tools.js';
 import { resultCsv, calculationReport, downloadResult } from './result-export.js';
@@ -1153,9 +1153,10 @@ function buildSolverPayload(overrides = {}, preview = false) {
   };
 }
 
-async function waitForEngineReady(maxWaitMs = 45000) {
+async function waitForEngineReady(checkPending = null, maxWaitMs = 45000) {
   const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
+  while (Date.now() - start < (window.__DESKTOP_HOST__ ? Math.max(maxWaitMs, 125000) : maxWaitMs)) {
+    checkPending?.();
     const el = $('offline');
     if (el && el.dataset.state === 'ready') return true;
     if (el && el.dataset.state === 'error') {
@@ -1163,7 +1164,20 @@ async function waitForEngineReady(maxWaitMs = 45000) {
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error('等待 Pyodide FVM 引擎超时');
+  throw new Error(window.__DESKTOP_HOST__ ? '等待桌面求解器超时' : '等待 Pyodide FVM 引擎超时');
+}
+
+function checkPendingSolve(jobId, project, revision) {
+  if (workProgress?.jobId !== jobId || workProgress.cancelled) throw Error('已取消');
+  if (project !== store.state.project || revision !== store.state.projectRevision)
+    throw Error('等待求解期间工程已更改，已取消过期请求');
+}
+
+async function waitForSolveEngine(checkPending) {
+  await waitForEngineReady(checkPending);
+  checkPending();
+  // A cold desktop launch may not have installed its status API at setBusy().
+  if (!desktopPollTimer) startDesktopStatusPolling();
 }
 
 async function refreshPreview({ resetCamera = false } = {}) {
@@ -1209,10 +1223,6 @@ function focusTargetOnCanvas({ kind, index = -1, layer = 1, x = 0, y = 0, w = 4,
   renderLayerStrip();
   const is3d = store.state.view.viewportTab === '3d';
   if (is3d && viewer3d) {
-    if (store.state.view.view3d.soloLayer >= 0 && store.state.view.view3d.soloLayer !== lIdx) {
-      store.updateView3D({ soloLayer: -1 });
-      if ($('selSoloLayer')) $('selSoloLayer').value = '-1';
-    }
     viewer3d.applyViewOptions(store.state.view);
     viewer3d.focusPoint(lIdx, x, y);
   } else if (editor2d) {
@@ -1386,6 +1396,7 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
   }
   const selectedIndex = store.state.view.networkIndex;
   const pickSeq = networkPickSeq;
+  const coldStart = $('offline')?.dataset.state !== 'ready';
   let elPayload;
   try {
     elPayload = buildElectricalPayload(p, action, portsOverride, selectedIndex);
@@ -1405,19 +1416,26 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
   let archiveErr = '';
   try {
     setBusy(true, labelMap[action] || '电学求解中', jobId, revision);
-    await waitForEngineReady();
+    const checkPending = () => {
+      checkPendingSolve(jobId, p, revision);
+      if (action === 'pick' && (pickSeq !== networkPickSeq || selectedIndex !== store.state.view.networkIndex))
+        throw Error('选网已取消');
+    };
+    await waitForSolveEngine(checkPending);
+    if (coldStart) elPayload = buildElectricalPayload(p, action, portsOverride, selectedIndex);
     const payload = buildSolverPayload({ electrical: elPayload });
 
     // Ensure board preview exists and matches current geometry
     if (!store.state.board) {
       const prevData = await apiJson('/preview', buildSolverPayload({}, true));
-      if (revision !== store.state.projectRevision) throw Error('计算期间工程已更改');
+      checkPending();
       store.setBoardPreview(prevData);
     }
 
     setWorkStage(labelMap[action] || '电学求解中');
     const res = await apiJson('/run', payload, { jobId });
-    if (revision !== store.state.projectRevision) {
+    if (workProgress?.jobId !== jobId || workProgress.cancelled) throw Error('已取消');
+    if (revision !== store.state.projectRevision || p !== store.state.project) {
       archiveStatus = 'cancelled';
       archiveErr = '计算期间工程已修改，已丢弃过期电学结果';
       showToast(archiveErr, 4000);
@@ -1489,7 +1507,7 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     if (action !== 'pick') {
       await finalizeAndArchiveProgress(jobId, archiveStatus, archiveErr);
     }
-    setBusy(false);
+    if (workProgress?.jobId === jobId) setBusy(false);
   }
 }
 
@@ -1505,6 +1523,7 @@ function coupledElectricalPayload(project) {
     payload.adaptive_mesh.via_refine_indices = [...ids];
     payload.adaptive_mesh.via_refine_radius_mm = radius;
     delete payload.adaptive_mesh.load_focus;
+    delete payload.adaptive_mesh.balanced_focus;
   }
   return payload;
 }
@@ -1526,6 +1545,7 @@ async function runSimulation() {
     return;
   }
 
+  const coldStart = $('offline')?.dataset.state !== 'ready';
   let elPayload = null;
   if (useElectricalCoupled) {
     try {
@@ -1552,8 +1572,9 @@ async function runSimulation() {
     $('hoverBadge2D').textContent = '仿真计算中，已清除旧选点与曲线…';
     if ($('pickBadge3D')) $('pickBadge3D').textContent = '仿真计算中，已清除旧选点与曲线…';
     updatePickCurveButtons();
-    await waitForEngineReady();
-    if (workProgress?.cancelled) throw Error('已取消');
+    await waitForSolveEngine(() => checkPendingSolve(jobId, p, revision));
+    // Early validation above sees no desktop capabilities during startup.
+    if (coldStart && useElectricalCoupled) elPayload = coupledElectricalPayload(p);
     const reviewMesh = configureMeshReview(p, elPayload, window.__NATIVE_DESKTOP__, stageArchiveOption.selected());
     if (reviewMesh && elPayload.pause_after_mesh && (!window.resumeDesktopMesh || !window.readDesktopStatus)) {
       throw Error('当前桌面引擎无法暂停检查网格，请勾选「网格生成后自动继续」。');
@@ -1577,8 +1598,7 @@ async function runSimulation() {
 
     // Ensure board preview matches current board parameters before solving
     const prevData = await apiJson('/preview', buildSolverPayload({}, true));
-    if (workProgress?.cancelled) throw Error('已取消');
-    if (revision !== store.state.projectRevision || p !== store.state.project) throw Error('计算期间工程已更改');
+    checkPendingSolve(jobId, p, revision);
     store.setBoardPreview(prevData);
     if (reviewMesh) startMeshReview(workProgress, p, elPayload);
     workProgress.variableCopper = elPayload?.variable_copper_amg === true;
@@ -1652,7 +1672,7 @@ async function runSimulation() {
     showToast(isCancel ? '仿真已停止，工程输入已保留。' : '仿真失败 · ' + err.message, 6000);
   } finally {
     await finalizeAndArchiveProgress(jobId, archiveStatus, archiveErr);
-    setBusy(false);
+    if (workProgress?.jobId === jobId) setBusy(false);
   }
 }
 
@@ -2303,10 +2323,12 @@ function syncSolverRecommendation() {
       current.restore ? '已应用推荐。' : '当前配置已符合推荐。';
     const meshNote = probe.reason === 'dense_refinement' ? '局部加密覆盖密集，网格守卫选用整板精算。' : '';
     const zone = probe.load_focus;
+    const reduction = zone?.active && zone.method === 'balanced_siblings'
+      ? `合并后平面叶格从 ${zone.before_leaves.toLocaleString()} 减到 ${zone.after_leaves.toLocaleString()}。` : '';
     const focusNote = !zone ? '' : zone.active
       ? `已按 ${zone.networks} 路电网、${zone.sources} 个器件分区，${probe.board_nodes.toLocaleString()} 个板内节点。`
       : (zone.reason || '当前工况沿用原网格') + '。';
-    reason = `${status}${meshNote}${focusNote}${plan.reason}${plan.warning}`;
+    reason = `${status}${meshNote}${focusNote}${reduction}${plan.reason}${plan.warning}`;
   }
   $('elSolverReason').textContent = reason;
 
@@ -2393,6 +2415,26 @@ async function probeSolverRecommendation({ meshOnly = false } = {}) {
   }
 }
 
+function syncGpuControls() {
+  if (!window.__NATIVE_DESKTOP__) return;
+  const caps = window.__SOLVER_CAPS__;
+  const hardware = desktopHardwareLabel(caps);
+  $('elHardwareHint').textContent = hardware;
+  $('elHardwareHint').hidden = !hardware;
+  const expanded = !$('elTreeGpuPanel').hidden && $('elTreeGpuExtended').checked;
+  $('elGpuSolverPanel').hidden = !expanded;
+  if (!expanded) return;
+  if (caps?.amgx_status === 'pending') window.requestAmgxCheck?.();
+  const selected = store.state.project.electrical?.quadtree_amgx === true;
+  $('elAmgxOption').disabled = caps?.amgx !== true;
+  $('elGpuSolver').value = selected ? 'amgx' : 'cudss';
+  $('elGpuSolverHint').textContent = amgxHint(caps, selected);
+  $('elRetryAmgx').hidden = !['busy', 'no_memory', 'timeout'].includes(caps?.amgx_status);
+  $('elLargeAmgxPanel').hidden = !selected;
+  $('elLargeAmgx').checked = selected && store.state.project.electrical?.large_board_amgx === true;
+  $('elLargeAmgx').disabled = caps?.amgx !== true;
+}
+
 function syncElectricalForm() {
   const p = store.state.project;
   const el = ensureElectrical();
@@ -2442,16 +2484,24 @@ function syncElectricalForm() {
   $('elAutoContinueMesh').checked = el.pause_after_mesh !== true;
   $('elTransientBackend').value = el.transient_backend ?? 'cpu';
   $('elNativeBackend').style.display = window.__NATIVE_DESKTOP__ ? '' : 'none';
-  if (window.__NATIVE_DESKTOP__) {
-    const hardware = desktopHardwareLabel(window.__SOLVER_CAPS__);
-    $('elHardwareHint').textContent = hardware;
-    $('elHardwareHint').hidden = !hardware;
-  }
   const smartPulse = mode === 'smart' && p.runMode === 'pulse' && $('selElAction').value === 'coupled';
+  const capable = window.__SOLVER_CAPS__?.large_board_cpu === true;
+  const largeCpu = $('elLargeBoardCpu');
+  $('elLargeBoardPanel').hidden = !(mode === 'smart' && ['pulse','steady'].includes(p.runMode)
+    && $('selElAction').value === 'coupled');
+  largeCpu.disabled = !capable;
+  largeCpu.checked = capable && el.large_board_cpu !== false && !el.cpu_opt_out?.includes('fast_pulse_cpu');
+  $('elLargeBoardHint').textContent = largeCpuHint(window.__SOLVER_CAPS__);
   $('elAutoStepPanel').hidden = !smartPulse;
   $('elAutoStep').checked = el.auto_time_step === true;
   $('elRejectStep').disabled = !smartPulse || !el.auto_time_step || el.transient_backend !== 'cpu';
   $('elRejectStep').checked = el.reject_over_target === true && !$('elRejectStep').disabled;
+  $('elFastAutoStepPanel').hidden = !window.__NATIVE_DESKTOP__ || $('elRejectStep').disabled;
+  $('elFastAutoStep').disabled = $('elFastAutoStepPanel').hidden || $('elRejectStep').checked;
+  $('elFastAutoStep').checked = el.fast_auto_step === true && !$('elFastAutoStep').disabled;
+  $('elTimeStepHint').textContent = $('elFastAutoStep').checked
+    ? '快速试算将温度曲率目标放宽到 0.025 K，可能减少时间步。临近温限时请关闭后复核。'
+    : '根据已接受步的全场温度曲率调整下一步，默认目标 0.01 K。该指标不能保证温差上限。';
   $('elFastPulseCpuPanel').hidden = !smartPulse;
   $('elFastPulseCpu').disabled = el.transient_backend !== 'cpu';
   $('elFastPulseCpu').checked = el.fast_pulse_cpu === true && !$('elFastPulseCpu').disabled;
@@ -2460,6 +2510,7 @@ function syncElectricalForm() {
   $('elTreeGpu').checked = el.quadtree_gpu === true && !$('elTreeGpu').disabled;
   $('elTreeGpuExtended').disabled = !$('elTreeGpu').checked || !window.__NATIVE_DESKTOP__;
   $('elTreeGpuExtended').checked = el.quadtree_gpu_extended === true && !$('elTreeGpuExtended').disabled;
+  syncGpuControls();
   $('elGpuCpuFallback').disabled = !$('elTreeGpu').checked || !fixedTreeCoefficients(p);
   $('elGpuCpuFallback').checked = el.gpu_cpu_fallback === true && !$('elGpuCpuFallback').disabled;
   $('elChebyshev').disabled = !$('elFastPulseCpu').checked && !$('elGpuCpuFallback').checked;
@@ -2491,8 +2542,14 @@ function syncElectricalForm() {
   $('elLoadFocus').disabled = smartPulse &&
     ((el.transient_backend === 'gpu' && !$('elTreeGpuExtended').checked) || $('elRefineVias').checked);
   $('elLoadFocus').checked = !$('elLoadFocus').disabled && el.adaptive_mesh?.load_focus === true;
+  const balancedFocus = window.__NATIVE_DESKTOP__ && p.files?.length && el.transient_backend === 'cpu'
+    && !$('elLoadFocusPanel').hidden && $('elLoadFocus').checked;
+  $('elBalancedFocusPanel').hidden = !balancedFocus;
+  $('elBalancedFocus').checked = !!balancedFocus && el.adaptive_mesh?.balanced_focus === true;
   $('elLoadFocusNote').textContent = $('elLoadFocus').disabled
     ? '请取消单独指定的过孔细化。GPU 脉冲还需启用四叉树 GPU 扩展。'
+    : $('elBalancedFocus').checked
+    ? '保留通流铜区、器件、过孔和测点细格。基础格为铜图像素的 2.5 倍至不足 3 倍时，尝试在平衡后合并远处均匀格。可在 2D 检查实际网格。'
     : '保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。接近限值时用原网格复算。';
   $('elAdaptiveSolver').disabled = forceCg;
   $('elAdaptiveSolver').value = forceCg ? 'cg' : el.adaptive_mesh?.solver ?? 'auto';
@@ -3661,31 +3718,39 @@ function renderMultistageEditor() {
   });
 }
 
+function selectViewLayer(layer) {
+  // Both 3D controls share this path. Preserve the mesh, camera and result snapshot.
+  if (store.state.view.viewportTab === '3d') store.updateView3D({ soloLayer: layer });
+  else store.updateView({ activeLayer: layer });
+  renderLayerStrip();
+  renderAllViews({ layerOnly: true });
+}
+
 function renderLayerStrip() {
-  const L = store.state.board?.layers || store.state.project.layers || 2;
-  const active = Math.min(L - 1, store.state.view.activeLayer);
+  const { board, project, view } = store.state;
+  const L = board?.layers || project.layers || 2;
+  const is3d = view.viewportTab === '3d';
+  const active = is3d ? view.view3d.soloLayer : view.activeLayer;
   const strip = $('layerStrip');
-  strip.innerHTML = Array.from({ length: L }, (_, i) => {
-    const label = i === 0 ? 'L1 顶' : i === L - 1 ? `L${L} 底` : `L${i + 1}`;
-    return `<button type="button" class="layer-btn ${i === active ? 'active' : ''}" data-layer="${i}">${label}</button>`;
-  }).join('');
-
-  strip.querySelectorAll('.layer-btn').forEach((btn) => {
-    btn.onclick = () => {
-      // CRITICAL: Pure view mutation — NEVER clears or invalidates simulation results!
-      const nextLayer = Number(btn.dataset.layer);
-      store.updateView({ activeLayer: nextLayer });
-      renderLayerStrip();
-      renderAllViews();
-    };
-  });
-
-  // Also sync 3D Solo Layer dropdown
   const soloSel = $('selSoloLayer');
-  const curSolo = store.state.view.view3d.soloLayer;
-  soloSel.innerHTML =
-    `<option value="-1" ${curSolo === -1 ? 'selected' : ''}>全部铜层</option>` +
-    Array.from({ length: L }, (_, i) => `<option value="${i}" ${curSolo === i ? 'selected' : ''}>仅看 L${i + 1}</option>`).join('');
+  // Update buttons in place when changing layers to retain keyboard focus.
+  const layout = `${L}:${is3d}`;
+  if (strip.dataset.layout !== layout) {
+    strip.dataset.layout = layout;
+    strip.innerHTML = Array.from({ length: L }, (_, i) => {
+      const label = i === 0 ? 'L1 顶' : i === L - 1 ? `L${L} 底` : `L${i + 1}`;
+      return `<button type="button" class="layer-btn" data-layer="${i}">${label}</button>`;
+    }).join('') + (is3d ? '<button type="button" class="layer-btn" data-layer="-1" title="显示全部铜层（0）">全部</button>' : '');
+    for (const button of strip.children) button.onclick = () => selectViewLayer(Number(button.dataset.layer));
+    soloSel.innerHTML = '<option value="-1">全部铜层</option>' +
+      Array.from({ length: L }, (_, i) => `<option value="${i}">仅看 L${i + 1}</option>`).join('');
+  }
+  for (const button of strip.children) {
+    const selected = Number(button.dataset.layer) === active;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  }
+  soloSel.value = String(view.view3d.soloLayer);
 }
 
 function syncMomentAndCaseSelectors() {
@@ -3725,7 +3790,7 @@ function syncLockedColorbar(st, activeMode) {
   }
 }
 
-function renderAllViews() {
+function renderAllViews(options) {
   const st = store.state;
   const res = st.result;
 
@@ -3813,7 +3878,7 @@ function renderAllViews() {
 
   // 3D view
   if (viewer3d && st.view.viewportTab === '3d') {
-    viewer3d.setThermalField(res, st.view);
+    viewer3d.setThermalField(res, st.view, options?.layerOnly === true);
     viewer3d.resize();
   }
 
@@ -4162,8 +4227,10 @@ function renderResultTabs() {
       : '';
     function transientRow(label, log) {
       if (!log) return '';
+      const clock = autoTimeStepLabel(log);
       return `<div class="mono" style="font-size:11.5px;line-height:1.7;">
         ${label}瞬态 Picard · ${log.steps} 个内部步 · 共 ${log.iterations} 轮 · 单步最多 ${log.max_iterations} 轮<br>
+        ${clock ? `自动时间步 · ${escapeHtml(clock)}<br>` : ''}
         最大末轮 ΔT ${log.max_dT_K.toPrecision(4)} K · ΔP ${log.max_dP_pct.toPrecision(4)}% · 收支误差 ${log.max_balance_W.toExponential(2)} W<br>
         峰值 ${log.peak_C.toFixed(2)} °C（${log.peak_time_s.toPrecision(5)} s）· 二分重试 ${log.subdivisions} 次 · 矩阵分解 ${log.factorizations} 次
       </div>`;
@@ -4565,11 +4632,14 @@ function renderElectricalResults() {
   const slots = platedSlotTable(el);
   const peakVia = peakViaCurrent || el.via_top10?.[0];
   const actualBackend = actualTransientBackend(el);
+  const clock = rt.action === 'coupled' && !st.result.stale
+    ? autoTimeStepLabel(st.result.data?.nonlinear_log?.transient) : '';
   const sourcePatch = sourcePatchResultLabel(el.adaptive_mesh?.source_patch_detail);
 
   const cards = [
     { label: '分析模式', val: actionLabels[rt.action] || rt.action || '电热' },
     actualBackend ? { label: '瞬态热求解 · 实际后端', val: actualBackend } : null,
+    clock ? { label: '自动时间步', val: clock } : null,
     inCurrentA != null ? { label: '注入总电流', val: `${inCurrentA.toFixed(2)} A` } : null,
     el.copper_W != null ? { label: slots ? '铜皮、过孔及槽孔总损耗' : '铜皮+过孔总损耗', val: `${Number(el.copper_W).toFixed(3)} W` } : null,
     el.effective_mOhm != null ? { label: '等效回路电阻 R_eq', val: `${Number(el.effective_mOhm).toFixed(3)} mΩ` } : null,
@@ -4588,7 +4658,9 @@ function renderElectricalResults() {
         }
       : null,
     el.adaptive_mesh?.load_focus ? { label: '工况分区', val: el.adaptive_mesh.load_focus.active
-      ? `已启用 · ${el.performance.thermal_nodes.toLocaleString()} 个板内节点`
+      ? (el.adaptive_mesh.load_focus.method === 'balanced_siblings'
+        ? `已合并远处均匀格 · 平面叶格 ${el.adaptive_mesh.load_focus.before_leaves.toLocaleString()} → ${el.adaptive_mesh.load_focus.after_leaves.toLocaleString()}`
+        : `已启用 · ${el.performance.thermal_nodes.toLocaleString()} 个板内节点`)
       : (el.adaptive_mesh.load_focus.reason || '沿用原网格') } : null,
     el.adaptive_mesh?.source_edge_detail ? { label: '热源铜边', val: el.adaptive_mesh.source_edge_detail.active
       ? `${el.adaptive_mesh.source_edge_detail.promoted_cells.toLocaleString()} 个基础格细化至 ${+(1000 * el.adaptive_mesh.source_edge_detail.native_mm).toFixed(2)} μm`
@@ -4936,6 +5008,7 @@ function renderElectricalResults() {
       if (found.layer != null) {
         const layerIdx = Math.max(0, Math.min(store.state.project.layers - 1, Number(found.layer) - 1));
         store.updateView({ activeLayer: layerIdx });
+        renderLayerStrip();
       }
       if (editor2d && Number.isFinite(found.x_mm) && Number.isFinite(found.y_mm)) {
         const bb = Array.isArray(found.bbox_mm) && found.bbox_mm.length === 4 ? found.bbox_mm : null;
@@ -5473,6 +5546,7 @@ function bindEvents() {
   // setupSignalIntegrity runs immediately after bindEvents in the same tick.
   if (window.__NATIVE_DESKTOP__) queueMicrotask(setupLibrary);
   else window.addEventListener('pcb-desktop-ready', setupLibrary, { once: true });
+  window.addEventListener('pcb-desktop-recovered', () => refreshPreview());
 
   $('btnRecoverProject').onclick = async () => {
     try {
@@ -6481,6 +6555,7 @@ function bindEvents() {
   // Main Viewport Tabs (2D / 3D / Matrix) — Pure view mutation, NEVER clears results!
   const switchViewportTab = (tab) => {
     store.updateView({ viewportTab: tab });
+    renderLayerStrip();
     $('tabView2D').classList.toggle('active', tab === '2d');
     $('tabView2D').setAttribute('aria-selected', String(tab === '2d'));
     $('tabView3D').classList.toggle('active', tab === '3d');
@@ -6687,7 +6762,17 @@ function bindEvents() {
       store.markProjectDirty();
       syncElectricalForm();
     };
+    $('elLargeBoardCpu').onchange = () => {
+      const el = ensureElectrical();
+      el.large_board_cpu = $('elLargeBoardCpu').checked;
+      if (el.large_board_cpu && el.cpu_opt_out?.includes('fast_pulse_cpu')) {
+        el.cpu_opt_out = el.cpu_opt_out.filter(key => key !== 'fast_pulse_cpu');
+      }
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
     for (const [id, key] of [['elRejectStep','reject_over_target'], ['elChebyshev','cpu_chebyshev'],
+                            ['elFastAutoStep','fast_auto_step'], ['elLargeAmgx','large_board_amgx'],
                             ['elVariableCopperAmg','variable_copper_amg'],
                             ['elPulseReuse','reuse_thermal_pattern'],
                             ['elBorderedAmgCpu','bordered_amg_cpu'],
@@ -6697,6 +6782,7 @@ function bindEvents() {
         const el = ensureElectrical();
         if (key === 'cpu_chebyshev' || key === 'bordered_amg_cpu') setCpuOption(el, key, $(id).checked);
         else el[key] = $(id).checked;
+        if (key === 'reject_over_target' && el.reject_over_target) el.fast_auto_step = false;
         store.markProjectDirty();
         syncElectricalForm();
       };
@@ -6733,15 +6819,30 @@ function bindEvents() {
       ensureElectrical().fast_pulse_reference = $('elFastPulseReference').checked;
       store.markProjectDirty();
     };
+    window.addEventListener('pcb-amgx-ready', syncGpuControls);
+    $('elRetryAmgx').onclick = () => {
+      window.__SOLVER_CAPS__.amgx_status = 'pending';
+      syncGpuControls();
+    };
     $('elTreeGpu').onchange = () => {
       const el = ensureElectrical();
       el.quadtree_gpu = $('elTreeGpu').checked;
-      if (!el.quadtree_gpu) el.quadtree_gpu_extended = false;
+      if (!el.quadtree_gpu) el.quadtree_gpu_extended = el.quadtree_amgx = el.large_board_amgx = false;
       store.markProjectDirty();
       syncElectricalForm();
     };
     $('elTreeGpuExtended').onchange = () => {
-      ensureElectrical().quadtree_gpu_extended = $('elTreeGpuExtended').checked;
+      const el = ensureElectrical();
+      el.quadtree_gpu_extended = $('elTreeGpuExtended').checked;
+      if (!el.quadtree_gpu_extended) el.quadtree_amgx = el.large_board_amgx = false;
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
+    $('elGpuSolver').onchange = () => {
+      const el = ensureElectrical();
+      el.quadtree_amgx = $('elGpuSolver').value === 'amgx' && window.__SOLVER_CAPS__?.amgx === true
+        && el.quadtree_gpu_extended === true && el.transient_backend === 'gpu';
+      if (!el.quadtree_amgx) el.large_board_amgx = false;
       store.markProjectDirty();
       syncElectricalForm();
     };
@@ -6771,6 +6872,13 @@ function bindEvents() {
     $('elLoadFocus').onchange = (event) => {
       const el = ensureElectrical();
       el.adaptive_mesh = { ...el.adaptive_mesh, load_focus:event.target.checked };
+      if (!event.target.checked) delete el.adaptive_mesh.balanced_focus;
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
+    $('elBalancedFocus').onchange = (event) => {
+      const el = ensureElectrical();
+      el.adaptive_mesh = { ...el.adaptive_mesh, balanced_focus:event.target.checked };
       store.markProjectDirty();
       syncElectricalForm();
     };
@@ -6915,7 +7023,8 @@ function bindEvents() {
   $('btnUseFieldRange').onclick = () => {
     const { result, view, project, board } = store.state;
     if (!result.fieldData || !result.data?.fields_meta) return;
-    const scope = view.viewportTab === '2d' ? view.activeLayer : 'all';
+    const scope = view.viewportTab === '2d' || (view.viewportTab === '3d' && view.view3d.soloLayer >= 0)
+      ? view.activeLayer : 'all';
     const bounds = computeFieldBounds(result.fieldData, result.data.fields_meta, view.momentIdx, view.caseIdx,
       scope, result.snapshotAmbient ?? project.ambient, board?.fill, localFieldMetadata(result.data));
     minColorbar.value = String(Math.floor(bounds.minC * 100) / 100);
@@ -7034,10 +7143,7 @@ function bindEvents() {
     store.updateView3D({ displayMode: $('sel3dMode').value });
     if (viewer3d) viewer3d.applyViewOptions(store.state.view);
   };
-  $('selSoloLayer').onchange = () => {
-    store.updateView3D({ soloLayer: Number($('selSoloLayer').value) });
-    if (viewer3d) viewer3d.applyViewOptions(store.state.view);
-  };
+  $('selSoloLayer').onchange = () => selectViewLayer(Number($('selSoloLayer').value));
   $('rngZScale').oninput = () => {
     const v = Number($('rngZScale').value);
     $('lblZScale').textContent = `${v.toFixed(1)}×`;
@@ -7581,6 +7687,7 @@ function init() {
     }
     if (channel === 'project-loaded') stageArchiveOption.clear();
     else if (channel === 'geometry') stageArchiveOption.selected();
+    if (channel === 'board' || channel === 'result-cleared') renderLayerStrip();
     if (channel === 'board' || (channel === 'result-cleared' && !state.board)) syncViaDiameters(state);
     if (workProgress?.meshReview && workProgress.revision !== state.projectRevision) cancelChangedMesh(workProgress);
     if (syncThermalMesh(state)) editor2d.render(state);

@@ -20,6 +20,9 @@ export function createDefaultElectrical() {
     pause_after_mesh: false,
     transient_backend: 'auto',
     auto_time_step: false,
+    fast_auto_step: false,
+    large_board_cpu: true,
+    large_board_amgx: false,
     fast_pulse_cpu: false,
     variable_copper_amg: false,
     reuse_thermal_pattern: false,
@@ -31,6 +34,7 @@ export function createDefaultElectrical() {
     gpu_cpu_fallback: false,
     quadtree_gpu: false,
     quadtree_gpu_extended: false,
+    quadtree_amgx: false,
     fine_cell_mm: 0.5,
     region_mm: null,
     adaptive_mesh: { enabled: false },
@@ -204,6 +208,10 @@ export function normalizeElectrical(raw) {
     transient_backend: ['cpu', 'auto', 'gpu'].includes(raw.transient_backend) ? raw.transient_backend : 'cpu',
     ...(off.length && { cpu_opt_out: off }),
     auto_time_step: raw.auto_time_step === true,
+    fast_auto_step: raw.fast_auto_step === true && raw.reject_over_target !== true,
+    large_board_cpu: raw.large_board_cpu === true ||
+      (raw.large_board_cpu === undefined && !off.includes('fast_pulse_cpu')),
+    large_board_amgx: raw.quadtree_amgx === true && raw.large_board_amgx === true,
     fast_pulse_cpu: raw.fast_pulse_cpu === true,
     variable_copper_amg: raw.variable_copper_amg === true,
     reuse_thermal_pattern: raw.reuse_thermal_pattern === true,
@@ -215,11 +223,15 @@ export function normalizeElectrical(raw) {
     gpu_cpu_fallback: raw.gpu_cpu_fallback === true,
     quadtree_gpu: raw.quadtree_gpu === true,
     quadtree_gpu_extended: raw.quadtree_gpu === true && raw.quadtree_gpu_extended === true,
+    quadtree_amgx: raw.transient_backend === 'gpu' && raw.quadtree_gpu === true
+      && raw.quadtree_gpu_extended === true && raw.quadtree_amgx === true,
     fine_cell_mm: raw.fine_cell_mm ?? 0.5,
     region_mm: Array.isArray(raw.region_mm) && raw.region_mm.length === 4 ? [...raw.region_mm] : null,
     adaptive_mesh: {
       enabled: Boolean(raw.adaptive_mesh?.enabled),
       ...(raw.adaptive_mesh?.load_focus === true && { load_focus: true }),
+      ...(raw.adaptive_mesh?.load_focus === true && raw.adaptive_mesh.balanced_focus === true
+        && { balanced_focus: true }),
       ...(raw.adaptive_mesh?.source_edge_detail === true && { source_edge_detail: true }),
       ...(raw.adaptive_mesh?.source_patch_detail === true && { source_patch_detail: true }),
       ...(['auto','cg','direct'].includes(raw.adaptive_mesh?.solver) && {solver:raw.adaptive_mesh.solver}),
@@ -271,6 +283,9 @@ export function serializeElectricalConfig(raw) {
     transient_backend: norm.transient_backend,
     ...(norm.cpu_opt_out && { cpu_opt_out: norm.cpu_opt_out }),
     ...(norm.auto_time_step && { auto_time_step: true }),
+    ...(norm.fast_auto_step && { fast_auto_step:true }),
+    ...(!norm.large_board_cpu && { large_board_cpu:false }),
+    ...(norm.quadtree_amgx && norm.large_board_amgx && { large_board_amgx:true }),
     ...(norm.fast_pulse_cpu && { fast_pulse_cpu: true }),
     ...(norm.variable_copper_amg && { variable_copper_amg: true }),
     ...(norm.reuse_thermal_pattern && { reuse_thermal_pattern: true }),
@@ -282,6 +297,7 @@ export function serializeElectricalConfig(raw) {
     ...(norm.gpu_cpu_fallback && { gpu_cpu_fallback: true }),
     ...(norm.quadtree_gpu && { quadtree_gpu: true }),
     ...(norm.quadtree_gpu_extended && { quadtree_gpu_extended: true }),
+    ...(norm.quadtree_amgx && { quadtree_amgx: true }),
     fine_cell_mm: norm.fine_cell_mm,
     region_mm: norm.region_mm,
     adaptive_mesh: { ...norm.adaptive_mesh },
@@ -583,10 +599,20 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
   if (['coupled', 'ampacity'].includes(action)) {
     out.transient_backend = el.transient_backend;
     const mode = el.thermal_mode;
+    const desktop = globalThis.window?.__NATIVE_DESKTOP__;
+    const caps = globalThis.window?.__SOLVER_CAPS__;
+    if (desktop && mode === 'smart' && action === 'coupled' && ['pulse', 'steady'].includes(project.runMode)
+        && caps?.large_board_cpu === true && el.large_board_cpu && !el.cpu_opt_out?.includes('fast_pulse_cpu')) {
+      out.large_board_cpu = true;
+      if (el.cpu_opt_out?.includes('cpu_chebyshev')) out.cpu_chebyshev = false;
+      if (el.cpu_opt_out?.includes('bordered_amg_cpu')) out.bordered_amg_cpu = false;
+    }
     if (mode === 'smart' && action === 'coupled' && project.runMode === 'pulse') {
       if (el.auto_time_step) out.auto_time_step = true;
       if (el.auto_time_step && el.reject_over_target && el.transient_backend === 'cpu')
         out.reject_over_target = true;
+      if (desktop && el.auto_time_step && el.fast_auto_step && !el.reject_over_target && el.transient_backend === 'cpu')
+        out.fast_auto_step = true;
       if (globalThis.window?.__NATIVE_DESKTOP__ && el.fast_pulse_cpu && el.transient_backend === 'cpu') {
         out.fast_pulse_cpu = true;
         if (el.variable_copper_amg && variableCopperCandidate(project)) out.variable_copper_amg = true;
@@ -598,17 +624,28 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
           out.fast_pulse_reference = true;
       }
       if (globalThis.window?.__NATIVE_DESKTOP__ && el.quadtree_gpu && el.transient_backend === 'gpu') {
-        out.quadtree_gpu = true;
-        if (el.quadtree_gpu_extended) out.quadtree_gpu_extended = true;
+        if (el.quadtree_amgx && globalThis.window.__SOLVER_CAPS__?.amgx !== true) {
+          // A saved AMGX choice must not silently invoke the other GPU library.
+          // Preserve the preference in the project, downgrade this solve only.
+          out.transient_backend = 'cpu';
+        } else {
+          out.quadtree_gpu = true;
+          if (el.quadtree_gpu_extended) out.quadtree_gpu_extended = true;
+          if (el.quadtree_amgx) {
+            out.quadtree_amgx = true;
+            out.amgx_reuse = 'resetup';
+            if (el.large_board_amgx) out.large_board_amgx = true;
+          }
+        }
         if (el.gpu_cpu_fallback && fixedTreeCoefficients(project)) {
           out.fast_pulse_cpu = true;
           if (el.cpu_chebyshev) out.cpu_chebyshev = true;
         }
       }
-      if (el.reuse_thermal_pattern && pulseReuseCandidate(project)) {
+      if (el.reuse_thermal_pattern && pulseReuseCandidate(project) && (!el.quadtree_amgx || out.quadtree_amgx)) {
         out.reuse_thermal_pattern = true;
         if (out.quadtree_gpu_extended) {
-          out.cudss_refine_reuse = true;
+          if (!out.quadtree_amgx) out.cudss_refine_reuse = true;
           out.cache_gpu_symmetry = true;
         }
       }
@@ -618,8 +655,10 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
       out.adaptive_mesh = { ...el.adaptive_mesh, enabled: true };
       const steadyFocus = project.runMode === 'steady' && hasGerber && globalThis.window?.__NATIVE_DESKTOP__;
       if (mode !== 'smart' || action !== 'coupled' || (!steadyFocus &&
-          (project.runMode !== 'pulse' || (el.transient_backend === 'gpu' && !out.quadtree_gpu_extended))))
+          (project.runMode !== 'pulse' || (out.transient_backend === 'gpu' && !out.quadtree_gpu_extended))))
         delete out.adaptive_mesh.load_focus;
+      if (!out.adaptive_mesh.load_focus || !desktop || !hasGerber || el.transient_backend !== 'cpu')
+        delete out.adaptive_mesh.balanced_focus;
       if (!globalThis.window?.__NATIVE_DESKTOP__ || !hasGerber || mode === 'legacy')
         delete out.adaptive_mesh.source_edge_detail;
       if (!sourcePatchCandidate(project, action)) delete out.adaptive_mesh.source_patch_detail;

@@ -690,6 +690,8 @@ export class PCBViewer3D {
     this._clearGroup(this.hardwareGroup);
     this._clearGroup(this.enclosureGroup);
     this.pickGroup.visible = false;
+    this.pickLayer = null;
+    this.uploadedMoment = this.uploadedCase = null;
 
     const w = board?.w || project.w || 100;
     const h = board?.h || project.h || 72;
@@ -1168,7 +1170,7 @@ export class PCBViewer3D {
    * Upload Float32Array thermal field for ALL copper layers to GPU DataTextures
    * and update ANSYS boundary arrows with post-solve heat flux.
    */
-  setThermalField(resultState, view) {
+  setThermalField(resultState, view, layerOnly = false) {
     if (view) this.viewRef = view;
 
     const cmap = view?.colormap || 'turbo';
@@ -1186,6 +1188,8 @@ export class PCBViewer3D {
     const fieldData = resultState?.fieldData;
     const meta = resData?.fields_meta;
     const hasField = Boolean(resData && fieldData && meta && meta.layers > 0);
+    const sameFrame = layerOnly && this.resultRef === resultState &&
+      this.uploadedMoment === view?.momentIdx && this.uploadedCase === view?.caseIdx;
     this.resultRef = hasField ? resultState : null;
 
     const amb = resultState?.snapshotAmbient ?? this.projectRef?.ambient ?? 25;
@@ -1221,6 +1225,17 @@ export class PCBViewer3D {
       }
     }
 
+    // Every layer of this frame is already resident. Changing visibility
+    // only updates the scale and mesh flags, even for fine submodel tiles.
+    for (const entry of this.layerEntries) {
+      const u = entry.shaderMat.uniforms;
+      u.uMinRise.value = minRise;
+      u.uMaxRise.value = maxRise;
+    }
+    if (sameFrame) {
+      this.applyViewOptions(view);
+      return;
+    }
     const local = hasField ? localFieldMetadata(resData).slice(0, 24) : [];
     // Each tile occupies its own rows. A half-texel clamp avoids bleeding at seams.
     const limit = this.renderer.capabilities.maxTextureSize;
@@ -1263,8 +1278,6 @@ export class PCBViewer3D {
         u.uLocalTexel.value.set(1 / width, 1 / height);
       }
       u.uHasField.value = hasField ? 1.0 : 0.0;
-      u.uMinRise.value = minRise;
-      u.uMaxRise.value = maxRise;
 
       if (hasField && entry.layerIdx < meta.layers) {
         const slice = extractFieldSlice(fieldData, meta, mIdx, cIdx, entry.layerIdx);
@@ -1283,6 +1296,8 @@ export class PCBViewer3D {
       }
     }
 
+    this.uploadedMoment = mIdx;
+    this.uploadedCase = cIdx;
     // Update ANSYS boundary arrows with actual solved heat flux if available
     if (this.projectRef && this.stackInfo) {
       const fluxInfo = resData?.boundary_flux?.[mIdx]?.[cIdx] || null;
@@ -1330,6 +1345,13 @@ export class PCBViewer3D {
       entry.shaderMat.uniforms.uMode.value = modeInt;
       entry.shaderMat.uniforms.uOpacity.value = opacity;
       entry.shaderMat.uniforms.uAlphaScale.value = isSoloHidden ? 0.0 : 1.0;
+    }
+
+    // A temperature marker belongs to its original layer, even in exploded view.
+    if (layerYMap.has(this.pickLayer)) {
+      this.pickGroup.visible = solo < 0 || solo === this.pickLayer;
+      this.pickMarker.position.y = layerYMap.get(this.pickLayer) + 0.6;
+      this.pickRing.position.y = layerYMap.get(this.pickLayer) + 0.12;
     }
 
     // Dielectric slabs follow Z-scale + explode midpoint and hide automatically when soloing a layer
@@ -1393,6 +1415,7 @@ export class PCBViewer3D {
 
     this.pickMarker.position.set(hit.point.x, hit.point.y + 0.6, hit.point.z);
     this.pickRing.position.set(hit.point.x, hit.point.y + 0.12, hit.point.z);
+    this.pickLayer = layerIdx;
     this.pickGroup.visible = true;
     this.requestRender();
 
@@ -1433,6 +1456,7 @@ export class PCBViewer3D {
     const wy = entry ? entry.mesh.position.y : 0;
     this.pickMarker.position.set(wx, wy + 0.6, wz);
     this.pickRing.position.set(wx, wy + 0.12, wz);
+    this.pickLayer = layerIdx;
     this.pickGroup.visible = true;
     this.controls.target.set(wx, wy, wz);
     this.controls.update();

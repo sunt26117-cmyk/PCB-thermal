@@ -291,11 +291,17 @@ export class StateStore {
       this.clearNetworkHighlight();
     }
     Object.assign(this.state.view, patch);
+    // Keep an existing solo view on the selected layer, including layer
+    // changes made in 2D or by locating a source. Leave the full stack open.
+    if (patch.activeLayer != null && this.state.view.view3d.soloLayer >= 0) {
+      this.state.view.view3d.soloLayer = patch.activeLayer;
+    }
     this.emit('view');
   }
 
   updateView3D(patch) {
     Object.assign(this.state.view.view3d, patch);
+    if (patch.soloLayer >= 0) this.state.view.activeLayer = patch.soloLayer;
     this.emit('view3d');
   }
 
@@ -347,6 +353,7 @@ export class StateStore {
     this.state.board = board;
     if (board && this.state.view.activeLayer >= board.layers) {
       this.state.view.activeLayer = 0;
+      this.state.view.view3d.soloLayer = -1;
     }
     this.emit('board');
   }

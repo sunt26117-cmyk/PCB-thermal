@@ -5,11 +5,58 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../bridge.js', import.meta.url), 'utf8');
 
+test('a slow desktop startup cannot switch to the absent web worker and reconnects in place', async () => {
+  const api: Record<string, any> = {};
+  const status = {dataset:{} as Record<string, string>, textContent:''};
+  const retry = {hidden:true, onclick:() => Promise.resolve()};
+  const timers: number[] = [];
+  let attempts = 0, workers = 0;
+  const document = {
+    getElementById: (id:string) => id === 'offline' ? status : id === 'retryDesktopEngine' ? retry : null,
+    querySelectorAll: () => [], addEventListener() {}
+  };
+  const fetch = async (path: string) => {
+    if (path === '/health') return Response.json({service:'bldc-pcb-thermal-desktop', mode:'native-64bit'});
+    assert.equal(path, '/api/native-info');
+    if (++attempts === 1) throw new Error('slow startup');
+    return Response.json({native:true, token:'private', cpus:2});
+  };
+  await runInNewContext(source, {
+    window:api, document, fetch, AbortController, URLSearchParams,
+    setTimeout(_fn:unknown,ms:number) {timers.push(ms);}, clearTimeout() {},
+    Worker:class { constructor() { workers++; } }, location:{search:''}
+  });
+  assert.equal(workers, 0);
+  assert.equal(status.dataset.state, 'error');
+  assert.equal(retry.hidden, false);
+  await assert.rejects(api.localRequest('/run', {}), /重新连接/);
+  await Promise.all([retry.onclick(), api.restartThermalEngine()]);
+  assert.equal(attempts, 2);
+  assert.equal(api.__NATIVE_DESKTOP__, true);
+  assert.equal(status.dataset.state, 'ready');
+  assert.equal(retry.hidden, true);
+  assert.deepEqual(timers, [3000,120000,120000]);
+  assert.equal(workers, 0);
+});
+
+test('the web server still selects the offline worker exactly once', async () => {
+  const paths: string[] = [];
+  const document = {getElementById:()=>null, querySelectorAll:()=>[], addEventListener(){}};
+  const fetch = async (path:string) => Response.json(path === '/health' ?
+    {service:'bldc-pcb-thermal'} : {native:false});
+  await runInNewContext(source, {
+    window:{}, document, fetch, AbortController, URLSearchParams, setTimeout, clearTimeout,
+    Worker:class { constructor(path:string) { paths.push(path); } }, location:{search:''}
+  });
+  assert.deepEqual(paths, ['/worker.js']);
+});
+
 test('mesh preview and resume use their own authenticated requests while cancellation targets the run', async () => {
   const api: Record<string, any> = {};
   const requests: Array<{ path: string, opts: any }> = [];
   let generation = 'one';
   const fetch = async (path: string, opts: any) => {
+    if (path === '/health') return Response.json({service:'bldc-pcb-thermal-desktop', mode:'native-64bit'});
     requests.push({ path, opts });
     if (path === '/api/native-info') return Response.json({ native: true, token: 'test-session' });
     if (path === '/api/projects/list') return Response.json({ items: [] });

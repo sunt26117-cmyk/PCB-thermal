@@ -28,9 +28,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if __package__:
-    from . import project_library
+    from . import amgx_runtime, project_library
     from .runtime_status import RuntimeTelemetrySampler, working_set_bytes
 else:
+    import amgx_runtime
     import project_library
     from runtime_status import RuntimeTelemetrySampler, working_set_bytes
 
@@ -84,7 +85,7 @@ if str(PATHS["solver"]) not in sys.path:
 
 # Set caps before importing any numerical backend in the launcher or spawned
 # solver. Installation settings can reduce the budget, never exceed affinity.
-from pcbthermal.cpu_policy import cpu_profile
+from pcbthermal.cpu_policy import cpu_profile, large_board_threads
 
 _CPU = cpu_profile()
 for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "BLIS_NUM_THREADS"):
@@ -370,13 +371,26 @@ def _finalize_progress(active: dict | None, status: str, error: str | None, peak
     )
 
 
-def _amgcl_available():
-    # A bundled DLL can still have an unavailable OpenMP or VC runtime.
+def _amgcl_status():
+    """Keep older CPU libraries available inside their original size envelope."""
     try:
         from adaptive.native_amg import _load_library
-        return _load_library() is not None
-    except (ImportError, OSError, AttributeError, ValueError):
-        return False
+        lib = _load_library()
+        if lib is None:
+            return 'missing'
+        return ('ready' if all(hasattr(lib, name) for name in
+                ('solve_current', 'solve_diagonal_short', 'last_team_threads')) else 'legacy')
+    except OSError as exc:
+        # PyInstaller wraps ctypes.CDLL errors with the loader's OSError as
+        # __cause__. Only ERROR_MOD_NOT_FOUND points to a missing dependency.
+        code = getattr(exc, 'winerror', None) or getattr(exc.__cause__, 'winerror', None)
+        if code == 126:
+            system = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+            if not (system / 'vcomp140.dll').is_file():
+                return 'openmp_missing'
+        return 'missing' if code in (None, 2, 3) else 'load_failed'
+    except (ImportError, AttributeError, ValueError):
+        return 'load_failed'
 
 
 def _cudss_available():
@@ -397,15 +411,18 @@ def _cudss_available():
         return False
 
 
-def solver_capabilities():
+def solver_capabilities(amgx=None):
     from importlib.util import find_spec
     frozen = bool(getattr(sys, 'frozen', False))
     base = PATHS['base']
     current = cpu_profile()
+    amg = _amgcl_status()
     return dict(cpus=current['available'], cpu=current,
-                amgcl=_amgcl_available(),
+                amgcl=amg in ('ready', 'legacy'), amgcl_status=amg,
+                large_board_cpu=bool(amg == 'ready' and large_board_threads(current)),
                 cad=(base/'cad'/'OCP'/'__init__.py').is_file() if frozen else find_spec('OCP') is not None,
-                cudss=_cudss_available())
+                cudss=_cudss_available(),
+                **(amgx or amgx_runtime.RuntimeCheck()).capabilities())
 
 
 class _SolverRuntime:
@@ -420,6 +437,25 @@ class _SolverRuntime:
         self._parts = None
         self._progress = None
         self._backend = "SciPy SuperLU (64-bit)"
+        self.amgx_ready = False
+        self.retire = False
+
+    def _gpu_policy(self, payload):
+        cfg = payload.get('electrical') or {}
+        if cfg.get('quadtree_amgx') is True and not self.amgx_ready:
+            # Authority comes from the parent, never a saved project or a
+            # client-supplied library path. Don't substitute cuDSS for AMGX.
+            cfg['transient_backend'] = 'cpu'
+            for key in ('quadtree_gpu', 'quadtree_gpu_extended', 'large_board_amgx', 'quadtree_amgx',
+                        'cudss_refine_reuse', 'cache_gpu_symmetry', 'amgx_reuse'):
+                cfg.pop(key, None)
+            if self._progress and hasattr(self._progress, 'emit_now'):
+                self._progress.emit_now(actual_backend='cpu', fallback_reason='amgx_not_ready')
+        # Windows reuses already loaded CUDA dependencies by basename. With
+        # two distributions configured, keep each GPU job in its own worker.
+        # CPU and single-distribution installations retain the warm worker.
+        self.retire = bool(os.environ.get('PCB_THERMAL_AMGX_ROOT')
+                           and cfg.get('transient_backend') in ('auto', 'gpu'))
 
     def ensure_loaded(self) -> None:
         if self._loaded:
@@ -479,6 +515,8 @@ class _SolverRuntime:
                         value = self._archive(raw_body)
                 else:
                     payload = json.loads(raw_body.decode("utf-8"))
+                    if action in ('run', 'submodel'):
+                        self._gpu_policy(payload)
                     if action == "parts":
                         with self._progress.task_scope("parts", "解析元件与焊盘"):
                             value = self._parts(payload)
@@ -507,7 +545,8 @@ def _solver_child(pipe, resume_reader):
     try:
         while True:
             msg = pipe.recv()
-            job_id, action, raw = msg
+            job_id, action, raw = msg[:3]
+            runtime.amgx_ready = len(msg) == 4 and msg[3] is True
             pipe_broken = False
 
             def _emit(payload):
@@ -535,14 +574,16 @@ def _solver_child(pipe, resume_reader):
                     if action == '_backend'
                     else runtime.dispatch(action, raw, progress_emit=_emit, job_id=job_id, mesh_emit=_mesh)
                 )
-                pipe.send(('result', job_id, value))
+                pipe.send(('retire_result' if runtime.retire else 'result', job_id, value))
                 del value
             except Exception as exc:
                 if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                     traceback.print_exc()
-                pipe.send(('error', job_id, str(exc) or type(exc).__name__))
+                pipe.send(('retire_error' if runtime.retire else 'error', job_id, str(exc) or type(exc).__name__))
             finally:
-                del raw
+                del raw, msg
+            if runtime.retire:
+                return
     except (EOFError, OSError):
         pass
     finally:
@@ -564,6 +605,7 @@ class _ProcessRuntime:
         self._active_progress = None
         self._last_runs = collections.OrderedDict()
         self._sampler = RuntimeTelemetrySampler()
+        self.amgx = amgx_runtime.RuntimeCheck()
 
     def _record_last_run_locked(self, entry):
         if not entry:
@@ -713,6 +755,7 @@ class _ProcessRuntime:
             outcome = 'error'
             outcome_err = None
             peak_solver = None
+            retire = False
             try:
                 with self.state:
                     if self.closed or self.jobs[job]:
@@ -726,7 +769,7 @@ class _ProcessRuntime:
                         self._active_progress = _new_active_progress(job, action, self._backend or '')
                         self._sampler.set_busy(True, pid)
                 try:
-                    self.pipe.send((job, action, raw_body))
+                    self.pipe.send((job, action, raw_body, self.amgx.status == 'ready'))
                     while True:
                         msg = self.pipe.recv()
                         if not isinstance(msg, tuple) or len(msg) != 3:
@@ -771,11 +814,9 @@ class _ProcessRuntime:
                                 if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                                     print(f"[progress] update error ignored: {pexc}", file=sys.stderr)
                             continue
-                        if kind == 'result':
-                            success, result = True, payload
-                            break
-                        if kind == 'error':
-                            success, result = False, payload
+                        if kind in ('result', 'error', 'retire_result', 'retire_error'):
+                            retire = kind.startswith('retire_')
+                            success, result = kind in ('result', 'retire_result'), payload
                             break
                         if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                             print(f"[progress] ignored unknown worker message kind: {kind}", file=sys.stderr)
@@ -820,7 +861,7 @@ class _ProcessRuntime:
                     self.active = None
                     if track_progress:
                         self._sampler.set_busy(False, None)
-                    if self.jobs.pop(job, False) or action == 'ecu-step':
+                    if self.jobs.pop(job, False) or action == 'ecu-step' or retire:
                         self._discard()
 
 
@@ -896,11 +937,27 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 )
                 return
 
-            if route in ("/api/runtime-status", "/api/mesh-preview"):
+            if route in ("/api/runtime-status", "/api/mesh-preview", "/api/amgx-status"):
                 valid = self._is_allowed_loopback_request() and secrets.compare_digest(
                     self.headers.get("X-Desktop-Token", ""), session_token)
                 if not valid:
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid desktop session"})
+                    return
+                if route == "/api/amgx-status":
+                    # Do not create a second CUDA context while a solve is
+                    # using device memory. Repeated reads of cached status
+                    # never need to queue behind a long job.
+                    if runtime.amgx.status in ('pending', 'no_memory', 'timeout'):
+                        if not runtime.serial.acquire(blocking=False):
+                            self._send_json(HTTPStatus.OK, dict(amgx=False, amgx_status='busy'))
+                            return
+                        try:
+                            caps = runtime.amgx.check()
+                        finally:
+                            runtime.serial.release()
+                    else:
+                        caps = runtime.amgx.capabilities()
+                    self._send_json(HTTPStatus.OK, caps)
                     return
                 query = urllib.parse.parse_qs(parsed.query)
                 req_job = (query.get("job") or [""])[0]
@@ -927,7 +984,7 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                         "version": "1.0.0",
                         "backend": runtime.backend_name,
                         "cpus": os.cpu_count() or 1,
-                        "capabilities": solver_capabilities(),
+                        "capabilities": solver_capabilities(runtime.amgx),
                         "python": sys.version.split()[0],
                         "token": session_token,
                     },
@@ -1071,6 +1128,136 @@ def start_server(port: int = 0) -> tuple[ThreadingHTTPServer, int, _ProcessRunti
     return server, actual_port, runtime
 
 
+# Run only in the isolated --webview-check window. Exercise the same controls
+# as a user, without exporting a session token or touching an existing project.
+_WEBVIEW_CHECK_JS = r"""(() => {
+    const el = id => document.getElementById(id);
+    if (!window.chrome?.webview || !window.pywebview) throw Error('Missing WebView2 bridge');
+    if (el('offline')?.dataset.state === 'error') throw Error('Desktop solver unavailable');
+    if (!window.__NATIVE_DESKTOP__ || !window.__DESKTOP_HOST__ || !el('workProgress')?.hidden
+            || el('btnRunSolve')?.disabled || el('btnEcu')?.disabled) return null;
+    const layer = i => document.querySelector('#layerStrip [data-layer="' + i + '"]');
+    if (!layer(3)) return null;
+    if (!window.pcbWindowCheckStarted) {
+        for (const [id, value] of [['inCellMm', '4'], ['selRunMode', 'steady']]) {
+            el(id).value = value;
+            el(id).dispatchEvent(new Event('change', {bubbles:true}));
+        }
+        window.pcbWindowCheckStarted = true;
+        el('btnRunSolve').click();
+        return null;
+    }
+    const peak = parseFloat(el('kpiMaxBoard').textContent);
+    if (!Number.isFinite(peak)) return null;
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (gl) {
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        el('tabView3D').click();
+        if (!el('viewer3dHost').querySelector('canvas')) throw Error('No 3D scene');
+    }
+    for (const i of [1, 3]) {
+        layer(i).click();
+        if (layer(i).getAttribute('aria-pressed') !== 'true'
+                || (gl && el('selSoloLayer').value !== String(i))) throw Error('Layer selection failed');
+    }
+    return {native:true, layer:'L4', peak_C:peak, webgl2:!!gl,
+            edge_version:navigator.userAgent.match(/Edg\/([\d.]+)/)?.[1] || ''};
+})()"""
+
+
+def _check_webview_window(webview, url, timeout=120):
+    import math
+    result = dict(status='failed', error='Window closed before validation')
+    webview.settings['ALLOW_DOWNLOADS'] = True
+    window = webview.create_window('PCB Thermal · WebView2 自检', url, width=1480, height=920)
+
+    def check():
+        try:
+            # pywebview can fall back to MSHTML even with gui='edgechromium'.
+            result['renderer'] = window.gui.renderer
+            if result['renderer'] != 'edgechromium':
+                raise RuntimeError('WebView2 runtime unavailable')
+            if not window.events.loaded.wait(20) or window.get_current_url() != url:
+                raise RuntimeError('Desktop workbench did not load on loopback')
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                sample = window.evaluate_js(_WEBVIEW_CHECK_JS)
+                if sample is None:
+                    time.sleep(.25)
+                    continue
+                if (sample.get('native') is not True or sample.get('layer') != 'L4'
+                        or not math.isfinite(sample['peak_C'])):
+                    raise RuntimeError('Invalid desktop solve or layer selection')
+                result.pop('error')
+                result.update(sample, status='passed')
+                return
+            raise TimeoutError('Desktop solve or layer selection timed out')
+        except Exception as exc:
+            result.update(status='failed', error=str(exc)[:300])
+        finally:
+            window.destroy()
+
+    webview.start(check, gui='edgechromium', private_mode=True)
+    return result
+
+
+def _webview_check_worker(writer, directory):
+    os.environ['LOCALAPPDATA'] = directory
+    try:
+        import webview
+        server, port, runtime = start_server()
+        try:
+            threading.Thread(target=runtime.ensure_loaded, daemon=True).start()
+            result = _check_webview_window(webview, f'http://127.0.0.1:{port}/')
+            if result['status'] == 'passed':
+                with runtime.state:
+                    solved = any(row['action'] == 'run' and row['status'] == 'done'
+                                 for row in runtime._last_runs.values())
+                if not solved:
+                    raise RuntimeError('No completed native solve recorded')
+                result['backend'] = runtime.backend_name
+        finally:
+            server.shutdown()
+    except Exception as exc:
+        result = dict(status='failed', error=f'{type(exc).__name__}: {str(exc)[:300]}')
+    writer.send(result)
+    writer.close()
+
+
+def _webview_check(path, timeout=160):
+    """Supervise the GUI from outside its message loop, including native DLL hangs."""
+    from tempfile import TemporaryDirectory
+    started = time.monotonic()
+    result = dict(status='failed', error='Windows x64 required')
+    with path.open('x', encoding='utf-8') as output, TemporaryDirectory(ignore_cleanup_errors=True) as root:
+        if sys.platform == 'win32' and struct.calcsize('P') == 8:
+            ctx = multiprocessing.get_context('spawn')
+            reader, writer = ctx.Pipe(duplex=False)
+            worker = ctx.Process(target=_webview_check_worker, args=(writer, root))
+            try:
+                worker.start()
+                writer.close()
+                worker.join(timeout)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(5)
+                    result = dict(status='timeout', error='Native WebView2 process timed out')
+                elif worker.exitcode != 0:
+                    result = dict(status='failed', error=f'Native window exited with code {worker.exitcode}')
+                else:
+                    result = reader.recv()
+            except (OSError, RuntimeError, EOFError) as exc:
+                result = dict(status='failed', error=f'{type(exc).__name__}: {str(exc)[:300]}')
+            finally:
+                reader.close()
+                writer.close()
+                if not worker.is_alive():
+                    worker.close()
+        result.update(frozen=bool(getattr(sys, 'frozen', False)), elapsed_s=round(time.monotonic() - started, 3))
+        json.dump(result, output, ensure_ascii=False, allow_nan=False, indent=2)
+    return int(result['status'] != 'passed')
+
+
 def main() -> None:
     if sys.argv[1:2] == ['--cpu-check']:
         # The same frozen EXE launches fresh benchmark workers. No web server,
@@ -1084,7 +1271,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=0, help="Local 127.0.0.1 port (0 = auto)")
     parser.add_argument("--browser", action="store_true", help="Open in default web browser instead of desktop window")
     parser.add_argument("--headless", action="store_true", help="Run local HTTP server without opening a window/browser")
+    parser.add_argument("--webview-check", type=Path, metavar="REPORT.json",
+                        help="Check an isolated Windows WebView2 window and write a new JSON report")
     args = parser.parse_args()
+    if args.webview_check:
+        if args.browser or args.headless or args.port:
+            parser.error('--webview-check requires the native window and an automatic port')
+        if args.webview_check.exists() or not args.webview_check.parent.is_dir():
+            parser.error('--webview-check requires a new report path in an existing directory')
+        raise SystemExit(_webview_check(args.webview_check))
 
     server, actual_port, runtime = start_server(args.port)
     url = f"http://127.0.0.1:{actual_port}/"

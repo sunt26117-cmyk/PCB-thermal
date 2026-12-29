@@ -745,10 +745,8 @@ export function initUiShell(ctx) {
         e.preventDefault();
         el('btnFramePlay')?.click();
       }
-    } else if (/^[1-9]$/.test(k)) {
-      const idx = Number(k) - 1;
-      const btns = document.querySelectorAll('#layerStrip .layer-btn');
-      if (btns[idx]) btns[idx].click();
+    } else if (/^[0-9]$/.test(k)) {
+      document.querySelector(`#layerStrip [data-layer="${Number(k) - 1}"]`)?.click();
     }
   });
 }

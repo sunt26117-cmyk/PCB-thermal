@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption } from './electrical-utils.js';
-import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother,
-  actualTransientBackend, desktopHardwareLabel, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
+import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother, autoTimeStepLabel,
+  actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings } from './solver-choice.js';
 
 test('actual AMGCL smoothing uses hierarchy results, not the requested option', () => {
@@ -243,19 +243,45 @@ test('variable copper is not auto-enabled, explicit opt-in survives probes, exec
   assert.equal(el.fast_pulse_cpu,true);
   const run = {variable_copper:true,threads:8,calls:0};
   assert.equal(actualAmgRoute([run]),'');
-  assert.match(actualAmgRoute([{...run,calls:3}]),/温变铜多核/);
+  assert.match(actualAmgRoute([{...run,calls:3,actual_threads:4}]),/温变铜多核/);
+  assert.doesNotMatch(actualAmgRoute([{...run,calls:3}]),/温变铜多核/);
   assert.match(actualAmgRoute([{...run,fallback:'reuse budget'}]),/温变铜多核回退常规 CPU.*预算不足/);
 });
 
+test('actual time stepping reports the accepted clock or the reason it could not run', () => {
+  for (const target_K of [.01, .025]) {
+    const clock = { target_K, steps:27, over_target:0 };
+    assert.equal(autoTimeStepLabel({ auto_time_step:clock }), `曲率目标 ${target_K} K · 27 步 · 超目标 0 步`);
+    assert.match(autoTimeStepLabel({ auto_time_step:{ ...clock, over_target:4 } }), /超目标 4 步/);
+  }
+  assert.equal(autoTimeStepLabel({ auto_time_step_skipped:'热边界随温度变化' }), '未启用 · 热边界随温度变化');
+  for (const log of [undefined, {}, {auto_time_step:true}, {auto_time_step:{target_K:.01}}])
+    assert.equal(autoTimeStepLabel(log), '');
+});
+
+test('missing thread samples must never imply a parallel solve or the requested team size', () => {
+  assert.equal(adaptiveSolverLabel({ adaptive_solver:'direct' }), '直接法');
+  for (const method of ['cg+amgcl','cg+amgcl+schur','cg+diagonal_omp']) {
+    for (const native_threads of [undefined, null, 0, NaN, '8']) {
+      assert.match(adaptiveSolverLabel({adaptive_solver:method,native_threads}), /未报告线程数/);
+    }
+  }
+  const old = actualAmgRoute([{ threads:8, calls:3, short_calls:2, diagonal_calls:1 }]);
+  assert.match(old, /AMGCL 未报告线程数.*低内存 Jacobi PCG（未报告线程数）.*短步 Jacobi PCG（未报告线程数）/);
+  assert.doesNotMatch(old, /8 线程/);
+  assert.equal(adaptiveResultSolver({ cg_preconditioner:{ method:'amgcl+schur', requested_threads:4 } }),
+    'CG + AMGCL + Schur 补（未报告线程数）');
+});
+
 test('live and archived diagonal PCG labels distinguish the low-memory route from ordinary Jacobi', () => {
-  assert.equal(adaptiveSolverLabel({ adaptive_solver: 'cg+diagonal_omp' }), '低内存 Jacobi PCG（8 线程）');
+  assert.equal(adaptiveSolverLabel({ adaptive_solver: 'cg+diagonal_omp' }), '低内存 Jacobi PCG（未报告线程数）');
   assert.equal(adaptiveFallbackLabel({ adaptive_solver: 'cg+diagonal_omp', adaptive_fallback: 'budget' }), 'AMGCL 内存不足');
   assert.equal(adaptiveFallbackLabel({ adaptive_solver: 'cg+jacobi', adaptive_fallback: 'budget' }), 'AMG 内存预算不足，回退 Jacobi');
   assert.equal(adaptiveResultSolver({ cg_preconditioner: { method: 'diagonal_omp', fallback: 'budget' } }),
-    '低内存 Jacobi PCG（8 线程） · AMGCL 内存不足');
+    '低内存 Jacobi PCG（未报告线程数） · AMGCL 内存不足');
   assert.equal(adaptiveSolverLabel({ adaptive_solver: 'cg+jacobi' }), 'CG + Jacobi（单线程）');
   assert.equal(adaptiveSolverLabel({ adaptive_solver: 'cg+amg' }), 'CG + AMG（单线程）');
-  assert.match(adaptiveSolverLabel({ adaptive_solver: 'cg+amgcl', variable_copper: true }), /温变铜多核/);
+  assert.match(adaptiveSolverLabel({ adaptive_solver: 'cg+amgcl', variable_copper: true }), /温变铜，未报告线程数/);
 });
 
 test('a successful diagonal solve retains its own count and does not imply a CPU fallback', () => {
@@ -267,7 +293,7 @@ test('a successful diagonal solve retains its own count and does not imply a CPU
   assert.match(label, /低内存 Jacobi PCG（8 线程） 5 次/);
   assert.match(label, /AMGCL 因内存不足暂停 1 次，恢复 0 次/);
   assert.doesNotMatch(label, /回退常规 CPU|单线程|AMGCL 8 线程/);
-  const resumed = { ...run, calls: 4, diagonal_active: false, diagonal_calls: 2, fallback: null, memory_resumes: 1 };
+  const resumed = { ...run, calls: 4, actual_threads:8, diagonal_active: false, diagonal_calls: 2, fallback: null, memory_resumes: 1 };
   const mixed = actualAmgRoute([run, resumed]);
   assert.match(mixed, /AMGCL 8 线程.*4 次.*Jacobi PCG（8 线程） 7 次.*恢复 1 次/);
   assert.doesNotMatch(mixed, /回退常规 CPU/);
@@ -327,7 +353,7 @@ test('Schur results distinguish successful, partial and failed acceleration from
   const run = { threads: 8, schur_border: 3, calls: 0 };
   assert.equal(actualAmgRoute([run]), '');
   assert.doesNotMatch(actualAmgRoute([{ ...run, calls: 3 }]), /Schur/);
-  const accepted = { ...run, calls: 4, schur_calls: 4 };
+  const accepted = { ...run, calls: 4, actual_threads:8, schur_calls: 4 };
   assert.match(actualAmgRoute([accepted]), /AMGCL 8 线程.*Schur 补 4 次/);
   assert.match(actualAmgRoute([{ ...accepted, memory_pauses: 1, memory_resumes: 1 }]), /降级 1 次，恢复多核 1 次/);
   assert.match(actualAmgRoute([{ ...run, fallback: 'enclosure Schur host budget' }]), /Schur 补回退.*预算不足/);
@@ -470,7 +496,51 @@ test('desktop worker CPU limits and selected GPU flow through recommendations an
   assert.equal(actualTransientBackend(result(0)), 'CPU');
 });
 
+test('869664 rows and 6013702 nonzeros can use the new guarded CPU route only', () => {
+  const probe = { ...quadtree, nodes:869664, nnz:6013702 };
+  const project = { runMode:'pulse', electrical:{
+    ...createDefaultElectrical(), enabled:true, action:'coupled', thermal_mode:'smart',
+    transient_backend:'cpu', auto_time_step:true
+  }};
+  const hw = { ...caps, large_board_cpu:true };
+  assert.match(recommendSolver(project, probe, hw).title, /大板 AMGCL 8 线程/);
+  const dual = {...hw, cpus:2, cpu:{native_threads:0, threads:2, raster_threads:2}};
+  assert.match(recommendSolver(project, probe, dual).title, /大板 AMGCL 2 线程/);
+  assert.match(desktopHardwareLabel(dual), /大板 AMGCL 可用 2 线程/);
+  assert.match(largeCpuHint({amgcl_status:'openmp_missing'}), /VCOMP140/);
+  assert.match(largeCpuHint({amgcl_status:'legacy'}), /最新完整版/);
+  assert.match(largeCpuHint({amgcl_status:'ready',cpu:{limits:{OMP_NUM_THREADS:1}}}), /OMP_NUM_THREADS/);
+  assert.doesNotMatch(recommendSolver(project, probe, {...dual, cpus:1}).title, /大板 AMGCL/);
+  assert.doesNotMatch(recommendSolver(project, probe, {...dual, amgcl:false}).title, /大板 AMGCL/);
+  assert.doesNotMatch(recommendSolver(project, probe, caps).title, /大板 AMGCL/);
+  assert.doesNotMatch(recommendSolver(project, {...probe, amgcl_budget_ok:false}, hw).title, /大板 AMGCL/);
+  const tight = recommendSolver(project, {...probe, amgcl_budget_ok:false, amgcl_required_bytes: 5 * 2**30}, hw);
+  assert.match(tight.reason, /内存不足.*5.00 GiB.*4.00 GiB/);
+  assert.match(recommendSolver(project, probe, {...hw, large_board_cpu:false, amgcl_status:'legacy'}).reason, /最新完整版/);
+  assert.match(recommendSolver(project, {...probe, nnz:24_000_001}, hw).reason, /超出大板/);
+  assert.match(recommendSolver(project, {...probe, solver:'direct'}, hw).reason, /需要 CG/);
+  project.electrical.large_board_cpu = false;
+  assert.doesNotMatch(recommendSolver(project, probe, hw).title, /大板 AMGCL/);
+  assert.match(recommendSolver(project, probe, hw).reason, /已关闭大板多核/);
+  const actual = adaptiveResultSolver({native_amg:{threads:4, actual_threads:4, calls:12, short_calls:2, reused_time_steps:3}});
+  assert.match(actual, /AMGCL 4 线程/);
+  assert.match(actual, /短步 Jacobi PCG/);
+  assert.match(actual, /变步长复用 3 次/);
+  const limited = actualAmgRoute([{threads:8, calls:4, actual_threads:2, min_observed_threads:1, team_samples:4}]);
+  assert.match(limited, /AMGCL 2 线程/);
+  assert.match(limited, /请求 8 线程，实际最低 1 线程/);
+});
+
 test('GPU labels report the accepted solver and preserve CPU fallback', () => {
+  const project = { electrical: { ...createDefaultElectrical(), transient_backend:'gpu',
+    quadtree_gpu:true, quadtree_gpu_extended:true, quadtree_amgx:true } };
+  selectTransientBackend(project, 'auto', {amgx:true});
+  selectTransientBackend(project, 'gpu', {amgx:true});
+  assert.equal(project.electrical.quadtree_amgx, false);
+  assert.match(amgxHint({amgx_status:'unconfigured'}, true), /使用 CPU/);
+  assert.match(amgxHint({amgx_status:'pending'}, false), /检测/);
+  assert.match(amgxHint({amgx_status:'timeout'}, false), /超时/);
+  assert.match(amgxHint({amgx:true}, true), /CPU 重算/);
   const amgx = { gpu_solver:'amgx', adaptive_solver:'gpu' };
   assert.equal(progressGpuSolverLabel({ gpu_solver:'amgx' }), '');
   assert.equal(progressGpuSolverLabel({ ...amgx, actual_backend:'cpu' }), '');
@@ -486,6 +556,10 @@ test('GPU labels report the accepted solver and preserve CPU fallback', () => {
   assert.equal(result({ gpu_solver:'amgx', cpu_calls:3, gpu_calls:0,
     fallback:'RuntimeError: extended GPU residual rejected' }), 'CPU（扩展求解残差未通过校验）');
   assert.equal(result({ gpu_solver:'amgx', gpu_calls:2, device_name:'Card' }), 'GPU · NVIDIA AMGX FP64 · Card');
+  const resetup = result({gpu_solver:'amgx', gpu_calls:3, experimental_extended:true,
+    main:{refactors:2, resetups:2}});
+  assert.match(resetup, /AMGX 层级复用 2 次/);
+  assert.doesNotMatch(resetup, /数值重分解/);
   assert.equal(result({ gpu_solver:'amgx', gpu_calls:1 }, { cpu_calls:1 }), 'GPU（NVIDIA AMGX FP64）+ CPU');
   assert.equal(result({ gpu_solver:'amgx', cpu_calls:1 }, { gpu_calls:1 }), 'GPU（cuDSS）+ CPU');
   assert.equal(result({ gpu_solver:'amgx', gpu_calls:1 }, { gpu_calls:1 }), 'GPU · NVIDIA AMGX FP64、cuDSS');

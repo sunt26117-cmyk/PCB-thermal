@@ -117,7 +117,7 @@ export function setupCanvasContext({store, syncFormFromState, renderAllViews, co
       if (kind === 'el_port' || kind === 'el_rect') row.layer = layer;
       else if (kind === 'heatsink') row.pads[0][0] = layer;
       else row[kind === 'pad' ? 0 : 1] = layer;
-      store.state.view.activeLayer = layer-1;
+      store.updateView({ activeLayer: layer - 1 });
     });
   }
   byId('ctxEditLayer').onchange = ({target}) => changeLayer(selected(), Number(target.value));
