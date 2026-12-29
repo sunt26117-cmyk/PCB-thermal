@@ -21,7 +21,9 @@ PCB2 复测工况的实际热矩阵有 869,664 行、6,013,702 个非零元。�
 - 时间步矩阵为 `C/Δt + wK`。对固定热容与固定热导，`Δt·w` 相对建立预条件器时的比值在 [0.5, 2] 内，才可连续复用同一个 SPD 预条件器。相对基准固定，防止多个小变化累计成过大的漂移。每次使用当前矩阵求解并用 FP64 复核真实残差，要求 `||b−Ax||₂ ≤ 1e−10 (1+||b||₂)`。
 - 很短的时间步先用有上限的并行对角预条件 CG。40 次迭代内未达到要求，就在同一步升级求解。热容、温变铜、膜系数、焦耳热和非正交修正的物理关系保持不变。
 - 冷却段的越限中点探测有单独的求解器缓存。只在固定无外壳宏节点的可用工况下保留一个相同步长与权重的缓存，使用前重新检查预算。拒步、失败或换步长时释放，恢复主步的状态和电网络缓存。
-- `native_amg.team_samples` 与 `min_observed_threads` 来自原生 DLL 内 OpenMP 并行段对实际线程组的采样。`steady_calls` 单列前置稳态，`short_calls` 单列短步，`acceleration.cpu_probe_hits` 单列探测缓存命中。只检测到 DLL 或仅请求多线程都不能算作实测通过。
+- 在相同算子、负载和步长下，可用最近两个已接受步的温度增量与 Picard 修正分别外推 CG 初值。中点探测只用已接受端点的变化量拟合自己方程的初值。真实残差至少下降 15% 才使用，失败时丢弃预测重解同一步。Brent 区间内的试算不使用端点拟合。可用 `predict_increment: false` 关闭。
+- `native_amg.main_team_samples` 与 `main_min_observed_threads` 记录主瞬态预条件器内部的实际 OpenMP 线程组。前置稳态的对应字段为 `steady_team_samples` 与 `steady_min_observed_threads`。无需迭代的精确初值单列 `zero_iterations`。旧 DLL 只能测到输入检查线程，旧工程若没有主步证据，界面会显示缺少采样。
+- 自动选择求解器时分别记录内存预算触发 CG 的 `budget_fallback` 和裸板主动选择多核的 `auto_reason`。若保留直接法，`auto_cpu_skip` 给出原因。若线程受限，检查 `auto_cpu_limit` 以及 `native_amg.cpu` 中的亲和性、Windows 作业限制、CPU 集合与用户线程上限。限制 BLAS 线程的环境变量也可能限制整个桌面进程。
 
 ## PCB2 私有输入复测
 
@@ -59,4 +61,4 @@ python -B $test --board $board --route fast --report fast.json
 python -B $test --compare serial.json fast.json --report paired-fast.json
 ```
 
-本地预检会记录实际行数和非零元数。配对校验会核对输入、网格摘要、场文件摘要、时刻及布局。快速模式步序变化时只报告同工况加速，不能混用相同步序加速。
+预检附加 `--solver auto` 可复核自动选型及其原因。配对命令默认指定 CG，左右试算必须使用相同求解器选项。配对校验会核对输入、网格摘要、场文件摘要、时刻及布局。快速模式步序变化时只报告同工况加速。

@@ -337,6 +337,11 @@ class ExceedanceTracker:
         midpoint = None
         check_mid = self.cfg['enabled'] and self.cfg['midpoint_check'] and dt > 2.*self.cfg['time_tol_s']
         mid_dt = .5 * dt
+        # Other steppers may only implement the original probe protocol.
+        # The accepted endpoint is never supplied to a Brent root trial.
+        mid_options = dict(boundary_at=boundary_at, forced=forced)
+        if getattr(stepper, '_tree_probe_cache', False):
+            mid_options['midpoint_end'] = after
 
         # Case 1: Already exceeded at start of substep (e.g. step-change voltage drop or hot IC).
         if m0_t < 0.0:
@@ -353,8 +358,7 @@ class ExceedanceTracker:
             near_band = max(10.0, 0.25 * max(1.0, self.load.limit - self.load.ambient))
             if (min(m0_t, m1_t) <= near_band or m1_t > m0_t or
                     (powered and self.load.drop_limit < 1e11 and min(m0_v, m1_v) >= 0.)):
-                midpoint = stepper.probe_step(before, t0, mid_dt, scale, weight,
-                                               boundary_at=boundary_at, forced=forced)
+                midpoint = stepper.probe_step(before, t0, mid_dt, scale, weight, **mid_options)
                 mm_t, infom_t = self.evaluate_thermal(midpoint)
                 self.load._record_substep_thermal(midpoint, t0 + mid_dt, mm_t, infom_t)
                 if mm_t < 0.0:
@@ -369,8 +373,7 @@ class ExceedanceTracker:
             drop_dt = dt
             if check_mid and min(m0_v, m1_v) >= 0.:
                 if midpoint is None:
-                    midpoint = stepper.probe_step(before, t0, mid_dt, scale, weight,
-                                                  boundary_at=boundary_at, forced=forced)
+                    midpoint = stepper.probe_step(before, t0, mid_dt, scale, weight, **mid_options)
                 mm_v, drop_mid = self.evaluate_drop(midpoint, scale)
                 self.load.drop = max(self.load.drop, drop_mid)
                 if mm_v < 0.:

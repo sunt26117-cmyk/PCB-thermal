@@ -817,6 +817,9 @@ def _large_pulse_stats(d, context, observer):
                     stats['steady_history'] = True
                 if cfg.get('krylov_history') is True:
                     stats['krylov_history'] = True
+                elif (cfg.get('predict_increment') is not False
+                      and 'predict_increment' not in (cfg.get('cpu_opt_out') or ())):
+                    stats['predict_increment'] = True
     return stats
 
 

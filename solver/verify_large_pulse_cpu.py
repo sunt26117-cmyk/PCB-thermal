@@ -146,6 +146,11 @@ def routing():
     enabled = dict(cfg, krylov_history=True)
     steady = select(data, ctx, None)
     assert steady['steady_history'] and 'krylov_history' not in steady
+    assert steady['predict_increment']
+    for opts in (dict(predict_increment=False), dict(cpu_opt_out=['predict_increment']),
+                 dict(krylov_history=True), dict(reject_over_target=True),
+                 dict(fast_pulse_reference=True), dict(transient_backend='gpu')):
+        assert not select(dict(data, electrical=cfg | opts), ctx, None).get('predict_increment')
     assert not select(dict(data, electrical=dict(cfg, steady_history=False)), ctx, None).get('steady_history')
     assert select(dict(data, electrical=enabled), ctx, None)['krylov_history']
     for extra in (dict(reject_over_target=True), dict(auto_time_step=False), dict(fast_pulse_reference=True),
@@ -473,6 +478,31 @@ def projection_safety():
         assert stats['krylov_disabled'] == 'budget' and factor._history is None
 
 
+def prediction_guards():
+    """The midpoint fits A_mid, which differs from the accepted operator."""
+    from nonlinear_step import _fixed_seed, _midpoint_seed
+    a = sparse.diags([2., 5., 11.], format='csr')
+    v = np.array([.5, -.3, .21])
+    start = np.array([4., 5., 6.])
+    end = start + v
+    start.flags.writeable = end.flags.writeable = False
+    rhs = .625*(a @ v)
+    np.testing.assert_allclose(_midpoint_seed(a, rhs, start, end), .625*v)
+    assert _midpoint_seed(a, -rhs, start, end) is None
+    assert _midpoint_seed(a, rhs, start, start) is None
+    assert _midpoint_seed(a, rhs, start, end[:2]) is None
+    assert _midpoint_seed(a, rhs*0., start, end) is None
+    history = ((.2*v, .21*v), (.4*v, .42*v))
+    np.testing.assert_allclose(_fixed_seed(a, a@(.6*v), .42*v, history, 1), .6*v)
+    np.testing.assert_allclose(_fixed_seed(a, a@(.63*v), .6*v, history, 2), .63*v)
+    assert _fixed_seed(a, a@(.42*v), .42*v, history, 1) is None
+    assert _fixed_seed(a, a@(.6*v), .6*v, history, 2) is None
+    assert _fixed_seed(a, rhs, .42*v, history[-1:], 1) is None
+    with patch.object(sparse.csr_matrix, '__matmul__', side_effect=MemoryError):
+        assert _fixed_seed(a, rhs, .42*v, history, 1) is None
+        assert _midpoint_seed(a, rhs, start, end) is None
+
+
 def coupled(*, large, fast=False, reject=False, history=False):
     data, cfg = coupled_payload(True, 'pulse')
     data.update(heat=2., cool=2., fields=False, steps=12)
@@ -497,10 +527,10 @@ def coupled(*, large, fast=False, reject=False, history=False):
         return original(self, matrix, rhs, border, key, signature, initial)
 
     def isolated(self, *args, **kwargs):
-        refs = self.log, self._warm, self._stage, self.factor, self.factor_scale
+        refs = self.log, self._warm, self._stage, self.factor, self.factor_scale, self._fixed_history
         before = self.log.get('native_amg', {}).copy()
         trial = probe(self, *args, **kwargs)
-        after = self.log, self._warm, self._stage, self.factor, self.factor_scale
+        after = self.log, self._warm, self._stage, self.factor, self.factor_scale, self._fixed_history
         assert all(a is b for a, b in zip(refs, after)) and before == self.log.get('native_amg', {})
         probes.append(1)
         return trial
@@ -520,6 +550,12 @@ def coupled(*, large, fast=False, reject=False, history=False):
         assert stats['large_board'] and stats['calls'] > stats['setups'] and stats['reused_time_steps'] > 0
         if history:
             assert stats.get('k_max_bytes') and 'krylov_disabled' not in stats
+        if reject or history:
+            assert not stats.get('predict_increment') and not log['acceleration'].get('cpu_probe_predictions')
+        elif not fast:
+            # Exercise accepted increments and rolling probes, not just dispatch.
+            assert stats.get('predicted_increments', 0) > 0 and stats.get('predicted_corrections', 0) > 0
+            assert log['acceleration'].get('cpu_probe_predictions', 0) > 0
     else:
         assert 'native_amg' not in log
     clock = log['auto_time_step']
@@ -542,6 +578,7 @@ if __name__ == '__main__':
         fallback()
         stage_roundoff()
         projection_safety()
+        prediction_guards()
         changing_operators()
         event_cache()
         if args.dll:

@@ -244,7 +244,7 @@ def _copper_stage(K, C, dt, weight):
     return matrix
 
 
-def _copper_prediction(history, iteration, initial):
+def _increment_prediction(history, iteration, initial):
     """Extrapolate the first increment and the second Picard correction separately."""
     first, final = history[-1]
     if iteration == 1:
@@ -256,6 +256,36 @@ def _copper_prediction(history, iteration, initial):
         older, accepted = history[0]
         correction += correction - (accepted - older)
     return initial + correction
+
+
+def _fixed_seed(matrix, rhs, initial, history, iteration):
+    """Keep the existing seed unless extrapolation cuts the true residual by 15%."""
+    try:
+        candidate = _increment_prediction(history, iteration, initial)
+        if candidate is not None:
+            base = np.linalg.norm(rhs - matrix @ initial)
+            if np.isfinite(base) and np.linalg.norm(rhs - matrix @ candidate) < .85*base:
+                return candidate
+    except (MemoryError, FloatingPointError):
+        pass
+    return None
+
+
+def _midpoint_seed(matrix, rhs, before, after):
+    """Fit a fraction of the accepted temperature change to the probe's own operator."""
+    if after is None or after.shape != before.shape or rhs.shape != before.shape:
+        return None
+    try:
+        change = after - before
+        image = matrix @ change
+        size = image @ image
+        if size > 0. and np.isfinite(size):
+            scale = np.clip((rhs @ image)/size, .5, 1.)
+            if np.linalg.norm(rhs-scale*image) < .85*np.linalg.norm(rhs):
+                return scale*change
+    except (MemoryError, FloatingPointError):
+        pass
+    return None
 
 
 class PicardStepper:
@@ -305,6 +335,7 @@ class PicardStepper:
                  and el.get('transient_backend', 'cpu') == 'cpu' and not el.get('quadtree_gpu'))))
         self._warm = None
         self._copper_history = ()
+        self._fixed_history = ()
         self._probe_slot = None
         # Only a fixed, unbordered large CPU system may keep a SECOND
         # preconditioner for event probes. No main history or factor is lent.
@@ -356,6 +387,7 @@ class PicardStepper:
         self._drop_probe()
         self._warm = None
         self._copper_history = ()
+        self._fixed_history = ()
         if getattr(self.factor, 'native', None) is not None:
             self.factor.close()
         self.factor = None
@@ -633,14 +665,17 @@ class PicardStepper:
             return self._split(before, start, dt, scale, boundary_at, forced, 0, 1.)
         return self._step(before, start, dt, scale, boundary_at, forced, 0, 0.5)
 
-    def probe_step(self, before, start, dt, scale, weight=0.5, boundary_at=None, forced=None):
+    def probe_step(self, before, start, dt, scale, weight=0.5, boundary_at=None, forced=None,
+                   *, midpoint_end=None):
         """Trial advance with independent factors; restore main log, factor and load state."""
         if dt <= 0.0:
             return before.copy()
         with progress.sub_state_scope('越限探测 / 局部回退复核'):
-            return self._probe_step_inner(before, start, dt, scale, weight, boundary_at, forced)
+            return self._probe_step_inner(before, start, dt, scale, weight, boundary_at, forced,
+                                          midpoint_end=midpoint_end)
 
-    def _probe_step_inner(self, before, start, dt, scale, weight=0.5, boundary_at=None, forced=None):
+    def _probe_step_inner(self, before, start, dt, scale, weight=0.5, boundary_at=None, forced=None,
+                          *, midpoint_end=None):
         if hasattr(self.joule, 'probe_calls'):
             self.joule.probe_calls += 1
         saved_log = self.log
@@ -672,9 +707,19 @@ class PicardStepper:
             if not saved_probing:
                 self._start_tree_probe(saved_log.get('native_amg'), (dt, weight))
             setups = self._probe_cpu['setups'] if self._probe_cpu is not None else 0
-            trial, _, _ = self._step(before, start, dt, scale, boundary_at, forced, 0, weight)
+            options = {}
+            if (self._probe_cpu is not None and midpoint_end is not None and weight == .5
+                    and boundary_at is None and forced is None
+                    and saved_log['native_amg'].get('predict_increment')
+                    and memory.check_desktop_budget('probe_prediction',
+                                                    memory.process_rss_bytes()+5*before.nbytes)[0]):
+                options['midpoint_end'] = midpoint_end
+            trial, _, _ = self._step(before, start, dt, scale, boundary_at, forced, 0, weight, **options)
             if self._probe_cpu is not None:
                 info = self._accelerator.stats
+                info['cpu_probe_iterations'] = info.get('cpu_probe_iterations', 0) + self.log.get('cg_iterations', 0)
+                if options and self.log.get('warm_starts') and not self.log.get('warm_retries'):
+                    info['cpu_probe_predictions'] = info.get('cpu_probe_predictions', 0) + 1
                 info['cpu_probe_factors'] += self._probe_cpu['setups'] - setups
                 if (self.factor is not None and self._stage is not None
                         and self.factor_scale == self._stage[0] == (dt, weight)
@@ -742,7 +787,7 @@ class PicardStepper:
             return None
         if history:
             try:
-                trial = _copper_prediction(history, iteration, initial)
+                trial = _increment_prediction(history, iteration, initial)
                 if trial is not None and np.sum(np.abs(rhs - matrix @ trial)) < base:
                     key = 'warm_predictions' if iteration == 1 else 'warm_corrections'
                     self.log[key] = self.log.get(key, 0) + 1
@@ -751,7 +796,7 @@ class PicardStepper:
                 pass
         return initial if iteration == 1 else None
 
-    def _step(self, before, start, dt, scale, boundary_at, forced, depth, weight):
+    def _step(self, before, start, dt, scale, boundary_at, forced, depth, weight, *, midpoint_end=None):
         cfg = self.cfg
         # A one-off tail may borrow a hierarchy built up to 2x away. If the
         # altered step persists, a single refresh amortizes better than many
@@ -771,6 +816,15 @@ class PicardStepper:
         eligible = main and depth == 0 and weight == .5 and forced is None and boundary_at is None
         seed = self._take_seed(start, dt, scale, weight, eligible) if main else None
         history = ()
+        predict = (eligible and self._tree_probe_cache and self._pending_accept is None
+                   and stats is not None and stats.get('predict_increment')
+                   and stats.get('step_reuse') and not stats.get('fallback')
+                   and not stats.get('krylov_history'))
+        if main:
+            if predict and seed is not None:
+                history = self._fixed_history
+            # A change of dt, operator, load or time origin breaks the chain.
+            self._fixed_history = ()
         if main and self._warm_copper:
             if seed is not None:
                 history = self._copper_history
@@ -860,7 +914,19 @@ class PicardStepper:
                                            dt=dt, weight=weight, scale=scale,
                                            reset=iteration == 1 and seed is None)
                                       if eligible and iteration <= 2 else None)
-            if iteration == 1 and seed is not None and self._warm_copper:
+            if iteration == 1 and midpoint_end is not None and self._probe_cpu is not None and not border:
+                # This hint is local to a single midpoint, never a Brent trial.
+                # It does not replace the intermediate Picard solve or state.
+                seed = _midpoint_seed(matrix, rhs, before, midpoint_end)
+            elif predict and history and iteration <= 2 and not border:
+                initial = seed if iteration == 1 else guess[idx]-before[idx]
+                proposed = _fixed_seed(matrix, rhs, initial, history, iteration)
+                if proposed is not None:
+                    seed = proposed
+                    key_stat = 'predicted_increments' if iteration == 1 else 'predicted_corrections'
+                    stats[key_stat] = stats.get(key_stat, 0) + 1
+                del proposed, initial
+            elif iteration == 1 and seed is not None and self._warm_copper:
                 seed = self._copper_seed(matrix, rhs, history, iteration, seed)
                 if seed is None:
                     history = ()
@@ -875,6 +941,7 @@ class PicardStepper:
                 except CGNotConverged:
                     self.log['warm_retries'] = self.log.get('warm_retries', 0) + 1
                     history = ()
+                    predict = False
                     increment = None
                 # Drop the seed and any failed CG traceback before the retry.
                 seed = None
@@ -885,7 +952,7 @@ class PicardStepper:
                 seed = None
                 initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None
                 increment = self._solve(matrix, rhs, border, key, signature, initial)
-            if iteration == 1 and eligible and self._warm_copper:
+            if iteration == 1 and eligible and (self._warm_copper or predict):
                 first = increment
             candidate = before[idx] + increment
             peak = float(candidate.max()) + self.ambient
@@ -958,6 +1025,11 @@ class PicardStepper:
                         and not self.factor.short_step and (self.factor.preconditioner is not None
                                                            or self.factor.native is not None)):
                     self._warm = (start + dt, scale, stamp, increment)
+                    if (predict and iteration == 2 and not border and self.factor.native is not None
+                            and not stats.get('fallback') and not stats.get('memory_pauses')):
+                        required = memory.process_rss_bytes() + 10*increment.nbytes
+                        if memory.check_desktop_budget('increment_history', required)[0]:
+                            self._fixed_history = history[-1:] + ((first, increment),)
                     # Only the Python AMG path retains two accepted pairs. Bound
                     # the vectors and projection scratch independently of setup.
                     if self._warm_copper and iteration == 2 and self.factor.preconditioner is not None:
