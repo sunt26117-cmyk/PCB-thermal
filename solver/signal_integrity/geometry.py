@@ -1,12 +1,23 @@
 """SI copper extraction. Geometry and pin coordinates are board-local millimetres."""
 from collections import defaultdict
+from dataclasses import dataclass
 import math
 
 import shapely as s
 from shapely.affinity import translate
 
-from .geometry_artwork import artwork, islands
+from pcbthermal.slotwall import PlatedSlot
+from .geometry_artwork import artwork, islands, slot_profile
 from . import geometry_risk as risk
+
+
+@dataclass(frozen=True)
+class Slot:
+    index: int                 # original drill index, including round holes
+    liner: PlatedSlot          # metres
+    rim: s.LinearRing          # board-local, mm
+    center: tuple              # tool path midpoint, mm
+    contacts: dict             # layer -> verified finite-length rim arcs, mm
 
 
 def _anchors(d, layers):
@@ -75,6 +86,9 @@ def _build(d):
     x0, y0, x1, y1 = domain.bounds
     parts, trees, starts, level = [], [], [], []
     rims = defaultdict(list)
+    slot_arcs = defaultdict(lambda: defaultdict(list))
+    centers = [s.LineString(h.centreline).interpolate(.5, normalized=True).coords[0]
+               if h.is_slot else (h.x, h.y) for h in holes]
     for k, layer in enumerate(layers):
         pieces = islands(layer, domain, cut)
         tree = s.STRtree(pieces)
@@ -84,8 +98,11 @@ def _build(d):
             if hole.plated:
                 for j in tree.query(disc):
                     # Require a positive contact arc. A tangent point is not a via.
-                    if pieces[j].intersection(disc.exterior).length > 1e-6:
+                    contact = pieces[j].intersection(disc.exterior)
+                    if contact.length > 1e-6:
                         rims[i].append(len(parts)+int(j))
+                        if hole.is_slot:
+                            slot_arcs[i][k].extend(g for g in s.get_parts(contact) if g.length > 0)
         parts.extend(pieces)
         level.extend([k]*len(pieces))
     parent = list(range(len(parts)))
@@ -111,7 +128,7 @@ def _build(d):
             raise ValueError('引脚坐标须为有限值')
         point = s.Point(x,y)
         through = [int(i) for i in drill_tree.query(point, predicate='covered_by')
-                   if math.hypot(holes[i].x-x, holes[i].y-y) <= .001]
+                   if math.dist(centers[i], (x, y)) <= .001]
         if external and not through:
             if k not in pad_sites:
                 pad_sites[k] = _pad_sites(layers[k])
@@ -148,6 +165,8 @@ def _build(d):
                 continue
             pin_ids[pin] = net, x, y, group
             pins[net].append(dict(id=pin,x=x-x0,y=y-y0,layer=k,diameter=diameter))
+            if diameter and holes[ix].is_slot:
+                pins[net][-1]['slot_index'] = ix
     conflicts = [sorted(names) for names in labels.values() if len(names) > 1]
     split = {n:len(ids) for n,ids in groups.items() if len(ids)>1}
     if unverified:
@@ -172,16 +191,29 @@ def _build(d):
     nets = {n:[translate(s.union_all(g),-x0,-y0) if g else s.Polygon() for g in layer_parts]
             for n,layer_parts in shapes.items()}
     vias, via_layers = {n:[] for n in nets}, {n:[] for n in nets}
+    slots = {n:[] for n in nets}
+    owners = [None if h.plated else '' for h in holes]
     for i, ids in rims.items():
         name = by_group.get(root(ids[0]))
+        owners[i] = name
         if name:
             h = holes[i]
+            if h.is_slot:
+                arcs = {k:translate(s.line_merge(s.union_all(edges)),-x0,-y0)
+                        for k,edges in slot_arcs[i].items()}
+                x, y = centers[i]
+                slots[name].append(Slot(i, slot_profile(h, discs[i], (x0, y0)),
+                                        translate(discs[i].exterior,-x0,-y0), (x-x0, y-y0), arcs))
+                continue
             vias[name].append((h.x-x0,h.y-y0,h.diameter))
             via_layers[name].append(sorted({level[j] for j in ids}))
     # Keep the spatial index in file coordinates, including unnamed islands.
     indexes = [(tree, [by_group.get(root(starts[k]+j)) for j in range(len(tree.geometries))])
                for k,tree in enumerate(trees)]
-    return dict(_domain=translate(domain,-x0,-y0), _indexes=indexes,
+    return dict(_domain=translate(domain,-x0,-y0), _indexes=indexes, _drill_owners=owners,
+                _slot_rims=[(owners[i],translate(discs[i].exterior,-x0,-y0),h.diameter)
+                            for i,h in enumerate(holes) if h.is_slot and h.plated],
+                slots=slots, _slot_thickness_mm=d.get('thick'),
                 _drill_cut=translate(cut,-x0,-y0), layers=[l.name for l in layers], origin_mm=[x0,y0], width_mm=x1-x0, height_mm=y1-y0,
                 nets=nets, pins={n:pins[n] for n in nets}, vias=vias, via_layers=via_layers,
                 conflicts=conflicts, split=split, warnings=notes)
@@ -215,6 +247,10 @@ def inspect(board, cfg):
         raise ValueError('高亮网络须为网名列表')
     result['highlights'] = _highlights(board,dict.fromkeys(names),notes)
     result['nets'] = [dict(name=n,pins=board['pins'][n],via_count=len(board['vias'][n]),
+                           slot_count=len(board.get('slots', {}).get(n, ())),
+                           slots=[dict(drill_index=v.index, center_mm=list(v.center),
+                                       width_mm=v.liner.diameter*1000, perimeter_mm=float(v.liner.perimeter*1000),
+                                       layers=sorted(v.contacts)) for v in board.get('slots', {}).get(n, ())],
                            area_mm2=sum(g.area for g in shapes),
                            layers=[k for k,g in enumerate(shapes) if not g.is_empty])
                       for n,shapes in board['nets'].items()]

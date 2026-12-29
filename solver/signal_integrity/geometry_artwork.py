@@ -2,9 +2,10 @@
 import itertools
 import math
 
+import numpy as np
 import shapely as s
 from intake import combined_drills
-from pcbthermal import gerber
+from pcbthermal import gerber, slotwall
 
 
 QUADRANTS = 24
@@ -81,6 +82,37 @@ def islands(layer, domain, cut):
     return list(polygons(copper.difference(cut)))
 
 
+def slot_profile(hole, opening, origin):
+    """Use the shared slot-wall area law in metres. SI coordinates are mm."""
+    ring = s.orient_polygons(opening, exterior_cw=True).exterior
+    return slotwall.PlatedSlot((s.get_coordinates(ring)[:-1]-origin)*.001,
+                               (np.asarray(hole.centreline)-origin)*.001, hole.diameter*.001)
+
+
+def _slot_domain(domain, holes, cuts):
+    """Keep one copy of an exactly verified board-profile cutout."""
+    origin = np.array(domain.bounds[:2])
+    slots = []
+    paths = [s.LineString(h.centreline) if h.is_slot else s.Point(h.x, h.y) for h in holes]
+    cutters = s.STRtree(paths)
+    max_radius = max(h.diameter for h in holes)/2
+    for i, (h, cut) in enumerate(zip(holes, cuts)):
+        if h.is_slot and h.plated:
+            slots.append(slot_profile(h, cut, origin))
+            # Test the actual tool sweeps. Inscribed polygonal caps can
+            # otherwise leave a false sliver of material between two bores.
+            for j in cutters.query(paths[i], predicate='dwithin', distance=max_radius+h.diameter/2):
+                if j != i and paths[i].distance(paths[j]) <= (h.diameter+holes[j].diameter)/2+1.e-9:
+                    raise ValueError('金属化槽孔与其他钻铣开口相交，请核对 PTH / NPTH 标记和钻孔')
+
+    def local(ring):
+        return (s.get_coordinates(ring)[:-1]-origin)*.001
+
+    duplicate = slotwall.validate_openings(slots, local(domain.exterior), (),
+                                          profile=list(map(local, domain.interiors)), origin_mm=origin)
+    return s.Polygon(domain.exterior, [r for j, r in enumerate(domain.interiors) if j not in duplicate])
+
+
 def artwork(d, notes):
     files = d.get('files')
     if not isinstance(files,list) or not files or len(files) > 32:
@@ -136,14 +168,22 @@ def artwork(d, notes):
     holes = [h for df in drills for h in df.holes]
     if len(holes) > 15000:
         raise ValueError('钻孔超过 15000 个，超出矢量分析上限')
-    cuts = []
+    cuts, plated_slots = [], 0
     for h in holes:
-        if h.is_slot and h.plated:
-            raise ValueError('信号几何暂不支持金属化槽孔，请核对钻孔属性')
         center = s.LineString(h.centreline) if h.is_slot else s.Point(h.x,h.y)
         if not 0 < h.diameter < math.inf:
             raise ValueError('钻孔直径无效')
-        cuts.append(center.buffer(h.diameter/2, quad_segs=QUADRANTS))
+        opening = center.buffer(h.diameter/2, quad_segs=QUADRANTS)
+        if h.is_slot and h.plated:
+            if (not center.is_simple or center.is_closed or not center.length > 0
+                    or opening.geom_type != 'Polygon' or opening.interiors):
+                raise ValueError('金属化槽孔须为不自交、无孤岛的开放刀具轨迹')
+            plated_slots += 1
+        cuts.append(opening)
+    if plated_slots:
+        domain = _slot_domain(domain, holes, cuts)
+        notes.append(f'{plated_slots} 个金属化通槽按完整刀具扫掠轮廓扣铜，'
+                     '仅有连续接触边的铜区接入槽壁。槽孔与圆孔分开统计。')
     cut = s.union_all(cuts)
     if len(s.get_parts(cut)) != len(cuts):
         raise ValueError('存在重叠钻孔，无法唯一判断孔壁，请先核对钻孔文件')

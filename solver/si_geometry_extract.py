@@ -224,7 +224,8 @@ def _segment(board, a, b, ref, k, gaps, sources, gap, length, ea, normal):
 def _cut_groups(board, net, kcut, segment):
     """Virtual cut of the nearest source stroke. The result is topology only."""
     width = segment['width_a_mm']
-    if not width or len(board['vias'][net]) > 512:
+    slots = board.get('slots', {}).get(net, ())
+    if not width or len(board['vias'][net])+len(slots) > 512:
         return None
     edge = np.asarray(segment['a_edge_mm'])
     normal = (np.asarray(segment['b_edge_mm'])[0]-edge[0])/segment['gap_mm']
@@ -238,11 +239,15 @@ def _cut_groups(board, net, kcut, segment):
         if k == kcut:
             foil = foil.difference(cut)
         for poly in geometry_artwork.polygons(foil):
+            joined = {v.index for v in slots if k in v.contacts and
+                      poly.intersection(v.contacts[k]).length > 1.e-6}
             pins = {p['id'] for p in board['pins'][net] if p['layer'] == k and
-                    poly.distance(s.Point(p['x'], p['y'])) <= p['diameter']/2+.001}
+                    (p['slot_index'] in joined if 'slot_index' in p else
+                     poly.distance(s.Point(p['x'], p['y'])) <= p['diameter']/2+.001)}
             holes = {i for i, ((x, y, d), levels) in enumerate(
                 zip(board['vias'][net], board['via_layers'][net]))
                 if k in levels and abs(poly.distance(s.Point(x, y))-d/2) <= .001}
+            holes.update(('slot', i) for i in joined)
             rest = []
             for prev_pins, prev_holes in groups:
                 if holes & prev_holes:

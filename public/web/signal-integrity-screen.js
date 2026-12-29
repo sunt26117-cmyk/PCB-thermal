@@ -76,7 +76,10 @@ export function cellEvidence(cell) {
   const foil = cell.closest_foil;
   const evidence = [];
   if (foil) evidence.push('最近铜面 L' + (foil.a_layer+1) + ' / L' + (foil.b_layer+1) + ' · ' + mm(foil.gap_mm));
-  if (cell.via_count_a != null) evidence.push('施扰 / 受扰网孔数 ' + cell.via_count_a + ' / ' + cell.via_count_b);
+  if (cell.via_count_a != null) evidence.push('施扰 / 受扰网圆孔数 ' + cell.via_count_a + ' / ' + cell.via_count_b);
+  if (cell.slot_count_a || cell.slot_count_b) {
+    evidence.push('施扰 / 受扰网金属化槽数 ' + (cell.slot_count_a ?? 0) + ' / ' + (cell.slot_count_b ?? 0));
+  }
   for (const side of cell.sides ?? []) {
     evidence.push(side.ref + ' 另一侧 ' + side.net + ' · 同层最近 ' + mm(side.closest?.gap_mm) + '（连接候选）');
   }

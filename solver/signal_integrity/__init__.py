@@ -33,12 +33,17 @@ def _fits_cache(key, board):
     shapes = [g for stack in board["nets"].values() for g in stack]
     vertices = sum(int(s.get_num_coordinates(g)) for g in shapes)
     vertices += int(s.get_num_coordinates(board["_drill_cut"]))
+    vertices += sum(int(s.get_num_coordinates(rim)) for _,rim,_ in board.get('_slot_rims', ()))
+    for slots in board.get('slots', {}).values():
+        for slot in slots:
+            vertices += len(slot.liner.ring)*2 + len(slot.liner.path)
+            vertices += sum(int(s.get_num_coordinates(arcs)) for arcs in slot.contacts.values())
     islands = 0
     for tree,_ in board["_indexes"]:
         vertices += int(s.get_num_coordinates(tree.geometries).sum())
         islands += len(tree.geometries)
     pins = sum(len(v) for v in board["pins"].values())
-    holes = sum(len(v) for v in board["vias"].values())
+    holes = sum(len(v) for v in board["vias"].values()) + len(board.get('_slot_rims', ()))
     estimate = len(key) + vertices*96 + (pins+holes+islands+len(shapes))*2048
     return estimate <= min(64 * 1024**2, memory.limit_bytes()//32)
 

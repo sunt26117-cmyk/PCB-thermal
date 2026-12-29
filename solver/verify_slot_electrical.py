@@ -80,7 +80,9 @@ def test_dc():
                                row['copper_W'], rtol=1.e-12)
     assert row['copper_W'] < e['copper_W']
     assert c.solve(4., 85.)['power_W'] > e['copper_W']
-    expect_error(lambda: artwork(d, []), '金属化槽孔')
+    _, _, holes, openings, _ = artwork(d, [])
+    assert len(holes) == len(openings) == 1 and holes[0].plated and holes[0].is_slot
+    np.testing.assert_allclose(openings[0].bounds, (3.6, 3.6, 6.4, 4.4), atol=1.e-12)
     print(f"Slot DC: {row['segments']} segments, axial {row['axial_A'][0]:.8f} A, "
           f"wall {row['copper_W']:.9g} W, total {e['copper_W']:.9g} W, KCL {e['kcl_error_A']:.3g} A")
 

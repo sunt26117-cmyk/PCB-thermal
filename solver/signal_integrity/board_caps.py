@@ -41,6 +41,20 @@ def _paint(plane, polygon, tag, pitch, offset):
     plane[c:d,a:b][mask] = tag
 
 
+def _slot_pixels(rim, pitch, offset):
+    """Trace each edge in order. Only the wall is metal, never the bore."""
+    xy = sh.get_coordinates(rim)
+    delta = np.diff(xy, axis=0)
+    counts = np.maximum(1, np.ceil(4*np.linalg.norm(delta, axis=1)/pitch)).astype(int)
+    if counts.sum() > 500000:
+        raise ValueError('金属化槽孔轮廓过长，超出全板电场预算')
+    indices = np.repeat(np.arange(len(counts)), counts)
+    t = (np.arange(len(indices))-(counts.cumsum()-counts)[indices])/counts[indices]
+    pixels = np.floor((xy[indices]+delta[indices]*t[:, None]-offset)/pitch).astype(int)
+    col, row = np.unique(pixels, axis=0).T
+    return row, col
+
+
 def _mesh(board, labels, pitch, margin, ref):
     from scipy.ndimage import binary_dilation
     count = len(board['layers'])
@@ -70,6 +84,16 @@ def _mesh(board, labels, pitch, margin, ref):
     # an unrelated electrode when an antipad is narrower than the raster.
     barrels = np.full((ny,nx),-1,np.int16)
     conflicts = set()
+
+    def wall_pixels(row, col, tag):
+        old = np.vstack((barrels[row,col],planes[:,row,col]))
+        bad = (old>=0) & (old!=tag)
+        if bad.any():
+            conflicts.add(tag)
+            conflicts.update(map(int,old[bad]))
+        valid = ~bad.any(axis=0)
+        barrels[row[valid],col[valid]] = tag
+
     for name, vias in board.get('vias',{}).items():
         for x,y,dia in vias:
             tag = labels.get(name,0)
@@ -83,13 +107,12 @@ def _mesh(board, labels, pitch, margin, ref):
             row,col = yy[row,0],xx[0,col]
             if not len(row):
                 row,col = np.array([round(cy)]),np.array([round(cx)])
-            old = np.vstack((barrels[row,col],planes[:,row,col]))
-            bad = (old>=0) & (old!=tag)
-            if bad.any():
-                conflicts.add(tag)
-                conflicts.update(map(int,old[bad]))
-            valid = ~bad.any(axis=0)
-            barrels[row[valid],col[valid]] = tag
+            wall_pixels(row, col, tag)
+    for name, rim, width in board.get('_slot_rims', ()):
+        if width < 2*pitch-1.e-9:
+            raise ValueError('金属化槽孔宽度不足两个全板电场网格，请减小间距')
+        row, col = _slot_pixels(rim, pitch, offset)
+        wall_pixels(row, col, labels.get(name, 0))
     # Keep the full resolution at every selected edge and around barrels.
     near = binary_dilation(np.any(planes>0,axis=0) | (barrels>0),iterations=3)
     active = np.zeros((ny,nx),bool)
@@ -304,6 +327,8 @@ def extract(d, board, cfg):
     notes = ['本次按全板静电场筛查，未激励的铜网和无名铜均钳到交流地。浮空、供电阻抗与真实回流可改变结果。',
              '零厚等位铜面保留层间介厚，孔壁离散近似。空气域外侧零通量，未计入阻焊、外壳和板外线束。',
              '两档 XY 网格差仅为敏感性指标，不代表误差上界。未解析网对不能当作零干扰。']
+    if board.get('_slot_rims'):
+        notes.append('金属化槽孔沿实际轮廓取一格宽的等势壁，开口内部为空气。两档网格均要求槽宽至少两格。')
     if not d.get('gaps') and nl>1:
         notes.append('未提供生产介厚，按均匀介厚试算。')
     return dict(aggressors=sources,victims=victims,reference=ref,er=er,chains=chains,cells=cells,

@@ -217,6 +217,8 @@ def _cell(d, board, a, chain, ref, radius, gaps, get_sources, coverage, coverage
     cell = dict(aggressor=a, victim=b, closest=None, closest_foil=None, adjacent=[],
                 coverage=coverage, segments=[], sides=[], candidate_count=None,
                 status='review', grade='none', truncated=False, missing=missing, blockers=blockers,
+                slot_count_a=len(board.get('slots', {}).get(a, ())),
+                slot_count_b=len(board.get('slots', {}).get(b, ())),
                 via_count_a=len(board['vias'][a]), via_count_b=len(board['vias'][b]))
     if not ref:
         blockers.append('未选参考网，未检查参考面覆盖')
@@ -250,7 +252,7 @@ def _cell(d, board, a, chain, ref, radius, gaps, get_sources, coverage, coverage
             else:
                 cell['grade'] = 'uniform' if any(not v['restricted'] for v in segments) else 'geometry_only'
                 first = segments[0]
-                if len(board['pins'][a]) <= 128 and cell['via_count_a'] <= 128:
+                if len(board['pins'][a]) <= 128 and cell['via_count_a']+cell['slot_count_a'] <= 128:
                     first['branch_groups_a'] = traces._cut_groups(board, a, first['layer'], first)
                     if len(first['branch_groups_a'] or []) > 1:
                         blockers.append('施扰段虚拟切割分出多个连通组，请确认实际传流支路')

@@ -124,6 +124,8 @@ def _slice(line, board, via_index, planes, density, air, er):
                 boundaries.extend([a, b])
     discs, owners = via_index
     for i in discs.query(line, predicate='intersects'):
+        if board.get('_slot_rims') and owners[i] and line.intersection(discs.geometries[i].boundary).length > 1.e-8:
+            raise _Restricted('切片与金属化孔壁重合，无法辨认开口两侧')
         for a, b in _portions(discs.geometries[i].intersection(line), line):
             if a < 1.e-7 or line.length-b < 1.e-7:
                 raise _Restricted('横向窗口切到钻孔，不能在截断面虚构孔壁')
@@ -271,11 +273,11 @@ def _study(d, board, segment, ports, er):
     top = np.r_[0., np.cumsum(cu[:-1]+gaps)]
     planes = np.column_stack([top, top+cu])
     _, domain, holes, discs, _ = artwork(d, [])
-    x0, y0 = board['origin_mm']
-    via_net = {(round(x+x0, 7), round(y+y0, 7), round(diam, 7)):net
-               for net, rows in board['vias'].items() for x, y, diam in rows}
-    vias = s.STRtree(discs), [via_net.get((round(h.x, 7), round(h.y, 7), round(h.diameter, 7)))
-                            if h.plated else '' for h in holes]
+    # The drill sequence is deterministic. A slot's initial cutter point
+    # is not a pad centre and cannot serve as a round-via lookup key.
+    if len(holes) != len(board['_drill_owners']):
+        raise _Restricted('钻孔和槽壁网络与铜图不匹配')
+    vias = s.STRtree(discs), board['_drill_owners']
     margin = max(2., min(10., 6.*float(d['thick'])))
     runs = []
     # Change one variable at a time while keeping the final other two fixed.

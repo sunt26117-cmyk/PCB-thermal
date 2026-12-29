@@ -45,6 +45,8 @@ test('matrix ordering follows net identity and missing evidence is preserved', (
     assert.equal(screenRows(cfg, { ...result, chains: [chains[0], { net: 'S', endpoints }] }), null);
   }
   const evidence = cellEvidence({ sides: [{ ref: 'R5', net: 'T' }], blockers: ['missing loop'], missing: ['missing net'] });
+  const counts = cellEvidence({via_count_a:1, via_count_b:0, slot_count_a:0, slot_count_b:2});
+  assert.deepEqual(counts, ['施扰 / 受扰网圆孔数 1 / 0', '施扰 / 受扰网金属化槽数 0 / 2']);
   assert.match(evidence.join(' '), /R5.*T.*missing loop.*missing net/);
 });
 

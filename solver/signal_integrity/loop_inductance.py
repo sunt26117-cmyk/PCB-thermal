@@ -40,7 +40,7 @@ def _selection(board, cfg, reference, label, contact):
              for key, target in zip(_KEYS[1:], (net, net, reference, reference))]
     for a, b in (ports[:2], ports[2:]):
         g._check(a["id"] != b["id"], "同一铜网的起止引脚不能相同")
-        if a["layer"] == b["layer"] and a["via"] is None and b["via"] is None:
+        if a["layer"] == b["layer"] and "region" in a and "region" in b:
             g._check(not a["region"].intersects(b["region"]), "起止引脚的接触区重叠")
     for a, b in ((ports[1], ports[2]), (ports[3], ports[0])):
         g._check(a["layer"] == b["layer"] and a["layer"] in (0, layers-1),
@@ -97,6 +97,35 @@ def _sheet(grid, xy, tri, voltage, anchors, thickness, h):
         _wires(grid, anchors[tied], xy[tied], amps[tied], h)
 
 
+def _wall_path(wall, driven, groups, voltage, anchors, z, h, sheets, vertical):
+    """Deposit each wall current where it flows, including antipad levels."""
+    axial, tangent = wall.currents(voltage)
+    # Axial filaments share the total metal section. A coincident filament
+    # uses its equal-area circular radius to regularize the line integral.
+    radius = np.sqrt(wall.section/math.pi)
+    xy = wall.xy
+    for k, ids in enumerate(wall.ids):
+        if k not in sheets:
+            sheets[k] = np.zeros_like(next(iter(sheets.values())))
+        _wires(sheets[k], xy, np.roll(xy, -1, axis=0), tangent[k], h)
+        if k < len(axial):
+            vertical.extend((x, y, z[k], z[k+1], amps, r, False)
+                            for (x,y), amps, r in zip(xy, axial[k], radius))
+        if k in driven:
+            # _sheet already routed the foil component of the electrode
+            # injection. Supply the wall component from the same lead.
+            injection = tangent[k]-np.roll(tangent[k], 1)
+            if k < len(axial):
+                injection += axial[k]
+            if k:
+                injection -= axial[k-1]
+            _wires(sheets[k], np.broadcast_to(wall.slot.center, xy.shape), xy, injection, h)
+        else:
+            # Correct only the mesh snap between the projected wall knot
+            # and the coincident foil node. No spokes across an empty slot.
+            anchors[groups[ids]] = xy
+
+
 def _path(board, net, ports, stack, pitch, sheets, vertical):
     t, z, plate = stack
     vias, layers = board["vias"][net], board["via_layers"][net]
@@ -109,11 +138,12 @@ def _path(board, net, ports, stack, pitch, sheets, vertical):
     _budget(4800*bound)
     mesh, total = g._mesh(board["nets"][net], pitch, ports)
     _budget(4800*total)
-    groups, drive, ring, barrels = g._ties(mesh, total, vias, layers, ports, z, plate, _RHO)
+    walls = g._walls(board, net, mesh, total, pitch, t, z, plate, _RHO)
+    groups, drive, ring, barrels = g._ties(mesh, total, vias, layers, ports, z, plate, _RHO, walls)
     n = int(groups.max())+1
     g._check(1 < n <= g._MAX_DOFS, "电网络节点超出预算，请增大网格间距")
     _budget(9600*n)
-    edges = g._edges(mesh, t, _RHO, groups, barrels)
+    edges = g._edges(mesh, t, _RHO, groups, barrels, walls)
     volts, kcl, error = g._unit(edges, n, drive)
     del edges
     anchors = np.full((n, 2), np.nan)
@@ -129,11 +159,18 @@ def _path(board, net, ports, stack, pitch, sheets, vertical):
         x, y, diameter = vias[j]
         amps = conductance*(volts[groups[a]]-volts[groups[b]])
         vertical.append((x, y, z[ka], z[kb], amps, .5*(diameter-plate), False))
+    summaries = []
+    if walls:
+        expanded = volts[groups]
+        for j, wall in enumerate(walls):
+            driven = {p['layer'] for p in ports if p.get('slot') == j}
+            _wall_path(wall, driven, groups, expanded, anchors, z, pitch/2, sheets, vertical)
+            summaries.append(wall.report(expanded))
     for k, (xy, tri, start) in mesh.items():
         ids = groups[start:start+len(xy)]
         _sheet(sheets[k], xy, tri, volts[ids], anchors[ids], t[k], pitch/2)
     return dict(net=net, nodes=n, triangles=sum(len(m[1]) for m in mesh.values()),
-                barrels=len(barrels), kcl_error_A=kcl, power_error_W=error,
+                barrels=len(barrels), plated_slots=summaries, kcl_error_A=kcl, power_error_W=error,
                 drive_mOhm=1000*float(volts[drive[0]]-volts[drive[1]]))
 
 
@@ -341,6 +378,10 @@ def estimate(d, board, cfg):
         heights = np.array([np.r_[z, -.5*t[0]-h, z[-1]+.5*t[-1]+h] for h in _HEIGHTS])
         loops = [_selection(board, cfg, reference, label, contact) for label in ("source", "victim")]
         g._check(loops[0][0]["net"] != loops[1][0]["net"], "两回路须选择不同的去程铜网")
+        if any(board.get("slots", {}).get(net) for net in (reference, *(r["net"] for r, _ in loops))):
+            result["method"] += "，含槽壁周向及轴向电流"
+            result["limitations"].append("槽壁按各层及周长分段，轴向电流元采用等面积半径。"
+                                         "槽中心驱动假设引脚在该层接通整个槽沿，请核实实际接触范围。")
         result.update(reference=reference, source=loops[0][0], victim=loops[1][0], unit_current_A=1.,
                       mesh_mm=pitch, contact_mm=contact, assume_closure=True,
                       closure_height_mm=_HEIGHT, wire_radius_mm=_RADIUS)

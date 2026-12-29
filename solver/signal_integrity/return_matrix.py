@@ -43,24 +43,26 @@ def _public(contact):
 def _column(board, net, ports, probes, pitch, t, z, plate, rho):
     """One unit solution, independent of the number, order or size of probes."""
     source, sink = ports
-    if source['layer'] == sink['layer'] and source['via'] is None and sink['via'] is None:
+    if source['layer'] == sink['layer'] and 'region' in source and 'region' in sink:
         g._check(not source['region'].intersects(sink['region']), '入口与出口的接触区重叠')
     mesh, total = g._mesh(board['nets'][net], pitch, ports)
+    walls = g._walls(board, net, mesh, total, pitch, t, z, plate, rho)
     groups, drive, ring, barrels = g._ties(mesh, total, board['vias'][net],
-                                          board['via_layers'][net], ports, z, plate, rho)
+                                          board['via_layers'][net], ports, z, plate, rho, walls)
     n = int(groups.max())+1
     g._check(1 < n <= g._MAX_DOFS and n*9600 < g.memory.limit_bytes(),
              '电网络节点超出预算，请增大网格间距')
-    volts, kcl, error = g._unit(g._edges(mesh, t, rho, groups, barrels), n, drive)
+    volts, kcl, error = g._unit(g._edges(mesh, t, rho, groups, barrels, walls), n, drive)
     expanded = volts[groups]
     column = []
     for pos, neg in probes:
-        vp = g._probe(pos, mesh, expanded, ring)
-        vn = g._probe(neg, mesh, expanded, ring)
+        vp = g._probe(pos, mesh, expanded, ring, walls)
+        vn = g._probe(neg, mesh, expanded, ring, walls)
         value = 1000.*(vp-vn)
         g._check(math.isfinite(value), '高阻探针电位无效')
         column.append(value)
     metrics = dict(nodes=n, triangles=sum(len(m[1]) for m in mesh.values()),
+                   plated_slots=[wall.report(expanded) for wall in walls],
                    kcl_error_A=kcl, power_error_W=error,
                    drive_mOhm=1000.*float(volts[drive[0]]-volts[drive[1]]))
     return column, metrics
@@ -120,6 +122,8 @@ def solve_returns(d, board, cfg):
         warnings.append('未提供逐层介质厚度，按剩余板厚等分。')
     if d.get('vias') or d.get('manual_via_count'):
         warnings.append('只使用导入钻孔，未合并项目手动添加的过孔。')
+    if board.get('slots', {}).get(net):
+        warnings.append('槽壁沿周长及跨层导电，整圈接铜的槽中心驱动按该层整圈等势，槽中心观察按周长平均。')
     return dict(action='returns', net=net, model='dc_shared_return', unit_current_A=1.,
                 drive_ids=[x['id'] for x in drives], probe_ids=[x['id'] for x in probes],
                 drives=details, probes=[dict(id=row['id'],positive=_public(a),negative=_public(b))

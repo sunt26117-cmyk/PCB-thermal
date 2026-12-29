@@ -1,4 +1,4 @@
-"""DC four-terminal transfer on triangulated copper sheets and cylindrical PTHs.
+"""DC four-terminal transfer on copper sheets, round PTHs and plated slots.
 
 All geometry is board-local in mm. Layer and ring indices are zero based. Only the
 two drive contacts are electrodes. A sense contact samples the already solved
@@ -64,6 +64,13 @@ def _locate(value, name, board, net, diameter):
         if math.hypot(x-a,y-b) <= min(.001, dia/4):
             _check(k in board["via_layers"][net][j], f"{name}指定层未连接该孔")
             return dict(loc, via=j, diameter=dia, x=a, y=b)
+    for j, slot in enumerate(board.get("slots", {}).get(net, ())):
+        dia = slot.liner.diameter*1000
+        if math.dist((x, y), slot.center) <= min(.001, dia/4):
+            _check(k in slot.contacts, f"{name}指定层未连接该槽孔")
+            _check(abs(slot.contacts[k].length-slot.rim.length) < 1e-8,
+                   f"{name}槽孔未整圈接铜，请改用铜面上的实际接触位置")
+            return dict(loc, via=None, slot=j, diameter=dia, x=slot.center[0], y=slot.center[1])
     foil = board["nets"][net][k]
     center = s.Point(x,y)
     _check(foil.covers(center), f"{name}没有落在所选网铜面或镀孔中心")
@@ -89,7 +96,7 @@ def _improve_diagonals(xy, tri, electrodes):
     """
     locked = np.zeros(len(xy),dtype=bool)
     for e in electrodes:
-        if e["via"] is None:
+        if "region" in e:
             locked |= s.intersects_xy(e["region"].buffer(2*_GRID),xy[:,0],xy[:,1])
     # Non-overlapping flips in each pass. Constrain work for pathological CAD.
     for _ in range(8):
@@ -135,7 +142,7 @@ def _triangulate(island, pitch, electrodes):
            "铜面或微小间隙低于几何精度，请核对铜图")
     lines = [island.boundary]
     for e in electrodes:
-        if e["via"] is None and island.covers(s.Point(e["x"],e["y"])):
+        if "region" in e and island.covers(s.Point(e["x"],e["y"])):
             lines.append(e["region"].boundary)
             # A small collar resolves the spreading resistance at the terminal.
             lines.append(e["region"].buffer(min(.25,pitch/3), quad_segs=3).boundary)
@@ -188,8 +195,15 @@ def _mesh(foil, pitch, ports):
     return mesh, total
 
 
-def _ties(mesh, total, vias, layers, ports, z, plate, rho):
-    groups = np.arange(total)
+def _walls(board, net, mesh, total, pitch, t, z, plate, rho):
+    from .slot_walls import build
+    return build(board.get("slots", {}).get(net, ()), mesh, total, pitch, _GRID,
+                 min(_MAX_VERTICES, int(memory.limit_bytes()//4800)), t, z, plate, rho,
+                 board.get("_slot_thickness_mm"))
+
+
+def _ties(mesh, total, vias, layers, ports, z, plate, rho, walls=()):
+    groups = np.arange(total+sum(w.ids.size for w in walls))
     assigned = np.zeros(total,dtype=bool)
     ring = {}
     barrels = []
@@ -213,9 +227,19 @@ def _ties(mesh, total, vias, layers, ports, z, plate, rho):
         for a,b in zip(connected,connected[1:]):
             area = math.pi*plate*(d-plate)
             barrels.append((ring[j,a], ring[j,b], area/(rho*(z[b]-z[a]))))
+    for wall in walls:
+        for k, (nodes, columns) in wall.contacts.items():
+            _check(not assigned[nodes].any(), "金属化槽壁与其他镀孔接触重叠")
+            assigned[nodes] = True
+            groups[nodes] = wall.ids[k,columns]
     drive = []
     for port in ports[:2]:
         k = port["layer"]
+        if "slot" in port:
+            ids = walls[port["slot"]].ids[k]
+            groups[ids] = ids[0]
+            drive.append(int(ids[0]))
+            continue
         if port["via"] is not None:
             drive.append(ring[port["via"],k])
             continue
@@ -227,13 +251,14 @@ def _ties(mesh, total, vias, layers, ports, z, plate, rho):
         assigned[ids] = True
         groups[ids] = ids[0]
         drive.append(int(ids[0]))
-    _, groups = np.unique(groups, return_inverse=True)
+    # A foil vertex can map through a wall node to its drive terminal.
+    _, groups = np.unique(groups[groups] if walls else groups, return_inverse=True)
     drive = groups[drive]
     _check(drive[0] != drive[1], "入口与出口不能重合")
     return groups, drive, ring, barrels
 
 
-def _edges(mesh, t, rho, groups, barrels):
+def _edges(mesh, t, rho, groups, barrels, walls=()):
     # Galerkin sheet stiffness. Opposite-angle cotangents can have either sign.
     # Clipping a negative cotangent would alter the physical Dirichlet energy.
     rows = []
@@ -249,6 +274,8 @@ def _edges(mesh, t, rho, groups, barrels):
     if barrels:
         a,b,g = zip(*barrels)
         rows.append((np.asarray(a),np.asarray(b),np.asarray(g)))
+    for wall in walls:
+        rows.extend(wall.edges())
     a,b,g = (np.concatenate(col) for col in zip(*rows))
     a,b = groups[a],groups[b]
     keep = a != b
@@ -285,8 +312,11 @@ def _unit(edges, n, drive):
     return volts,kcl,float(error)
 
 
-def _probe(port, mesh, voltage, ring):
+def _probe(port, mesh, voltage, ring, walls=()):
     k = port["layer"]
+    if "slot" in port:
+        wall = walls[port["slot"]]
+        return float(np.average(voltage[wall.ids[k]], weights=wall.section))
     if port["via"] is not None:
         return float(voltage[ring[port["via"],k]])
     # Integrate the P1 interpolant exactly on each clipped triangle. Its
@@ -337,22 +367,23 @@ def _solve(d, board, cfg, net):
     names = (("source","电流入口"),("sink","电流出口"),("positive","源地探针"),("negative","接收地探针"))
     ports = [_locate(cfg.get(key),name,board,net,contact) for key,name in names]
     a,b = ports[:2]
-    if a["layer"] == b["layer"] and a["via"] is None and b["via"] is None:
+    if a["layer"] == b["layer"] and "region" in a and "region" in b:
         _check(not a["region"].intersects(b["region"]), "入口与出口的接触区重叠")
     vias = board["vias"][net]
     layers = board["via_layers"][net]
     progress.emit_now(message="按实际铜区与电流接触边界剖分网格")
     mesh,total = _mesh(foil,pitch,ports)
-    groups,drive,ring,barrels = _ties(mesh,total,vias,layers,ports,z,plate,rho)
+    walls = _walls(board, net, mesh, total, pitch, t, z, plate, rho)
+    groups,drive,ring,barrels = _ties(mesh,total,vias,layers,ports,z,plate,rho,walls)
     dofs = int(groups.max())+1
     _check(1 < dofs <= _MAX_DOFS and dofs*9600 < memory.limit_bytes(),
            "电网络节点超出预算，请增大网格间距")
     progress.emit_now(message=f"求解 {dofs} 个电位与镀孔电流")
-    edges = _edges(mesh,t,rho,groups,barrels)
+    edges = _edges(mesh,t,rho,groups,barrels,walls)
     voltage,kcl,error = _unit(edges,dofs,drive)
     progress.emit_now(message="检查守恒并读取高阻探针")
     expanded = voltage[groups]
-    vp,vn = (_probe(port,mesh,expanded,ring) for port in ports[2:])
+    vp,vn = (_probe(port,mesh,expanded,ring,walls) for port in ports[2:])
     values = [float(voltage[i]) for i in drive]+[vp,vn]
     _check(all(math.isfinite(v) for v in values), "观察区电位无效，请核对输入")
     transfer = (vp-vn)*1000
@@ -364,9 +395,13 @@ def _solve(d, board, cfg, net):
                   "请核实项目铜厚、孔镀厚度、接触范围与实际回流端。减小网格间距复算以检查收敛。"])
     if d.get("vias") or d.get("manual_via_count"):
         notes.append("只使用导入钻孔，未合并项目手动添加的过孔。")
+    if walls:
+        notes.append("槽壁计入沿周长及跨层电阻。整圈接铜时，槽中心驱动按该层整圈等势，"
+                     "槽中心观察按周长平均。槽壁电流和损耗对应 1 A 单位激励。")
     return dict(action="ground",net=net,current_A=current,temperature_C=temp,mesh_mm=pitch,
                 contact_mm=contact,transfer_mOhm=transfer,offset_mV=transfer*current,
                 drive_mOhm=values[0]*1000,nodes=dofs,triangles=sum(len(m[1]) for m in mesh.values()),
-                via_count=len(vias),kcl_error_A=kcl,power_error_W=error,contacts=contacts,
+                via_count=len(vias),plated_slots=[wall.report(expanded) for wall in walls],
+                kcl_error_A=kcl,power_error_W=error,contacts=contacts,
                 copper_um=list(d["cu"]),plating_um=d["plate"],layer_centres_mm=(z+t[0]*.5).tolist(),
                 resistivity_ohm_m=rho*.001,unit_current_A=1.,warnings=notes)
