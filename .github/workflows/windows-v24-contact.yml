@@ -1,11 +1,15 @@
 name: Windows V24 registered heater contacts
 
-# Public Gerber and integer geometry only. No thermal solution or interval is imported.
+# Public BLDC only. Historical fields can mark cells but never seed a solve or a bracket.
 on:
   workflow_dispatch:
     inputs:
       refine:
         description: Replay the pinned R5 fields and refine up to twice using all three loads
+        type: boolean
+        default: false
+      holdout:
+        description: With refine, validate the frozen grid at 20 and 36 A and repeat both searches after a pass
         type: boolean
         default: false
 
@@ -163,3 +167,86 @@ jobs:
           for r in d['comparisons']:
               print(r['current_A'], r['nested']['maximum_K'], r['within_thresholds'])
           assert d['thermal_within_gates'], 'Multiload field sensitivity still exceeds the gates'
+
+  holdout:
+    needs: refine
+    if: inputs.refine && inputs.holdout
+    runs-on: windows-2022
+    timeout-minutes: 325
+    strategy:
+      fail-fast: false
+      matrix:
+        grid: [coarse, fine]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 503709801d18dd2fd399bc7c6ce339c2a9175349
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: replay-*
+          merge-multiple: true
+          path: replay
+      - run: python -B scripts/validate-v24-refinement.py --source pinned --self-test
+      - name: Solve unused currents and search from ambient on the frozen geometry
+        run: python -B scripts/validate-v24-refinement.py --source pinned --prior replay --grid ${{ matrix.grid }} --out checked
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: holdout-${{ matrix.grid }}
+          path: checked/
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: warn
+
+  compare-holdouts:
+    needs: holdout
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 503709801d18dd2fd399bc7c6ce339c2a9175349
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: replay-*
+          merge-multiple: true
+          path: replay
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: holdout-*
+          path: results
+      - run: python -B scripts/validate-v24-refinement.py --source pinned --prior replay --compare results/holdout-coarse results/holdout-fine --out holdout.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validation-summary
+          path: holdout.json
+          if-no-files-found: error
+      - name: Require field agreement and independent current brackets
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          d = json.loads(Path('holdout.json').read_bytes())
+          print('Worst cross-endpoint difference', d['current_worst_relative'])
+          assert d['status'] == 'diagnostic_only' and not d['formal_pass']
+          assert d['current_within_gate'] and d['thermal_within_gates']
