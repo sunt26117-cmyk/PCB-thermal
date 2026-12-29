@@ -22,6 +22,7 @@ def check_profiles():
             assert dict(os.environ) == limits
         assert tuple(result[key] for key in ('threads', 'native_threads', 'raster_threads')) == teams, result
         assert result['threads'] <= result['available'] <= result['logical']
+        assert policy.large_board_threads(result) == (teams[2] if teams[2] >= 2 else 0)
         return result
 
     for logical, cores, teams in [(2, 1, (1, 0, 1)), (4, 2, (2, 0, 2)), (8, 4, (4, 4, 4)),

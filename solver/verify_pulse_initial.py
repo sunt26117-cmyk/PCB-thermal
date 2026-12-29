@@ -20,7 +20,7 @@ def check_seed_lifecycle():
                 electrical=dict(thermal_mode='smart', fast_pulse_cpu=True))
     capacity = ground = np.ones(1)
     source = np.array([4.])
-    assembly = eye(1), capacity, source, ground, 0, source, None, None, None
+    assembly = eye(1), capacity, source, ground, 0, source, None, None, None, np.full(1, 25.)
     calls = []
     force_split = False
 

@@ -392,7 +392,8 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                 and d.get('runMode') == 'pulse' and action == 'coupled'
                 and hasattr(net, 'mesh') and not net.boundary.variable and net.boundary.law is None):
             from adaptive.bordered_amg import enclosure_border, required_bytes, supported_size
-            if border == enclosure_border(d) and supported_size(matrix, border):
+            if border == enclosure_border(d) and supported_size(
+                    matrix, border, large=cfg.get('large_board_cpu') is True):
                 schur_border = int(border)
                 schur_bytes = required_bytes(matrix, border)
         budget = int(memory.desktop_budget_bytes())
@@ -474,6 +475,8 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
             trial['acceleration'] = transient['acceleration']
         if 'native_amg' in transient:
             trial['native_amg'] = transient['native_amg']
+        elif 'native_amg' in result:
+            trial['native_amg'] = result['native_amg']
         trial.update(steady_iterations=log.get('iterations'), accepted_steps=transient.get('steps', 0),
                      transient_iterations=transient.get('iterations', 0),
                      matrix_builds=transient.get('matrix_builds', 0),
@@ -509,7 +512,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         attach_mesh(electrical)
         if meta:
             for key in ('cg_preconditioner', 'cg_iterations', 'cg_max_residual_W',
-                        'boundary_factorizations', 'boundary_refactors'):
+                        'boundary_factorizations', 'boundary_refactors', 'native_amg'):
                 if key in result:
                     electrical[key] = result[key]
         result['electrical'] = electrical

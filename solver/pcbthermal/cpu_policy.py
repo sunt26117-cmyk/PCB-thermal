@@ -258,6 +258,16 @@ def cpu_profile():
                 reason=reason, limits=limits, **extra)
 
 
+def large_board_threads(profile):
+    """Two physical cores suffice for the large-matrix OpenMP kernels."""
+    team = profile.get('native_threads', 0)
+    if team in (4, 8):
+        return team
+    if profile.get('threads', 0) >= 2 and profile.get('raster_threads', 0) == 2:
+        return 2
+    return 0
+
+
 def native_library_path(name):
     """Resolve a bundled DLL, or a DLL from an explicitly trusted source-run directory."""
     if (name not in ('amg_cpu.dll', 'raster_cpu.dll') or sys.platform != 'win32'

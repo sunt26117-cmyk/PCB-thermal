@@ -30,7 +30,12 @@ class ThermalClock:
     max_halvings = 20
     max_attempts = 20000
 
-    def __init__(self, log, reject=False):
+    def __init__(self, log, reject=False, *, fast=False):
+        # Explicit exploratory mode changes only the time-grid indicator.
+        # Reject/retry mode, physical equations and linear tolerances stay fixed.
+        self.fast = bool(fast and not reject)
+        if self.fast:
+            self.target = .025
         self.stats = log.setdefault('auto_time_step', dict(
             target_K=self.target, max_indicator_K=0., over_target=0, floor_hits=0, steps=0))
         self.slope = self.previous_dt = self.suggested = None
@@ -53,7 +58,15 @@ class ThermalClock:
                 h = base/8
             h = min(h, limit)
             remaining = end-t
-            if remaining <= h + 8*math.ulp(end):
+            # An accepted stage tail can accumulate several hundred ulps when
+            # the following quantised steps descend from that tail. Never grow
+            # a proposal beyond the current segment or move a load switch.
+            tol = 8*math.ulp(end)
+            if self.fast:
+                tol = max(tol, h*1.e-10)
+                if h + 8*math.ulp(end) < remaining <= h + tol:
+                    self.stats['rounded_stage_tails'] = self.stats.get('rounded_stage_tails', 0) + 1
+            if remaining <= h + tol:
                 h = remaining
             if not math.isfinite(h) or t+h <= t or self.stats['steps'] >= 20000:
                 raise ValueError('自动时间步无法推进或超过 20000 步')

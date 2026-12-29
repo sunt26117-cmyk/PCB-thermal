@@ -4,7 +4,7 @@ from time import perf_counter
 import numpy as np
 
 from pcbthermal import memory
-from .native_amg import FixedAMG
+from .native_amg import FixedAMG, supported_size as native_size
 
 
 def enclosure_border(data):
@@ -18,10 +18,9 @@ def enclosure_border(data):
     return 0
 
 
-def supported_size(matrix, border):
+def supported_size(matrix, border, *, large=False):
     n = matrix.shape[0]
-    return (border in (1, 3) and 100000 <= n-border and n <= 700000
-            and 0 < matrix.nnz <= 6000000)
+    return border in (1, 3) and 100000 <= n-border and native_size(matrix, large=large)
 
 
 def required_bytes(matrix, border):

@@ -15,7 +15,10 @@ AMG_API void* create_chebyshev(int n, const int *ptr, const int *col, const doub
 AMG_API int solve(void *handle, const double *rhs, double *x) AMG_THROW;
 AMG_API int solve_current(void *handle, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
 AMG_API int solve_diagonal(int threads, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
+AMG_API int solve_diagonal_short(int threads, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
 AMG_API void destroy(void *handle) AMG_THROW;
+/* Calling thread's last observed OpenMP team, zero if no solve was sampled. */
+AMG_API int last_team_threads(void) AMG_THROW;
 #ifdef __cplusplus
 }
 #endif

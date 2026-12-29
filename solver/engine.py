@@ -747,18 +747,81 @@ def run(d, preview=False):
         return solve_prepared(d, context)
 
 
-def _native_cpu_stats(cfg):
+def _native_cpu_stats(cfg, *, large=False):
     # Native DLLs consume an explicit thread count, independent of MKL's
-    # single-thread context around each call. Keep the PyAMG path on small CPUs.
+    # single-thread context around each call. A two-core team is large-board only.
     stats = dict(threads=8, calls=0, setups=0)
     if sys.platform == 'win32':
-        from pcbthermal.cpu_policy import cpu_profile
+        from pcbthermal.cpu_policy import cpu_profile, large_board_threads
         profile = cpu_profile()
-        stats.update(threads=profile['native_threads'], cpu=profile)
+        stats.update(threads=large_board_threads(profile) if large else profile['native_threads'], cpu=profile)
         if not stats['threads']:
             stats['fallback'] = 'cpu_thread_limit'
-    if cfg.get('cpu_chebyshev') is True:
+    if large:
+        stats['large_board'] = True
+    if cfg.get('cpu_chebyshev') is True or (
+            large and cfg.get('cpu_chebyshev') is not False
+            and 'cpu_chebyshev' not in (cfg.get('cpu_opt_out') or ())):
         stats['chebyshev'] = True
+    return stats
+
+
+def _large_pulse_stats(d, context, observer):
+    """Admit the main smart pulse only, keeping probe/ampacity work isolated."""
+    cfg = d.get('electrical') or {}
+    net = context['net']
+    if (cfg.get('large_board_cpu') is not True or d.get('runMode') != 'pulse'
+            or observer is not None or context.get('joule') is None
+            or not hasattr(net, 'mesh') or not net.iterative):
+        return None
+    from adaptive.native_amg import large_requested, supported_size
+    if not large_requested(d, net.K):
+        return None
+    stats = _native_cpu_stats(cfg, large=True)
+    stats.update(rows=net.K.shape[0], nnz=net.K.nnz)
+    if not supported_size(net.K, large=True):
+        stats['fallback'] = 'large_operator_size'
+        return stats
+    if net.boundary.variable or net.boundary.law is not None:
+        # Borrow the actual CSR on every solve. Reuse only the SPD preconditioner.
+        stats['variable_copper'] = net.boundary.law is not None
+        stats['changing_boundary'] = bool(net.boundary.variable)
+    else:
+        from adaptive.bordered_amg import enclosure_border
+        border = enclosure_border(d)
+        if (border and cfg.get('bordered_amg_cpu') is not False and
+                'bordered_amg_cpu' not in (cfg.get('cpu_opt_out') or ())):
+            stats['schur_border'] = border
+        elif not border and cfg.get('auto_time_step') is True:
+            stats['step_reuse'] = True
+            # The main step, steady reference and event probes have distinct
+            # factors. A projected initial guess is valid only for a continuous
+            # sequence on one fixed operator. Never carry it through a retry.
+            if (cfg.get('krylov_history') is True and not cfg.get('reject_over_target')
+                    and not cfg.get('fast_pulse_reference')
+                    and cfg.get('transient_backend', 'cpu') == 'cpu'
+                    and 'krylov_history' not in (cfg.get('cpu_opt_out') or ())):
+                stats['krylov_history'] = True
+    return stats
+
+
+def _large_steady_cpu_stats(d, context, observer):
+    """Only a standalone smart steady trial owns this fixed native hierarchy."""
+    cfg = d.get('electrical') or {}
+    net = context['net']
+    # GPU and automatic selections apply to the transient solver. Steady
+    # iterations are CPU-only, independent of those pulse settings.
+    if (cfg.get('large_board_cpu') is not True or d.get('runMode') != 'steady'
+            or observer is not None or context.get('joule') is None
+            or not hasattr(net, 'mesh') or not net.iterative):
+        return None
+    from adaptive.native_amg import large_requested
+    if not large_requested(d, net.K):
+        return None
+    stats = _native_cpu_stats(cfg, large=True)
+    stats.update(steady=True)
+    if net.boundary.variable or net.boundary.law is not None:
+        stats['fallback'] = 'steady_variable_operator'
     return stats
 
 
@@ -766,16 +829,17 @@ def solve_prepared(d, context, observer=None):
     # Never share a CUDA session between trials, including failed steady solves.
     net = context['net']
     cfg = d.get('electrical') or {}
-    tree_pulse = (observer is None and context.get('joule') is not None
-                  and d.get('runMode') == 'pulse' and cfg.get('action', 'coupled') == 'coupled'
-                  and hasattr(net, 'mesh') and not net.boundary.variable)
+    coupled_tree = (observer is None and context.get('joule') is not None
+                    and d.get('runMode') == 'pulse' and cfg.get('action', 'coupled') == 'coupled'
+                    and hasattr(net, 'mesh'))
+    tree_pulse = coupled_tree and not net.boundary.variable
     eligible = tree_pulse and net.boundary.law is None
     if context.get('joule') is not None and cfg.get('reject_over_target') is True:
         check(eligible and cfg.get('auto_time_step') is True
               and cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu'),
               '曲率超标拒步需开启自动时间步，仅支持固定热边界及热导率的 CPU 四叉树单脉冲电热耦合')
     backend = None
-    native_stats = None
+    native_stats = _large_steady_cpu_stats(d, context, observer)
     # Optional CPU fallback for oversized GPU requests. The GPU backend still
     # owns its admission checks and reports the actual reason for declining.
     cpu_only = cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu')
@@ -821,9 +885,22 @@ def solve_prepared(d, context, observer=None):
         if (not large_gpu and not gpu_copper and cfg.get('fast_pulse_cpu') is True
                 and cfg.get('thermal_mode') == 'smart' and net.K.shape[0] >= 100000):
             backend.cpu_fallback = _native_cpu_stats(cfg)
+    large = _large_pulse_stats(d, context, observer)
+    if large is not None:
+        if backend is None:
+            native_stats = large
+        else:
+            # The CPU hierarchy is lazy. A successful GPU pass never allocates
+            # it, including when the request exceeds the legacy 500k limit.
+            native_stats = None
+            backend.cpu_fallback = large
+    # The next-step controller uses accepted temperatures only. CPU Picard
+    # already rebuilds K(T) and film terms at every iteration. These variable
+    # operators must not use fixed-matrix shortcuts or the reject/retry path.
+    cpu_clock = coupled_tree and cpu_only and cfg.get('thermal_mode') == 'smart'
+    auto_time = (eligible or cpu_clock) and cfg.get('auto_time_step') is True
     try:
-        return _solve_prepared(d, context, observer, backend, eligible and cfg.get('auto_time_step') is True,
-                               native_stats)
+        return _solve_prepared(d, context, observer, backend, auto_time, native_stats)
     finally:
         if native_stats is None and backend is not None:
             native_stats = backend.cpu_fallback
@@ -836,7 +913,14 @@ def solve_prepared(d, context, observer=None):
 
 
 def _amgcl_reason(d, net, joule, observer, stats, border):
-    """Explain the route already selected for a quadtree pulse, without changing it."""
+    """Explain the selected quadtree route without changing it."""
+    if stats and stats.get('steady'):
+        return {
+            'cpu_thread_limit': 'AMGCL 未启用，大板多核至少需要 2 个可用物理核心',
+            'steady_variable_operator': 'AMGCL 未启用，大板稳态要求固定热边界及铜热导率',
+            'steady_border': 'AMGCL 未启用，大板稳态不支持附加边界节点',
+            'steady_size': 'AMGCL 未启用，稳态热矩阵规模超出支持范围',
+        }.get(stats.get('fallback'))
     cfg = d.get('electrical') or {}
     if (joule is None or observer is not None or not net.iterative
             or d.get('runMode') != 'pulse' or cfg.get('action', 'coupled') != 'coupled'):
@@ -862,7 +946,11 @@ def _amgcl_reason(d, net, joule, observer, stats, border):
             return 'AMGCL 未启用，未勾选「CPU 多核与初值复用」'
         return None
     if stats.get('fallback') == 'cpu_thread_limit':
+        if stats.get('large_board'):
+            return 'AMGCL 未启用，大板多核至少需要 2 个可用物理核心'
         return 'AMGCL 未启用，可用线程少于 4 个'
+    if stats.get('fallback') == 'large_operator_size':
+        return 'AMGCL 未启用，大板矩阵超过 300 万行或 2400 万非零元，或不符合稀疏矩阵要求'
     if (border or 0) != stats.get('schur_border', 0):
         if stats.get('gpu_size_fallback'):
             return 'AMGCL 未启用，GPU 超规模转 CPU 不支持附加边界节点'
@@ -910,9 +998,17 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         return K_sys, C_sys, Q_col, amb_g, aux_idx, bdr, W_sys, Q_sys
 
     K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board)
+    if native_stats and native_stats.get('steady'):
+        from adaptive.native_amg import supported_size as native_size
+        native_stats.update(rows=K.shape[0], nnz=K.nnz)
+        if border:
+            native_stats['fallback'] = 'steady_border'
+        elif not native_size(K, large=True):
+            native_stats['fallback'] = 'steady_size'
     if native_stats and native_stats.get('schur_border'):
         from adaptive.bordered_amg import supported_size
-        if native_stats['schur_border'] != border or not supported_size(K, border):
+        if native_stats['schur_border'] != border or not supported_size(
+                K, border, large=bool(native_stats.get('large_board'))):
             native_stats['fallback'] = 'enclosure border or operator size unsupported'
         elif getattr(net, '_fixed_faces', None) is not None:
             # This one-use pulse has completed board-to-shell assembly. The
@@ -1111,7 +1207,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             return True
 
         pic_res = None
-        if native_stats is not None:
+        if native_stats is not None and run_mode == 'pulse':
             import pulse_reference
             if pulse_reference.eligible(d, net, joule, native_stats):
                 pic_res = pulse_reference.try_reference(
@@ -1131,6 +1227,10 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             info['cg_max_residual_W'] = context['thermal_factor'].cg_residual
             info['boundary_factorizations'] = context['thermal_factor'].count
             info['boundary_refactors'] = context['thermal_factor'].retries
+            if native_stats and native_stats.get('steady'):
+                actual = info['cg_preconditioner']
+                native_stats.update(method=actual.get('method'))
+                info['native_amg'] = native_stats
             if run_mode != 'steady':
                 released = context.pop('thermal_factor')
                 if native_stats is not None:
@@ -1470,6 +1570,13 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 # the last Picard load; only the unit columns may be reused.
                 stepper.system = base_matrix, C, Q_ext_unit, base_ground, border, None
         nl_log['transient'] = stepper.log
+        if (joule is not None and run_mode == 'pulse' and not auto_time
+                and (d.get('electrical') or {}).get('auto_time_step') is True):
+            reason = ('当前使用规则网格' if not adaptive else
+                      '局部细窗使用同步步长' if observer is not None else
+                      '温变铜或非线性边界的自动步长需选择智能加密和仅 CPU')
+            stepper.log['auto_time_step_skipped'] = reason
+            notes.append('自动时间步未启用，按分段时间步求解。' + reason)
         nl_log['steady_reference'] = dict(status=nl_log['status'], converged=nl_log['converged'],
                                           peak_C=nl_log['peak_C'])
         nl_log.update(status='converged', converged=True)
@@ -1506,7 +1613,11 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         clock = None
         if auto_time:
             from adaptive_time import ThermalClock
-            clock = ThermalClock(stepper.log, reject=(d.get('electrical') or {}).get('reject_over_target') is True)
+            cfg = d.get('electrical') or {}
+            fast = (cfg.get('fast_auto_step') is True and cfg.get('thermal_mode') == 'smart'
+                    and cfg.get('transient_backend', 'cpu') == 'cpu'
+                    and cfg.get('reject_over_target') is not True)
+            clock = ThermalClock(stepper.log, reject=cfg.get('reject_over_target') is True, fast=fast)
         for stage in range(count):
             stage_dur = duration * (2 ** stage) / ((2 ** count) - 1)
             stage_steps = n_steps

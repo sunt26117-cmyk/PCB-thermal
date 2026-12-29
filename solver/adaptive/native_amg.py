@@ -9,6 +9,46 @@ from pcbthermal import memory
 from pcbthermal.cpu_policy import cpu_profile, native_library_path
 
 
+# Only the explicitly requested desktop large-board path can cross the
+# original validation envelope. Count assembled rows, including dielectrics.
+LARGE_MIN_ROWS = 650_000
+LARGE_MAX_ROWS = 3_000_000
+LARGE_MAX_NNZ = 24_000_000
+
+
+def supported_size(matrix, *, large=False):
+    rows = matrix.shape[0]
+    if large and rows >= LARGE_MIN_ROWS:
+        return rows <= LARGE_MAX_ROWS and rows <= matrix.nnz <= LARGE_MAX_NNZ
+    return 100_000 <= rows <= 700_000 and 0 < matrix.nnz <= 6_000_000
+
+
+def large_requested(data, matrix):
+    cfg = data.get('electrical') or {}
+    return (cfg.get('large_board_cpu') is True and cfg.get('thermal_mode') == 'smart'
+            and cfg.get('action', 'coupled') == 'coupled'
+            and 'fast_pulse_cpu' not in (cfg.get('cpu_opt_out') or ())
+            and matrix is not None and matrix.shape[0] >= LARGE_MIN_ROWS)
+
+
+def prefer_large_pulse(data, matrix):
+    """Auto mode, after assembly. Never override an explicit solver or device."""
+    cfg = data.get('electrical') or {}
+    if (data.get('runMode') != 'pulse' or cfg.get('auto_time_step') is not True
+            or cfg.get('transient_backend', 'cpu') != 'cpu' or cfg.get('quadtree_gpu')
+            or not large_requested(data, matrix) or not supported_size(matrix, large=True)):
+        return False
+    from pcbthermal.cpu_policy import large_board_threads
+    if (not large_board_threads(cpu_profile())
+            or not memory.check_desktop_budget('amg_auto', required_bytes(matrix))[0]):
+        return False
+    try:
+        lib = _load_library()
+        return all(hasattr(lib, name) for name in ('solve_current', 'solve_diagonal_short', 'last_team_threads'))
+    except (ImportError, OSError, AttributeError, ValueError):
+        return False
+
+
 def _bind(lib):
     ptr, integer = ct.c_void_p, ct.c_int
     lib.create.argtypes = [integer, ptr, ptr, ptr, integer]
@@ -18,12 +58,17 @@ def _bind(lib):
         lib.create_chebyshev.restype = ptr
     lib.solve.argtypes = [ptr, ptr, ptr]
     lib.solve.restype = integer
+    if hasattr(lib, 'last_team_threads'):
+        lib.last_team_threads.argtypes = []
+        lib.last_team_threads.restype = integer
     if hasattr(lib, 'solve_current'):
         lib.solve_current.argtypes = [ptr, integer, integer, ptr, ptr, ptr, ptr, ptr]
         lib.solve_current.restype = integer
-    if hasattr(lib, 'solve_diagonal'):
-        lib.solve_diagonal.argtypes = [integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
-        lib.solve_diagonal.restype = integer
+    for name in ('solve_diagonal', 'solve_diagonal_short'):
+        if hasattr(lib, name):
+            method = getattr(lib, name)
+            method.argtypes = [integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
+            method.restype = integer
     lib.destroy.argtypes = [ptr]
     lib.destroy.restype = None
     return lib
@@ -46,17 +91,32 @@ def required_bytes(matrix):
     return int(memory.process_rss_bytes() + 200*matrix.nnz + 256*matrix.shape[0])
 
 
-def solve_diagonal(matrix, rhs, initial, threads):
+def _observe_team(lib, stats):
+    measure = getattr(lib, 'last_team_threads', None)
+    if stats is None:
+        return
+    # A new call on an old DLL cannot inherit the previous kernel's sample.
+    stats.pop('actual_threads', None)
+    if measure is None:
+        return
+    used = measure()
+    if type(used) is int and 1 <= used <= 64:
+        stats['actual_threads'] = used
+        stats['min_observed_threads'] = min(used, stats.get('min_observed_threads', used))
+        stats['team_samples'] = stats.get('team_samples', 0) + 1
+
+
+def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, stats=None):
     """Multicore PCG without a hierarchy. Only a borrowed transient CSR is admitted."""
     n = matrix.shape[0]
     if (matrix.format != 'csr' or matrix.shape != (n, n) or matrix.dtype != np.float64
-            or not 100000 <= n <= 700000 or not n <= matrix.nnz <= 6000000
+            or not supported_size(matrix, large=large) or matrix.nnz < n
             or matrix.indptr.dtype != np.int32 or matrix.indices.dtype != np.int32
             or matrix.indptr.size != n+1 or matrix.indices.size != matrix.nnz
             or matrix.data.size != matrix.nnz or not matrix.has_canonical_format
             or not all(v.ndim == 1 and v.flags.c_contiguous and v.flags.aligned
                        for v in (matrix.indptr, matrix.indices, matrix.data))
-            or rhs.shape not in ((n,), (n, 1)) or threads not in (4, 8)
+            or rhs.shape not in ((n,), (n, 1)) or threads not in ((2, 4, 8) if large else (4, 8))
             or (initial is not None and initial.shape != rhs.shape)):
         raise ValueError('unsupported transient diagonal operator')
     # 5 native FP64 vectors, RHS, solution, true residual and thread runtime.
@@ -67,13 +127,16 @@ def solve_diagonal(matrix, rhs, initial, threads):
     matrix.check_format(full_check=True)
     b = np.require(rhs, dtype=np.float64, requirements=['C','A']).reshape(-1)
     x = np.zeros(n) if initial is None else np.array(initial, dtype=np.float64, order='C', copy=True).ravel()
-    it = _load_library().solve_diagonal(threads, n, matrix.nnz, matrix.indptr.ctypes.data,
-                                        matrix.indices.ctypes.data, matrix.data.ctypes.data,
-                                        b.ctypes.data, x.ctypes.data)
+    lib = _load_library()
+    solve = lib.solve_diagonal_short if short else lib.solve_diagonal
+    it = solve(threads, n, matrix.nnz, matrix.indptr.ctypes.data,
+               matrix.indices.ctypes.data, matrix.data.ctypes.data,
+               b.ctypes.data, x.ctypes.data)
     if it == -8:
         raise MemoryError('diagonal CG allocation failed')
-    if not 0 <= it < 5000:
+    if not 0 <= it < (40 if short else 5000):
         raise RuntimeError(f'diagonal CG rejected ({it})')
+    _observe_team(lib, stats)
     residual = float(np.linalg.norm(b - matrix @ x))
     if not np.isfinite(residual) or residual > 1e-10*(1+np.linalg.norm(b)):
         raise RuntimeError('diagonal CG solution rejected')
@@ -85,6 +148,9 @@ class FixedAMG:
         self._lock = Lock()
         self.handle = None
         n = matrix.shape[0]
+        self.large = stats.get('large_board') is True
+        if n >= LARGE_MIN_ROWS and not supported_size(matrix, large=self.large):
+            raise ValueError('AMGCL matrix size exceeds configured limit')
         if (matrix.shape != (n, n) or matrix.format not in ('csr', 'csc')
                 or matrix.dtype != np.float64 or not matrix.has_canonical_format):
             raise ValueError('expected canonical FP64 CSR/CSC')
@@ -94,10 +160,16 @@ class FixedAMG:
         if not ok:
             raise MemoryError('AMGCL host budget')
         self.threads = stats['threads']
+        self.stats = stats
         _check_threads(self.threads)
         start = perf_counter()
         self.lib = _load_library()
-        self.changing = stats.get('variable_copper') is True
+        self.changing = (stats.get('variable_copper') is True or stats.get('changing_boundary') is True
+                         or stats.get('step_reuse') is True)
+        if self.changing and not hasattr(self.lib, 'solve_current') and (
+                stats.get('step_reuse') and not stats.get('variable_copper') and not stats.get('changing_boundary')):
+            # Older installations can still use a fresh fixed operator each step.
+            stats['step_reuse'] = self.changing = False
         if self.changing and not hasattr(self.lib, 'solve_current'):
             raise OSError('AMGCL current operator unavailable')
         # The fixed path keeps its original mutation guard. In the dynamic
@@ -142,15 +214,15 @@ class FixedAMG:
     def _solve_with_image(self, matrix, rhs, initial):
         n = matrix.shape[0]
         if self.changing:
-            # This dispatch is limited to the anchored unbordered thermal
-            # network. A new dt/weight constructs a new FrozenFactor.
+            # The operator can change with temperature or dt. Only the
+            # preconditioner may be reused, never the old matrix product.
             if (n != self.order or matrix.shape != (n, n) or matrix.format not in ('csr', 'csc')
                     or matrix.dtype != np.float64 or not matrix.has_canonical_format):
                 raise ValueError('current operator layout changed')
             a = matrix.tocsr()
             a.check_format(full_check=True)
             if (a.indices.dtype != np.int32 or a.indptr.dtype != np.int32
-                    or a.indptr.size != n + 1 or not 0 < a.nnz <= 6000000
+                    or a.indptr.size != n + 1 or not 0 < a.nnz <= (LARGE_MAX_NNZ if self.large else 6_000_000)
                     # The native scan checks exact structure against the initial
                     # CSR, finite entries, diagonal and symmetry without A-A.T.
                     or a.data.size != a.nnz or a.indices.size != a.nnz
@@ -178,6 +250,7 @@ class FixedAMG:
             raise MemoryError('AMGCL current solve allocation failed')
         if iterations < 0:
             raise RuntimeError(f'AMGCL solve rejected ({iterations})')
+        _observe_team(self.lib, self.stats)
         ax = matrix @ x
         residual = float(np.linalg.norm(b-ax))
         if (not 0 <= iterations < 5000 or not np.isfinite(x).all() or not np.isfinite(residual)

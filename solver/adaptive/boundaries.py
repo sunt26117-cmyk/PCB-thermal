@@ -357,6 +357,8 @@ class FrozenFactor:
         if stats['memory_ready'] < min(8, 2 * stats['memory_pauses']):
             return
         self.close()
+        if stats.get('steady'):
+            self.begin_fixed_steady()
         self._progress_signature = None
         stats.pop('diagonal_active', None)
         stats.pop('fallback', None)
@@ -365,12 +367,94 @@ class FrozenFactor:
         stats['memory_retry'] = True
         # The appropriate native constructor repeats the full admission check.
 
+    def _short_parallel(self, matrix, rhs, initial, stats):
+        """Try the existing 40-iteration shortcut on the current solve's own team."""
+        from .native_amg import solve_diagonal
+        try:
+            with fvm.mkl_threads(1):
+                x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'],
+                                                 large=True, short=True, stats=stats)
+        except AttributeError:
+            # Existing DLLs have a 5000-iteration diagonal solve, which would
+            # defeat this bounded trial. Keep the original SciPy trial instead.
+            stats['short_unavailable'] = True
+        except (OSError, RuntimeError, ValueError, MemoryError, FloatingPointError) as exc:
+            self.short_step = False
+            stats['short_retries'] = stats.get('short_retries', 0) + 1
+            stats['last_short_rejection'] = str(exc)[:120]
+        else:
+            stats['short_calls'] = stats.get('short_calls', 0) + 1
+            stats['short_iterations'] = stats.get('short_iterations', 0) + it
+            self.cg_iterations += it
+            self.cg_residual = max(self.cg_residual, residual)
+            if progress.is_active():
+                progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=stats.get('actual_threads'),
+                                  adaptive_fallback=None, cg_iterations=self.cg_iterations, cg_residual_W=residual)
+            return x
+
+    def _fixed_pulse_solve(self, matrix, rhs, initial, stats):
+        """Project the initial guess only within one fixed large-board stage."""
+        from .krylov_history import KrylovHistory
+        meta, self.history_step = self.history_step, None
+        if (meta is None or initial is None or rhs.shape != initial.shape
+                or rhs.shape not in ((matrix.shape[0],), (matrix.shape[0], 1))
+                or stats.get('krylov_disabled')):
+            self._history = None
+            return self.native.solve(matrix, rhs, initial)
+        # A neighboring dt may reuse the AMG preconditioner but not these Ax
+        # pairs. Do not retain the old sparse matrix after the stage changes.
+        if self._history is not None and self._history.A is not matrix:
+            self._history = None
+        errors = (ArithmeticError, RuntimeError, ValueError, MemoryError, np.linalg.LinAlgError)
+        if self._history is None:
+            required = memory.process_rss_bytes() + 24 * rhs.nbytes
+            if not memory.check_desktop_budget('pulse_history', required)[0]:
+                stats['krylov_disabled'] = 'budget'
+                return self.native.solve(matrix, rhs, initial)
+        try:
+            if self._history is None:
+                self._history = KrylovHistory(matrix, stats)
+            if meta.get('reset'):
+                self._history.clear()
+            seed = initial.ravel()
+            predicted = self._history.before(rhs.ravel(), seed, meta)
+        except errors as exc:
+            self._history = None
+            stats['krylov_disabled'] = type(exc).__name__
+            return self.native.solve(matrix, rhs, initial)
+        try:
+            x, it, residual, ax = self.native.solve_with_image(matrix, rhs, predicted.reshape(rhs.shape))
+        except errors as exc:
+            if predicted is seed:
+                raise
+            # Throw away the prediction and retry the original RHS/guess
+            # before allowing the normal same-step fallback.
+            self._history = None
+            stats['krylov_disabled'] = type(exc).__name__
+            stats['krylov_retries'] = stats.get('krylov_retries', 0) + 1
+        else:
+            try:
+                # solve_with_image checks the true FP64 residual on today's A.
+                self._history.after(x.ravel(), ax.ravel(), meta)
+            except errors as exc:
+                self._history = None
+                stats['krylov_disabled'] = type(exc).__name__
+            return x, it, residual
+        return self.native.solve(matrix, rhs, initial)
+
     def _cg(self, matrix, rhs, initial):
         from .coupled import CGNotConverged
         stats = self.native_stats
         bordered = bool(self.border and stats and stats.get('schur_border') == self.border)
-        candidate = (stats is not None and not self.short_step and (bordered or not self.border)
-                     and 100000 <= matrix.shape[0] <= 700000 and 0 < matrix.nnz <= 6000000)
+        if (self.short_step and not self.border and stats and stats.get('large_board')
+                and not stats.get('short_unavailable') and not stats.get('fallback')):
+            result = self._short_parallel(matrix, rhs, initial, stats)
+            if result is not None:
+                return result
+        candidate = stats is not None and not self.short_step and (bordered or not self.border)
+        if candidate:
+            from .native_amg import supported_size as native_size
+            candidate = native_size(matrix, large=bool(stats.get('large_board')))
         if candidate and stats.get('memory_paused'):
             self._resume_after_pressure(matrix, bordered)
         if candidate and 'fallback' not in stats:
@@ -380,7 +464,7 @@ class FrozenFactor:
                     # The live hierarchy is already in RSS. Only reserve work
                     # vectors for this solve, not a second copy of the setup.
                     reuse_bytes = memory.process_rss_bytes() + 64 * matrix.shape[0]
-                    if stats.get('variable_copper'):
+                    if stats.get('variable_copper') or stats.get('changing_boundary') or stats.get('step_reuse'):
                         # CSR conversion and symmetry check for the current K(T).
                         reuse_bytes += 40*matrix.nnz + 16*matrix.shape[0]
                     if not memory.check_desktop_budget('amg_reuse', reuse_bytes)[0]:
@@ -389,16 +473,31 @@ class FrozenFactor:
                     if self.native is None:
                         if bordered:
                             from .bordered_amg import FixedBorderedAMG, supported_size
-                            if not supported_size(matrix, self.border):
+                            if not supported_size(matrix, self.border, large=bool(stats.get('large_board'))):
                                 raise ValueError('unsupported enclosure operator size')
                             self.native = FixedBorderedAMG(matrix, stats, self.border)
                         else:
                             self.native = FixedAMG(matrix, stats)
                         self.cg_info.update(method='amgcl+schur' if bordered else 'amgcl',
-                                            threads=stats['threads'], setup_s=self.native.setup_s)
+                                            requested_threads=stats['threads'], setup_s=self.native.setup_s)
                     if bordered and stats.get('krylov_history'):
                         meta, self.history_step = self.history_step, None
                         x, it, residual = self.native.solve(matrix, rhs, initial, history_step=meta)
+                    elif (stats.get('large_board') and stats.get('krylov_history')
+                          and not stats.get('variable_copper') and not stats.get('changing_boundary')
+                          and not self.border and not stats.get('steady')):
+                        x, it, residual = self._fixed_pulse_solve(matrix, rhs, initial, stats)
+                    elif (stats.get('steady') and self._recycle and initial is not None
+                          and rhs.shape == initial.shape and rhs.shape in ((matrix.shape[0],), (matrix.shape[0], 1))):
+                        # The native verifier already computed Ax on this exact
+                        # matrix. Keep its checked image as the next history pair.
+                        seed = self._steady_seed(matrix, rhs.ravel(), initial)
+                        x, it, residual, ax = self.native.solve_with_image(matrix, rhs, seed)
+                        if self._history is not None:
+                            try:
+                                self._history.after(x.ravel(), ax.ravel(), self._steady_meta)
+                            except MemoryError:
+                                self._drop_history('allocation')
                     else:
                         x, it, residual = self.native.solve(matrix, rhs, initial)
             except (OSError, ImportError, AttributeError, RuntimeError, ValueError, MemoryError,
@@ -411,6 +510,10 @@ class FrozenFactor:
                     stats['memory_ready'] = 0
                     stats['memory_pauses'] = stats.get('memory_pauses', 0) + 1
                 self.close()
+                if stats.get('steady'):
+                    # Retry from the original Picard state with a fresh CPU
+                    # history. A rejected native result is never recycled.
+                    self.begin_fixed_steady()
                 self._progress_signature = None
                 self.history_step = None
                 if progress.is_active():
@@ -420,11 +523,12 @@ class FrozenFactor:
                 if stats.pop('memory_retry', False):
                     stats['memory_resumes'] = stats.get('memory_resumes', 0) + 1
                 stats['calls'] += 1
+                self.cg_info['threads'] = stats.get('actual_threads')
                 self.cg_iterations += it
                 self.cg_residual = max(self.cg_residual, residual)
                 if progress.is_active():
                     progress.emit_now(adaptive_solver='cg+' + self.cg_info['method'], adaptive_fallback=None,
-                                      native_threads=stats['threads'],
+                                      native_threads=self.cg_info['threads'],
                                       amgcl_reason=None,
                                       cg_iterations=self.cg_iterations, cg_residual_W=residual)
                 return x
@@ -440,16 +544,17 @@ class FrozenFactor:
                 # normal AMG budget and complexity checks run on the retry.
                 self.short_step = False
         if (candidate and self.transient_copper and not self.border
-                and stats.get('variable_copper') and stats.get('memory_paused')
+                and (stats.get('variable_copper') or stats.get('large_board')) and stats.get('memory_paused')
                 and not stats.get('diagonal_disabled') and self.preconditioner is None):
             # Keep the hierarchy suspended. This bounded, no-hierarchy path has
             # a separate budget and sees only the current positive-mass CSR.
             from .native_amg import solve_diagonal
             if progress.is_active():
-                progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=stats['threads'], adaptive_fallback='budget')
+                progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=None, adaptive_fallback='budget')
             try:
                 with fvm.mkl_threads(1):
-                    x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'])
+                    options = dict(large=bool(stats.get('large_board')), stats=stats)
+                    x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'], **options)
             except (OSError, AttributeError, RuntimeError, ValueError, MemoryError,
                     FloatingPointError) as exc:
                 if isinstance(exc, MemoryError):
@@ -462,12 +567,13 @@ class FrozenFactor:
                 self._progress_signature = None
             else:
                 stats['diagonal_calls'] = stats.get('diagonal_calls', 0) + 1
-                stats.update(diagonal_threads=stats['threads'], diagonal_active=True)
-                self.cg_info.update(method='diagonal_omp', threads=stats['threads'], fallback='budget')
+                used = stats.get('actual_threads')
+                stats.update(diagonal_threads=used, diagonal_active=True)
+                self.cg_info.update(method='diagonal_omp', threads=used, fallback='budget')
                 self.cg_iterations += it
                 self.cg_residual = max(self.cg_residual, residual)
                 if progress.is_active():
-                    progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=stats['threads'], adaptive_fallback='budget',
+                    progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=used, adaptive_fallback='budget',
                                       cg_iterations=self.cg_iterations, cg_residual_W=residual)
                 return x
         try:

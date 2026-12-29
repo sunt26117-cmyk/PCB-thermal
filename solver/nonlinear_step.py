@@ -293,14 +293,24 @@ class PicardStepper:
         self._warm_copper = (
             joule is not None and interior is None and hasattr(net, 'mesh') and net.iterative
             and getattr(net.boundary.law, 'raster_k0', None) is not None)
+        large_cpu = False
+        if el.get('large_board_cpu') is True and self._cache_adaptive_matrix:
+            from adaptive.native_amg import large_requested
+            large_cpu = large_requested(data, net.K)
         self._warm_enabled = (
             allow_warm_start and (self._cache_adaptive_matrix or self._warm_copper) and tree_backend is None
             and data.get('runMode') == 'pulse' and el.get('action', 'coupled') == 'coupled'
-            and el.get('thermal_mode') == 'smart' and el.get('fast_pulse_cpu') is True
-            and el.get('transient_backend', 'cpu') == 'cpu' and not el.get('quadtree_gpu'))
+            and el.get('thermal_mode') == 'smart'
+            and (large_cpu or (el.get('fast_pulse_cpu') is True
+                 and el.get('transient_backend', 'cpu') == 'cpu' and not el.get('quadtree_gpu'))))
         self._warm = None
         self._copper_history = ()
         self._probe_slot = None
+        # Only a fixed, unbordered large CPU system may keep a SECOND
+        # preconditioner for event probes. No main history or factor is lent.
+        self._tree_probe_cache = (large_cpu and self._warm_enabled
+                                  and el.get('transient_backend', 'cpu') == 'cpu')
+        self._probe_cpu = None
         self._history_step = None
         self._probing = False
         self._pending_accept = None
@@ -431,6 +441,36 @@ class PicardStepper:
             fvm._close_factor(self._probe_slot[2])
             self._probe_slot = None
 
+    def _keep_tree_probe(self, matrix):
+        import os
+        if os.environ.get('PCB_THERMAL_DISABLE_PROBE_CACHE') == '1':
+            return False
+        # Both hierarchies are already resident. Allow one new stage CSR,
+        # residual/iteration vectors and current-operator validation scratch.
+        required = memory.process_rss_bytes() + 40*matrix.nnz + 144*matrix.shape[0]
+        if not memory.check_desktop_budget('tree_probe_cache', required)[0]:
+            self._accelerator.stats['probe_cache_limited'] = True
+            return False
+        return True
+
+    def _start_tree_probe(self, main, key):
+        if (not self._tree_probe_cache or not main or not main.get('large_board')
+                or main.get('fallback') or not self.system or self.system[4]):
+            return
+        slot = self._probe_slot
+        if slot is not None:
+            if slot[0] == key and self._keep_tree_probe(slot[1]):
+                self._probe_slot = None
+                self.factor_scale, matrix, self.factor = slot
+                self._stage = key, matrix
+                self._probe_cpu = self.factor.native_stats
+                self._accelerator.stats['cpu_probe_hits'] += 1
+                return
+            self._drop_probe()
+        # Use a fresh stats object even when a probe misses or retries in SciPy.
+        self._probe_cpu = dict(large_board=True, threads=main['threads'], calls=0,
+                               setups=0, chebyshev=bool(main.get('chebyshev')))
+
     def _report_backend(self):
         if not progress.is_active():
             return
@@ -496,21 +536,36 @@ class PicardStepper:
         if hasattr(self.net, 'mesh'):
             from adaptive.boundaries import FrozenFactor
             if self.factor is None or self.factor_scale != factor_scale:
-                if getattr(self.factor, 'native', None) is not None:
-                    self.factor.close()
-                self.factor = FrozenFactor(self.net, border)
-                # C/dt + weight*K is often mass dominated at short time steps.
-                # Try cheaper diagonal CG only on a fixed main-step operator.
                 dt, weight = factor_scale
-                self.factor.short_step = (
-                    self._cache_adaptive_matrix and not self._probing and not border
-                    and matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
-                    and 0 < dt * weight <= 5e-4)
-                stats = self.log.get('native_amg')
-                if (not self._probing and not self.factor.short_step and
-                        (not border or (stats and stats.get('schur_border') == border))):
-                    self.factor.native_stats = stats
-                    self.factor.transient_copper = bool(stats and stats.get('variable_copper') and not border)
+                scale = dt * weight
+                stats = self.log.get('native_amg') if not self._probing else self._probe_cpu
+                short = (self._cache_adaptive_matrix and (not self._probing or self._probe_cpu) and not border
+                         and matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
+                         and 0 < scale <= 5e-4)
+                factor = self.factor
+                # Up to an irrelevant scalar, A = C + (dt*weight) K. For
+                # fixed C,K >= 0 and ratios in [1/2,2], the relative spread
+                # versus the original operator is bounded by 2. Keep just
+                # its SPD preconditioner. solve_current always sees today's A.
+                reference = getattr(factor, 'mass_reference', 0.)
+                reuse = (stats and stats.get('step_reuse') and not short and not border
+                         and self._cache_adaptive_matrix and factor is not None
+                         and factor.native_stats is stats and getattr(factor.native, 'changing', False)
+                         and reference > 0 and reference*.5 <= scale <= reference*2.
+                         and not stats.get('fallback'))
+                if reuse:
+                    stats['reused_time_steps'] = stats.get('reused_time_steps', 0) + 1
+                else:
+                    if getattr(factor, 'native', None) is not None:
+                        factor.close()
+                    self.factor = FrozenFactor(self.net, border)
+                    self.factor.short_step = short
+                    self.factor.mass_reference = scale
+                    if (stats and (not short or stats.get('large_board'))
+                            and (not border or stats.get('schur_border') == border)):
+                        self.factor.native_stats = stats
+                        self.factor.transient_copper = bool(not border and
+                            (stats.get('variable_copper') or stats.get('large_board')))
                 self.factor_scale = factor_scale
             iterations = self.factor.cg_iterations
             count, retries = self.factor.count, self.factor.retries
@@ -596,6 +651,12 @@ class PicardStepper:
         saved_system = self.system
         saved_stage = self._stage
         saved_probing = self._probing
+        saved_probe_cpu = self._probe_cpu
+        restore_dc = None
+        if hasattr(getattr(self.joule, 'circuit', None), 'members') or hasattr(
+                getattr(self.joule, 'circuit', None), '_last_voltage'):
+            from adaptive_time import _dc_snapshot
+            restore_dc = _dc_snapshot(self.joule)
         saved_j_power = getattr(self.joule, 'last_power', None) if self.joule is not None else None
         saved_j_drop = getattr(self.joule, 'last_drop', None) if self.joule is not None else None
         try:
@@ -607,7 +668,21 @@ class PicardStepper:
             self._stage = None
             self.factor = None
             self.factor_scale = None
+            self._probe_cpu = None
+            if not saved_probing:
+                self._start_tree_probe(saved_log.get('native_amg'), (dt, weight))
+            setups = self._probe_cpu['setups'] if self._probe_cpu is not None else 0
             trial, _, _ = self._step(before, start, dt, scale, boundary_at, forced, 0, weight)
+            if self._probe_cpu is not None:
+                info = self._accelerator.stats
+                info['cpu_probe_factors'] += self._probe_cpu['setups'] - setups
+                if (self.factor is not None and self._stage is not None
+                        and self.factor_scale == self._stage[0] == (dt, weight)
+                        and self.factor.native_stats is self._probe_cpu
+                        and not self._probe_cpu.get('fallback') and not self.log['subdivisions']
+                        and self._keep_tree_probe(self._stage[1])):
+                    self._drop_probe()
+                    self._probe_slot = self.factor_scale, self._stage[1], self.factor
             if (self._cache_stage and self.interior is None and self._stage is not None
                     and self.factor is not None and not self.system[4] and self.factor_scale == self._stage[0]
                     and self._accelerator.can_keep_probe(self._stage[1])):
@@ -622,6 +697,7 @@ class PicardStepper:
                 if self._probe_slot is None or self._probe_slot[2] is not self.factor:
                     fvm._close_factor(self.factor)
             self._probing = saved_probing
+            self._probe_cpu = saved_probe_cpu
             self.log = saved_log
             self._power_warnings = saved_warnings
             self.on_accept = saved_on_accept
@@ -630,7 +706,9 @@ class PicardStepper:
             self._stage = saved_stage
             if not self.fixed_matrix:
                 self.system = saved_system
-            if self.joule is not None:
+            if restore_dc is not None:
+                restore_dc()
+            elif self.joule is not None:
                 if saved_j_power is not None:
                     self.joule.last_power = saved_j_power
                 if saved_j_drop is not None:
@@ -705,7 +783,7 @@ class PicardStepper:
                 self.log['matrix_reuses'] = self.log.get('matrix_reuses', 0) + 1
             else:
                 self._stage = None
-                adaptive_cache = self._cache_adaptive_matrix and not self._probing
+                adaptive_cache = self._cache_adaptive_matrix and (not self._probing or self._probe_cpu is not None)
                 if (adaptive_cache and border and self.factor_scale != key
                         and (self.log.get('native_amg') or {}).get('schur_border') == border
                         and getattr(self.factor, 'native', None) is not None):
@@ -719,7 +797,8 @@ class PicardStepper:
                 accel = self._accelerator
                 gpu_copper = (not self._probing and not border and getattr(accel, 'extended', False)
                               and accel.enabled and accel.stats.get('variable_copper'))
-                current_csr = gpu_copper or (self.log.get('native_amg') or {}).get('variable_copper')
+                cpu = self.log.get('native_amg') or {}
+                current_csr = gpu_copper or cpu.get('variable_copper') or cpu.get('changing_boundary')
                 matrix = None
                 if self._pattern is not None and not self._probing:
                     from adaptive.pulse_pattern import PatternUnavailable

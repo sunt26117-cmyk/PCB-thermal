@@ -281,7 +281,7 @@ def check_warm_start():
                 electrical=dict(thermal_mode='smart', fast_pulse_cpu=True, bordered_amg_cpu=True))
     k = sp.csr_matrix([[2., -1.], [-1., 2.]])
     power = np.array([1., 0.])
-    assembly = k, np.ones(2), power, np.ones(2), 1, power, None, None, None
+    assembly = k, np.ones(2), power, np.ones(2), 1, power, None, None, None, np.full(2, 25.)
     original = FrozenFactor._cg
     seeds, log = [], stats(1)
 

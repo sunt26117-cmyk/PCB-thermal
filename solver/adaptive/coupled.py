@@ -437,8 +437,9 @@ def prepare(problem, d, circuit, info, artwork):
     stage('hotspots', '构建四叉树、平衡网格并检查铜岛')
     el = d.get('electrical') or {}
     kernels = None
-    if (el.get('transient_backend') == 'cpu' and el.get('fast_pulse_cpu') is True
-            and el.get('thermal_mode') == 'smart' and d.get('runMode') == 'pulse'
+    if ((el.get('large_board_cpu') is True or
+         (d.get('runMode') == 'pulse' and el.get('transient_backend') == 'cpu' and el.get('fast_pulse_cpu') is True))
+            and el.get('thermal_mode') == 'smart' and d.get('runMode') in ('pulse', 'steady')
             and el.get('action', 'coupled') == 'coupled' and shared_topology is not None):
         from pcbthermal.native_raster import desktop_kernels
         kernels = desktop_kernels()
@@ -533,6 +534,16 @@ def prepare(problem, d, circuit, info, artwork):
             info.setdefault('notes', []).append(f'内存预算限制，过孔局部加密实际额外等级为 {mesh.extra_level}')
     stage('budget', '计算共享边铜宽并装配热矩阵')
     net = CoupledNetwork(problem, mesh, iterative, (info['ny'], info['nx']))
+    if (not iterative and solver == 'auto' and cg_est < limit and el.get('large_board_cpu') is True
+            and not enclosed and not path_count and not d.get('heatsinkBlocks')):
+        # Restored CPU projects need not have the older fast_pulse_cpu switch
+        # set. Prefer the reusable native hierarchy only after the real matrix
+        # and its memory budget are known. The solver probe uses this path too.
+        from .native_amg import prefer_large_pulse
+        if prefer_large_pulse(d, net.K):
+            net.iterative, net.factor = True, JacobiCG
+            estimate = cg_est
+            meta.update(solver='cg', auto_reason='large_pulse_amgcl')
     stage('assembly', '映射边界与器件热源')
     net.attach_boundary(d, pads)
     unit, probes = _ports(net, d, info)

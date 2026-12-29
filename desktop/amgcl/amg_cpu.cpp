@@ -24,6 +24,12 @@
 #error OpenMP required
 #endif
 namespace {
+// Mirrors the absolute native limits in solver/adaptive/native_amg.py.
+// The host checks the selected route and process memory before calling us.
+constexpr int max_rows = 3000000;
+constexpr int max_nnz = 24000000;
+thread_local int measured_team = 0;
+
 struct ThreadScope {
     int old = omp_get_max_threads();
     explicit ThreadScope(int n) { omp_set_num_threads(n); }
@@ -158,7 +164,8 @@ bool overlaps(const void *a, size_t an, const void *b, size_t bn) {
 
 static void* build(int n,const int *ptr,const int *col,const double *val,int threads,bool polynomial) noexcept {
     try {
-        if (n<=0 || !ptr || !col || !val || ptr[0]!=0 || threads<1 || threads>64)
+        if (n<=0 || n>max_rows || !ptr || !col || !val || ptr[0]!=0 ||
+            ptr[n]<n || ptr[n]>max_nnz || threads<1 || threads>64)
             return nullptr;
         for(int i=0;i<n;++i) {
             if(ptr[i]>=ptr[i+1] || ptr[i+1]>ptr[n]) return nullptr;
@@ -185,7 +192,10 @@ void* create_chebyshev(int n,const int *ptr,const int *col,const double *val,int
     return build(n,ptr,col,val,threads,true);
 }
 
+int last_team_threads() noexcept { return measured_team; }
+
 int solve(void *handle,const double *rhs,double *x) noexcept {
+    measured_team = 0;
     try {
         if(!handle || !rhs || !x || rhs==x) return -1;
         auto& h = *static_cast<Handle*>(handle);
@@ -196,6 +206,19 @@ int solve(void *handle,const double *rhs,double *x) noexcept {
         auto y = amgcl::make_iterator_range(x,x+h.n);
         auto [iters,err] = h.solver(b,y);
         if(!std::isfinite(err)) return -2;
+        // Capture the actual team, even when the OpenMP runtime dynamically
+        // caps it below the requested size. Do not infer it from the host CPU.
+        int failed = 0, team = 0;
+        const int n = h.n;
+        #pragma omp parallel reduction(|:failed)
+        {
+            #pragma omp master
+            { team = omp_get_num_threads(); }
+            #pragma omp for
+            for (int i=0; i<n; ++i) if (!std::isfinite(x[i])) failed = 1;
+        }
+        measured_team = team;
+        if (failed) return -2;
         return static_cast<int>(iters);
     } catch (...) { return -3; }
 }
@@ -218,10 +241,11 @@ struct Diagonal {
 // Borrow the caller's current CSR for one solve. With no hierarchy only five
 // length-n vectors are allocated (inverse diagonal and AMGCL CG's r,s,p,q).
 int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const int *col,
-                  const double *val, const double *rhs, double *x) noexcept {
+                  const double *val, const double *rhs, double *x, bool trial=false) noexcept {
+    measured_team = 0;
     try {
         if (!ptr || !col || !val || !rhs || !x || count<1 || count>64 ||
-            n<1 || n>700000 || nnz<n || nnz>6000000) return -1;
+            n<1 || n>max_rows || nnz<n || nnz>max_nnz) return -1;
         if (reinterpret_cast<std::uintptr_t>(ptr)%alignof(int) ||
             reinterpret_cast<std::uintptr_t>(col)%alignof(int) ||
             reinterpret_cast<std::uintptr_t>(val)%alignof(double) ||
@@ -242,11 +266,13 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
             return -1;
         ThreadScope threads(count);
         Diagonal diagonal(h ? 0 : n);
-        int invalid = 0;
+        int invalid = 0, team = 0;
         double largest=0., asymmetry=0.;
         #pragma omp parallel reduction(|:invalid)
         {
             double local_max=0., local_error=0.;
+            #pragma omp master
+            { team = omp_get_num_threads(); }
             #pragma omp for
             for (int i=0; i<n; ++i) {
                 bool has_diag=false;
@@ -288,6 +314,7 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
                 asymmetry=std::max(asymmetry,local_error);
             }
         }
+        measured_team = team;
         if (invalid || asymmetry>1e-12*largest) return -5;
         // The AMGCL tuple adapter stores sizes and iterators inline and enables
         // the native OpenMP sparse operations. It neither owns nor copies CSR.
@@ -296,9 +323,11 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
                                           amgcl::make_iterator_range(val,val+nnz));
         auto b=amgcl::make_iterator_range(rhs,rhs+n);
         auto y=amgcl::make_iterator_range(x,x+n);
+        auto limits = parameters(false).solver;
+        if (trial) limits.maxiter = 40;
         const auto [iters,err]= h ? h->solver(A,b,y) :
-            amgcl::solver::cg<Backend>(n,parameters(false).solver)(A,diagonal,b,y);
-        if (!std::isfinite(err) || iters>=5000) return -2;
+            amgcl::solver::cg<Backend>(n,limits)(A,diagonal,b,y);
+        if (!std::isfinite(err) || iters>=limits.maxiter) return -2;
         double r2=0., b2=0.;
         #pragma omp parallel for reduction(+:r2,b2)
         for (int i=0; i<n; ++i) {
@@ -328,4 +357,11 @@ int solve_current(void *handle,int n,int nnz,const int *ptr,const int *col,
 int solve_diagonal(int threads,int n,int nnz,const int *ptr,const int *col,
                    const double *val,const double *rhs,double *x) noexcept {
     return solve_checked(nullptr,threads,n,nnz,ptr,col,val,rhs,x);
+}
+
+// Match FrozenFactor's bounded Jacobi trial before constructing a hierarchy.
+// A failed trial discards x and solves the very same step again using AMG.
+int solve_diagonal_short(int threads,int n,int nnz,const int *ptr,const int *col,
+                         const double *val,const double *rhs,double *x) noexcept {
+    return solve_checked(nullptr,threads,n,nnz,ptr,col,val,rhs,x,true);
 }
