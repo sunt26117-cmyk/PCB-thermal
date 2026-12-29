@@ -9,6 +9,39 @@ from unittest.mock import patch
 import app_desktop as app
 
 
+def reveal_options(page):
+    page.locator('[data-rail=electrical]').click()
+    page.locator('#elSolverAdvanced').evaluate("""el => {
+        document.getElementById('secElectrical').open = true;
+        el.open = true;
+    }""")
+
+
+def check_pulse(page, response, current, precision, fast_cpu):
+    assert response.ok, response.text()
+    page.wait_for_function("document.getElementById('workProgress').hidden", timeout=30000)
+    payload = response.request.post_data_json
+    cfg = payload['electrical']
+    assert payload['runMode'] == 'pulse' and payload['heat'] == 2 and cfg['current_A'] == current
+    assert cfg['thermal_mode'] == 'smart' and cfg['transient_backend'] == 'cpu'
+    assert cfg['large_board_cpu'] is True and cfg['auto_time_step'] is True
+    assert cfg.get('fast_pulse_cpu', False) is fast_cpu, cfg
+    assert cfg['adaptive_mesh'].get('solver', 'auto') == ('cg' if fast_cpu else 'auto'), cfg
+    assert cfg.get('fast_auto_step', False) is (precision != 'standard'), cfg
+    assert cfg.get('quick_estimate', False) is (precision == 'estimate'), cfg
+    # Match the desktop bridge's uint32LE length and JSON, excluding field data.
+    frame = response.body()
+    result = json.loads(frame[4:4 + int.from_bytes(frame[:4], 'little')])
+    assert result['electrical']['thermal_mesh'] == 'quadtree'
+    assert result['electrical']['adaptive_mesh']['solver'] == ('cg' if fast_cpu else 'direct')
+    clock = result['nonlinear_log']['transient']['auto_time_step']
+    target_k = {'standard': 0.01, 'fast': 0.025, 'estimate': 0.075}[precision]
+    assert clock['steps'] > 0 and clock['target_K'] == target_k, clock
+    for host in ('#electricalResultHost', '#logHost'):
+        text = page.locator(host).text_content()
+        assert '自动时间步' in text and f'{target_k} K' in text and '超目标' in text, text[:500]
+
+
 def cold_request(page, url):
     """Hold desktop discovery until a saved project has already started a solve."""
     pending, requests = [], []
@@ -17,12 +50,12 @@ def cold_request(page, url):
             if request.url.endswith('/api/solve/run') else None)
     page.goto(url, wait_until='domcontentloaded')
     page.wait_for_function('window.__DESKTOP_HOST__ && !window.__NATIVE_DESKTOP__')
-    # No large_board_cpu key, as in projects from before the new solver option.
+    # No solver or acceleration keys. Restored projects should keep automatic
+    # selection and the standard time target even on a capable desktop.
     board = dict(w=48, h=32, layers=2, sources=[], probes=[], pads=[], cell=2,
                  runMode='pulse', heat=2, cool=0, steps=4,
                  electrical=dict(enabled=True, action='coupled', current_A=7,
                      thermal_mode='smart', transient_backend='cpu', auto_time_step=True,
-                     fast_pulse_cpu=True, fast_auto_step=True,
                      rects=[dict(layer=1, x_mm=24, y_mm=16, w_mm=24, h_mm=2)],
                      ports=[dict(role=role, layer=1, x_mm=x, y_mm=16, w_mm=1, h_mm=1)
                             for role, x in [('in', 13), ('out', 35)]]))
@@ -46,19 +79,30 @@ def cold_request(page, url):
     with page.expect_response('**/api/solve/run', timeout=30000) as call:
         pending.pop().continue_()
     page.unroute('**/api/native-info')
-    assert call.value.ok, call.value.text()
-    page.wait_for_function(idle, timeout=30000)
+    check_pulse(page, call.value, 8, 'standard', False)
     assert len(requests) == 1, len(requests)
-    payload = requests[0]
-    cfg = payload['electrical']
-    assert payload['heat'] == 2 and cfg['current_A'] == 8 and cfg['transient_backend'] == 'cpu'
-    assert all(cfg.get(key) is True for key in
-               ('large_board_cpu', 'fast_pulse_cpu', 'auto_time_step', 'fast_auto_step')), cfg
-    assert cfg['adaptive_mesh']['solver'] == 'cg'
-    for target in ('#electricalResultHost', '#logHost'):
-        text = page.locator(target).text_content()
-        assert '自动时间步' in text and '0.025 K' in text and '超目标' in text, text[:500]
-    print('PASS cold solve waits for capabilities, cancels superseded inputs and reports actual auto steps')
+    assert page.locator('#elLargeBoardCpu').is_checked()
+    assert page.locator('#elAdaptiveSolver').input_value() == 'auto'
+    assert page.locator('#elFastAutoStep').input_value() == 'standard'
+    print('PASS cold solve waits for capabilities, cancels superseded inputs and preserves auto and standard defaults')
+
+    # The pre-selector boolean still means fast; estimate needs a separate
+    # choice. Run both through the real solve endpoint and the result views.
+    board['electrical'].update(fast_pulse_cpu=True, fast_auto_step=True)
+    page.locator('#fileOpenProject').set_input_files(dict(
+        name='old-fast.json', mimeType='application/json', buffer=json.dumps(board).encode()))
+    page.locator('#plDiscard').click()  # discard the unsaved change from 7 A to 8 A
+    page.wait_for_function("document.getElementById('inElCurrent').value === '7'")
+    reveal_options(page)
+    precision = page.locator('#elFastAutoStep')
+    assert precision.input_value() == 'fast'
+    for mode in ('fast', 'estimate'):
+        if mode == 'estimate':
+            precision.select_option(mode)
+        with page.expect_response('**/api/solve/run', timeout=30000) as call:
+            start.click()
+        check_pulse(page, call.value, 7, mode, True)
+    print('PASS restored fast and selected estimate requests and reported time targets')
 
 
 def exercise(page, out):
@@ -71,28 +115,24 @@ def exercise(page, out):
             el.dispatchEvent(new Event('change', {bubbles:true}));
         }""", str(value))
 
-    def reveal():
-        control('elSolverAdvanced').evaluate("""el => {
-            const section = document.getElementById('secElectrical');
-            section.open = true;
-            el.open = true;
-        }""")
-
     page.wait_for_function("window.__NATIVE_DESKTOP__ && !document.getElementById('btnEcu').disabled")
     change('selRunMode', 'pulse')
     change('inHeatS', 2)
     page.locator('[data-solve-mode=coupled]').click()
     change('elThermalMode', 'smart')
-    reveal()
+    reveal_options(page)
     control('elTransientBackend').select_option('cpu')
     assert control('elLargeBoardCpu').is_checked() and control('elFastPulseCpu').is_checked()
     control('elAutoStep').check()
-    assert not control('elFastAutoStep').is_checked()
-    control('elFastAutoStep').check()
-    assert '0.025' in control('elTimeStepHint').inner_text()
+    precision = control('elFastAutoStep')
+    assert precision.input_value() == 'standard' and '0.01 K' in control('elTimeStepHint').inner_text()
+    for mode, target in [('fast', '0.025 K'), ('estimate', '0.075 K')]:
+        precision.select_option(mode)
+        assert target in control('elTimeStepHint').inner_text()
     control('elRejectStep').check()
-    assert control('elFastAutoStep').is_disabled() and not control('elFastAutoStep').is_checked()
+    assert precision.is_disabled() and precision.input_value() == 'standard'
     control('elRejectStep').uncheck()
+    assert precision.is_enabled() and precision.input_value() == 'standard'
     control('elLargeBoardCpu').uncheck()
     control('elLargeBoardCpu').check()
     control('elLargeBoardPanel').scroll_into_view_if_needed()
@@ -119,7 +159,7 @@ def exercise(page, out):
     assert control('elGpuSolver').input_value() == 'cudss'
     assert not control('elLargeAmgxPanel').is_visible()
     page.locator('[data-solve-mode=ampacity]').click()
-    reveal()
+    reveal_options(page)
     assert not control('elLargeBoardPanel').is_visible()
     assert not control('elTreeGpuPanel').is_visible()
 

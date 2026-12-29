@@ -90,7 +90,11 @@ def large_cpu_payload(archive):
 
 def large_cpu(base, headers, info, destination):
     board = Path(__file__).resolve().parents[1] / 'fixtures/gerber/Gerber_无刷驱动_2026-12-25.zip'
-    assert info['capabilities']['large_board_cpu'], 'No multi-threaded native CPU team available'
+    caps = info['capabilities']
+    if caps.get('large_board_cpu') is not True:
+        raise RuntimeError('No multi-threaded native CPU team available')
+    if caps.get('block_border_cpu') is not True:
+        raise RuntimeError('Frozen launcher did not detect the AMGCL solve_border_current entry point')
     archive, _ = solve(base, headers, 'archive', board.read_bytes(), 90)
     payload = large_cpu_payload(archive)
     start = time.monotonic()
@@ -102,6 +106,7 @@ def large_cpu(base, headers, info, destination):
     acceleration = log['acceleration']
     mesh = electrical['adaptive_mesh']
     summary = dict(case='BLDC 100 mm VIN 8 A', heat_s=payload['heat'], wall_s=elapsed,
+                   large_board_cpu=caps['large_board_cpu'], block_border_cpu=caps['block_border_cpu'],
                    selection={k: mesh.get(k) for k in ('solver', 'auto_reason', 'budget_fallback',
                                                         'auto_cpu_skip', 'auto_cpu_limit')},
                    native_amg=stats, acceleration=acceleration, clock=log['auto_time_step'],
@@ -183,6 +188,8 @@ def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None):
 
 
 if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('EXE verification requires Python assertions enabled')
     # A redirected Windows stdout may be cp1252 even when native-info is
     # UTF-8. Do not turn a successful solve into a log encoding failure.
     if hasattr(sys.stdout, 'reconfigure'):

@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import sysconfig
 from zipfile import ZIP_DEFLATED, ZipFile
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +36,7 @@ CAD_LIBS = 'cadquery_ocp_novtk.libs/'
 CAD_EXTENSION = 'OCP/OCP.cp312-win_amd64.pyd'
 CAD_NOTICE = 'licenses/CAD-NOTICES.md'
 ADDON_ROOT = 'pcb-thermal-gpu'
+HASH_CHUNK = 1 << 20
 
 
 def gpu_files(cuda_root):
@@ -61,6 +64,43 @@ def cad_files(cad_root):
         if not path.is_file():
             raise FileNotFoundError(path)
     return files
+
+
+def archive_sha256(exe, archive, entry):
+    """Hash one PyInstaller 6 CArchive member without materializing a large CUDA DLL."""
+    # CArchiveReader.extract() reads the entire compressed and expanded payload.
+    # Reuse its PKG base offset and TOC, bounding both input and output per call.
+    offset, remaining, expected, compressed, _ = archive.toc[entry]
+    start = getattr(archive, '_start_offset', None)
+    if not isinstance(start, int) or start < 0 or compressed not in (0, 1):
+        raise RuntimeError(f'Unsupported CArchive layout for {entry}')
+    decoder = zlib.decompressobj() if compressed else None
+    digest = hashlib.sha256()
+    size = 0
+    with exe.open('rb') as stream:
+        stream.seek(start + offset)
+        while remaining or (decoder and decoder.unconsumed_tail):
+            if decoder and decoder.unconsumed_tail:
+                data = decoder.unconsumed_tail
+            else:
+                data = stream.read(min(remaining, HASH_CHUNK))
+                if not data:
+                    raise RuntimeError(f'Truncated archive entry: {entry}')
+                remaining -= len(data)
+            if decoder:
+                try:
+                    data = decoder.decompress(data, HASH_CHUNK)
+                except zlib.error as error:
+                    raise RuntimeError(f'Corrupt compressed archive entry: {entry}') from error
+                if decoder.unused_data or (decoder.eof and remaining):
+                    raise RuntimeError(f'Trailing data in compressed archive entry: {entry}')
+            size += len(data)
+            if size > expected:
+                raise RuntimeError(f'Expanded archive entry exceeds declared size: {entry}')
+            digest.update(data)
+    if size != expected or (decoder and not decoder.eof):
+        raise RuntimeError(f'Incomplete archive entry: {entry}')
+    return digest.hexdigest()
 
 
 def verify_exe(exe, amgcl_root, nvidia, cad=None):
@@ -95,7 +135,13 @@ def verify_exe(exe, amgcl_root, nvidia, cad=None):
         archived_size = archive.toc[entry][2]
         if archived_size != path.stat().st_size:
             raise RuntimeError(f'Archive entry size differs from source for {name}')
-        if not name.startswith('nvidia/') and archive.extract(entry) != path.read_bytes():
+        if name in GPU_DLLS:
+            digest = archive_sha256(exe, archive, entry)
+            with path.open('rb') as source:
+                if digest != hashlib.file_digest(source, 'sha256').hexdigest():
+                    raise RuntimeError(f'Archive SHA-256 differs from source for {name}')
+            print(f'Verified NVIDIA SHA-256 {digest}  {name}', flush=True)
+        elif archive.extract(entry) != path.read_bytes():
             raise RuntimeError(f'Archive entry differs from source for {name}')
     print(f'{exe} | {exe.stat().st_size:,} bytes | {len(archived_nvidia)} NVIDIA entries | '
           f'{len(archived_cad)} verified CAD entries', flush=True)

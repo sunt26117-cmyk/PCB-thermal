@@ -131,8 +131,11 @@ def exercise(page, base, step, evidence):
         info = request.value.json()
         ready_s = monotonic() - started
         assert info['native'] and info['capabilities']['cad'] is True
+        assert info['capabilities'].get('block_border_cpu') is True, 'Missing frozen AMGCL enclosure solver'
         page.wait_for_function("""window.__NATIVE_DESKTOP__ && window.__SOLVER_CAPS__?.cad === true
                                 && !document.querySelector('#btnEcu').disabled""", timeout=120000)
+        block = page.evaluate("window.__SOLVER_CAPS__.block_border_cpu")
+        assert block is True, 'The UI did not receive the native enclosure solver capability'
         page.locator('#btnEcu').click()
         with page.expect_response(lambda r: r.url.endswith('/api/solve/ecu-step'), timeout=120000) as call:
             page.locator('#ecuFile').set_input_files(step)
@@ -166,7 +169,7 @@ def exercise(page, base, step, evidence):
         layers = check_layers(page, evidence)
         assert not errors, errors
         return dict(backend=info['backend'], bundled_amgcl=info['capabilities']['amgcl'],
-                    amgcl_status=info['capabilities']['amgcl_status'],
+                    amgcl_status=info['capabilities']['amgcl_status'], block_border_cpu=block,
                     ui_native_ready_s=ready_s, peak_C=peak, **layers)
     except Exception:
         print('Browser errors', errors)
