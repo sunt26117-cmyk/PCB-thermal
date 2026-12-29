@@ -23,16 +23,21 @@ from verify_amgx_backend import emulate
 def check_cpu_diagnostics():
     from adaptive import native_amg
     current = SimpleNamespace(solve_current=object(), solve_diagonal_short=object(), last_kernel_threads=object())
+    with_block = SimpleNamespace(**vars(current), solve_border_current=object())
     profiles = [dict(threads=2, available=4, native_threads=0, raster_threads=2),
                 dict(threads=1, available=4, native_threads=0, raster_threads=1)]
     for idx, profile in enumerate(profiles):
-        with patch.object(app, 'cpu_profile', return_value=profile), \
-                patch.object(native_amg, '_load_library', return_value=current):
-            caps = app.solver_capabilities()
-            assert caps['amgcl'] and caps['amgcl_status'] == 'ready' and caps['large_board_cpu'] == (idx == 0)
+        for lib in (current, with_block):
+            with patch.object(app, 'cpu_profile', return_value=profile), \
+                    patch.object(native_amg, '_load_library', return_value=lib) as load:
+                caps = json.loads(json.dumps(app.solver_capabilities()))
+                load.assert_called_once_with()
+                assert caps['amgcl'] and caps['amgcl_status'] == 'ready' and caps['large_board_cpu'] == (idx == 0)
+                assert caps['block_border_cpu'] is (idx == 0 and lib is with_block)
     with patch.object(native_amg, '_load_library', return_value=SimpleNamespace(solve_current=object())):
         caps = app.solver_capabilities()
         assert caps['amgcl'] and caps['amgcl_status'] == 'legacy' and not caps['large_board_cpu']
+        assert caps['block_border_cpu'] is False
     for code in (126, 127, 193, 1114):
         dependency = OSError('Windows DLL loader error')
         dependency.winerror = code
@@ -46,6 +51,7 @@ def check_cpu_diagnostics():
                 assert app._amgcl_status() == 'load_failed'
     with patch.object(native_amg, '_load_library', side_effect=OSError('no library')):
         assert app._amgcl_status() == 'missing'
+        assert app.solver_capabilities()['block_border_cpu'] is False
 
 
 def check_webview():

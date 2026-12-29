@@ -35,6 +35,28 @@ function largeBoardThreads(caps) {
     (caps.cpus >= 2 && caps.cpu?.threads >= 2 && caps.cpu.raster_threads === 2 ? 2 : 0);
 }
 
+// Form eligibility only. Keep a manually cleared enclosure option editable.
+// The assembled matrix and the dedicated block budget are checked at probe time.
+function variableEnclosureCandidate(project, caps) {
+  const el = project.electrical;
+  if (!el?.enabled || el.action !== 'coupled' || el.thermal_mode !== 'smart'
+      || project.runMode !== 'pulse' || el.transient_backend !== 'cpu' || el.quadtree_gpu
+      || el.large_board_cpu === false || el.cpu_opt_out?.includes('fast_pulse_cpu')
+      || !largeBoardThreads(caps) || fixedTreeCoefficients(project)
+      || project.heatsinkBlocks?.some(block => block.dynamic && block.pads?.length)) return 0;
+  if (project.ecu?.enabled === true) return 1;
+  return ['metal', 'plastic'].includes(project.environment?.mode) ? 3 : 0;
+}
+
+export function variableEnclosureBorder(project, caps) {
+  return caps?.block_border_cpu === true ? variableEnclosureCandidate(project, caps) : 0;
+}
+
+export function enclosureUpgradeHint(project, caps) {
+  return caps?.block_border_cpu !== true && variableEnclosureCandidate(project, caps)
+    ? '当前桌面版未报告外壳分块求解接口，请更换最新版桌面完整版。' : '';
+}
+
 // Reports can come from saved projects. Only display known CPU policy keys.
 const threadVariables = ['PCB_THERMAL_CPU_THREADS', 'OMP_THREAD_LIMIT', 'OMP_NUM_THREADS',
   'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS'];
@@ -194,12 +216,27 @@ export function recommendSolver(project, probe, caps = {}) {
     const canUseSchur = canUseAmg && cpu.bordered_amg_cpu && probe.solver === 'cg' && probe.bordered === true
       && probe.schur_border === schurBorderForProject(project) && probe.nodes - probe.schur_border >= 100_000;
     const canUseBare = canUseAmg && !bordered && probe.bordered === false;
+    const block = variableEnclosureBorder(project, caps);
+    const upgrade = enclosureUpgradeHint(project, caps);
+    // Cauer and distributed wall nodes may also be present in the full matrix.
+    const boardRows = probe.board_nodes;
+    const canUseBlock = large && block && Number.isInteger(boardRows)
+      && boardRows >= 650_000 && boardRows + block <= probe.nodes
+      && !fixed && probe.bordered === true && probe.solver === 'cg'
+      && probe.block_border === block && !probe.schur_border && probe.block_budget_ok === true
+      && probe.block_required_bytes > 0 && probe.block_required_bytes <= probe.budget_bytes
+      && probe.amgcl_budget_ok === true;
     settings.adaptive_solver = probe.solver;
     title = `CPU · ${adaptiveLabels[probe.solver]}`;
     reason = probe.solver === 'cg' ? '四叉树直接分解的内存需求较高，采用 CG 迭代。' :
       probe.solver === 'direct' ? '四叉树直接分解的估算内存符合当前预算。' :
         '由四叉树内存守卫选择直接法或 CG 迭代法。';
-    if (large && !bordered && (smartPulse || (steady && fixed)) && probe.solver === 'cg'
+    if (canUseBlock) {
+      title = `仅 CPU · 大板 AMGCL ${largeBoardThreads(caps)} 线程 · 分块预条件 PCG`;
+      reason = `PCG 求解当前完整热矩阵。PCB 部分用 AMGCL，${block === 1 ? 'STEP 外壳的空气节点' : '外壳的 3 个边界节点'}单独分解作为预条件。`
+        + '初算通过分块内存检查，求解时复核实际内存和全矩阵残差。';
+      settings.bordered_amg_cpu = true;
+    } else if (large && !bordered && (smartPulse || (steady && fixed)) && probe.solver === 'cg'
         && probe.amgcl_budget_ok === true) {
       title = `CPU · 大板 AMGCL ${largeBoardThreads(caps)} 线程`;
       reason = `${probe.nodes.toLocaleString('zh-CN')} 个热节点，${probe.nnz.toLocaleString('zh-CN')} 个非零元，初算通过多核建层预算。`;
@@ -219,10 +256,21 @@ export function recommendSolver(project, probe, caps = {}) {
         reason += (largeCpuSkip(probe) || '大板 AMGCL 需要 CG 迭代法') + '。';
       } else if (steady && (!fixed || bordered)) {
         reason += '大板稳态多核要求固定热矩阵且无附加边界节点。';
+      } else if (upgrade) {
+        reason += upgrade;
+      } else if (block && boardRows < 650_000) {
+        reason += '外壳分块求解要求 PCB 本体至少 65 万行。';
+      } else if (block && probe.block_border === block && probe.block_budget_ok === false) {
+        const size = probe.block_required_bytes > 0 && probe.budget_bytes > 0
+          ? `（预计 ${formatBytes(probe.block_required_bytes)}，预算 ${formatBytes(probe.budget_bytes)}）` : '';
+        reason = `外壳分块预条件内存不足${size}。求解时复查预算，必要时回退常规 CPU。`;
       } else if (probe.amgcl_budget_ok === false) {
         const size = probe.amgcl_required_bytes > 0 && probe.budget_bytes > 0
           ? `（预计 ${formatBytes(probe.amgcl_required_bytes)}，预算 ${formatBytes(probe.budget_bytes)}）` : '';
         reason = `大板多核建层内存不足${size}。求解时复查预算，必要时回退常规 CPU。`;
+      } else if (bordered && !fixed) {
+        reason += block ? '分块预条件 PCG 为候选，需复核外壳节点和分块内存预算。'
+          : '变系数外壳分块求解需选择「仅 CPU」及大板多核，且无动态散热块。';
       } else if (bordered) {
         reason += '存在附加边界节点，求解时复查 Schur 补条件。';
       }
@@ -382,6 +430,7 @@ export function adaptiveSolverLabel(prog) {
   const threads = reportedThreads(prog.native_threads);
   if (solver === 'cg+amgcl') return `CG + AMGCL（${prog.variable_copper ? '温变铜，' : ''}${threads}）`;
   if (solver === 'cg+amgcl+schur') return `CG + AMGCL + Schur 补（${threads}）`;
+  if (solver === 'cg+amgcl+block') return `AMGCL 分块预条件 PCG（${threads}）`;
   if (solver === 'cg+diagonal_omp') return `低内存 Jacobi PCG（${threads}）`;
   if (solver === 'cg+short_omp') return `短步 Jacobi PCG（${threads}）`;
   if (solver === 'cg+jacobi') return 'CG + Jacobi（单线程）';
@@ -422,7 +471,7 @@ export function adaptiveResultSolver(el) {
   const preconditioner = el?.cg_preconditioner;
   const prog = { adaptive_solver: `cg+${preconditioner?.method}`, adaptive_fallback: preconditioner?.fallback,
     native_threads: preconditioner?.threads };
-  const method = ['diagonal_omp', 'amg', 'jacobi', 'amgcl', 'amgcl+schur'].includes(preconditioner?.method)
+  const method = ['diagonal_omp', 'amg', 'jacobi', 'amgcl', 'amgcl+schur', 'amgcl+block'].includes(preconditioner?.method)
     ? adaptiveSolverLabel(prog) : 'CG 迭代法';
   const it = el?.cg_iterations != null ? ` · CG ${el.cg_iterations} 次` : '';
   const residual = el?.cg_max_residual_W != null ? ` · 残差 ${fmtResidualW(el.cg_max_residual_W)}` : '';
@@ -437,6 +486,11 @@ export function actualAmgSmoother(runs) {
   return built ? '二阶切比雪夫' : '';
 }
 
+function acceptedBlockCalls(run) {
+  return [1, 3].includes(run.block_border) && !run.schur_border && Number.isInteger(run.block_calls)
+    && run.block_calls > 0 && run.block_calls <= run.calls ? run.block_calls : 0;
+}
+
 export function actualAmgRoute(runs) {
   // A coupled pulse shares its native counters with the steady reference.
   // Per-method minima from the whole run cannot establish the main-step team.
@@ -445,10 +499,12 @@ export function actualAmgRoute(runs) {
       || !(run.calls || run.short_calls || run.diagonal_calls)) return describeNativeRuns(runs);
 
   const sampled = run.main_team_samples > 0;
+  const blocks = acceptedBlockCalls(run);
   const main = {
     ...run,
     calls: run.calls - run.steady_calls,
     schur_calls: Math.max(0, (run.schur_calls || 0) - run.steady_calls),
+    block_calls: Math.max(0, blocks - run.steady_calls),
     team_samples: run.main_team_samples,
     min_observed_threads: sampled && run.main_min_observed_threads,
     actual_threads: undefined,
@@ -463,8 +519,9 @@ export function actualAmgRoute(runs) {
     const request = valid && Number.isInteger(run.threads) && minimum < run.threads ? `，请求 ${run.threads} 线程` : '';
     return `线程采样 ${count} 次${request}` + (valid ? `，最低 ${minimum} 线程` : '');
   };
+  const steadyMethod = blocks >= run.steady_calls ? ' 分块预条件 PCG' : '';
   const steady = run.steady_calls > 0
-    ? `稳态参考 AMGCL ${run.steady_calls} 次（${sampleLabel(run.steady_team_samples, run.steady_min_observed_threads)}）` : '';
+    ? `稳态参考 AMGCL${steadyMethod} ${run.steady_calls} 次（${sampleLabel(run.steady_team_samples, run.steady_min_observed_threads)}）` : '';
   return [steady, `主瞬态（${sampleLabel(main.team_samples, main.min_observed_threads)}）`,
     describeNativeRuns([main])].filter(Boolean).join(' · ');
 }
@@ -498,7 +555,7 @@ function nativeFallbackReason(run) {
     allocation: '内存分配失败',
     schur_residual: '全矩阵残差或热平衡未通过校验',
     schur_size: '边界或矩阵规模不适用',
-    schur_variable_operator: '附加边界节点的 Schur 补要求固定热边界和铜热导率',
+    schur_variable_operator: '未满足外壳分块求解条件，Schur 补要求固定热边界和铜热导率',
     steady_border: '稳态附加边界节点',
     steady_variable_operator: '稳态热矩阵随温度变化',
     steady_size: '超出大板多核矩阵范围',
@@ -509,6 +566,7 @@ function nativeFallbackReason(run) {
   if (raw === 'AMGCL solve rejected (-6)') return known.true_residual;
   if (raw === 'AMGCL solve rejected (-2)') return known.convergence;
   if (raw === 'AMGCL hierarchy rejected') return known.hierarchy;
+  if (raw === 'enclosure block or operator size unsupported') return '热矩阵规模或外壳节点数不适用';
   if (raw.startsWith('AMGCL solution rejected')) return known.solution_rejected;
   if (/budget/i.test(raw)) return known.memory_budget;
   if (/residual or balance/i.test(raw)) return known.schur_residual;
@@ -526,11 +584,14 @@ function describeNativeRuns(runs) {
   if (accelerated) {
     const calls = runs.reduce((sum, run) => sum + (run.calls || 0), 0);
     const schur = runs.reduce((sum, run) => sum + (run.schur_calls || 0), 0);
-    const threads = accelerated.team_source ? accelerated.amg_threads : accelerated.actual_threads;
-    parts.push(`AMGCL ${reportedThreads(threads)}`, schur === calls ? `Schur 补 ${calls} 次` : `${calls} 次`);
+    const blocks = runs.reduce((sum, run) => sum + acceptedBlockCalls(run), 0);
+    const threads = accelerated.amg_threads ?? (accelerated.team_source ? undefined : accelerated.actual_threads);
+    const method = blocks === calls ? '分块预条件 PCG ' : schur === calls ? 'Schur 补 ' : '';
+    parts.push(`AMGCL ${reportedThreads(threads)}`, `${method}${calls} 次`);
     const copper = runs.find(run => run.variable_copper === true && run.calls > 0);
     if (copper) parts.push((copper.team_source ? copper.amg_threads : copper.actual_threads) > 1 ? '温变铜多核' : '温变铜');
     if (schur > 0 && schur < calls) parts.push(`其中 Schur 补 ${schur} 次`);
+    if (blocks > 0 && blocks < calls) parts.push(`其中分块预条件 PCG ${blocks} 次`);
     parts.push(actualAmgSmoother(runs));
   }
   if (diagonal) {
@@ -552,7 +613,8 @@ function describeNativeRuns(runs) {
     ? `AMGCL 因内存不足暂停 ${pauses} 次，恢复 ${resumed} 次`
     : `内存紧张降级 ${pauses} 次，恢复多核 ${resumed} 次`);
   if (failed) {
-    const method = failed.variable_copper === true ? '温变铜多核' : failed.schur_border > 0 ? 'Schur 补' : 'AMGCL ';
+    const method = [1, 3].includes(failed.block_border) ? '分块预条件 PCG '
+      : failed.variable_copper === true ? '温变铜多核' : failed.schur_border > 0 ? 'Schur 补' : 'AMGCL ';
     const why = nativeFallbackReason(failed);
     parts.push(`${accelerated || diagonal ? '部分计算' : method}回退常规 CPU${why ? '（' + why + '）' : ''}`);
   }

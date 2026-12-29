@@ -114,6 +114,10 @@ _INT_FIELDS = frozenset({'accepted_steps', 'planned_steps', 'picard_iteration', 
                          'cg_iterations', 'native_threads'})
 _FLOAT_FIELDS = frozenset({'sim_time_s', 'sim_time_total_s', 'cg_residual_W',
                            'direct_est_mb', 'direct_budget_mb'})
+# A probe owns its linear solver. Device changes and accepted-step progress,
+# on the other hand, belong to the task and must survive the probe.
+_LINEAR_FIELDS = ('adaptive_solver', 'adaptive_fallback', 'native_threads',
+                  'amgcl_reason', 'cg_iterations', 'cg_residual_W')
 _MAX_STR_LEN = 180
 
 _TLS = threading.local()
@@ -274,7 +278,7 @@ class _Scope:
             'direct_budget_mb': st.get('direct_budget_mb'),
         }
 
-    def send(self, force=False):
+    def send(self, force=False, *, reset_threads=False):
         if self.emit is None:
             return
         now = time.monotonic()
@@ -283,7 +287,12 @@ class _Scope:
         self.seq += 1
         self.last_emit_mono = now
         try:
-            self.emit(self.build_payload())
+            payload = self.build_payload()
+            if reset_threads:
+                # The desktop merges hardware fields, so omission would keep
+                # the previous solver's team when this one has no sample.
+                payload.setdefault('native_threads', None)
+            self.emit(payload)
         except Exception:
             pass
 
@@ -401,8 +410,8 @@ def enter_phase(*candidate_ids, message=None, reset_metrics=False):
 
 
 @contextmanager
-def sub_state_scope(text):
-    """Push a nested sub-state label and restore the previous one on exit."""
+def sub_state_scope(text, *, solver_probe=False):
+    """Restore the enclosing label and, for independent solves, linear diagnostics."""
     scope = _current()
     if scope is None or scope.emit is None:
         yield
@@ -411,14 +420,18 @@ def sub_state_scope(text):
     if not clean:
         yield
         return
+    if solver_probe:
+        saved = {key: scope.state.pop(key, None) for key in _LINEAR_FIELDS}
     scope.sub_state_stack.append(clean)
-    scope.send(force=True)
+    scope.send(force=True, reset_threads=solver_probe)
     try:
         yield
     finally:
         if scope.sub_state_stack:
             scope.sub_state_stack.pop()
-        scope.send(force=True)
+        if solver_probe:
+            scope.apply_fields(saved)
+        scope.send(force=True, reset_threads=solver_probe)
 
 
 def update(**fields):

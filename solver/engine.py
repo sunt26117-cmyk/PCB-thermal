@@ -792,15 +792,16 @@ def _large_pulse_stats(d, context, observer):
     if not supported_size(net.K, large=True):
         stats['fallback'] = 'large_operator_size'
         return stats
-    from adaptive.bordered_amg import enclosure_border
+    from adaptive.bordered_amg import enclosure_border, variable_border
     border = enclosure_border(d)
     if net.boundary.variable or net.boundary.law is not None:
         # Borrow the actual CSR on every solve. Reuse only the SPD preconditioner.
         stats['variable_copper'] = net.boundary.law is not None
         stats['changing_boundary'] = bool(net.boundary.variable)
-        if border or getattr(net.boundary, 'blocks', None):
-            # Variable operators already bypass the fixed Schur factor. Record
-            # the reason even when no progress listener is connected.
+        block = variable_border(d, net.K)
+        if block:
+            stats.update(block_border=block, block_calls=0)
+        elif border or getattr(net.boundary, 'blocks', None):
             stats.setdefault('fallback', 'schur_variable_operator')
     else:
         if (border and cfg.get('bordered_amg_cpu') is not False and
@@ -995,6 +996,10 @@ def _amgcl_reason(d, net, joule, observer, stats, border):
         return 'AMGCL 未启用，大板矩阵超过 300 万行或 2400 万非零元，或不符合稀疏矩阵要求'
     if stats.get('fallback') == 'schur_variable_operator':
         return 'AMGCL 未启用，附加边界节点的 Schur 补要求固定热边界和铜热导率。本次使用常规 CPU'
+    if stats.get('block_border'):
+        if border != stats['block_border'] or stats.get('fallback'):
+            return 'AMGCL 未启用，外壳边界节点数或总矩阵规模超出分块预条件范围'
+        return None
     if (border or 0) != stats.get('schur_border', 0):
         if stats.get('gpu_size_fallback'):
             return 'AMGCL 未启用，GPU 超规模转 CPU 不支持附加边界节点'
@@ -1059,6 +1064,11 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             native_stats['fallback'] = 'steady_border'
         elif not native_size(K, large=True):
             native_stats['fallback'] = 'steady_size'
+    if native_stats and native_stats.get('block_border'):
+        from adaptive.bordered_amg import supported_size
+        native_stats.update(rows=K.shape[0], nnz=K.nnz)
+        if native_stats['block_border'] != border or not supported_size(K, border, large=True):
+            native_stats.setdefault('fallback', 'enclosure block or operator size unsupported')
     if native_stats and native_stats.get('schur_border'):
         from adaptive.bordered_amg import supported_size
         if native_stats['schur_border'] != border or not supported_size(

@@ -4,7 +4,8 @@ import { migrateProjectV061 } from './physics-utils.js';
 import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption } from './electrical-utils.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother, autoTimeStepLabel,
   actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
-  selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings } from './solver-choice.js';
+  selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings,
+  enclosureUpgradeHint, variableEnclosureBorder } from './solver-choice.js';
 
 test('actual AMGCL smoothing uses hierarchy results, not the requested option', () => {
   const requested = { calls: 3, chebyshev: true };
@@ -360,6 +361,112 @@ test('Schur results distinguish successful, partial and failed acceleration from
   assert.match(actualAmgRoute([{ ...run, fallback: 'enclosure Schur host budget' }]), /Schur 补回退.*预算不足/);
   assert.match(actualAmgRoute([{ ...accepted, fallback: 'enclosure full residual or balance rejected' }]),
     /部分计算回退.*全矩阵残差/);
+});
+
+test('variable enclosures use an independent block probe on large CPU pulses only', () => {
+  const hw = { ...caps, cpus:2, large_board_cpu:true, block_border_cpu:true,
+    cpu:{native_threads:0, threads:2, raster_threads:2} };
+  const p = { ...project(), environment:{mode:'metal'}, nonlinear:{enabled:true, autoNaturalConv:true} };
+  p.electrical.transient_backend = 'cpu';
+  const probe = { ...quadtree, nodes:869667, board_nodes:869664, nnz:6_100_000, bordered:true, fixed_boundary:false,
+    block_border:3, block_budget_ok:true, block_required_bytes:2**31 };
+  const old = structuredClone(p);
+  const block = recommendSolver(p, probe, hw);
+  assert.deepEqual(p, old);
+  assert.match(block.title, /大板 AMGCL 2 线程.*分块预条件 PCG/);
+  assert.match(block.reason, /当前完整热矩阵.*PCB.*AMGCL.*3 个边界节点.*全矩阵残差/);
+  assert.doesNotMatch(block.reason + block.title, /Schur/);
+  assert.equal(block.settings.bordered_amg_cpu, true);
+  assert.equal(block.settings.krylov_history, undefined);
+  assert.match(recommendSolver({...p, environment:{mode:'plastic'}}, probe, hw).title, /分块预条件/);
+  // Cauer junction nodes and a distributed STEP wall are counted in total nodes.
+  assert.match(recommendSolver(p, {...probe, nodes:869672}, hw).title, /分块预条件/);
+  const step = { ...p, ecu:{enabled:true}, nonlinear:{enabled:true, copperK:{enabled:true}} };
+  assert.equal(variableEnclosureBorder(step, hw), 1);
+  const stepProbe = {...probe, nodes:870165, block_border:1, fixed_boundary:true, copper_variable:true};
+  assert.match(recommendSolver(step, stepProbe, hw).reason, /STEP 外壳的空气节点/);
+  assert.match(recommendSolver(p, {...probe, nodes:650003, board_nodes:650000}, hw).title, /分块预条件/);
+  assert.match(recommendSolver(p, {...probe, nodes:650002, board_nodes:649999}, hw).reason, /PCB 本体至少 65 万行/);
+  for (const change of [{nodes:650002}, {board_nodes:869665}, {board_nodes:undefined}, {nodes:3000001},
+    {nnz:24000001}, {solver:'direct'},
+    {block_border:1}, {block_border:undefined}, {block_budget_ok:false}, {block_budget_ok:undefined},
+    {amgcl_budget_ok:false}, {block_required_bytes:undefined}, {bordered:false},
+    {fixed_boundary:true}, {schur_border:3}]) {
+    const rejected = recommendSolver(p, {...probe, ...change}, hw);
+    assert.doesNotMatch(rejected.title, /分块预条件/);
+    assert.notEqual(rejected.settings.bordered_amg_cpu, true);
+  }
+  assert.match(recommendSolver(p, {...probe,block_border:undefined}, hw).reason, /候选/);
+  assert.match(recommendSolver(p, {...probe,block_budget_ok:false,budget_bytes:2**30}, hw).reason,
+    /分块预条件内存不足.*2.00 GiB.*预算 1.00 GiB/);
+  const dynamic = { ...p, heatsinkBlocks:[{dynamic:true, pads:[{}]}] };
+  for (const other of [dynamic, {...p,runMode:'steady'}, ...[
+    {large_board_cpu:false}, {transient_backend:'auto'}, {transient_backend:'gpu'}, {quadtree_gpu:true},
+    {thermal_mode:'region'}, {action:'ampacity'}, {cpu_opt_out:['fast_pulse_cpu']},
+  ].map(extra => ({...p,electrical:{...p.electrical,...extra}}))]) {
+    assert.equal(variableEnclosureBorder(other, hw), 0);
+    assert.doesNotMatch(recommendSolver(other, probe, hw).title, /分块预条件/);
+  }
+  assert.equal(variableEnclosureBorder({...p,heatsinkBlocks:[{dynamic:true,pads:[]}]}, hw), 3);
+  assert.equal(variableEnclosureBorder(p, {...hw,large_board_cpu:false}), 0);
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', {
+      configurable:true, value:{__NATIVE_DESKTOP__:true, __SOLVER_CAPS__:hw},
+    });
+    Object.assign(p.electrical, {ports:[
+      {name:'A', layer:1, x_mm:1, y_mm:1, w_mm:.2, h_mm:.2},
+      {name:'B', layer:1, x_mm:2, y_mm:2, w_mm:.2, h_mm:.2},
+    ]});
+    assert.equal(buildElectricalPayload(p).large_board_cpu, true);
+    assert.notEqual(buildElectricalPayload(p).bordered_amg_cpu, false);
+    setCpuOption(p.electrical, 'bordered_amg_cpu', false);
+    assert.equal(buildElectricalPayload(p).bordered_amg_cpu, false);
+    assert.equal(variableEnclosureBorder(p, hw), 3); // can be re-enabled by the same checkbox
+    assert.deepEqual(recommendSolver(p, probe, hw).settings, {});
+    setCpuOption(p.electrical, 'bordered_amg_cpu', true);
+    assert.notEqual(buildElectricalPayload(p).bordered_amg_cpu, false);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('a DLL without the block export still supports bare boards and fixed Schur', () => {
+  const variable = { ...project(), environment:{mode:'metal'}, nonlinear:{enabled:true, autoNaturalConv:true} };
+  variable.electrical.transient_backend = 'cpu';
+  const probe = { ...quadtree, nodes:869667, board_nodes:869664, nnz:6_100_000, bordered:true, fixed_boundary:false,
+    block_border:3, block_budget_ok:true, block_required_bytes:2**31 };
+  const fixed = { ...project(), environment:{mode:'metal'} };
+  const schur = { ...quadtree, bordered:true, schur_border:3, schur_budget_ok:true };
+  for (const block_border_cpu of [undefined, false, 'true']) {
+    const hw = {...caps, large_board_cpu:true, block_border_cpu};
+    const plan = recommendSolver(variable, probe, hw);
+    assert.equal(variableEnclosureBorder(variable, hw), 0);
+    assert.match(plan.reason, /外壳分块求解接口.*最新版/);
+    assert.doesNotMatch(plan.title, /分块预条件/);
+    assert.notEqual(plan.settings.bordered_amg_cpu, true);
+    assert.equal(enclosureUpgradeHint(fixed, hw), '');
+    assert.match(recommendSolver(fixed, schur, hw).title, /Schur 补/);
+    assert.match(recommendSolver(project(), {...quadtree, nodes:869664, nnz:6_013_702}, hw).title, /大板 AMGCL/);
+  }
+});
+
+test('block results use accepted calls and independent main-step samples', () => {
+  assert.match(adaptiveSolverLabel({adaptive_solver:'cg+amgcl+block',native_threads:4}), /分块预条件 PCG.*4 线程/);
+  assert.match(adaptiveResultSolver({cg_preconditioner:{method:'amgcl+block'}}), /分块预条件 PCG.*未报告线程数/);
+  const run = {block_border:3, calls:5, block_calls:5, steady_calls:2, threads:8,
+    team_source:'preconditioner', steady_team_samples:2, steady_min_observed_threads:4,
+    amg_threads:4, main_team_samples:3, main_min_observed_threads:2, main_amg_threads:2};
+  const label = actualAmgRoute([run]);
+  assert.match(label, /稳态参考 AMGCL 分块预条件 PCG 2 次.*最低 4 线程.*主瞬态.*最低 2 线程.*AMGCL 2 线程.*分块预条件 PCG 3 次/);
+  assert.doesNotMatch(label, /Schur/);
+  assert.doesNotMatch(actualAmgRoute([{...run, block_calls:2}]), /主瞬态.*分块预条件/);
+  assert.doesNotMatch(actualAmgRoute([{...run, block_calls:undefined}]), /分块预条件/);
+  assert.match(actualAmgRoute([{...run,main_team_samples:0}]), /主瞬态.*未测到线程样本.*AMGCL 未报告线程数/);
+  const failure = {block_border:1, calls:0, fallback:'enclosure block or operator size unsupported'};
+  assert.match(actualAmgRoute([failure]), /分块预条件 PCG 回退常规 CPU.*外壳节点数/);
+  assert.match(actualAmgRoute([{...run,fallback:'AMGCL solve rejected (-6)'}]), /部分计算回退.*真实残差/);
 });
 
 test('recommender reports hierarchy memory pressure without promising acceleration', () => {

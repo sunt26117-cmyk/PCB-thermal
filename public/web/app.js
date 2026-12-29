@@ -13,7 +13,7 @@ import { createMeshReview, decodeThermalMesh, preparedMeshOverlay, selectThermal
 import './electrical-panel.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, autoTimeStepLabel, fmtResidualW,
   actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver, selectTransientBackend,
-  solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings } from './solver-choice.js';
+  enclosureUpgradeHint, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings, variableEnclosureBorder } from './solver-choice.js';
 import { validateProjectFile, saveRecovery, readRecovery, componentCategory, largeThermalPad, nextRegionName, fitRegion } from './project-tools.js';
 import { resultCsv, calculationReport, downloadResult } from './result-export.js';
 import { PCBEditor2D } from './canvas2d.js';
@@ -2275,7 +2275,7 @@ function syncSolverRecommendation() {
   const { project, busy, electricalRuntime: rt } = store.state;
   // Thermal controls and heatsink edits can change eligibility without a full form refresh.
   const el = project.electrical;
-  const schur = $('elBorderedAmgCpu');
+  const enclosure = $('elBorderedAmgCpu');
   const variable = $('elVariableCopperAmg');
   $('elVariableCopperPanel').hidden = !project.nonlinear?.enabled || !project.nonlinear?.copperK?.enabled;
   variable.disabled = !window.__NATIVE_DESKTOP__ || !variableCopperCandidate(project);
@@ -2288,12 +2288,17 @@ function syncSolverRecommendation() {
   reference.disabled = !$('elFastPulseCpu').checked || variable.checked || !!el?.additional_networks?.length
     || !!project.sources?.length || el?.thermal_mode !== 'smart' || project.runMode !== 'pulse' || el.action !== 'coupled';
   reference.checked = !reference.disabled && el.fast_pulse_reference === true;
-  schur.disabled = !window.__NATIVE_DESKTOP__ || project.runMode !== 'pulse' || el?.action !== 'coupled'
-    || el.thermal_mode !== 'smart' || el.transient_backend !== 'cpu' || el.fast_pulse_cpu !== true
-    || !schurBorderForProject(project);
-  schur.checked = !schur.disabled && el.bordered_amg_cpu === true;
+  const block = variableEnclosureBorder(project, window.__SOLVER_CAPS__);
+  const enclosureHint = $('elBorderedAmgHint');
+  enclosureHint.dataset.defaultHint ??= enclosureHint.textContent;
+  enclosureHint.textContent = enclosureUpgradeHint(project, window.__SOLVER_CAPS__) || enclosureHint.dataset.defaultHint;
+  const schur = project.runMode === 'pulse' && el?.action === 'coupled' && el.thermal_mode === 'smart'
+    && el.transient_backend === 'cpu' && el.fast_pulse_cpu === true && schurBorderForProject(project);
+  enclosure.disabled = !window.__NATIVE_DESKTOP__ || !(block || schur);
+  enclosure.checked = !enclosure.disabled && (block
+    ? !el.cpu_opt_out?.includes('bordered_amg_cpu') : el.bordered_amg_cpu === true);
   const history = $('elKrylovHistory');
-  history.disabled = !schur.checked || el.cpu_chebyshev !== true || schurBorderForProject(project) !== 3;
+  history.disabled = !enclosure.checked || el.cpu_chebyshev !== true || schur !== 3;
   $('elKrylovOptions').hidden = history.disabled;
   history.checked = !history.disabled && el.krylov_history === true;
   const suggestion = solverRecommendation;

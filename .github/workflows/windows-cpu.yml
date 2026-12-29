@@ -9,6 +9,7 @@ on:
       - solver/pcbthermal/cpu_policy.py
       - solver/adaptive/native_amg.py
       - solver/verify_large_pulse_cpu.py
+      - solver/verify_border_block.py
       - desktop/amgcl/**
       - desktop/benchmark_cpu.py
 
@@ -78,6 +79,7 @@ jobs:
       - run: python -B solver/verify_cpu_policy.py
       - run: python -B solver/verify_large_steady_cpu.py --dll desktop/amgcl/amg_cpu.dll --threads 2
       - run: python -B solver/verify_large_pulse_cpu.py --dll desktop/amgcl/amg_cpu.dll
+      - run: python -B solver/verify_border_block.py --dll desktop/amgcl/amg_cpu.dll --coupled --large
       - run: python -B solver/verify_amg_kernel.py --dll desktop/amgcl/amg_cpu.dll
       - run: python -B desktop/verify_cpu_benchmark.py
       - run: python -B desktop/verify_runtime.py

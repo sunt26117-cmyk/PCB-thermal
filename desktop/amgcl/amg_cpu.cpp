@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <locale>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <stdexcept>
@@ -354,10 +355,93 @@ struct Diagonal {
     }
 };
 
+// Looking up each PCB-to-enclosure entry in a long macro row would cost
+// O(n log n). Instead, match every nonzero below the diagonal to its
+// transpose in a short PCB row (or one of at most three D rows). Strictly
+// sorted rows make this injective. Equal nonzero counts then exclude any
+// unmatched upper entries. Stored zeros still agree with implicit zeros.
+int check_border(int n, int nnz, const int *ptr, const int *col, const double *val,
+                 const double *rhs, const double *x) {
+    if (ptr[0]!=0 || ptr[n]!=nnz) return -4;
+    for (int i=0; i<n; ++i) if (ptr[i]>=ptr[i+1]) return -4;
+    int invalid=0, balance=0;
+    #pragma omp parallel for reduction(|:invalid) reduction(+:balance)
+    for (int i=0; i<n; ++i) {
+        if (!std::isfinite(rhs[i]) || !std::isfinite(x[i])) invalid=1;
+        double diag=0.;
+        for (int k=ptr[i]; k<ptr[i+1]; ++k) {
+            const int j=col[k];
+            const double v=val[k];
+            if (j<0 || j>=n || (k>ptr[i] && col[k-1]>=j) || !std::isfinite(v)) {
+                invalid=1;
+                continue;
+            }
+            if (j==i) diag=v;
+            else if (v!=0.) {
+                balance += j<i ? 1 : -1;
+                if (j<i && !symmetric_entry(ptr,col,val,i,j,v)) invalid=1;
+            }
+        }
+        if (!(diag>0.)) invalid=1;
+    }
+    return invalid || balance ? -5 : 0;
+}
+
+// Fixed SPD preconditioner for one PCG solve: one symmetric PCB V-cycle
+// and an independent exact solve on the current enclosure principal block.
+// All cross-couplings stay in the full, borrowed operator used by CG.
+struct BorderBlock {
+    const Handle *pcb;
+    int width;
+    double L[3][3]{};
+
+    bool factor(const int *ptr, const int *col, const double *val) {
+        // check_border has verified canonical ordering and pairwise symmetry.
+        // Only the last few entries of each dense border row belong to D.
+        const int m = pcb->n;
+        for (int i=0; i<width; ++i) {
+            const int row = m+i;
+            for (int k=ptr[row+1]-1; k>=ptr[row] && col[k]>=m; --k)
+                L[i][col[k]-m] = val[k];
+            for (int j=0; j<=i; ++j) {
+                double v = L[i][j];
+                for (int k=0; k<j; ++k) v -= L[i][k]*L[j][k];
+                if (j == i) {
+                    // Cancellation can leave a positive roundoff pivot even
+                    // for identical rows. Require a resolved local pivot.
+                    if (!(v > 16*std::numeric_limits<double>::epsilon()*L[i][i])) return false;
+                    L[i][i] = std::sqrt(v);
+                } else {
+                    L[i][j] = v/L[j][j];
+                }
+                if (!std::isfinite(L[i][j])) return false;
+            }
+        }
+        return true;
+    }
+
+    template<class X, class Y> void apply(const X &rhs, Y &x) const {
+        const int m = pcb->n;
+        auto b = amgcl::make_iterator_range(rhs.data(), rhs.data()+m);
+        auto y = amgcl::make_iterator_range(x.data(), x.data()+m);
+        pcb->solver.precond().apply(b,y);
+        for (int i=0; i<width; ++i) {
+            double v = rhs[m+i];
+            for (int j=0; j<i; ++j) v -= L[i][j]*x[m+j];
+            x[m+i] = v/L[i][i];
+        }
+        for (int i=width-1; i>=0; --i) {
+            double v = x[m+i];
+            for (int j=i+1; j<width; ++j) v -= L[j][i]*x[m+j];
+            x[m+i] = v/L[i][i];
+        }
+    }
+};
+
 // Borrow the caller's current CSR for one solve. With no hierarchy only five
 // length-n vectors are allocated (inverse diagonal and AMGCL CG's r,s,p,q).
 int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const int *col,
-                  const double *val, const double *rhs, double *x, bool trial=false) noexcept {
+                  const double *val, const double *rhs, double *x, bool trial=false, int border=0) noexcept {
     kernel = {};
     try {
         if (!ptr || !col || !val || !rhs || !x || count<1 || count>64 ||
@@ -367,18 +451,20 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
             reinterpret_cast<std::uintptr_t>(val)%alignof(double) ||
             reinterpret_cast<std::uintptr_t>(rhs)%alignof(double) ||
             reinterpret_cast<std::uintptr_t>(x)%alignof(double)) return -1;
-        if (h && n!=h->n) return -4;
+        if (h && n-border!=h->n) return -4;
         const size_t xbytes = size_t(n)*sizeof(double);
         if (overlaps(x,xbytes,rhs,xbytes) || overlaps(x,xbytes,val,size_t(nnz)*sizeof(double)) ||
             overlaps(x,xbytes,col,size_t(nnz)*sizeof(int)) || overlaps(x,xbytes,ptr,(size_t(n)+1)*sizeof(int)))
             return -1;
         ThreadScope threads(count);
         Diagonal diagonal(h ? 0 : n);
-        const int status = h ?
-            check_current(h->solver.system_matrix(),n,nnz,ptr,col,val,rhs,x) :
-            check_full(n,nnz,ptr,col,val,rhs,x,diagonal.inv.data());
+        BorderBlock block{h,border};
+        const int status = border ? check_border(n,nnz,ptr,col,val,rhs,x) :
+            h ? check_current(h->solver.system_matrix(),n,nnz,ptr,col,val,rhs,x) :
+                check_full(n,nnz,ptr,col,val,rhs,x,diagonal.inv.data());
         if (status) return status;
-        kernel.rows = n;
+        if (border && !block.factor(ptr,col,val)) return -5;
+        kernel.rows = n-border;
         // The AMGCL tuple adapter stores sizes and iterators inline and enables
         // the native OpenMP sparse operations. It neither owns nor copies CSR.
         const auto A = std::make_tuple(n, amgcl::make_iterator_range(ptr,ptr+size_t(n)+1),
@@ -388,8 +474,8 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
         auto y=amgcl::make_iterator_range(x,x+n);
         auto limits = parameters(false).solver;
         if (trial) limits.maxiter = 40;
-        const auto [iters,err]= h ? h->solver(A,b,y) :
-            amgcl::solver::cg<Backend>(n,limits)(A,diagonal,b,y);
+        const auto [iters,err] = border ? amgcl::solver::cg<Backend>(n,limits)(A,block,b,y) :
+            h ? h->solver(A,b,y) : amgcl::solver::cg<Backend>(n,limits)(A,diagonal,b,y);
         if (!std::isfinite(err) || iters>=limits.maxiter) return -2;
         double r2=0., b2=0.;
         #pragma omp parallel for reduction(+:r2,b2)
@@ -417,6 +503,27 @@ int solve_current(void *handle,int n,int nnz,const int *ptr,const int *col,
     SolverLease lease(h);
     if (!lease.count) return -7;
     return solve_checked(&h,lease.count,n,nnz,ptr,col,val,rhs,x);
+}
+
+int solve_border_current(void *handle,int border,int n,int nnz,const int *ptr,const int *col,
+                         const double *val,const double *rhs,double *x) noexcept {
+    kernel = {};
+    const auto limit = std::numeric_limits<std::uintptr_t>::max();
+    const auto addr = reinterpret_cast<std::uintptr_t>(handle);
+    if (!handle || addr%alignof(Handle) || addr>limit-sizeof(Handle) ||
+        (border!=1 && border!=3) || n<=border || n>max_rows || nnz<n || nnz>max_nnz) return -1;
+    // A lease writes to the handle, so all buffers must be separate from it.
+    const auto separate = [&](const auto *p, size_t count) {
+        const size_t bytes = count*sizeof(*p);
+        return p && reinterpret_cast<std::uintptr_t>(p)<=limit-bytes &&
+               !overlaps(p,bytes,handle,sizeof(Handle));
+    };
+    if (!separate(ptr,size_t(n)+1) || !separate(col,nnz) || !separate(val,nnz) ||
+        !separate(rhs,n) || !separate(x,n)) return -1;
+    auto &h=*static_cast<Handle*>(handle);
+    SolverLease lease(h);
+    if (!lease.count) return -7;
+    return solve_checked(&h,lease.count,n,nnz,ptr,col,val,rhs,x,false,border);
 }
 
 int solve_diagonal(int threads,int n,int nnz,const int *ptr,const int *col,

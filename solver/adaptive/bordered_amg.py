@@ -18,6 +18,19 @@ def enclosure_border(data):
     return 0
 
 
+def variable_border(data, matrix):
+    """Admit only the known one- and three-node enclosures for large CPU pulses."""
+    from .native_amg import large_requested
+    cfg = data.get('electrical') or {}
+    if (data.get('runMode') != 'pulse' or cfg.get('transient_backend') != 'cpu'
+            or not large_requested(data, matrix) or cfg.get('quadtree_gpu')
+            or cfg.get('bordered_amg_cpu') is False
+            or 'bordered_amg_cpu' in (cfg.get('cpu_opt_out') or ())
+            or any(b.get('dynamic') and b.get('pads') for b in data.get('heatsinkBlocks', ()))):
+        return 0
+    return enclosure_border(data)
+
+
 def supported_size(matrix, border, *, large=False):
     n = matrix.shape[0]
     return border in (1, 3) and 100000 <= n-border and native_size(matrix, large=large)

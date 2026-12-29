@@ -372,12 +372,9 @@ class FrozenFactor:
         if not ok:
             self.cg_info['fallback'] = 'budget'
             return
-        # Isolated event probes intentionally have no native statistics.
-        # The one-use net still identifies the same opt-in fixed enclosure.
-        failed_schur = ((self.native_stats or {}).get('schur_border') == self.border
-                        and 'fallback' in (self.native_stats or {}))
-        if (self.border and matrix.format in ('csr', 'csc')
-                and (failed_schur or getattr(self.net, '_fixed_faces', None) is not None)):
+        # A global air row is equally risky on a variable operator, on
+        # fallback, and inside isolated probes that have no native stats.
+        if self.border and matrix.format in ('csr', 'csc'):
             # Conservative fill risk for a global air row in PyAMG's R @ A @ P.
             # The actual hierarchy complexity is only known after construction.
             degree = int(np.diff(matrix.indptr[-self.border-1:]).max())
@@ -414,7 +411,10 @@ class FrozenFactor:
         stats = self.native_stats
         if not stats.get('memory_paused'):
             return
-        if bordered:
+        if self.border and stats.get('block_border') == self.border:
+            from .native_amg import block_required_bytes
+            required = block_required_bytes(matrix)
+        elif bordered:
             from .bordered_amg import required_bytes
             required = required_bytes(matrix, self.border)
         else:
@@ -523,12 +523,13 @@ class FrozenFactor:
         from .coupled import CGNotConverged
         stats = self.native_stats
         bordered = bool(self.border and stats and stats.get('schur_border') == self.border)
+        block = bool(self.border and stats and stats.get('block_border') == self.border)
         if (self.short_step and not self.border and stats and stats.get('large_board')
                 and not stats.get('short_unavailable') and not stats.get('fallback')):
             result = self._short_parallel(matrix, rhs, initial, stats)
             if result is not None:
                 return result
-        candidate = stats is not None and not self.short_step and (bordered or not self.border)
+        candidate = stats is not None and not self.short_step and (bordered or block or not self.border)
         if candidate:
             from .native_amg import supported_size as native_size
             candidate = native_size(matrix, large=bool(stats.get('large_board')))
@@ -553,9 +554,12 @@ class FrozenFactor:
                             if not supported_size(matrix, self.border, large=bool(stats.get('large_board'))):
                                 raise ValueError('unsupported enclosure operator size')
                             self.native = FixedBorderedAMG(matrix, stats, self.border)
+                        elif block:
+                            self.native = FixedAMG(matrix, stats, border=self.border)
                         else:
                             self.native = FixedAMG(matrix, stats)
-                        self.cg_info.update(method='amgcl+schur' if bordered else 'amgcl',
+                        method = 'amgcl+schur' if bordered else 'amgcl+block' if block else 'amgcl'
+                        self.cg_info.update(method=method,
                                             requested_threads=stats['threads'], setup_s=self.native.setup_s)
                     if bordered and stats.get('krylov_history'):
                         meta, self.history_step = self.history_step, None
@@ -618,7 +622,7 @@ class FrozenFactor:
                                       cg_iterations=self.cg_iterations, cg_residual_W=residual)
                 return x
         elif (stats is not None and 'fallback' not in stats and not self.short_step
-              and (bordered or not self.border) and not self.cg_info and progress.is_active()):
+              and (bordered or block or not self.border) and not self.cg_info and progress.is_active()):
             # The only remaining gate above is the actual assembled matrix size.
             progress.update(amgcl_reason=f'AMGCL 未启用，矩阵规模不适用（{matrix.shape[0]} 行，{matrix.nnz} 非零元）')
         if self.short_step:

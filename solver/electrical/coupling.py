@@ -401,15 +401,19 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         # Same admission estimate as FixedAMG. This is a snapshot, so the
         # actual solver must still recheck it before creating a hierarchy.
         amg_bytes = int(memory.process_rss_bytes() + 200*matrix.nnz + 256*len(cap))
-        schur_border = schur_bytes = 0
+        schur_border = schur_bytes = block_border = block_bytes = 0
         if (mode == 'smart' and getattr(net, 'iterative', False) and border
                 and d.get('runMode') == 'pulse' and action == 'coupled'
-                and hasattr(net, 'mesh') and not net.boundary.variable and net.boundary.law is None):
-            from adaptive.bordered_amg import enclosure_border, required_bytes, supported_size
+                and hasattr(net, 'mesh')):
+            from adaptive.bordered_amg import enclosure_border, required_bytes, supported_size, variable_border
             if border == enclosure_border(d) and supported_size(
                     matrix, border, large=cfg.get('large_board_cpu') is True):
-                schur_border = int(border)
-                schur_bytes = required_bytes(matrix, border)
+                if not net.boundary.variable and net.boundary.law is None:
+                    schur_border = int(border)
+                    schur_bytes = required_bytes(matrix, border)
+                elif variable_border(d, net.K) == border:
+                    from adaptive.native_amg import block_required_bytes
+                    block_border, block_bytes = int(border), block_required_bytes(matrix)
         budget = int(memory.desktop_budget_bytes())
         return dict(nodes=int(len(cap)), board_nodes=int(net.C.size), mesh=mesh_mode,
                     solver='cg' if getattr(net, 'iterative', False) else 'direct',
@@ -418,6 +422,8 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                     amgcl_required_bytes=amg_bytes, amgcl_budget_ok=amg_bytes <= budget,
                     schur_border=schur_border, schur_required_bytes=schur_bytes,
                     schur_budget_ok=bool(schur_border and schur_bytes <= budget),
+                    block_border=block_border, block_required_bytes=block_bytes,
+                    block_budget_ok=bool(block_border and block_bytes <= budget),
                     estimated_cg_bytes=(meta or {}).get('estimated_cg_bytes'),
                     auto_cpu_skip=(meta or {}).get('auto_cpu_skip'),
                     auto_cpu_limit=(meta or {}).get('auto_cpu_limit'),

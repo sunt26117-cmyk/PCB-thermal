@@ -261,7 +261,8 @@ def check_fallback():
         assert factor.cg_info['fallback'] == 'high_degree_border'
         assert factor.cg_info['method'] == 'jacobi'
         assert np.linalg.norm(star @ answer - rhs) < 1e-9
-    with closing(FrozenFactor(SimpleNamespace(iterative=True, _fixed_faces=()), 1)) as probe, \
+    # No fixed-face cache or main solver stats on a variable event probe.
+    with closing(FrozenFactor(SimpleNamespace(iterative=True, _fixed_faces=None), 1)) as probe, \
             patch.object(memory, 'check_desktop_budget', return_value=(True, dict(budget_bytes=2**31))):
         probe._setup_amg(star)
         assert probe.cg_info['fallback'] == 'high_degree_border' and probe.native_stats is None

@@ -173,11 +173,80 @@ def check_variable_enclosure():
             assert 'fallback' not in engine._large_pulse_stats(data, ctx, None)
             enclosed = dict(data, environment=dict(mode='metal'))
             stats = engine._large_pulse_stats(enclosed, ctx, None)
+            assert stats['block_border'] == 3 and 'schur_border' not in stats
+            assert not stats.get('step_reuse') and 'fallback' not in stats
+            assert engine._amgcl_reason(enclosed, net, ctx['joule'], None, stats, 3) is None
+            ecu = dict(data, environment=dict(mode='ecu'), ecu=dict(enabled=True))
+            assert engine._large_pulse_stats(ecu, ctx, None)['block_border'] == 1
+            for cfg in (dict(bordered_amg_cpu=False), dict(transient_backend='gpu'),
+                        dict(cpu_opt_out=['bordered_amg_cpu'])):
+                opted_out = dict(enclosed, electrical=dict(data['electrical'], **cfg))
+                assert 'block_border' not in engine._large_pulse_stats(opted_out, ctx, None)
+            blocked = dict(ecu, heatsinkBlocks=[dict(dynamic=True, pads=[1])])
+            stats = engine._large_pulse_stats(blocked, ctx, None)
             assert stats['fallback'] == 'schur_variable_operator' and 'schur_border' not in stats
-            live = engine._amgcl_reason(enclosed, net, ctx['joule'], None, stats, 3)
+            live = engine._amgcl_reason(blocked, net, ctx['joule'], None, stats, 1)
             assert '固定热边界和铜热导率' in live and '未勾选' not in live
         net.boundary = NS(variable=False, law=None)
         assert engine._large_pulse_stats(enclosed, ctx, None)['schur_border'] == 3
+
+
+def check_probe_scope():
+    """Exercise the real probe wrapper, including the desktop's partial hardware updates."""
+    from nonlinear_step import PicardStepper
+
+    job = 'probe'
+    active = desktop._new_active_progress(job, 'run', 'CPU')
+    events = []
+
+    def receive(event):
+        events.append(event)
+        desktop._apply_progress_payload(active, event, time.monotonic())
+
+    main = dict(adaptive_solver='cg+amgcl+block', adaptive_fallback=None, native_threads=4,
+                cg_iterations=39, cg_residual_W=1.e-12, amgcl_reason=None)
+    fallback = dict(adaptive_solver='cg+jacobi', adaptive_fallback='budget', native_threads=None,
+                    cg_iterations=7, cg_residual_W=1.e-8, amgcl_reason='内存预算不足')
+
+    def check(expected):
+        assert events[-1]['sub_state'] is None
+        for key, value in expected.items():
+            assert events[-1][key] == value and active[key] == value, (key, value)
+
+    def probe(*args, **kwargs):
+        assert active['native_threads'] is None and active['cg_iterations'] is None
+        progress.emit_now(**fallback)
+        assert active['sub_state'] and active['adaptive_solver'] == 'cg+jacobi'
+        with progress.sub_state_scope('nested', solver_probe=True):
+            progress.emit_now(**main)
+            assert active['native_threads'] == 4
+        assert active['native_threads'] is None and active['cg_iterations'] == 7
+        assert active['adaptive_fallback'] == 'budget' and active['amgcl_reason'] is None
+        return 'probe'
+
+    def failed(*args, **kwargs):
+        progress.emit_now(**main)
+        raise RuntimeError('probe interrupted')
+
+    with progress.progress_scope(receive, job, 60.), progress.task_scope('et_transient'):
+        progress.enter_phase('transient')
+        progress.emit_now(actual_backend='cpu', accepted_steps=12, **main)
+        assert PicardStepper.probe_step(NS(_probe_step_inner=probe), None, 0., .01, 1.) == 'probe'
+        check(main)
+        progress.emit_now(**fallback)
+        try:
+            PicardStepper.probe_step(NS(_probe_step_inner=failed), None, 0., .01, 1.)
+        except RuntimeError as exc:
+            assert str(exc) == 'probe interrupted'
+        else:
+            raise AssertionError('Probe exception was swallowed')
+        check(fallback)
+        # Ordinary sub-states still share task metrics. A later forced send
+        # must report the restored state, even after throttled updates.
+        with progress.sub_state_scope('ordinary'):
+            progress.update(cg_iterations=13)
+        assert active['cg_iterations'] == 13 and active['accepted_steps'] == 12
+        assert all(len(json.dumps(event, ensure_ascii=False).encode()) < 1024 for event in events)
 
 
 def check_desktop():
@@ -223,5 +292,6 @@ if __name__ == '__main__':
     check_factors()
     check_native_failures()
     check_variable_enclosure()
+    check_probe_scope()
     check_desktop()
     print('PASS amgcl progress, mocked routing, runtime failures, desktop status and archive')

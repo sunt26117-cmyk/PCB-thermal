@@ -371,13 +371,17 @@ def _finalize_progress(active: dict | None, status: str, error: str | None, peak
     )
 
 
-def _amgcl_status():
+def _amgcl_status(*, features=None):
     """Keep older CPU libraries available inside their original size envelope."""
     try:
         from adaptive.native_amg import _load_library
         lib = _load_library()
         if lib is None:
             return 'missing'
+        # Probe optional exports on the same handle. An earlier large-board
+        # DLL can still run the bare-board and fixed Schur paths.
+        if features is not None:
+            features['block_border_cpu'] = hasattr(lib, 'solve_border_current')
         return ('ready' if all(hasattr(lib, name) for name in
                 ('solve_current', 'solve_diagonal_short', 'last_kernel_threads')) else 'legacy')
     except OSError as exc:
@@ -416,10 +420,13 @@ def solver_capabilities(amgx=None):
     frozen = bool(getattr(sys, 'frozen', False))
     base = PATHS['base']
     current = cpu_profile()
-    amg = _amgcl_status()
+    features = {}
+    amg = _amgcl_status(features=features)
+    large = bool(amg == 'ready' and large_board_threads(current))
     return dict(cpus=current['available'], cpu=current,
                 amgcl=amg in ('ready', 'legacy'), amgcl_status=amg,
-                large_board_cpu=bool(amg == 'ready' and large_board_threads(current)),
+                large_board_cpu=large,
+                block_border_cpu=large and features.get('block_border_cpu', False),
                 cad=(base/'cad'/'OCP'/'__init__.py').is_file() if frozen else find_spec('OCP') is not None,
                 cudss=_cudss_available(),
                 **(amgx or amgx_runtime.RuntimeCheck()).capabilities())

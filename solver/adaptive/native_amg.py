@@ -85,6 +85,9 @@ def _bind(lib):
     if hasattr(lib, 'solve_current'):
         lib.solve_current.argtypes = [ptr, integer, integer, ptr, ptr, ptr, ptr, ptr]
         lib.solve_current.restype = integer
+    if hasattr(lib, 'solve_border_current'):
+        lib.solve_border_current.argtypes = [ptr, integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
+        lib.solve_border_current.restype = integer
     for name in ('solve_diagonal', 'solve_diagonal_short'):
         if hasattr(lib, name):
             method = getattr(lib, name)
@@ -123,6 +126,12 @@ def required_bytes(matrix):
     return int(memory.process_rss_bytes() + 200*matrix.nnz + 256*matrix.shape[0])
 
 
+def block_required_bytes(matrix):
+    # Extraction of the sparse principal block plus CG's full-size vectors.
+    # The high-degree air/wall rows never enter an AMG coarsening product.
+    return required_bytes(matrix) + 40*matrix.nnz + 96*matrix.shape[0]
+
+
 def _observe_team(lib, stats, method='amg', iterations=None):
     """Count only verified solves and only samples taken in actual PCG work."""
     measure = getattr(lib, 'last_kernel_threads', None)
@@ -154,6 +163,16 @@ def _observe_team(lib, stats, method='amg', iterations=None):
 
 class InvalidThermalOperator(ValueError):
     """An invalid SPD operator cannot be repaired by switching CG backends."""
+
+
+def _validate_storage(matrix):
+    """Reject corrupt CSR/CSC before a format conversion or a solver fallback."""
+    try:
+        matrix.check_format(full_check=True)
+    except (ValueError, IndexError, OverflowError) as exc:
+        raise InvalidThermalOperator('invalid thermal matrix storage') from exc
+    if not matrix.has_canonical_format:
+        raise ValueError('expected canonical thermal matrix')
 
 
 def check_thermal_operator(matrix):
@@ -220,18 +239,24 @@ def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, s
 
 
 class FixedAMG:
-    def __init__(self, matrix, stats):
+    def __init__(self, matrix, stats, *, border=0):
         self._lock = Lock()
         self.handle = None
         n = matrix.shape[0]
         self.large = stats.get('large_board') is True
+        if border and (border not in (1, 3) or not self.large or n <= border or
+                       stats.get('block_border') != border or
+                       not (stats.get('variable_copper') is True or stats.get('changing_boundary') is True)):
+            raise ValueError('invalid enclosure block')
+        self.border = border
         if n >= LARGE_MIN_ROWS and not supported_size(matrix, large=self.large):
             raise ValueError('AMGCL matrix size exceeds configured limit')
         if (matrix.shape != (n, n) or matrix.format not in ('csr', 'csc')
-                or matrix.dtype != np.float64 or not matrix.has_canonical_format):
+                or matrix.dtype != np.float64):
             raise ValueError('expected canonical FP64 CSR/CSC')
+        _validate_storage(matrix)
         # Reserve a snapshot and conversion scratch in addition to the PyAMG budget.
-        required = required_bytes(matrix)
+        required = block_required_bytes(matrix) if border else required_bytes(matrix)
         ok, _ = memory.check_desktop_budget('amg_setup', required)
         if not ok:
             raise MemoryError('AMGCL host budget')
@@ -240,6 +265,8 @@ class FixedAMG:
         _check_threads(self.threads)
         start = perf_counter()
         self.lib = _load_library()
+        if border and not hasattr(self.lib, 'solve_border_current'):
+            raise OSError('AMGCL enclosure operator unavailable')
         self.changing = (stats.get('variable_copper') is True or stats.get('changing_boundary') is True
                          or stats.get('step_reuse') is True)
         if self.changing and not hasattr(self.lib, 'solve_current') and (
@@ -254,12 +281,20 @@ class FixedAMG:
         self.saved = None if self.changing else matrix.copy()
         self.order = n
         a = (matrix if self.changing else self.saved).tocsr()
-        a.check_format(full_check=True)
         if (a.indices.dtype != np.int32 or a.indptr.dtype != np.int32
                 or not all(v.flags.c_contiguous and v.flags.aligned for v in (a.data, a.indices, a.indptr))):
             raise ValueError('AMGCL matrix validation failed')
         check_thermal_operator(a)
-        args = n, a.indptr.ctypes.data, a.indices.ctypes.data, a.data.ctypes.data, self.threads
+        if border:
+            # The SPD principal submatrix includes the diagonal contribution
+            # of every air/wall edge. Remove only the coupling columns/rows
+            # from setup. Every residual and PCG product uses the full matrix.
+            a = a[:-border, :-border].tocsr()
+            if (a.indptr.dtype != np.int32 or a.indices.dtype != np.int32
+                    or not a.has_canonical_format or not all(
+                        v.flags.c_contiguous and v.flags.aligned for v in (a.data, a.indices, a.indptr))):
+                raise ValueError('AMGCL enclosure block layout')
+        args = n-border, a.indptr.ctypes.data, a.indices.ctypes.data, a.data.ctypes.data, self.threads
         if stats.get('chebyshev') and not stats.get('chebyshev_fallback'):
             create = getattr(self.lib, 'create_chebyshev', None)
             if create is not None:
@@ -292,14 +327,14 @@ class FixedAMG:
             # The operator can change with temperature or dt. Only the
             # preconditioner may be reused, never the old matrix product.
             if (n != self.order or matrix.shape != (n, n) or matrix.format not in ('csr', 'csc')
-                    or matrix.dtype != np.float64 or not matrix.has_canonical_format):
+                    or matrix.dtype != np.float64):
                 raise ValueError('current operator layout changed')
+            _validate_storage(matrix)
             a = matrix.tocsr()
-            a.check_format(full_check=True)
             if (a.indices.dtype != np.int32 or a.indptr.dtype != np.int32
                     or a.indptr.size != n + 1 or not 0 < a.nnz <= (LARGE_MAX_NNZ if self.large else 6_000_000)
-                    # The native scan checks exact structure against the initial
-                    # CSR, finite entries, diagonal and symmetry without A-A.T.
+                    # The native scan checks the current values, diagonals and
+                    # symmetry. Only unbordered reuse needs the original pattern.
                     or a.data.size != a.nnz or a.indices.size != a.nnz
                     or not all(v.flags.c_contiguous and v.flags.aligned for v in (a.data, a.indices, a.indptr))):
                 raise ValueError('invalid current thermal operator')
@@ -316,14 +351,20 @@ class FixedAMG:
         if self.changing:
             if not (b.flags.aligned and x.flags.aligned and x.flags.writeable):
                 raise ValueError('invalid current AMGCL vectors')
-            iterations = self.lib.solve_current(self.handle, n, a.nnz, a.indptr.ctypes.data,
-                                                a.indices.ctypes.data, a.data.ctypes.data,
-                                                b.ctypes.data, x.ctypes.data)
+            args = (n, a.nnz, a.indptr.ctypes.data, a.indices.ctypes.data,
+                    a.data.ctypes.data, b.ctypes.data, x.ctypes.data)
+            if self.border:
+                iterations = self.lib.solve_border_current(self.handle, self.border, *args)
+            else:
+                iterations = self.lib.solve_current(self.handle, *args)
         else:
             iterations = self.lib.solve(self.handle, b.ctypes.data, x.ctypes.data)
         if iterations == -8:
             raise MemoryError('AMGCL current solve allocation failed')
-        if iterations == -5:
+        # The unbordered path also returns -4 on a valid sparsity change.
+        # The block kernel accepts changed sparsity, so here -4 means a
+        # broken row layout (including an empty row with no positive diagonal).
+        if iterations == -5 or (self.border and iterations == -4):
             raise InvalidThermalOperator('invalid current thermal operator')
         if iterations < 0:
             raise RuntimeError(f'AMGCL solve rejected ({iterations})')
@@ -333,6 +374,8 @@ class FixedAMG:
                 or residual > 1e-10*(1+np.linalg.norm(b))):
             raise RuntimeError(f'AMGCL solution rejected ({iterations}, {residual:.3g} W)')
         _observe_team(self.lib, self.stats, 'amg', iterations)
+        if self.border:
+            self.stats['block_calls'] = self.stats.get('block_calls', 0) + 1
         return x.reshape(rhs.shape), iterations, residual, ax
 
     def close(self):

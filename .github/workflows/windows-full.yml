@@ -75,6 +75,9 @@ jobs:
           python -B solver/verify_large_pulse_cpu.py --dll desktop/amgcl/amg_cpu.dll 2>&1 |
             Tee-Object -FilePath windows-full/evidence/native-pulse.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B solver/verify_border_block.py --dll desktop/amgcl/amg_cpu.dll --coupled --large 2>&1 |
+            Tee-Object -FilePath windows-full/evidence/native-border.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package the full EXE and verify bundled files
         shell: pwsh
         run: |

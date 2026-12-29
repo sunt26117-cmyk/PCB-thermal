@@ -1090,8 +1090,8 @@
                     </div>
                     <label><input id="elChebyshev" type="checkbox"> 二阶切比雪夫平滑（实验）</label>
                     <p class="note-hint">加速多核迭代求解。仅无扩展边界且步长连续相同时复用温升初值。</p>
-                    <label><input id="elBorderedAmgCpu" type="checkbox"> 外壳多核加速（Schur 补，实验）</label>
-                    <p class="note-hint">需开启 CPU 多核，且热边界和导热率固定。支持 STEP 外壳，以及未加动态散热块的金属壳或塑料壳。内存不足或残差超限时回退常规 CPU。</p>
+                    <label><input id="elBorderedAmgCpu" type="checkbox" aria-describedby="elBorderedAmgHint"> 外壳多核加速（实验）</label>
+                    <p class="note-hint" id="elBorderedAmgHint">支持 STEP、金属或塑料外壳。固定系数用 Schur 补。换热系数或铜热导率随温度变化时，选择「仅 CPU」并开启大板多核，65 万行以上且无动态散热块可尝试分块预条件 PCG。内存不足或残差超限时回退常规 CPU。</p>
                     <div id="elKrylovOptions" hidden>
                       <label><input id="elKrylovHistory" type="checkbox"> Krylov 历史复用（实验）</label>
                       <p class="note-hint">仅用于塑料壳或金属壳的外壳多核加速与二阶切比雪夫平滑。用同一矩阵的历史解预测初值，约 66 万节点多占 50 MiB。预算不足时保留原求解方式。</p>
