@@ -85,14 +85,16 @@ struct Jacobi : amgcl::relaxation::damped_jacobi<B> {
         const int n = static_cast<int>(a.nrows);
         const auto& d = *this->dia;
         if (!first) {
-            amgcl::backend::residual(rhs, a, x, tmp);
+            // apply() clears every correction before the single V-cycle,
+            // including the coarse correction before restriction recurses.
+            // Skip reading an entire CSR and writing tmp to form rhs - A*0.
             const double weight = this->prm.damping;
             #pragma omp parallel
             {
                 #pragma omp master
                 { kernel.observe(n); }
                 #pragma omp for
-                for (int i=0; i<n; ++i) x[i] = weight*d[i]*tmp[i] + x[i];
+                for (int i=0; i<n; ++i) x[i] = weight*d[i]*rhs[i];
             }
             return;
         }
@@ -146,8 +148,8 @@ Solver::params parameters(bool polynomial) {
     m.coarsening.estimate_spectral_radius = true;
     m.coarsening.power_iters = 0;
     m.relax.polynomial = polynomial;
-    if (polynomial && (m.npre != 1 || m.npost != 1 || m.pre_cycles != 1 || m.ncycle != 1))
-        throw std::logic_error("Chebyshev adapter requires a single symmetric V-cycle");
+    if (m.npre != 1 || m.npost != 1 || m.pre_cycles != 1 || m.ncycle != 1)
+        throw std::logic_error("Zero-start adapter requires a single symmetric V-cycle");
     return p;
 }
 // The pinned AMGCL reports complexity rounded to two decimals. Sum the
