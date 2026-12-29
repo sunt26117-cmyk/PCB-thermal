@@ -34,10 +34,6 @@ else:
 
 # Enable 64-bit native solver headroom before importing solver modules
 os.environ.setdefault("PCB_THERMAL_NATIVE_64BIT", "1")
-_default_threads = str(max(1, min(8, os.cpu_count() or 4)))
-os.environ.setdefault("OMP_NUM_THREADS", _default_threads)
-os.environ.setdefault("MKL_NUM_THREADS", _default_threads)
-os.environ.setdefault("OPENBLAS_NUM_THREADS", _default_threads)
 
 # MKL loads CPU-specific kernels at runtime, also in spawned solver workers.
 if sys.platform == "win32" and os.environ.get("PCB_THERMAL_DISABLE_PARDISO") != "1":
@@ -84,6 +80,14 @@ PATHS = resolve_app_paths()
 if str(PATHS["solver"]) not in sys.path:
     sys.path.insert(0, str(PATHS["solver"]))
 
+# Set caps before importing any numerical backend in the launcher or spawned
+# solver. Installation settings can reduce the budget, never exceed affinity.
+from pcbthermal.cpu_policy import cpu_profile
+
+_CPU = cpu_profile()
+for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    os.environ[_var] = str(_CPU["threads"])
+
 # Ensure modern JS module MIME types are registered on Windows registry-impaired machines
 mimetypes.init()
 mimetypes.add_type("application/javascript; charset=utf-8", ".js")
@@ -101,6 +105,10 @@ _FALLBACK_REASON_ZH = (
     ('bordered_matrix', '含边界扩展矩阵，使用 CPU 求解'),
     ('outside_validated_size_range', '矩阵规模不在 GPU 适用范围，使用 CPU 求解'),
     ('cuDSS runtime not installed', '未安装 cuDSS 运行库，使用 CPU 求解'),
+    ('cpu_thread_limit', '可用线程不足 4 个，使用常规 CPU 求解'),
+    ('CUDA_VISIBLE_DEVICES', '找不到可见的 CUDA 设备，使用 CPU 求解'),
+    ('PCB_THERMAL_GPU_DEVICE', '指定的 CUDA 设备不可用，使用 CPU 求解'),
+    ('VRAM guard', '显存安全余量不足，已自动回退 CPU'),
     ('VRAM budget', '探测显存预算不足，已自动回退 CPU'),
     ('insufficient VRAM', '可用显存不足，已自动回退 CPU'),
     ('NoRoom', '可用显存不足，已自动回退 CPU'),
@@ -143,6 +151,9 @@ def _new_active_progress(job_id: str, action: str, cpu_backend_label: str) -> di
         accepted_steps=None,
         planned_steps=None,
         picard_iteration=None,
+        native_threads=None,
+        gpu_pci_bus_id=None,
+        gpu_device_name=None,
         requested_backend=None,
         actual_backend=None,
         fallback_reason=None,
@@ -225,6 +236,7 @@ def _apply_progress_payload(active: dict, payload: dict, now: float) -> None:
         'sub_state', 'sim_time_s', 'sim_time_total_s', 'accepted_steps', 'planned_steps',
         'picard_iteration', 'requested_backend', 'actual_backend', 'fallback_reason',
         'thermal_mesh', 'frames_done', 'frames_total', 'message',
+        'native_threads', 'gpu_pci_bus_id', 'gpu_device_name',
         'adaptive_solver', 'adaptive_fallback', 'amgcl_reason', 'cg_iterations', 'cg_residual_W',
         'direct_est_mb', 'direct_budget_mb',
     ):
@@ -272,6 +284,9 @@ def _serialize_active_progress(active: dict | None, now: float) -> dict | None:
         accepted_steps=active['accepted_steps'],
         planned_steps=active['planned_steps'],
         picard_iteration=active['picard_iteration'],
+        native_threads=active['native_threads'],
+        gpu_pci_bus_id=active['gpu_pci_bus_id'],
+        gpu_device_name=active['gpu_device_name'],
         requested_backend=active['requested_backend'],
         actual_backend=active['actual_backend'],
         fallback_reason=active['fallback_reason'],
@@ -329,6 +344,9 @@ def _finalize_progress(active: dict | None, status: str, error: str | None, peak
         sim_time_total_s=active['sim_time_total_s'],
         accepted_steps=active['accepted_steps'],
         picard_iteration=active['picard_iteration'],
+        native_threads=active['native_threads'],
+        gpu_pci_bus_id=active['gpu_pci_bus_id'],
+        gpu_device_name=active['gpu_device_name'],
         requested_backend=active['requested_backend'],
         actual_backend=active['actual_backend'],
         fallback_reason=active['fallback_reason'],
@@ -348,28 +366,40 @@ def _finalize_progress(active: dict | None, status: str, error: str | None, peak
 
 
 def _amgcl_available():
-    if not getattr(sys, 'frozen', False):
-        return False
     # A bundled DLL can still have an unavailable OpenMP or VC runtime.
     try:
         from adaptive.native_amg import _load_library
         return _load_library() is not None
-    except (ImportError, OSError, AttributeError):
+    except (ImportError, OSError, AttributeError, ValueError):
+        return False
+
+
+def _cudss_available():
+    # File-level eligibility only. Never open a CUDA context in the launcher.
+    if (sys.platform != 'win32' or struct.calcsize('P') != 8
+            or os.environ.get('PCB_THERMAL_NATIVE_64BIT') != '1'
+            or os.environ.get('PCB_THERMAL_DISABLE_GPU') == '1'
+            or os.environ.get('CUDA_VISIBLE_DEVICES', 'auto').strip() in ('', '-1')):
+        return False
+    import sysconfig
+    driver = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+    try:
+        from electrical.cudss_backend import libraries
+        return (sysconfig.get_platform() == 'win-amd64'
+                and all((driver/name).is_file() for name in ('nvcuda.dll', 'nvml.dll'))
+                and bool(libraries()))
+    except (ImportError, OSError, RuntimeError, ValueError):
         return False
 
 
 def solver_capabilities():
     from importlib.util import find_spec
-    from electrical.cudss_backend import LIBS
     frozen = bool(getattr(sys, 'frozen', False))
     base = PATHS['base']
-    root = Path(os.environ.get('PCB_THERMAL_CUDA_ROOT') or
-                (base if frozen else Path(sys.prefix) / 'Lib' / 'site-packages'))
-    return dict(cpus=os.cpu_count() or 1,
+    return dict(cpus=_CPU['available'], cpu=_CPU,
                 amgcl=_amgcl_available(),
                 cad=(base/'cad'/'OCP'/'__init__.py').is_file() if frozen else find_spec('OCP') is not None,
-                cudss=(os.environ.get('PCB_THERMAL_DISABLE_GPU') != '1' and root.is_absolute()
-                       and all((root/name).is_file() for name in LIBS)))
+                cudss=_cudss_available())
 
 
 class _SolverRuntime:
@@ -720,6 +750,9 @@ class _ProcessRuntime:
                                     ):
                                         continue
                                     _apply_progress_payload(self._active_progress, payload, now)
+                                    pci = self._active_progress['gpu_pci_bus_id']
+                                    if pci:
+                                        self._sampler.select_device(pci)
                             except Exception as pexc:
                                 if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                                     print(f"[progress] update error ignored: {pexc}", file=sys.stderr)

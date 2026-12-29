@@ -66,7 +66,19 @@ class Boundary:
 
         self.enclosed = (data.get('environment') or {}).get('mode', 'bare') != 'bare'
         cfg = self.config.get('copperK') or {}
-        self.law = CopperLaw(net, cfg) if cfg.get('enabled') else None
+        self.law = None
+        if cfg.get('enabled'):
+            # Limit the equivalent assembly to opt-in CPU pulses. It neither
+            # selects a solver nor changes the native matrix admission checks.
+            el = data.get('electrical') or {}
+            scale_raster = (el.get('variable_copper_amg') is True and el.get('fast_pulse_cpu') is True
+                            and el.get('transient_backend', 'cpu') == 'cpu' and not el.get('quadtree_gpu')
+                            and el.get('action') == 'coupled' and el.get('thermal_mode') == 'smart'
+                            and data.get('runMode') == 'pulse' and net.iterative
+                            and not self.variable and not self.enclosed and not data.get('ecu')
+                            and not data.get('heatsinkBlocks') and not data.get('sources')
+                            and not el.get('additional_networks') and not el.get('auto_time_step'))
+            self.law = CopperLaw(net, cfg, scale_raster=scale_raster)
         self.initial = self.coefficients(np.zeros(net.C.size+3))
         self.air = self.conductance(self.initial[:3])
         self.radiation = self.conductance(self.initial[3:])
@@ -196,6 +208,7 @@ class FrozenFactor:
         self._progress_signature = None
         self.native_stats = None
         self.transient_copper = False
+        self.steady_sweeps = False
         self.history_step = None
         self.native = None
 
@@ -253,12 +266,20 @@ class FrozenFactor:
             from pyamg import ruge_stuben_solver
             # Never use the default dense coarse inverse, even if coarsening stalls.
             sweep = ('gauss_seidel', dict(sweep='symmetric', iterations=2))
+            smoothers = {}
+            if self.steady_sweeps:
+                # One adjoint pair per level retains a symmetric V-cycle for
+                # PCG. Use the original symmetric coarse solver in both cases.
+                smoothers.update(presmoother=('gauss_seidel', dict(sweep='forward')),
+                                 postsmoother=('gauss_seidel', dict(sweep='backward')))
             hierarchy = ruge_stuben_solver(matrix.tocsr(copy=True), max_levels=12,
-                                           max_coarse=32, coarse_solver=sweep)
+                                           max_coarse=32, coarse_solver=sweep, **smoothers)
             if len(hierarchy.levels) < 2 or hierarchy.operator_complexity() > 4:
                 self.cg_info['fallback'] = 'complexity'
                 return
             self.preconditioner = hierarchy.aspreconditioner(cycle='V')
+            if self.steady_sweeps:
+                self.cg_info['smoother'] = 'forward_backward'
             self.cg_info['method'] = 'amg'
         except (ImportError, MemoryError, RuntimeError, ValueError) as exc:
             self.cg_info['fallback'] = type(exc).__name__
@@ -354,6 +375,7 @@ class FrozenFactor:
                 self.cg_residual = max(self.cg_residual, residual)
                 if progress.is_active():
                     progress.emit_now(adaptive_solver='cg+' + self.cg_info['method'], adaptive_fallback=None,
+                                      native_threads=stats['threads'],
                                       amgcl_reason=None,
                                       cg_iterations=self.cg_iterations, cg_residual_W=residual)
                 return x
@@ -375,7 +397,7 @@ class FrozenFactor:
             # a separate budget and sees only the current positive-mass CSR.
             from .native_amg import solve_diagonal
             if progress.is_active():
-                progress.emit_now(adaptive_solver='cg+diagonal_omp', adaptive_fallback='budget')
+                progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=stats['threads'], adaptive_fallback='budget')
             try:
                 with fvm.mkl_threads(1):
                     x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'])
@@ -396,9 +418,20 @@ class FrozenFactor:
                 self.cg_iterations += it
                 self.cg_residual = max(self.cg_residual, residual)
                 if progress.is_active():
-                    progress.emit_now(adaptive_solver='cg+diagonal_omp', adaptive_fallback='budget',
+                    progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=stats['threads'], adaptive_fallback='budget',
                                       cg_iterations=self.cg_iterations, cg_residual_W=residual)
                 return x
+        try:
+            return self._cg_once(matrix, rhs, initial, trial=False)
+        except CGNotConverged:
+            if self.cg_info.get('smoother') != 'forward_backward':
+                raise
+        # Release the failed solve (including its traceback) before rebuilding.
+        # The retry still uses the same physical operator and residual gate.
+        self.close()
+        self.steady_sweeps = False
+        self._progress_signature = None
+        self.retries += 1
         return self._cg_once(matrix, rhs, initial, trial=False)
 
     def _cg_once(self, matrix, rhs, initial, *, trial):

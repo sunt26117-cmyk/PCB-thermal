@@ -6,6 +6,7 @@ temperature rises while ECU part temperatures are absolute Celsius.
 """
 from copy import deepcopy
 import json
+import math
 
 import numpy as np
 from scipy import sparse
@@ -352,12 +353,14 @@ def registration():
     rotated = checked(d)
     np.testing.assert_allclose(rotated['steady'], base['steady'], atol=1.e-8)
     for key, value in [('offset_mm', [70., 0., 0.]), ('offset_mm', [0., 0., 4.]),
-                       ('rotation_deg', 45), ('pitch_mm', 0.)]:
+                       ('rotation_deg', float('inf')), ('tilt_x_deg', None),
+                       ('tilt_y_deg', float('nan')), ('pitch_mm', 0.)]:
         invalid = payload()
         invalid['ecu'][key] = value
         with np.testing.assert_raises(ValueError):
             engine.run(invalid)
-    for key, value in [('k', 0.), ('rho', -1.), ('role', 'bottom'), ('id', 'P2')]:
+    for key, value in [('k', 0.), ('rho', -1.), ('role', 'bottom'), ('id', 'P2'),
+                       ('shift_mm', [1, 2]), ('shift_mm', [0, 0, -4])]:
         invalid = payload()
         invalid['ecu']['parts'][0][key] = value
         with np.testing.assert_raises(ValueError):
@@ -372,6 +375,88 @@ def registration():
     with np.testing.assert_raises_regex(ValueError, 'ECU'):
         submodel.run_submodel_ui(payload())
     report('ECU registration', rotated_K=rotated['steady'][0][0])
+
+
+def reoriented_plates():
+    from scipy.spatial.transform import Rotation
+    base = payload()
+    board = engine.board(base)[0].board
+    expected = layout(base, board)
+    for x, y, z in [(90, 0, -90), (180, 0, 0), (0, 90, 180), (0, 180, 0), (23, 90, 113)]:
+        # Back-transform the same plates, with distinct assembly-local shifts.
+        d = payload()
+        rot = np.rint(Rotation.from_euler('xyz', [x, y, z], degrees=True).as_matrix())
+        offset = [12, -4, 2]
+        d['ecu'].update(tilt_x_deg=x, tilt_y_deg=y, rotation_deg=z, offset_mm=offset)
+        for p, shift in zip(d['ecu']['parts'], ([2, -1, 3], [-1, 4, 0])):
+            points = (np.array(p['vertices']).reshape(-1, 3)-offset) @ rot - shift
+            p.update(shift_mm=shift, vertices=points.ravel().tolist(),
+                     bounds=np.r_[points.min(0), points.max(0)].tolist())
+        for actual, ref in zip(layout(d, board), expected):
+            assert actual.axes is None
+            np.testing.assert_array_equal([actual.low, actual.high], [ref.low, ref.high])
+    np.testing.assert_allclose(checked(d)['steady'], checked(base)['steady'], atol=1.e-8)
+    for x, y in [(1., 0.), (0., 89.99999), (90., 45.)]:
+        d['ecu'].update(tilt_x_deg=x, tilt_y_deg=y)
+        with np.testing.assert_raises_regex(ValueError, '平行'):
+            layout(d, board)
+
+
+def oblique_contacts():
+    d = payload(pads=[[1, 10., 5., 6., 6., 2000.]])
+    # Rotate around (10, 5) so the 6 mm square is centred at a tile vertex.
+    d['ecu'].update(rotation_deg=-315, offset_mm=[10-5/math.sqrt(2), 5-15/math.sqrt(2), 0.])
+    result = checked(d)
+    ctx, K, _, _, _, _ = network(d)
+    wall = ctx['net'].ecu.parts[0]
+    # The diamond crosses each outer grid line by 3*sqrt(2)-4 mm, leaving
+    # eight small right triangles. Verify individual areas and conductances.
+    triangle = .5*(3*math.sqrt(2)-4)**2
+    expected = np.zeros((6, 8))
+    expected[1:5, 3:5] = expected[2:4, 2:6] = triangle
+    expected[2:4, 3:5] = 9-2*triangle
+    np.testing.assert_allclose((wall.area-wall.open)*1.e6, expected.ravel(), atol=1.e-11)
+    links = -K[:ctx['net'].C.size, wall.inner]
+    np.testing.assert_allclose(np.asarray(links.sum(axis=0)).ravel(),
+                               expected.ravel()*1.e-6/(1/2000.+.0005/.25), atol=1.e-14)
+    np.testing.assert_array_equal(wall.project(np.array([[12, 5], [10, 7], [8, 5], [10, 3]])),
+                                  wall.inner[[20, 28, 27, 19]])
+    # The shifted AABB still surrounds the board, but one corner lies outside
+    # the real footprint. Reject even without a contact near the corner.
+    d['ecu']['parts'][0]['shift_mm'] = [0, 2, 0]
+    with np.testing.assert_raises_regex(ValueError, '覆盖板框'):
+        layout(d, ctx['net'].problem.board)
+    report('ECU oblique', tiles=int(np.count_nonzero(expected)), balance_W=result['balance'])
+
+
+def seam_continuity():
+    from scipy.spatial.transform import Rotation
+    # Unequal aspect ratios make a wrong starting corner change the pairings.
+    # Compare every seam conductance at fixed physical locations on both lids.
+    for x, y in [(0, 0), (180, 0), (0, 180), (90, 0), (0, -90)]:
+        d = payload()
+        cfg = d['ecu']
+        cfg['parts'][1] = box('P2', 'bottom', [-2, -14, -5, 22, 24, -3])
+        cfg.update(tilt_x_deg=x, tilt_y_deg=y, seam_W_K=1., offset_mm=[10, 5, 0])
+        rot = np.rint(Rotation.from_euler('xyz', [x, y, 0], degrees=True).as_matrix())
+        for p in cfg['parts']:
+            points = (np.array(p['vertices']).reshape(-1, 3)-cfg['offset_mm']) @ rot
+            p.update(vertices=points.ravel().tolist(), bounds=np.r_[points.min(0), points.max(0)].tolist())
+        for z in (0, 90, 180, 270):
+            for dz in (0., -1.e-7, 1.e-7):
+                cfg['rotation_deg'] = z+dz
+                ctx, K, *_ = network(d)
+                walls = ctx['net'].ecu.parts
+                if not dz:
+                    centers = [w.grid[0]+(np.indices(w.shape).reshape(2, -1).T+.5)*w.delta for w in walls]
+                a, b = [w.project(xy) for w, xy in zip(walls, centers)]
+                seam = -K[a, :][:, b].toarray()
+                if not dz:
+                    reference = seam
+                    np.testing.assert_allclose(seam.sum(), 1., atol=1.e-12)
+                else:
+                    np.testing.assert_allclose(seam, reference, atol=1.e-12, rtol=0.)
+    report('ECU seam continuity', poses=60)
 
 
 def coupled():
@@ -407,4 +492,7 @@ if __name__ == '__main__':
     shared_block()
     radiating_edges()
     registration()
+    reoriented_plates()
+    oblique_contacts()
+    seam_continuity()
     coupled()

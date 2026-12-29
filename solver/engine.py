@@ -1,5 +1,6 @@
 """Linear and nonlinear board thermal port analysis. All public dimensions in mm except cu/plating (um)."""
 import base64
+import sys
 from functools import lru_cache
 import re
 import numpy as np
@@ -459,6 +460,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0)
         info['face_px'] = src0.pixels_per_cell(b.width / nx, b.height / ny)
         notes.append(f"铜图 {info['pixel_um']:.3g} µm/像素，单元面计算每边 {info['face_px']} 像素。")
     if preview:
+        info['non_plated'] = artwork.get('non_plated', [])
         src = copper.resolve(None, p)
         cover = b.cover(nx, ny, b.width / nx, b.height / ny)
         if src is None and (d.get('electrical') or {}).get('enabled'):
@@ -668,13 +670,29 @@ def run(d, preview=False):
         return solve_prepared(d, context)
 
 
+def _native_cpu_stats(cfg):
+    # Native DLLs consume an explicit thread count, independent of MKL's
+    # single-thread context around each call. Keep the PyAMG path on small CPUs.
+    stats = dict(threads=8, calls=0, setups=0)
+    if sys.platform == 'win32':
+        from pcbthermal.cpu_policy import cpu_profile
+        profile = cpu_profile()
+        stats.update(threads=profile['native_threads'], cpu=profile)
+        if not stats['threads']:
+            stats['fallback'] = 'cpu_thread_limit'
+    if cfg.get('cpu_chebyshev') is True:
+        stats['chebyshev'] = True
+    return stats
+
+
 def solve_prepared(d, context, observer=None):
     # Never share a CUDA session between trials, including failed steady solves.
     net = context['net']
     cfg = d.get('electrical') or {}
-    eligible = (observer is None and context.get('joule') is not None
-                and d.get('runMode') == 'pulse' and cfg.get('action', 'coupled') == 'coupled'
-                and hasattr(net, 'mesh') and not net.boundary.variable and net.boundary.law is None)
+    tree_pulse = (observer is None and context.get('joule') is not None
+                  and d.get('runMode') == 'pulse' and cfg.get('action', 'coupled') == 'coupled'
+                  and hasattr(net, 'mesh') and not net.boundary.variable)
+    eligible = tree_pulse and net.boundary.law is None
     if context.get('joule') is not None and cfg.get('reject_over_target') is True:
         check(eligible and cfg.get('auto_time_step') is True
               and cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu'),
@@ -686,8 +704,15 @@ def solve_prepared(d, context, observer=None):
     cpu_only = cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu')
     # C is [layer, leaf] on a quadtree. Use the assembled thermal row count,
     # as the GPU size check does, not the number of layers.
-    large_gpu = (eligible and cfg.get('quadtree_gpu') is True
-                 and cfg.get('transient_backend') == 'gpu' and net.K.shape[0] > 500000)
+    gpu_requested = cfg.get('quadtree_gpu') is True and cfg.get('transient_backend') == 'gpu'
+    extended = False
+    if tree_pulse and gpu_requested:
+        from electrical.transient_backend import extended_quadtree_requested
+        extended = extended_quadtree_requested(d)
+    # Keep fixed-operator CPU shortcuts and the retry policy out of K(T).
+    gpu_copper = (extended and net.boundary.law is not None and not net.boundary.law.local
+                  and ((d.get('nonlinear') or {}).get('copperK') or {}).get('enabled'))
+    large_gpu = (eligible and gpu_requested and not extended and net.K.shape[0] > 500000)
     variable_copper = (cfg.get('variable_copper_amg') is True and cpu_only
                        and observer is None and context.get('joule') is not None
                        and d.get('runMode') == 'pulse' and cfg.get('action') == 'coupled'
@@ -698,11 +723,9 @@ def solve_prepared(d, context, observer=None):
                        and not cfg.get('additional_networks') and not cfg.get('auto_time_step'))
     if ((eligible or variable_copper) and net.iterative and cfg.get('thermal_mode') == 'smart'
             and cfg.get('fast_pulse_cpu') is True and (cpu_only or large_gpu)):
-        native_stats = dict(threads=8, calls=0, setups=0)
+        native_stats = _native_cpu_stats(cfg)
         if variable_copper:
             native_stats['variable_copper'] = True
-        if cfg.get('cpu_chebyshev') is True:
-            native_stats['chebyshev'] = True
         if cpu_only and not variable_copper and cfg.get('bordered_amg_cpu') is True:
             from adaptive.bordered_amg import enclosure_border
             expected = enclosure_border(d)
@@ -713,14 +736,20 @@ def solve_prepared(d, context, observer=None):
                     native_stats['krylov_history'] = True
         if large_gpu:
             native_stats['gpu_size_fallback'] = True
-    if (eligible and net.iterative and cfg.get('quadtree_gpu') is True
-            and cfg.get('transient_backend') == 'gpu'):
+    if (eligible or gpu_copper) and net.iterative and gpu_requested:
         from electrical.transient_backend import TransientBackend
         backend = TransientBackend(d, True, quadtree=True)
+        # Do not build a second hierarchy during a successful GPU run. Only
+        # arm the explicitly requested CPU fallback for eligible main steps.
+        if (not large_gpu and not gpu_copper and cfg.get('fast_pulse_cpu') is True
+                and cfg.get('thermal_mode') == 'smart' and net.K.shape[0] >= 100000):
+            backend.cpu_fallback = _native_cpu_stats(cfg)
     try:
         return _solve_prepared(d, context, observer, backend, eligible and cfg.get('auto_time_step') is True,
                                native_stats)
     finally:
+        if native_stats is None and backend is not None:
+            native_stats = backend.cpu_fallback
         if native_stats is not None:
             factor = context.get('thermal_factor')
             if factor is not None and factor.native_stats is native_stats:
@@ -755,6 +784,8 @@ def _amgcl_reason(d, net, joule, observer, stats, border):
         if cfg.get('fast_pulse_cpu') is not True:
             return 'AMGCL 未启用，未勾选「CPU 多核与初值复用」'
         return None
+    if stats.get('fallback') == 'cpu_thread_limit':
+        return 'AMGCL 未启用，可用线程少于 4 个'
     if (border or 0) != stats.get('schur_border', 0):
         if stats.get('gpu_size_fallback'):
             return 'AMGCL 未启用，GPU 超规模转 CPU 不支持附加边界节点'
@@ -817,6 +848,11 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         if 'thermal_factor' not in context:
             context['thermal_factor'] = FrozenFactor(net, border)
             context['thermal_factor'].native_stats = native_stats
+            # Only the pre-pulse steady reference uses this PyAMG smoother.
+            # Transient steps and event probes own separate FrozenFactors.
+            context['thermal_factor'].steady_sweeps = bool(
+                native_stats and native_stats.get('variable_copper') and not border
+                and getattr(net.boundary.law, 'raster_k0', None) is not None)
     # Check that every active thermal connected component has at least one dissipation anchor.
     if not np.all(ambient_g > 0):
         if adaptive:
@@ -890,7 +926,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             iterative = bool(getattr(factor_obj, 'net', net).iterative) if factor_obj is not None else bool(getattr(net, 'iterative', False))
             am = info.get('adaptive_mesh') or {}
             fields = dict(
-                adaptive_solver='gpu' if tree_backend is not None and tree_backend.enabled else ('cg' if iterative else 'direct'),
+                # CUDA admission is provisional until the first accepted solve.
+                adaptive_solver='cg' if iterative else 'direct',
                 adaptive_fallback=(getattr(factor_obj, 'cg_info', {}) or {}).get('fallback'),
                 amgcl_reason=_amgcl_reason(d, net, joule, observer, native_stats, border),
             )
@@ -910,7 +947,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             init_p = np.append(init_p, joule(theta0[:, 0], 1.)[1])
 
         def _global_picard_step(cur_theta, _it):
-            nonlocal K, C, Q, ambient_g, aux, border, W, Q_ext_unit
+            nonlocal K, C, Q, ambient_g, aux, border, W, Q_ext_unit, native_stats
             progress.update(picard_iteration=int(_it))
             T_vec_C = cur_theta[:, 0] + amb
             if adaptive:
@@ -948,6 +985,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                     theta_new = gpu[:, None]
                 else:
                     adaptive_factor = context['thermal_factor']
+                    if tree_backend is not None and not border and native_stats is None:
+                        native_stats = tree_backend.fallback_stats()
+                        adaptive_factor.native_stats = native_stats
                     if native_stats and native_stats.get('krylov_history'):
                         adaptive_factor.history_step = dict(stage='steady', iteration=_it, start=None,
                                                             dt=None, weight=None, scale=None)

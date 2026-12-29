@@ -2,7 +2,7 @@
 import numpy as np
 import scipy.sparse as sp
 
-from pcbthermal import fvm
+from pcbthermal import fvm, memory
 import progress
 from physics_nonlinear import apply_nonlinear_state, eval_component_powers
 from thermal_ports import Bordered, extend
@@ -236,6 +236,28 @@ def advance_linear_cn_step(lu, C_vec, x_prev, Q_step, dt, startup=False,
     return x_next, x_prev, res
 
 
+def _copper_stage(K, C, dt, weight):
+    """Build a new operator from this iteration's conductances, including both faces."""
+    matrix = K.tocsr(copy=True)
+    matrix.data *= weight
+    matrix.setdiag(matrix.diagonal() + C / dt)
+    return matrix
+
+
+def _copper_prediction(history, iteration, initial):
+    """Extrapolate the first increment and the second Picard correction separately."""
+    first, final = history[-1]
+    if iteration == 1:
+        if len(history) < 2:
+            return None
+        return 2.*first - history[0][0]
+    correction = final - first
+    if len(history) == 2:
+        older, accepted = history[0]
+        correction += correction - (accepted - older)
+    return initial + correction
+
+
 class PicardStepper:
     """One instance per transient pass. Internal retries preserve requested output times."""
 
@@ -266,12 +288,18 @@ class PicardStepper:
             joule is not None and hasattr(net, 'mesh') and net.iterative
             and interior is None and not net.boundary.variable and net.boundary.law is None)
         el = data.get('electrical') or {}
+        # The layer-averaged raster path also admits a Krylov initial guess,
+        # but it must always rebuild the operator at the current temperature.
+        self._warm_copper = (
+            joule is not None and interior is None and hasattr(net, 'mesh') and net.iterative
+            and getattr(net.boundary.law, 'raster_k0', None) is not None)
         self._warm_enabled = (
-            allow_warm_start and self._cache_adaptive_matrix and tree_backend is None
+            allow_warm_start and (self._cache_adaptive_matrix or self._warm_copper) and tree_backend is None
             and data.get('runMode') == 'pulse' and el.get('action', 'coupled') == 'coupled'
             and el.get('thermal_mode') == 'smart' and el.get('fast_pulse_cpu') is True
             and el.get('transient_backend', 'cpu') == 'cpu' and not el.get('quadtree_gpu'))
         self._warm = None
+        self._copper_history = ()
         self._probe_slot = None
         self._history_step = None
         self._probing = False
@@ -308,6 +336,7 @@ class PicardStepper:
             self._accelerator.close()
         self._drop_probe()
         self._warm = None
+        self._copper_history = ()
         if getattr(self.factor, 'native', None) is not None:
             self.factor.close()
         self.factor = None
@@ -372,7 +401,9 @@ class PicardStepper:
         if accel is not None:
             stats = accel.stats
             req = stats.get('requested')
-            actual = stats.get('actual', 'cpu')
+            # History may remain mixed after a permanent fallback. Live
+            # status reports only the available backend for the next solve.
+            actual = stats.get('actual', 'cpu') if accel.enabled else 'cpu'
             fallback = stats.get('fallback') or stats.get('probe_fallback') or None
             sig = (req, actual, fallback)
             if sig != self._last_backend_sig:
@@ -395,6 +426,12 @@ class PicardStepper:
             self._report_backend()
             if solution is not None:
                 return solution
+            if (not self._probing and not border and 'native_amg' not in self.log
+                    and getattr(accel, 'cpu_fallback', None) is not None):
+                # Event probes never activate the optional main CPU fallback.
+                stats = accel.fallback_stats()
+                if stats is not None:
+                    self.log['native_amg'] = stats
         if not self._probing or not self._cache_stage or border or self.interior is not None:
             if not self._probing and self.factor_scale != factor_scale:
                 self._drop_probe()
@@ -566,9 +603,33 @@ class PicardStepper:
         saved, self._warm = self._warm, None
         if eligible and saved is not None:
             end, last_scale, stage, increment = saved
-            if stage is self._stage and stage[0] == (dt, weight) and end == start and last_scale == scale:
+            # A changing K(T) has no cached stage matrix. The live factor
+            # owns an immutable (dt, weight) key for this preconditioner.
+            if self._warm_copper:
+                valid = stage is self.factor_scale and stage == (dt, weight)
+            else:
+                valid = stage is self._stage and stage[0] == (dt, weight)
+            if valid and end == start and last_scale == scale:
                 return increment
         return None
+
+    def _copper_seed(self, matrix, rhs, history, iteration, initial):
+        # The projected vector is only a PCG seed. In particular, re-evaluate
+        # both residuals against the new K(T) even at the same dt.
+        base = np.sum(np.abs(rhs - matrix @ initial))
+        if iteration == 1 and not base < np.sum(np.abs(rhs)):
+            self.log['warm_skips'] = self.log.get('warm_skips', 0) + 1
+            return None
+        if history:
+            try:
+                trial = _copper_prediction(history, iteration, initial)
+                if trial is not None and np.sum(np.abs(rhs - matrix @ trial)) < base:
+                    key = 'warm_predictions' if iteration == 1 else 'warm_corrections'
+                    self.log[key] = self.log.get(key, 0) + 1
+                    return trial
+            except (MemoryError, FloatingPointError):
+                pass
+        return initial if iteration == 1 else None
 
     def _step(self, before, start, dt, scale, boundary_at, forced, depth, weight):
         cfg = self.cfg
@@ -577,6 +638,11 @@ class PicardStepper:
         main = self._warm_enabled and not self._probing
         eligible = main and depth == 0 and weight == .5 and forced is None and boundary_at is None
         seed = self._take_seed(start, dt, scale, weight, eligible) if main else None
+        history = ()
+        if main and self._warm_copper:
+            if seed is not None:
+                history = self._copper_history
+            self._copper_history = ()
         idx = slice(None) if self.interior is None else self.interior
         guess = before.copy()
         if boundary_at is not None:
@@ -606,11 +672,17 @@ class PicardStepper:
                     old, self.factor, self.factor_scale = self.factor, None, None
                     old.close()
                     del old
-                matrix = sp.diags(C / dt) + weight * K
-                # The variable copper path still rebuilds every step. Retain CSR
-                # for current-operator PCG and its SciPy fallback, never cache K(T).
-                current_csr = (self.log.get('native_amg') or {}).get('variable_copper')
-                matrix = matrix.tocsr() if adaptive_cache or current_csr else matrix.tocsc()
+                # Only the sparsity pattern can persist for K(T). Build fresh
+                # numerical values even at the same dt and Picard weight.
+                accel = self._accelerator
+                gpu_copper = (not self._probing and not border and getattr(accel, 'extended', False)
+                              and accel.enabled and accel.stats.get('variable_copper'))
+                current_csr = gpu_copper or (self.log.get('native_amg') or {}).get('variable_copper')
+                if current_csr and (gpu_copper or self._warm_copper) and K.has_canonical_format:
+                    matrix = _copper_stage(K, C, dt, weight)
+                else:
+                    matrix = sp.diags(C / dt) + weight * K
+                    matrix = matrix.tocsr() if adaptive_cache or current_csr else matrix.tocsc()
                 if self._cache_stage or adaptive_cache:
                     self._stage = key, matrix
                 self.log['matrix_builds'] = self.log.get('matrix_builds', 0) + 1
@@ -621,21 +693,33 @@ class PicardStepper:
                                            dt=dt, weight=weight, scale=scale,
                                            reset=iteration == 1 and seed is None)
                                       if eligible and iteration <= 2 else None)
-            if iteration == 1 and seed is not None and (not border or getattr(self.factor, 'native', None) is not None):
+            if iteration == 1 and seed is not None and self._warm_copper:
+                seed = self._copper_seed(matrix, rhs, history, iteration, seed)
+                if seed is None:
+                    history = ()
+            elif iteration == 2 and history:
+                seed = self._copper_seed(matrix, rhs, history, iteration, guess[idx]-before[idx])
+            if seed is not None and (not border or getattr(self.factor, 'native', None) is not None):
                 from adaptive.coupled import CGNotConverged
-                self.log['warm_starts'] = self.log.get('warm_starts', 0) + 1
+                if iteration == 1:
+                    self.log['warm_starts'] = self.log.get('warm_starts', 0) + 1
                 try:
                     increment = self._solve(matrix, rhs, border, key, signature, seed)
                 except CGNotConverged:
                     self.log['warm_retries'] = self.log.get('warm_retries', 0) + 1
+                    history = ()
                     increment = None
                 # Drop the seed and any failed CG traceback before the retry.
                 seed = None
                 if increment is None:
-                    increment = self._solve(matrix, rhs, border, key, signature, None)
+                    fallback = None if iteration == 1 else guess[idx]-before[idx]
+                    increment = self._solve(matrix, rhs, border, key, signature, fallback)
             else:
+                seed = None
                 initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None
                 increment = self._solve(matrix, rhs, border, key, signature, initial)
+            if iteration == 1 and eligible and self._warm_copper:
+                first = increment
             candidate = before[idx] + increment
             peak = float(candidate.max()) + self.ambient
             status = thermal_status(peak, cfg)
@@ -686,11 +770,18 @@ class PicardStepper:
                     self._pending_accept.append((before, guess, start, dt, scale, weight, boundary_at, forced))
                 elif self.on_accept is not None:
                     self.on_accept(self, before, guess, start, dt, scale, weight, boundary_at, forced)
-                if (eligible and self._stage is not None and self.factor is not None
+                stamp = self.factor_scale if self._warm_copper else self._stage
+                if (eligible and stamp is not None and self.factor is not None
                         and (not border or self.factor.native is not None)
                         and not self.factor.short_step and (self.factor.preconditioner is not None
                                                            or self.factor.native is not None)):
-                    self._warm = (start + dt, scale, self._stage, increment)
+                    self._warm = (start + dt, scale, stamp, increment)
+                    # Only the Python AMG path retains two accepted pairs. Bound
+                    # the vectors and projection scratch independently of setup.
+                    if self._warm_copper and iteration == 2 and self.factor.preconditioner is not None:
+                        required = memory.process_rss_bytes() + 10*increment.nbytes
+                        if memory.check_desktop_budget('copper_history', required)[0]:
+                            self._copper_history = history[-1:] + ((first, increment),)
                 return guess, power, budget
             relax = float(cfg.get('relax', 0.5)) if delta > previous_delta else 1.
             guess[idx] += relax * (candidate - guess[idx])

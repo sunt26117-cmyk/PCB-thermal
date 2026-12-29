@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Vector3 } from 'three';
 import { StateStore } from './state.js';
 import { assemblyMesh, placeAssembly } from './ecu-view.js';
-import { centerEcu, rotateEcu, plateClearances, createEcu, copyEcu, ecuSummary, validateEcu, useEcuSettings, ecuBoundary, makeTim, checkTim } from './ecu-model.js';
+import { centerEcu, rotateEcu, setAngles, flipEcu, placedPoint, translate, plateClearances, createEcu, copyEcu, ecuSummary, validateEcu, useEcuSettings, ecuBoundary, makeTim, checkTim } from './ecu-model.js';
 import { ecuResults } from './ecu-ui.js';
 import { calculationReport } from './result-export.js';
 
@@ -69,7 +69,7 @@ test('ECU quarter turns keep a translated assembly center fixed through render a
     assert.ok(middle.distanceTo(new Vector3(2.125, 0, 1.25)) < 1e-9);
   }
   assert.deepEqual(ecu.offset_mm, start);
-  assert.throws(() => rotateEcu(ecu, 45), /旋转/);
+  assert.throws(() => rotateEcu(ecu, NaN), /旋转/);
   rotateEcu(ecu, 180);
   store.loadProject(JSON.parse(store.serializeProject()));
   assert.equal(store.state.project.ecu.rotation_deg, 180);
@@ -109,4 +109,53 @@ test('ECU settings, assets, TIM and steady report survive project roundtrip with
   bad.ecu.parts[0].indices[2] = 999;
   assert.throws(() => store.loadProject(bad), /网格/);
   assert.deepEqual(store.state.project.ecu, ecu);
+});
+
+test('STEP viewer, solver payload and project round trip share the placed part frame', () => {
+  const { p, ecu, store } = fixture();
+  const center = [70,60,10.5], point = [10,20,18];
+  const before = placedPoint(ecu,null,center);
+  setAngles(ecu,[12.25,21,-34]);
+  assert.ok(placedPoint(ecu,null,center).every((v,i) => Math.abs(v-before[i])<1e-8));
+  assert.throws(() => validateEcu(ecu),/平行/);
+  ecu.enabled = false;
+  ecu.show_model = true;
+  const top = ecu.parts[0], delta = [3,-2.5,0.125];
+  const origin = placedPoint(ecu,top,point);
+  translate(ecu,top,delta);
+  const [x,y,z] = placedPoint(ecu,top,point);
+  assert.ok([x,y,z].every((v,i) => Math.abs(v-origin[i]-delta[i])<1e-8));
+  const group = assemblyMesh(ecu,p.w,p.h);
+  const world = group.children[0].localToWorld(new Vector3().fromBufferAttribute(group.children[0].geometry.attributes.position,0));
+  assert.ok(world.distanceTo(new Vector3(x-p.w/2,z,p.h/2-y))<1e-8);
+  const copy = copyEcu(ecu);
+  copy.parts[0].shift_mm[0] = 212;
+  assert.notEqual(top.shift_mm[0],212);
+  store.loadProject(JSON.parse(store.serializeProject()));
+  assert.deepEqual(store.state.project.ecu,ecu);
+  assert.throws(() => validateEcu({...ecu,tilt_y_deg:null}),/旋转/);
+  copy.parts[0].shift_mm = null;
+  assert.throws(() => validateEcu(copy),/平移/);
+});
+
+test('STEP flips exchange covers twice and tilted projections test corners, not AABBs', () => {
+  const { p,ecu } = fixture();
+  rotateEcu(ecu,45);
+  const c = placedPoint(ecu,null,[70,60,10.5]);
+  const point = () => placedPoint(ecu,ecu.parts[0],[21,29,18]);
+  const start = point();
+  assert.ok(plateClearances(ecu,p).every(r => !r.valid && r.margin<0));
+  for (const axis of ['x','y']) {
+    flipEcu(ecu,axis);
+    const sign = axis==='x' ? [1,-1,-1] : [-1,1,-1];
+    assert.ok(point().every((v,i) => Math.abs(v-c[i]-sign[i]*(start[i]-c[i]))<1e-8));
+    assert.equal(ecu.parts[0].role,'bottom');
+    flipEcu(ecu,axis);
+    assert.ok(point().every((v,i) => Math.abs(v-start[i])<1e-8));
+    assert.equal(ecu.parts[0].role,'top');
+  }
+  rotateEcu(ecu,0);
+  translate(ecu,ecu.parts[0],[0,0,-12]);
+  const [top,bottom] = plateClearances(ecu,p);
+  assert.ok(!top.valid && bottom.valid);
 });

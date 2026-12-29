@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-# 768 board unknowns exercise the Pardiso path in the native build.
+# Small board checks the API. The 102,400-row run below exercises the large-matrix path.
 PAYLOAD = dict(width=12., height=8., cu=[35, 35], thick=1.6, cell=.5,
                top=12., bottom=10., side=8., ambient=25., plate=25.,
                kz=.3, kxy=.35, rho=1850., cp=1100., kcu=398., gaps=[], vias=[],
@@ -33,7 +33,8 @@ def gpu_payload():
 
 
 def solve(base, headers, action, payload, timeout):
-    req = urllib.request.Request(base + '/api/solve/' + action, json.dumps(payload).encode(), headers)
+    body = payload if action == 'archive' else json.dumps(payload).encode()
+    req = urllib.request.Request(base + '/api/solve/' + action, body, headers)
     try:
         reply = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
@@ -48,7 +49,26 @@ def solve(base, headers, action, payload, timeout):
     return json.loads(frame[4:4 + length]), len(frame) > 4 + length
 
 
-def run(exe, gpu_test=None, cuda_root=None):
+def bldc_si(base, headers):
+    # Use the EXE importer and its bundled solver, with no host numerical packages.
+    board = Path(__file__).resolve().parents[1] / 'fixtures/gerber/Gerber_无刷驱动_2026-12-25.zip'
+    payload, _ = solve(base, headers, 'archive', board.read_bytes(), 90)
+    payload.update(cu=[70, 35, 35, 70], gaps=[.1968, .9964, .1968], thick=1.6, plate=20)
+    payload['signal_integrity'] = dict(
+        action='loop', reference='GND', assume_closure=True, mesh_mm=1., contact_mm=.35,
+        source=dict(net='W', start='P7_1', end='Q6_4', return_start='R2_1', return_end='P4_2'),
+        victim=dict(net='W_AD', start='U8_7', end='P8_1', return_start='C33_1', return_end='U8_4'))
+    result, _ = solve(base, headers, 'run', payload, 240)
+    loop = result['signal_integrity']
+    study = loop['closure_sensitivity']
+    values = [case['mutual_nH'] for case in study['cases']]
+    assert len(values) == 9 and all(v is not None and v > 0 for v in values) and not study['sign_change']
+    assert abs(loop['mutual_nH'] - .02432029231) < 1e-6
+    assert min(values) < loop['mutual_nH'] < max(values)
+    print('BLDC W -> W_AD (nH)', loop['mutual_nH'], 'range', min(values), max(values), flush=True)
+
+
+def run(exe, gpu_test=None, cuda_root=None, check_si=False):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
@@ -83,7 +103,9 @@ def run(exe, gpu_test=None, cuda_root=None):
         with urllib.request.urlopen(req, timeout=15) as response:
             status = json.load(response)
         assert status['solver']['current'] > 0 and status['launcher']['current'] > 0
-        print(f'Windows EXE started and solved on {info["backend"]}. Process memory is available.')
+        print(f'Windows EXE solved the small board. Available backend: {info["backend"]}. Process memory is available.')
+        if check_si:
+            bldc_si(base, headers)
         if gpu_test:
             result, _ = solve(base, headers, 'run', gpu_payload(), 180)
             electrical = result['electrical']
@@ -106,10 +128,11 @@ def run(exe, gpu_test=None, cuda_root=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('exe', type=Path)
+    parser.add_argument('--bldc-si', action='store_true', help='Run the repository BLDC mutual-inductance case')
     parser.add_argument('--gpu', choices=('available', 'missing'))
     parser.add_argument('--cuda-root', type=Path, help='External runtime to use with --gpu available')
     args = parser.parse_args()
     if args.cuda_root is not None and args.gpu != 'available':
         parser.error('--cuda-root requires --gpu available')
     root = args.cuda_root.resolve(strict=True) if args.cuda_root is not None else None
-    run(args.exe.resolve(strict=True), args.gpu, root)
+    run(args.exe.resolve(strict=True), args.gpu, root, args.bldc_si)

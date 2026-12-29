@@ -29,6 +29,7 @@ export function createDefaultElectrical() {
     reject_over_target: false,
     gpu_cpu_fallback: false,
     quadtree_gpu: false,
+    quadtree_gpu_extended: false,
     fine_cell_mm: 0.5,
     region_mm: null,
     adaptive_mesh: { enabled: false },
@@ -211,6 +212,7 @@ export function normalizeElectrical(raw) {
     reject_over_target: raw.reject_over_target === true,
     gpu_cpu_fallback: raw.gpu_cpu_fallback === true,
     quadtree_gpu: raw.quadtree_gpu === true,
+    quadtree_gpu_extended: raw.quadtree_gpu === true && raw.quadtree_gpu_extended === true,
     fine_cell_mm: raw.fine_cell_mm ?? 0.5,
     region_mm: Array.isArray(raw.region_mm) && raw.region_mm.length === 4 ? [...raw.region_mm] : null,
     adaptive_mesh: {
@@ -274,6 +276,7 @@ export function serializeElectricalConfig(raw) {
     ...(norm.reject_over_target && { reject_over_target: true }),
     ...(norm.gpu_cpu_fallback && { gpu_cpu_fallback: true }),
     ...(norm.quadtree_gpu && { quadtree_gpu: true }),
+    ...(norm.quadtree_gpu_extended && { quadtree_gpu_extended: true }),
     fine_cell_mm: norm.fine_cell_mm,
     region_mm: norm.region_mm,
     adaptive_mesh: { ...norm.adaptive_mesh },
@@ -549,7 +552,8 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
       }
       if (globalThis.window?.__NATIVE_DESKTOP__ && el.quadtree_gpu && el.transient_backend === 'gpu') {
         out.quadtree_gpu = true;
-        if (el.gpu_cpu_fallback) {
+        if (el.quadtree_gpu_extended) out.quadtree_gpu_extended = true;
+        if (el.gpu_cpu_fallback && fixedTreeCoefficients(project)) {
           out.fast_pulse_cpu = true;
           if (el.cpu_chebyshev) out.cpu_chebyshev = true;
         }
@@ -558,7 +562,8 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
     if (mode !== 'legacy') out.thermal_mode = mode;
     if (mode === 'smart' || mode === 'region' || (mode === 'legacy' && el.adaptive_mesh.enabled)) {
       out.adaptive_mesh = { ...el.adaptive_mesh, enabled: true };
-      if (mode !== 'smart' || action !== 'coupled' || project.runMode !== 'pulse' || el.transient_backend === 'gpu')
+      if (mode !== 'smart' || action !== 'coupled' || project.runMode !== 'pulse'
+          || (el.transient_backend === 'gpu' && !out.quadtree_gpu_extended))
         delete out.adaptive_mesh.load_focus;
       // Native acceleration is available only along the iterative path.
       // Never change the ordinary auto/direct policy for other requests.

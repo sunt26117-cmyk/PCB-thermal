@@ -82,9 +82,11 @@ class Wall:
                 reach = (residual/run + dx*dy/widths)*.5
                 edges.append(branch(rim, plane[-1], sheet_k*widths/reach))
             if plane is self.inner:
-                self.rim = plane[-1:] if residual else rim
+                self.rim = plane[-1:] if residual else np.roll(rim, -p.rim_start)
 
     def project(self, xy):
+        if self.part.axes is not None:
+            xy = xy @ self.part.axes
         ij = np.floor((xy-self.grid[0])/self.delta).astype(np.intp)
         ij = np.clip(ij, 0, self.shape-1)
         return self.inner[ij[:, 0]+self.shape[0]*ij[:, 1]]
@@ -124,7 +126,7 @@ class Network:
         total_area = {i:sum(p[3]*p[4] for p in b['pads']) for i, (_, b) in dynamic.items()}
         for owner, layer, x, y, w, h, film in contacts(d, net.problem.board):
             wall = plates['bottom' if layer else 'top']
-            cells, tiles, mm2 = intersect(lo, hi, areas, (x, y, w, h), wall.grid)
+            cells, tiles, mm2 = intersect(lo, hi, areas, (x, y, w, h), wall.grid, wall.part.axes)
             mapped += len(cells)
             require(mapped <= 2000000, '导热垫与壳网格累计映射超过上限，请调粗壳体网格')
             a = mm2*1.e-6

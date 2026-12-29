@@ -15,6 +15,8 @@ from . import ground as g
 
 
 _HEIGHT = 1.0  # distance outside the board surface, mm
+_HEIGHTS = (.5, _HEIGHT, 1.5)
+_NOMINAL = _HEIGHTS.index(_HEIGHT)
 _RADIUS = .2   # effective radius of the hypothetical connecting wires, mm
 _RHO = 1.724e-5  # ohm mm, homogeneous copper at 20 C
 _KEYS = ("net", "start", "end", "return_start", "return_end")
@@ -174,6 +176,8 @@ def _parallel(a, b):
     separation. Non-coincident well-separated cylinders use their axes.
     """
     g._check(len(a)*len(b) <= 4_000_000, "垂直电流元配对超出预算")
+    if not len(a) or not len(b):
+        return 0., 0.
     total = external = 0.
     bx, by, b0, b1, bi, br, be = b.T
     block = min(64, max(1, 131072//len(b)))
@@ -209,33 +213,66 @@ def _kernel(shape, h, separation):
     return fft.rfft2(1/r).real
 
 
+def _axial_sweep(va, vb, heights):
+    """Move only the outer ends of the four leads on each loop.
+
+    The contact positions, copper current and barrel lengths stay fixed. Each
+    connection goes up and down by the same extra length, preserving closure.
+    Evaluate the large barrel-to-barrel block only once per direction.
+    """
+    g._check(len(va)*len(vb) <= 4_000_000, "垂直电流元配对超出预算")
+
+    def split(v):
+        leads = v[:, 6] != 0
+        wires = np.repeat(v[leads][None, :, :], len(heights), axis=0)
+        # External endpoints are exact copies of the two nominal Z levels.
+        ends = wires[:, :, 2:4]
+        for k in (-2, -1):
+            mask = ends[_NOMINAL] == heights[_NOMINAL, k]
+            ends[:, mask] = heights[:, k, None]
+        return v[~leads], wires
+
+    a, wa = split(va)
+    b, wb = split(vb)
+    board = _parallel(a, b)[0]
+    external = np.array([[_parallel(x, y)[0] for y in wb] for x in wa])
+    external += np.array([_parallel(x, b)[0] for x in wa])[:, None]
+    external += np.array([_parallel(a, y)[0] for y in wb])[None, :]
+    return board + external, external
+
+
 def _integral(left, right, heights, h):
-    """Apply the Neumann kernel in both orders and compare the two integrals.
+    """Rows vary source closure height, columns vary victim closure height.
+
+    Reuse the same planar moments and FFTs. Only vertical separations change.
     Horizontal and vertical current elements are orthogonal so no cross term.
     """
     a, va, _ = left
     b, vb, _ = right
-    forward, external = _parallel(va, vb)
-    reverse, _ = _parallel(vb, va)
+    forward, external = _axial_sweep(va, vb, heights)
+    swapped, _ = _axial_sweep(vb, va, heights)
+    reverse = swapped.T
     nx, ny = next(iter(a.values())).shape[1:]
     shape = tuple(fft.next_fast_len(2*n-1) for n in (nx, ny))
     _budget(math.prod(shape)*(128+24*(len(a)+len(b))))
     fa = {k: fft.rfft2(v, s=shape) for k, v in a.items()}
     fb = {k: fft.rfft2(v, s=shape) for k, v in b.items()}
-    ncu = len(heights)-2
+    ncu = heights.shape[1]-2
     for i, x in a.items():
         for j, y in b.items():
-            dz = abs(heights[i]-heights[j])
+            dz = abs(heights[:, i, None]-heights[None, :, j])
             if i == j and i >= ncu:
-                dz = _RADIUS
-            kernel = _kernel(shape, h, dz)
-            field = fft.irfft2(fa[i]*kernel, s=shape)[:, :nx, :ny]
-            term = float(np.sum(y*field))
-            forward += term
-            if max(i, j) >= ncu:
-                external += term
-            field = fft.irfft2(fb[j]*kernel, s=shape)[:, :nx, :ny]
-            reverse += float(np.sum(x*field))
+                dz = np.maximum(dz, _RADIUS)
+            for gap in np.unique(dz):
+                mask = dz == gap
+                kernel = _kernel(shape, h, gap)
+                field = fft.irfft2(fa[i]*kernel, s=shape)[:, :nx, :ny]
+                term = float(np.sum(y*field))
+                forward[mask] += term
+                if max(i, j) >= ncu:
+                    external[mask] += term
+                field = fft.irfft2(fb[j]*kernel, s=shape)[:, :nx, :ny]
+                reverse[mask] += float(np.sum(x*field))
     return .1*forward, .1*reverse, .1*external
 
 
@@ -250,12 +287,33 @@ def _grid(board, pitch, layers):
 
 def _evaluate(board, reference, loops, stack, pitch, heights):
     shape = _grid(board, pitch, len(stack[0]))
-    left, right = [_loop(board, reference, loop, stack, pitch, shape, heights) for loop in loops]
-    progress.emit_now(message=f"有向回路 Neumann 积分与互易检查 · {pitch:g} mm")
+    left, right = [_loop(board, reference, loop, stack, pitch, shape, heights[_NOMINAL]) for loop in loops]
+    progress.emit_now(message=f"有向回路 Neumann 积分、闭合高度与互易检查 · {pitch:g} mm")
     m, reverse, external = _integral(left, right, heights, pitch/2)
-    g._check(all(map(math.isfinite, (m, reverse, external))) and
-             abs(m-reverse) <= 1e-8*max(1., abs(m)), "互感积分未通过互易检查")
+    g._check(np.isfinite([m, reverse, external]).all() and
+             np.all(abs(m-reverse) <= 1e-8*np.maximum(1., abs(m))), "互感积分未通过互易检查")
     return m, abs(m-reverse), external, left[2], right[2]
+
+
+def _sensitivity(coarse, fine, external, errors):
+    """Report only mesh-screened scenarios as estimates, never as confidence bounds."""
+    rows = []
+    for i, hs in enumerate(_HEIGHTS):
+        for j, hv in enumerate(_HEIGHTS):
+            c, f = float(coarse[i, j]), float(fine[i, j])
+            delta = abs(c-f)
+            ok = c*f > 0 and abs(f) > 1e-9 and delta <= .25*abs(f)
+            rows.append(dict(source_height_mm=hs, victim_height_mm=hv, coarse_nH=c, fine_nH=f,
+                             delta_nH=delta, reciprocity_error_nH=float(errors[i, j]),
+                             closure_terms_nH=float(external[i, j]),
+                             status="estimated" if ok else "unresolved", mutual_nH=f if ok else None))
+    nominal = rows[_NOMINAL*len(_HEIGHTS)+_NOMINAL]
+    resolved = [r["mutual_nH"] for r in rows if r["status"] == "estimated"]
+    base = nominal["mutual_nH"]
+    change = max(abs(v-base) for v in resolved) if base is not None and len(resolved)>1 else None
+    return nominal, dict(heights_mm=list(_HEIGHTS), cases=rows, resolved_count=len(resolved),
+                         sign_change=bool(resolved and min(resolved) < 0 < max(resolved)),
+                         max_shift_nH=change)
 
 
 def estimate(d, board, cfg):
@@ -267,7 +325,8 @@ def estimate(d, board, cfg):
                       "仅作非磁性介质下的准静态筛查。未模拟趋肤、邻近效应、频变回流或辐射。",
                       "铜面按层中心薄片，接触区及孔沿等势并以径向短线收束。共用孔壁按有效半径处理。",
                       "两网各施加独立的 1 A 单位电流。符号按所选去程和回程方向，不代表实际相电流或噪声电压。",
-                      "两档差异只反映数值敏感度，无法验证假设的外部连接与真实装机是否一致。"])
+                      "两档差异只反映网格敏感度。总互感接近零时，相对差可能放大，请同时查看绝对差。",
+                      "高度试算固定了端点、板面投影和电流分布。三档高度不能覆盖实际线束路径或给出误差界。"])
     try:
         g._check(isinstance(cfg, dict), "回路参数格式无效")
         g._check(cfg.get("assume_closure") is True, "未明确接受板外闭合假设，无法给出完整回路互感")
@@ -279,7 +338,7 @@ def estimate(d, board, cfg):
         contact = g._number(cfg.get("contact_mm", .4), .05, 5., "接触直径 mm")
         stack = g._stack(d, len(board["nets"][reference]))
         t, z, _ = stack
-        heights = np.r_[z, -.5*t[0]-_HEIGHT, z[-1]+.5*t[-1]+_HEIGHT]
+        heights = np.array([np.r_[z, -.5*t[0]-h, z[-1]+.5*t[-1]+h] for h in _HEIGHTS])
         loops = [_selection(board, cfg, reference, label, contact) for label in ("source", "victim")]
         g._check(loops[0][0]["net"] != loops[1][0]["net"], "两回路须选择不同的去程铜网")
         result.update(reference=reference, source=loops[0][0], victim=loops[1][0], unit_current_A=1.,
@@ -289,17 +348,23 @@ def estimate(d, board, cfg):
         if d.get("vias") or d.get("manual_via_count"):
             notes.append("仅使用导入钻孔，未合并手工过孔。")
         _grid(board, pitch, len(t))
-        coarse, re0, _, _, _ = _evaluate(board, reference, loops, stack, 2*pitch, heights)
-        fine, re1, external, source, victim = _evaluate(board, reference, loops, stack, pitch, heights)
-        delta = abs(fine-coarse)
+        m0, re0, _, _, _ = _evaluate(board, reference, loops, stack, 2*pitch, heights)
+        m1, re1, ext, source, victim = _evaluate(board, reference, loops, stack, pitch, heights)
+        nominal, study = _sensitivity(m0, m1, ext, np.maximum(re0, re1))
+        coarse, fine = nominal["coarse_nH"], nominal["fine_nH"]
+        delta, external = nominal["delta_nH"], nominal["closure_terms_nH"]
         relative = delta/abs(fine) if abs(fine) > 1e-12 else None
         result.update(source=source, victim=victim, closure_terms_nH=external,
+                      closure_sensitivity=study,
                       convergence=dict(coarse_nH=coarse, fine_nH=fine, delta_nH=delta,
-                                       relative_change=relative, reciprocity_error_nH=max(re0, re1),
+                                       relative_change=relative, reciprocity_error_nH=nominal["reciprocity_error_nH"],
                                        coarse_mesh_mm=2*pitch, fine_mesh_mm=pitch,
                                        fine_integration_mm=pitch/2))
-        # Screening cutoffs only, not uncertainty bounds or an accuracy claim.
-        g._check(coarse*fine > 0 and abs(fine) > 1e-9 and delta <= .25*abs(fine),
+        if study["sign_change"]:
+            notes.append("不同闭合高度的互感出现变号，须核对实际接线及回流方向后再使用基准值。")
+        if study["resolved_count"] < len(study["cases"]):
+            notes.append("有闭合高度组合未通过两档网格复核，未计入高度偏差。待复核项不能视作零。")
+        g._check(nominal["status"] == "estimated",
                  "两档网格符号不稳定、接近零或相对变化超过 25%，请减小网格间距复核")
         if delta > .1*abs(fine):
             notes.append("两档互感差异超过 10%，请细化网格复核。")

@@ -37,12 +37,21 @@ def add_tree(zf, src_dir, dst_prefix, exclude_names=(), exclude_suffixes=()):
 with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
     # Desktop launcher, spec, bat scripts, README
     desktop_dir = root / 'desktop'
-    for p in sorted(desktop_dir.iterdir()):
-        if p.is_file():
-            zf.write(p, prefix + p.name)
+    # Reports can contain machine identifiers and local paths. Ship only sources.
+    for name in ('BLDC_PCB_Thermal.spec', 'CAD-NOTICES.md', 'README_WINDOWS_EXE.txt',
+                 'app_desktop.py', 'runtime_status.py', 'build_exe.bat', 'run_native.bat',
+                 'requirements.txt', 'requirements-cad.txt', 'requirements-gpu.txt',
+                 'benchmark_cpu.bat', 'benchmark_cpu.py', 'verify_cpu_benchmark.py',
+                 'check_hardware.bat', 'verify_hardware.py', 'verify_mesh_ipc.py', 'verify_runtime.py'):
+        zf.write(desktop_dir / name, prefix + name)
+    for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'si-loop-sensitivity.md',
+                 'electrothermal-acceleration.md', 'desktop-pulse-v24.md'):
+        zf.write(root / 'docs' / name, prefix + 'docs/' + name)
     zf.write(root / 'scripts' / 'package-windows.py', prefix + 'scripts/package-windows.py')
-    for notice in ('LICENSE.md', 'NOTICES.txt'):
-        zf.write(desktop_dir / 'amgcl' / notice, prefix + 'amgcl/' + notice)
+    # Explicit source allowlist. Never ship locally compiled DLLs or the build checkout.
+    for name in ('LICENSE.md', 'NOTICES.txt', 'README.md', 'build.cmd', 'amg_cpu.h',
+                 'amg_cpu.cpp', 'raster_cpu.cpp', 'smoke.py'):
+        zf.write(desktop_dir / 'amgcl' / name, prefix + 'amgcl/' + name)
 
     zf.write(root / 'LICENSE', prefix + 'LICENSE')
     zf.write(root / 'node_modules/three/LICENSE', prefix + 'vendor/three/LICENSE')

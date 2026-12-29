@@ -330,6 +330,13 @@ export function initSignalMulti({ pane, run, onEdit }) {
       if (pair.loop) {
         const path = row => row.start + '→' + row.end + '，回程 ' + row.return_start + '→' + row.return_end;
         origins.textContent += '。互感方向 ' + path(pair.loop.source) + ' 与 ' + path(pair.loop.victim);
+        const study = pair.loop.closure_sensitivity;
+        if (study) {
+          origins.textContent += '。按 ' + pair.loop.closure_height_mm + ' mm 闭合';
+          if (finite(study.max_shift_nH)) origins.textContent += '，高度试算最大偏差 ' + fmt(study.max_shift_nH, 'nH', 6);
+          if (study.sign_change) origins.textContent += '，其他闭合高度下互感可变号';
+          if (study.resolved_count < study.cases.length) origins.textContent += '，部分高度待复核';
+        }
       }
       if (pair.returns) origins.textContent += '。回流 ' + pair.returns.drive.id + '，探针 ' + pair.returns.probe.id;
       if (receiver.filter_enabled && pair.other) {

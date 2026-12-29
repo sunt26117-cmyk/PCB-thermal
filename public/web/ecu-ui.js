@@ -1,4 +1,5 @@
-import { roles, materials, centerEcu, rotateEcu, plateClearances, checkTim, makeTim, createEcu, copyEcu, suggestCovers, validateEcu } from './ecu-model.js';
+import { roles, materials, plateClearances, checkTim, makeTim, createEcu, copyEcu, suggestCovers, validateEcu } from './ecu-model.js';
+import { mountPlacement } from './ecu-placement.js';
 import { assemblyPreview } from './ecu-view.js';
 
 const $ = id => document.getElementById(id);
@@ -58,7 +59,7 @@ function partsTable(parts) {
 
 export function initEcu({ store, request, cancel, apply }) {
   const dialog = $('ecuDialog');
-  let draft, pads, preview, project, revision, original, pending = false;
+  let draft, pads, preview, project, revision, placement, tool, pending = false;
   let applyError = false;
   const status = (msg = '', invalid = false) => {
     applyError = invalid;
@@ -70,49 +71,12 @@ export function initEcu({ store, request, cancel, apply }) {
       `<div> L${Number(l)} → ${l === 1 ? '上盖' : l === project.layers ? '底壳' : '内层无效'}　中心 (${fmt(x)}, ${fmt(y)})　${fmt(a)} × ${fmt(b)} mm　h = ${fmt(h)} W/(m²·K)
       <button class="btn btn-xs" data-del="${index}">删除</button></div>`).join('') : '未指定普通 TIM。未确认的接触不会自动补入。';
   };
-  // Show offsets from a centered housing. The file and solver keep the CAD transform.
-  function centeredOffset() {
-    const centered = { bounds: draft.bounds, rotation_deg: draft.rotation_deg };
-    centerEcu(centered, project);
-    return centered.offset_mm;
-  }
-  function updatePlacement(syncFields = false) {
-    if (applyError) status();
-    const valid = draft.offset_mm.every(Number.isFinite);
-    if (syncFields) {
-      $('ecuRotation').value = String(draft.rotation_deg);
-      const origin = centeredOffset();
-      draft.offset_mm.forEach((v,i) => {
-        dialog.querySelector('[data-key="offset'+i+'"]').value = Number.isFinite(v) ? Number((v-origin[i]).toFixed(6)) : '';
-      });
-    }
-    $('ecuPlacementChanged').hidden = project.ecu === original && draft.rotation_deg === original.rotation_deg &&
-      draft.offset_mm.every((n,i) => n === original.offset_mm[i]);
-    $('ecuApply').disabled = !valid;
-    $('ecuRotation').disabled = $('ecuLeft').disabled = $('ecuRight').disabled = !valid;
-    if (!valid) {
-      $('ecuClearance').classList.add('ecu-warning');
-      $('ecuClearance').textContent = '请填入完整的 X、Y、Z 平移量。预览保留上次有效位置。';
-      return;
-    }
-    preview?.update();
-    const plates = plateClearances(draft, project);
-    $('ecuClearance').classList.toggle('ecu-warning', plates.some(p => !p.valid));
-    $('ecuClearance').textContent = plates.map(p =>
-      `${roles[p.role]}净空 ${fmt(p.gap)} mm，投影余量 ${fmt(p.margin)} mm${p.valid ? '' : '（检查壁厚或位置）'}`).join(' · ') || '请在下方指定上盖与底壳。';
-  }
-  function onMove(axis, deltaMm) {
-    if (!draft || pending || !deltaMm || !Number.isFinite(deltaMm) || !draft.offset_mm.every(Number.isFinite)) return;
-    draft.offset_mm[axis] = Number((draft.offset_mm[axis] + deltaMm).toFixed(6));
-    updatePlacement(true);
-  }
-  function turn(degrees) {
-    rotateEcu(draft, (degrees + 360) % 360);
-    updatePlacement(true);
+  function updatePlacement() {
+    placement?.refresh();
   }
   function render(imported = false) {
     preview?.dispose();
-    preview = null;
+    preview = placement = null;
     $('ecuApply').disabled = !draft;
     $('ecuRemove').hidden = !project.ecu;
     $('ecuEnableLine').hidden = !draft;
@@ -125,47 +89,19 @@ export function initEcu({ store, request, cancel, apply }) {
       return;
     }
     const { bounds: b, parts } = draft;
-    original = imported ? { rotation_deg: draft.rotation_deg, offset_mm: [...draft.offset_mm] } : project.ecu;
+    const original = copyEcu(draft);
     const span = b.slice(0,3).map((n, i) => fmt(b[i+3] - n)).join(' × ');
     main.innerHTML = `
       <div class="ecu-grid">
         <section>
-          <div class="ecu-row"><b>装配预览 · 1×</b><button class="btn btn-xs" id="ecuReset">复位视角</button><span id="ecuPlacementChanged" hidden>姿态未应用</span></div>
+          <div class="ecu-row"><b>装配预览 · 1×</b><button class="btn btn-xs" id="ecuReset">复位视角</button><button class="btn btn-xs" id="ecuTop">俯视</button><button class="btn btn-xs" id="ecuFront">前视</button><span id="ecuPlacementChanged" hidden>姿态未应用</span></div>
           <div id="ecuCanvas"></div>
-          <div>拖动彩色轴移动外壳，拖动空白旋转视角，滚轮缩放。</div>
+          <div>拖动彩色轴移动选中对象，拖动空白旋转视角，滚轮缩放。</div>
           <small>绿 · 板框　蓝 · 上盖　橙 · 底壳　紫 · 侧壁　灰 · 参考件<br>主视图器件和垫片为示意。</small>
-        </section>
-        <section id="ecuPlacement">
-          <div class="ecu-row"><b>外壳位置</b>
-            <button class="btn btn-xs" id="ecuXY">XY 居中</button>
-            <button class="btn btn-xs" id="ecuZ">Z 居中</button>
-            <button class="btn btn-xs" id="ecuRestorePlacement" title="恢复打开窗口或导入时的平移量和角度">恢复原姿态</button>
-          </div>
-          <small>${parts.length} 个实体　${span} mm<br>PCB ${fmt(project.w)} × ${fmt(project.h)} × ${fmt(project.thick)} mm</small>
-          <div class="ecu-row">
-            <label for="ecuMoveStep">平移步长</label>
-            <select id="ecuMoveStep">${options({'0.1':'0.1 mm','0.5':'0.5 mm','1':'1 mm','5':'5 mm','10':'10 mm'}, '1')}</select>
-            <small>相对板框中心偏移，板中面 Z = 0</small>
-          </div>
-          <div class="ecu-offsets">
-            ${['X','Y','Z'].map((axis,i) => `<div class="ecu-axis">
-              <label for="ecuOffset${axis}">${axis}（mm）</label>
-              <button class="btn" data-axis="${i}" data-sign="-1" aria-label="沿 ${axis} 负向移动">−</button>
-              <input type="number" id="ecuOffset${axis}" step="any" data-key="offset${i}">
-              <button class="btn" data-axis="${i}" data-sign="1" aria-label="沿 ${axis} 正向移动">+</button>
-            </div>`).join('')}
-          </div>
-          <div class="ecu-row">
-            <label for="ecuRotation">绕 Z 轴</label>
-            <select id="ecuRotation">${options({'0':'0°','90':'90°','180':'180°','270':'270°'}, String(draft.rotation_deg))}</select>
-            <button class="btn" id="ecuLeft">↶ 左转 90°</button>
-            <button class="btn" id="ecuRight">↷ 右转 90°</button>
-          </div>
-          <small>从 L1 俯视，+X 向右，+Y 向上，+Z 朝向 L1。转向时外壳中心不动。</small>
-          <div id="ecuClearance"></div>
-          <small>按等效内壁计算净空，投影余量取四边最小值。请核对板壳间距与安装方向，系统不做完整碰撞检查。</small>
+          <small>STEP ${span} mm　·　PCB ${fmt(project.w)} × ${fmt(project.h)} × ${fmt(project.thick)} mm</small>
           ${draft.warnings?.length ? '<div class="ecu-warning">' + draft.warnings.map(esc).join('<br>') + '</div>' : ''}
         </section>
+        <section id="ecuPlacement"></section>
       </div>
       <section>
         <div class="ecu-row"><b>实体与材料</b><button id="ecuSuggest" class="btn btn-xs">按投影面积和高度建议上下盖</button></div>
@@ -186,28 +122,22 @@ export function initEcu({ store, request, cancel, apply }) {
         <small>尺寸单位 mm。按 h = 1000k/t 保存为普通导热垫，禁用或移除外壳后仍保留在板上。请确认覆盖范围和等效热阻，仅计至壳体，避免重复。封装顶面不自动接触。现有散热块 ${project.heatsinkBlocks.length} 个。</small>
       </section>`;
     contacts();
-    try { preview = assemblyPreview($('ecuCanvas'), project, store.state.board, draft, onMove); }
+    try { preview = assemblyPreview($('ecuCanvas'), project, store.state.board, draft, (i,delta) => placement?.move(i,delta)); }
     catch { $('ecuCanvas').textContent = '3D 预览不可用，请检查 WebGL 支持。'; }
-    updatePlacement(true);
+    placement = mountPlacement($('ecuPlacement'),draft,project,store.state.board,original,tool,(idx,valid,changed) => {
+      if (applyError) status();
+      $('ecuApply').disabled = !valid;
+      $('ecuPlacementChanged').hidden = !imported && !changed;
+      $('ecuParts').querySelectorAll('[data-key="role"]').forEach((sel,i) => {
+        if (sel.value !== parts[i].role) sel.value = parts[i].role;
+      });
+      preview?.update(idx);
+    },(...groups) => preview?.markHoles(...groups));
     $('ecuReset').onclick = () => preview?.reset();
-    $('ecuRotation').onchange = () => turn(Number($('ecuRotation').value));
-    $('ecuLeft').onclick = () => turn(draft.rotation_deg + 90);
-    $('ecuRight').onclick = () => turn(draft.rotation_deg - 90);
-    $('ecuRestorePlacement').onclick = () => {
-      draft.rotation_deg = original.rotation_deg;
-      draft.offset_mm = [...original.offset_mm];
-      updatePlacement(true);
-    };
-    for (const btn of main.querySelectorAll('[data-axis]')) {
-      btn.onclick = () => onMove(Number(btn.dataset.axis), Number(btn.dataset.sign) * Number($('ecuMoveStep').value));
-    }
-    for (const axes of ['XY','Z']) $('ecu'+axes).onclick = () => {
-      centerEcu(draft, project, axes.toLowerCase());
-      updatePlacement(true);
-    };
+    $('ecuTop').onclick = () => preview?.reset('top');
+    $('ecuFront').onclick = () => preview?.reset('front');
     $('ecuSuggest').onclick = () => {
-      suggestCovers(parts);
-      $('ecuParts').querySelectorAll('[data-key="role"]').forEach((sel,i) => { sel.value = parts[i].role; });
+      suggestCovers(parts,draft);
       updatePlacement();
     };
     $('ecuAdd').onclick = () => {
@@ -244,14 +174,11 @@ export function initEcu({ store, request, cancel, apply }) {
         if (key !== 'wall_mm') row.querySelector('[data-key="preset"]').value = '自定义';
       }
       row.querySelector('[data-mass]').textContent = fmt(p.volume_mm3 * p.rho / 1e6);
-    } else if (key.startsWith('offset')) {
-      const axis = Number(key.at(-1));
-      draft.offset_mm[axis] = centeredOffset()[axis] + target.valueAsNumber;
-      updatePlacement();
     } else if (Object.hasOwn(boundaries, key)) draft[key] = target.valueAsNumber;
   };
-  const open = () => {
+  const open = (action = 'move') => {
     if (pending || store.state.busy || !window.__NATIVE_DESKTOP__) return;
+    tool = action === 'import' ? 'move' : action;
     project = store.state.project;
     revision = store.state.projectRevision;
     pads = project.pads.map(p => p.slice());
@@ -262,8 +189,11 @@ export function initEcu({ store, request, cancel, apply }) {
     $('ecuImport').disabled = window.__SOLVER_CAPS__?.cad === false;
     if ($('ecuImport').disabled) status('此版本未安装 STEP 运行库。已有工程里的外壳仍可编辑和求解。');
     $('ecuBody').scrollTop = 0;
+    if (action === 'import') $('ecuImport').click();
   };
-  $('btnEcu').onclick = $('btnEcuBoundary').onclick = open;
+  $('btnEcu').onclick = $('btnEcuBoundary').onclick = () => open();
+  $('ecuDock').querySelectorAll('[data-tool]').forEach(b => { b.onclick = () => open(b.dataset.tool); });
+  $('ecuEnabled').onchange = () => { if (applyError) status(); };
   $('ecuImport').onclick = () => $('ecuFile').click();
   $('ecuFile').onchange = async e => {
     const file = e.target.files[0];
@@ -285,13 +215,15 @@ export function initEcu({ store, request, cancel, apply }) {
     finally {
       pending = false;
       $('ecuImport').disabled = $('ecuMain').inert = $('ecuRemove').disabled = false;
-      $('ecuApply').disabled = !draft?.offset_mm.every(Number.isFinite);
+      $('ecuApply').disabled = !placement?.valid();
     }
   };
   function commit(remove) {
     if (pending) return;
     if (revision !== store.state.projectRevision) return status('工程已变更，请关闭后重新打开');
     if (!remove) {
+      if (!placement?.valid()) return;
+      draft.show_model = true;
       draft.enabled = $('ecuEnabled').checked;
       try {
         validateEcu(draft, false);
@@ -320,7 +252,7 @@ export function initEcu({ store, request, cancel, apply }) {
     if (dialog.open) return;
     if (pending) cancel();
     preview?.dispose();
-    preview = project = pads = draft = original = null;
+    preview = project = pads = draft = placement = null;
     $('ecuMain').replaceChildren();
   };
 }

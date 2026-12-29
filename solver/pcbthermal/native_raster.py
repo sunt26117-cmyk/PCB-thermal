@@ -1,13 +1,12 @@
 """Windows x64 raster operations. No shared state or per-thread matrix copies."""
 import ctypes as ct
-import os
-from pathlib import Path
 import sys
 from time import perf_counter
 
 import numpy as np
 
 from . import memory
+from .cpu_policy import cpu_profile, native_library_path
 
 
 def _array(value, shape, dtype):
@@ -41,7 +40,10 @@ class RasterKernels:
 
     def _choose(self, shared):
         budget = memory.desktop_budget_bytes()
-        limit = thread_budget(self.threads, shared, budget)
+        threads = self.threads
+        if sys.platform == 'win32':
+            threads = min(threads, cpu_profile()['raster_threads'])
+        limit = thread_budget(threads, shared, budget)
         if limit > self._last_threads:
             # Recover after two consecutive blocks have at least 16 MiB extra.
             enough = shared + ((limit - 1)*2 + 16) * (1 << 20) <= budget
@@ -113,11 +115,8 @@ class RasterKernels:
 
 
 def desktop_kernels():
-    if (sys.platform != 'win32' or ct.sizeof(ct.c_void_p) != 8 or
-            os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1' or not getattr(sys, 'frozen', False)):
-        return None
-    dll = Path(sys._MEIPASS) / 'amgcl' / 'raster_cpu.dll'
     try:
-        return RasterKernels(ct.CDLL(str(dll), winmode=0x1100), os.cpu_count() or 1)
+        dll = native_library_path('raster_cpu.dll')
+        return RasterKernels(ct.CDLL(str(dll), winmode=0x1100), cpu_profile()['raster_threads'])
     except (OSError, AttributeError):
         return None

@@ -110,6 +110,7 @@ def capture(folder, board):
 
 def replay(folder, case, board):
     from electrical.cudss_backend import Session
+    from verify_gpu_devices import verify_vram_stats
     meta = json.loads((folder/(case+'.json')).read_text(encoding='utf8'))
     n, nnz = meta['n'], meta['nnz']
     budget(n, nnz, board)
@@ -140,6 +141,7 @@ def replay(folder, case, board):
         session.close()
         print(json.dumps(dict(case=case, stats=stats, **times)), flush=True)
     require('cleanup_error' not in stats, 'GPU cleanup failed')
+    verify_vram_stats(stats)
 
 
 def pulse(folder, mode, board):
@@ -218,8 +220,10 @@ def pulse(folder, mode, board):
     require(e['resolved'] and e['thermal_mesh'] == 'quadtree' and frames and counts['pre_steady']
             and counts['transient'] and 'cleanup_error' not in stats, 'incomplete pulse or cleanup failed')
     if mode == 'gpu':
+        from verify_gpu_devices import verify_vram_stats
         require(stats['main']['factors'] + stats['main']['reuse'] == counts['pre_steady'] + counts['transient'],
                 'GPU calls missing')
+        verify_vram_stats(stats)
     summary = dict(mode=mode, elapsed_s=elapsed, calls=counts, solve_s=seconds, stats=stats,
                    nodes=e['adaptive_mesh']['candidate_nodes'], frames=frames, peak=e['peak_C'],
                    peak_s=r['transient_board_peak_s'], balance=r['transient_balance_W'],

@@ -111,7 +111,10 @@ def replay(**options):
         def close(self):
             closed.append(len(calls))
 
-    with patch.object(engine, 'prepare', capture), patch.object(backend, '_session', Session), \
+    # Only simulate the platform gate of the backend with the test session.
+    # This never loads CUDA and leaves the actual host memory guard intact.
+    with patch.object(backend, 'sys', SimpleNamespace(platform='win32')), \
+            patch.object(engine, 'prepare', capture), patch.object(backend, '_session', Session), \
             patch.object(backend.TransientBackend, 'try_gpu', check_probe), progress.progress_scope(emit):
         r = engine.run(data)
     print(options, 'calls', calls, 'close', closed, flush=True)

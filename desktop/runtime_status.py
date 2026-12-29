@@ -129,6 +129,7 @@ class _NvmlReader:
         self._nv = None
         self._handle = None
         self._name = None
+        self._pci = None
         self._initialized = False
         self._next_retry_mono = 0.0
         self._last_error = None
@@ -159,35 +160,38 @@ class _NvmlReader:
                 self._last_error = 'NVML 初始化失败'
                 self._next_retry_mono = now + self._backoff_s
                 return False
+            self._nv, self._initialized = nv, True
             count = ctypes.c_uint()
             if nv.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0 or count.value < 1:
-                try:
-                    nv.nvmlShutdown()
-                except Exception:
-                    pass
+                self._shutdown_unlocked()
                 self._last_error = '未检测到可用 NVIDIA 显卡'
                 self._next_retry_mono = now + self._backoff_s
                 return False
             handle = ctypes.c_void_p()
-            if nv.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) != 0:
-                try:
-                    nv.nvmlShutdown()
-                except Exception:
-                    pass
-                self._last_error = '无法获取 NVIDIA 显卡句柄'
+            # CUDA_VISIBLE_DEVICES can reorder the devices. Only monitor the
+            # physical adapter selected by the worker, never guess on multi-GPU.
+            if self._pci:
+                rc = nv.nvmlDeviceGetHandleByPciBusId_v2(self._pci.encode('ascii'), ctypes.byref(handle))
+            elif count.value == 1:
+                rc = nv.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
+            else:
+                rc = -1
+            if rc != 0:
+                self._last_error = ('等待求解器选择 NVIDIA 显卡' if not self._pci and count.value > 1
+                                    else '无法获取所选 NVIDIA 显卡句柄')
                 self._next_retry_mono = now + self._backoff_s
+                self._shutdown_unlocked()
                 return False
             buf = ctypes.create_string_buffer(96)
             name = 'NVIDIA GPU'
             if nv.nvmlDeviceGetName(handle, buf, len(buf)) == 0:
                 name = buf.value.decode('utf-8', errors='replace').strip() or name
-            self._nv = nv
             self._handle = handle
             self._name = name
-            self._initialized = True
             self._last_error = None
             return True
         except Exception as exc:
+            self._shutdown_unlocked()
             self._last_error = f'NVML 加载失败: {type(exc).__name__}'
             self._next_retry_mono = now + self._backoff_s
             return False
@@ -202,8 +206,12 @@ class _NvmlReader:
         self._handle = None
         self._initialized = False
 
-    def sample(self):
+    def sample(self, pci=None):
         with self._lock:
+            if self._pci != pci:
+                self._shutdown_unlocked()
+                self._pci = pci
+                self._next_retry_mono = 0.
             if not self._ensure_init():
                 return self._unavailable(self._last_error or 'GPU 遥测不可用')
             try:
@@ -238,6 +246,7 @@ class _NvmlReader:
                     available=True,
                     scope='whole_gpu',
                     name=self._name,
+                    pci_bus_id=self._pci,
                     util_pct=util_pct,
                     mem_used_mb=round(mem.used / mib, 1),
                     mem_total_mb=round(mem.total / mib, 1),
@@ -269,6 +278,7 @@ class RuntimeTelemetrySampler:
         self._active_event = threading.Event()
         self._busy = False
         self._target_pid = None
+        self._pci = None
         self._last_pid = None
         self._last_cpu_s = None
         self._last_wall_s = None
@@ -291,17 +301,28 @@ class RuntimeTelemetrySampler:
                 self._active_event.clear()
                 return
             if not was_busy or pid != old_pid:
+                self._pci = None
+                self._last_gpu = dict(available=False, scope='whole_gpu', reason='等待采样')
                 self._last_pid = None
                 self._last_cpu_s = None
                 self._last_wall_s = None
                 self._cached = None
             self._active_event.set()
 
+    def select_device(self, pci):
+        # IPC path only updates a key. All driver calls stay on the sampler.
+        with self._lock:
+            if self._busy and pci != self._pci:
+                self._pci = pci
+                self._cached = None
+                self._last_gpu = dict(available=False, scope='whole_gpu', reason='正在切换至所选显卡')
+
     def _sample_once(self):
         with self._lock:
             if not self._busy:
                 return
             pid = self._target_pid
+            pci = self._pci
             prev_pid = self._last_pid
             prev_cpu = self._last_cpu_s
             prev_wall = self._last_wall_s
@@ -315,7 +336,7 @@ class RuntimeTelemetrySampler:
             dw = now - prev_wall
             if dw > 0.05:
                 cores_used = round(max(0.0, (cpu_s - prev_cpu) / dw), 2)
-        gpu = self._nvml.sample()
+        gpu = self._nvml.sample(pci) if pci else self._nvml.sample()
         snap = dict(
             launcher=launcher_mem,
             solver=solver_mem,
@@ -324,9 +345,9 @@ class RuntimeTelemetrySampler:
             sampled_mono=now,
         )
         with self._lock:
-            self._last_gpu = gpu
-            if not self._busy or self._target_pid != pid:
+            if not self._busy or self._target_pid != pid or self._pci != pci:
                 return
+            self._last_gpu = gpu
             if pid != prev_pid:
                 self._last_pid = pid
                 self._last_cpu_s = cpu_s
@@ -337,14 +358,17 @@ class RuntimeTelemetrySampler:
             self._cached = snap
 
     def _run(self):
-        while not self._stop_event.is_set():
-            if not self._active_event.wait(timeout=0.5):
-                continue
-            if self._stop_event.is_set():
-                break
-            self._sample_once()
-            # Sleep up to interval_s, waking immediately on stop
-            self._stop_event.wait(timeout=self.interval_s)
+        try:
+            while not self._stop_event.is_set():
+                if not self._active_event.wait(timeout=0.5):
+                    continue
+                if self._stop_event.is_set():
+                    break
+                self._sample_once()
+                self._stop_event.wait(timeout=self.interval_s)
+        finally:
+            # Never block the UI acquiring a driver lock after join times out.
+            self._nvml.close()
 
     def snapshot(self, pid, busy):
         with self._lock:
@@ -377,4 +401,3 @@ class RuntimeTelemetrySampler:
         self._active_event.set()
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
-        self._nvml.close()

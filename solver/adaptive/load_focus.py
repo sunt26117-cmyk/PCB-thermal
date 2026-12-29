@@ -1,8 +1,8 @@
 """Optional two-level thermal allocation. No change to the electrical graph.
 
 Only relax extra raster splits outside loaded copper and heat paths. A
-quadrant is accepted only if each foil and its complement are monotone
-along both axes. Unresolved geometry always keeps its original request.
+block can be relaxed only if each layer is uniformly bare or solid copper
+throughout the original raster and agrees with its corrected island label.
 """
 import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter
@@ -18,30 +18,6 @@ def _indices(idx, count, span, start, pitch, length):
     if (hi < lo).any() or (hi-lo).max() > 9:
         raise ValueError('热格与原始铜图比例超出保护范围')
     return np.clip(np.minimum(lo[:, None]+np.arange(int((hi-lo).max())+1), hi[:, None]), 0, length-1)
-
-
-def _simple(foil):
-    """Both phases must be a single monotone corner, straight edge or full.
-
-    A positive and negative step on the same axis (even in different
-    rows) indicates a possible slot, neck, disconnected island or U-turn.
-    """
-    safe = np.ones(len(foil), bool)
-    for a, b in ((foil[:, 1:], foil[:, :-1]), (foil[:, :, 1:], foil[:, :, :-1])):
-        safe &= ~((a & ~b).any((1, 2)) & (b & ~a).any((1, 2)))
-    return safe
-
-
-def _eligible(rt, blocked, y, x, ny, nx):
-    rows = _indices(y, ny, rt.height, rt.y_origin, rt.pitch, rt.ny)[:, :, None]
-    cols = _indices(x, nx, rt.width, 0., rt.pitch, rt.nx)[:, None, :]
-    ok = ~blocked[rows, cols].any((1, 2))
-    for k in range(rt.layers):
-        labels = rt.labels[k][rows, cols]
-        foil = rt.foil[k][rows, cols]
-        ok &= _simple(foil)
-        ok &= ~(foil & ((labels <= 0) | (labels != labels.max((1, 2))[:, None, None]))).any((1, 2))
-    return ok
 
 
 def _blocked(rt, net, fine, power):
@@ -99,8 +75,10 @@ def _uniform(rt, blocked, y, x, ny, nx):
     ok = ~blocked[rows, cols].any((1, 2))
     for k in range(rt.layers):
         raw, labels = rt.raw[k][rows, cols], rt.labels[k][rows, cols]
-        ok &= (raw == 0).all((1, 2)) | (raw == 255).all((1, 2))
-        ok &= (labels == labels[:, :1, :1]).all((1, 2))
+        label = labels[:, 0, 0]
+        bare = (raw == 0).all((1, 2)) & (label == 0)
+        copper = (raw == 255).all((1, 2)) & (label > 0)
+        ok &= (bare | copper) & (labels == label[:, None, None]).all((1, 2))
     return ok
 
 
@@ -171,8 +149,7 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
             for low, high in boxes:
                 ok &= ((coords < low-[dx/2, dy/2]) | (coords > high+[dx/2, dy/2])).any(axis=1)
             if ok.any():
-                check = _eligible if level else _uniform
-                ok[ok] = check(rt, blocked, y[ok], x[ok], ny, nx)
+                ok[ok] = _uniform(rt, blocked, y[ok], x[ok], ny, nx)
             result[y[ok], x[ok]] -= 1
         if level == 0:
             level1[:2*nr, :2*nc][result.repeat(2,0).repeat(2,1) == -2] = -2
@@ -184,6 +161,10 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
         result[result == -2] = -1
         status['relaxed_level_0'] = 0
     result[(result == -1) & induced.repeat(2,0).repeat(2,1)] = 0
-    status.update(active=True, network_halo_mm=2*fine, power_halo_mm=8*fine,
+    active = any(status[f'relaxed_level_{level}'] for level in (0, 1, 2))
+    status.update(active=active, network_halo_mm=2*fine, power_halo_mm=8*fine,
                   networks=len(power), sources=len(problem.heaters), probes=len(data.get('probes', [])))
+    if not active:
+        status['reason'] = '没有满足保护条件的均匀区域可放松，沿用原网格'
+        return None
     return result

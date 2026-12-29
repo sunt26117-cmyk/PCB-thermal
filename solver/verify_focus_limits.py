@@ -9,6 +9,7 @@ if __name__ == '__main__':
 import numpy as np
 import engine
 from verify_load_focus import fixture
+from verify_submodel import _gerber_rect, _make_outline_gerber, _wrap_gerber
 from electrical.coupling import probe_solver, _mesh_overlay
 from types import SimpleNamespace
 
@@ -59,5 +60,30 @@ def test_limits():
         print('PASS original grid at limit', delta, 'event', e['first_exceeded'])
 
 
+def test_dense_fallback():
+    # A full-width rail protects all the back-layer slits from coarsening.
+    # Every base cell needs two extra splits, triggering the full-fine guard.
+    request = fixture(True)
+    w, h = 4.8, 2.4
+    request.update(width=w, height=h, sources=[], probes=[], packages={})
+    request['edge']['text'] = _make_outline_gerber([(0, 0), (w, 0), (w, h), (0, h)])
+    request['files'][0]['text'] = _wrap_gerber([_gerber_rect(0, 0, w, h)])
+    request['files'][1]['text'] = _wrap_gerber([
+        _gerber_rect(i*.3, 0, i*.3+.15, h) for i in range(16)])
+    cfg = request['electrical']
+    del cfg['additional_networks']
+    cfg['ports'] = [dict(layer=1, x_mm=x, y_mm=h/2, w_mm=.6, h_mm=1.2) for x in (.6, w-.6)]
+    cfg['rise_limit_K'] = .1
+    cold = probe_solver(deepcopy(request))
+    assert cold['mesh'] == 'full_fine' and cold['reason'] == 'dense_refinement'
+    status = cold['load_focus']
+    assert status['networks'] == 1 and not status['active'] and status['reason']
+    e = engine.run(request)['electrical']
+    assert e['thermal_mesh'] == 'full_fine' and e['resolved'] and e['exceeded']
+    assert e['adaptive_mesh']['load_focus'] == status and 'review_s' not in status
+    print('PASS dense full-fine fallback without a second limit review')
+
+
 if __name__ == '__main__':
     test_limits()
+    test_dense_fallback()

@@ -5,6 +5,8 @@ the normal import path. No native CPU library or external board is required.
 """
 import json
 import os
+from types import SimpleNamespace
+from unittest.mock import patch
 
 if __name__ == '__main__':
     # Avoid BLAS thread startup on every small CG dot product.
@@ -14,6 +16,9 @@ if __name__ == '__main__':
 import numpy as np
 
 import engine
+from adaptive import quadtree
+from adaptive.load_focus import plan
+from pcbthermal.model import Problem
 from verify_submodel import _base_payload, _gerber_rect, _make_outline_gerber, _wrap_gerber
 
 
@@ -98,6 +103,106 @@ def run(focus):
     return r
 
 
+def test_uniform_relaxation():
+    # Each target starts at the same physical corner at all three levels.
+    # Use layer two for the adversarial pixels: every layer must pass.
+    n = 96
+    raw = np.zeros((2, n, n), np.uint8)
+    labels = np.zeros_like(raw, dtype=np.int32)
+    cut = np.zeros_like(raw, dtype=bool)
+    cases = ('bare', 'copper', 'straight edge', 'gray', 'two islands', 'removed copper', 'blocked')
+    starts = np.arange(2, 2 + len(cases)) * 8
+    for name, x in zip(cases, starts):
+        block = np.s_[1, 32:40, x:x+8]
+        if name == 'bare':
+            continue
+        raw[block] = 255
+        labels[block] = 1
+        if name == 'straight edge':
+            raw[1, 32:40, x] = 0
+            labels[1, 32:40, x] = 0
+        elif name == 'gray':
+            raw[block] = 254
+        elif name == 'two islands':
+            labels[1, 32, x] = 2
+        elif name == 'removed copper':
+            labels[block] = 0
+        elif name == 'blocked':
+            cut[1, 32, x] = True
+    raw[0] = 255
+    labels[0] = 3
+    rt = SimpleNamespace(width=n, height=n, pitch=1., y_origin=0., nx=n, ny=n,
+                         layers=2, raw=raw, foil=labels > 0, labels=labels, cut_pixels=cut,
+                         unresolved_mask=np.zeros_like(cut), blocked_x=np.zeros_like(cut[:, :, 1:]),
+                         blocked_y=np.zeros_like(cut[:, 1:, :]))
+    circuit = SimpleNamespace(mask=np.zeros_like(cut), topology=SimpleNamespace(raster_topology=rt))
+    circuit.mask[0, 0, 0] = True
+    problem = Problem.new(n, n, 2)
+    for level in (0, 1, 2):
+        targets = np.zeros((n//4, n//4), dtype=np.uint8)
+        targets[2, 2] = 2
+        targets[8, starts//4] = level
+        result = plan(rt, targets, problem, 4., circuit, (), (), {}, (), {}, 1)
+        relaxed, retained = (-2, -1) if level == 0 else (level - 1, level)
+        for name, x in zip(cases, starts):
+            expected = relaxed if name in ('bare', 'copper') else retained
+            assert result[16, x//2] == expected, (level, name, result[16, x//2])
+
+    cut[:] = True
+    status = {}
+    member = SimpleNamespace(mask=circuit.mask, pixel_node=np.array([0]))
+    result = plan(rt, targets, problem, 4., circuit, (), (), status,
+                  [(member, np.array([0.]))], {}, 1)
+    assert result is None and status['active'] is False and status['reason']
+    assert [status[f'relaxed_level_{level}'] for level in (0, 1, 2)] == [0, 0, 0]
+    assert status['networks'] == 1 and status['network_halo_mm'] == 8.
+
+
+def test_rectangular_topology():
+    """Check both validators against a non-square grid with hanging edges."""
+    def make(shape, cells):
+        a = np.asarray(cells, dtype=np.intp)
+        faces = np.asarray(list(quadtree._neighbors(cells, 4)), dtype=np.intp).reshape(-1, 3)
+        return SimpleNamespace(shape=shape, root_size=4, origin=a[:, :2], size=a[:, 2],
+                               faces=faces, face_aperture=None, omitted_faces=None)
+
+    cells = [(0, 0, 2), (2, 0, 2), (4, 0, 1), (4, 1, 1)] + [(x, 2, 1) for x in range(5)]
+    grid = make((3, 5), cells)
+    check = quadtree.validate_mesh_topology
+    assert check(grid)
+
+    def reject(mesh, **changes):
+        bad = SimpleNamespace(**(vars(mesh) | changes))
+        with np.testing.assert_raises(ValueError):
+            check(bad, full_rectangle=True)
+
+    with patch.object(quadtree, '_adjacent_faces_independent', side_effect=AssertionError):
+        assert check(grid, full_rectangle=True)
+        assert check(make((1, 1), [(0, 0, 1)]), full_rectangle=True)
+        reject(grid, faces=grid.faces[1:])
+        reject(grid, faces=np.vstack((grid.faces, grid.faces[:1])))
+        for k in (0, 1):  # reverse equal and unequal pairs
+            reverse = grid.faces.copy()
+            reverse[k, :2] = reverse[k, 1::-1]
+            reject(grid, faces=reverse)
+        for bad_face in ((0, 1, 1), (0, 1, 2), (1, 1, 0), (0, 99, 0), (-1, 1, 0)):
+            reject(grid, faces=np.vstack((bad_face, grid.faces[1:])))
+        for xy in ((0, 0), (4, 1)):  # equal-area hole plus ancestor overlap or duplicate
+            origin = grid.origin.copy()
+            origin[-1] = xy
+            reject(grid, origin=origin)
+        reject(make(grid.shape, cells[:-1]))  # hole with otherwise correct faces
+        reject(make((4, 5), [(0, 0, 4)] + [(4, y, 1) for y in range(4)]))
+
+    # A sparse forest must not allocate memory proportional to finest area.
+    with patch.object(quadtree, '_validate_rectangular_faces', side_effect=AssertionError):
+        assert check(make((4, 4), [(0, 0, 4)]), full_rectangle=True)
+        grid.face_aperture = np.ones(len(grid.faces))
+        grid.omitted_faces = grid.faces[:0]
+        assert check(grid, full_rectangle=True)
+        reject(grid, faces=grid.faces[1:], face_aperture=grid.face_aperture[1:])
+
+
 def test_load_focus():
     base, candidate = run(False), run(True)
     a, b = base['electrical'], candidate['electrical']
@@ -119,6 +224,19 @@ def test_load_focus():
     for key in ('name', 'role', 'area_mm2', 'cells'):
         assert [p[key] for p in base['ports']] == [p[key] for p in candidate['ports']], key
 
+    # A small grid declines actual GPU work. The selected grid must still
+    # match the CPU route, even when the extended request falls back at runtime.
+    for extended, reference in ((False, a), (True, b)):
+        data = fixture(True)
+        data['electrical'].update(transient_backend='gpu', quadtree_gpu=True,
+                                  quadtree_gpu_extended=extended)
+        result = engine.run(data)
+        actual = result['electrical']
+        assert actual['adaptive_mesh']['load_focus']['active'] is extended
+        assert actual['performance']['thermal_nodes'] == reference['performance']['thermal_nodes']
+        np.testing.assert_allclose(actual['peak_C'], reference['peak_C'], atol=1e-8, rtol=0)
+        assert result['nonlinear_log']['transient']['acceleration']['gpu_calls'] == 0
+
     # Exceed the supported 4 x 0.6 mm hotspot buffer. These uniform rails
     # have no hotspot seeds, so the original grid should be exactly restored.
     oversized = fixture(True)
@@ -133,5 +251,7 @@ def test_load_focus():
 
 
 if __name__ == '__main__':
+    test_uniform_relaxation()
+    test_rectangular_topology()
     test_load_focus()
     print('PASS load-focused quadtree with two rails, two packages and a remote probe')

@@ -6,8 +6,8 @@ import math
 from unittest.mock import patch
 
 import numpy as np
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeSphere
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPCAFControl import STEPCAFControl_Writer
 from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
@@ -16,7 +16,7 @@ from OCP.TDataStd import TDataStd_Name
 from OCP.TDocStd import TDocStd_Document
 from OCP.TopLoc import TopLoc_Location
 from OCP.XCAFDoc import XCAFDoc_DocumentTool
-from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
 import ecu_step
 
@@ -30,11 +30,17 @@ def write_shapes(*shapes):
     return data.getvalue()
 
 
-def repeated_posts():
+def repeated_posts(drilled=False):
     doc = TDocStd_Document(String('BinXCAF'))
     tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     assembly, group = tool.NewShape(), tool.NewShape()
-    post = tool.AddShape(BRepPrimAPI_MakeBox(10., 20., 3.).Shape(), False)
+    shape = BRepPrimAPI_MakeBox(10., 20., 3.).Shape()
+    if drilled:
+        # Full bore and a half-open edge notch. Only the former is a candidate.
+        for x in (3., 10.):
+            axis = gp_Ax2(gp_Pnt(x, 5., -1.), gp_Dir(0, 0, 1))
+            shape = BRepAlgoAPI_Cut(shape, BRepPrimAPI_MakeCylinder(axis, 1.6, 5.).Shape()).Shape()
+    post = tool.AddShape(shape, False)
     TDataStd_Name.Set_s(post, String('Post'))
 
     def location(x, y, z, angle=0):
@@ -119,6 +125,32 @@ def main():
     np.testing.assert_allclose(sphere['volume_mm3'], 32*math.pi/3)
     np.testing.assert_allclose(sphere['area_mm2'], 16*math.pi)
 
+    boss, = check(write_shapes(BRepPrimAPI_MakeCylinder(2., 4.).Shape()), [-2,-2,0,2,2,4], 1)
+    assert boss['holes'] == [] and sphere['holes'] == []
+    # Two half-bores become a full cylinder only after the halves are joined.
+    axis = gp_Ax2(gp_Pnt(4, 5, -1), gp_Dir(0, 0, 1))
+    tool = BRepPrimAPI_MakeCylinder(axis, 1, 5).Shape()
+    left = BRepAlgoAPI_Cut(box(0, 0, 0, 4, 10, 3), tool).Shape()
+    right = BRepAlgoAPI_Cut(box(4, 0, 0, 5, 10, 3), tool).Shape()
+    joined = BRepAlgoAPI_Fuse(left, right).Shape()
+    split, = check(write_shapes(joined), [0,0,0,9,10,3], 1)
+    bore, = split['holes']
+    np.testing.assert_allclose(bore['center'], [4, 5, 1.5])
+    np.testing.assert_allclose(bore['diameter_mm'], 2)
+    drilled = repeated_posts(True)
+    for scale, data in [(1., drilled), (10., drilled.replace(b'.MILLI.', b'.CENTI.'))]:
+        parts = check(data, scale*np.array([76., 203., 305., 96., 233., 308.]), 2)
+        for part, y in zip(parts, (206., 226.)):
+            bore, = part['holes']
+            np.testing.assert_allclose(bore['axis'], [0, 0, 1], atol=1e-9)
+            np.testing.assert_allclose(bore['center'], scale*np.array([91., y, 306.5]))
+            np.testing.assert_allclose(bore['diameter_mm'], scale*3.2)
+    for key in ('MAX_BORE_FACES', 'MAX_HOLES'):
+        with patch.object(ecu_step, key, 1):
+            result = ecu_step.read_step(drilled)
+            assert result['warnings'] and len(result['parts']) == 2
+            assert all('holes' not in part for part in result['parts'])
+
     reject(raw[:500], '结尾')
     reject(raw.replace(b'DATA;', b'REFERENCE;\nENDSEC;\nDATA;'), '外部引用')
     reject(raw.replace(b'DATA;', b"DATA;\n#12345=dOcUmEnT_FiLe ('part.stp');"), '外部引用')
@@ -128,7 +160,7 @@ def main():
                                ('MAX_TRIANGLES', 39, '三角形'), ('MAX_VERTICES', 71, '顶点')]:
         with patch.object(ecu_step, key, limit):
             reject(raw, reason)
-    print('PASS: STEP tray + lid, nested instances, mm/cm, normals, invalid inputs and limits')
+    print('PASS: STEP tray + lid, nested instances, bores, mm/cm, normals, invalid inputs and limits')
 
 
 if __name__ == '__main__':

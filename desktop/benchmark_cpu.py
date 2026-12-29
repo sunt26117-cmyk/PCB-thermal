@@ -1,0 +1,448 @@
+"""Measure desktop CPU scaling with fresh workers and independent numerical checks.
+
+Default: an analytic 100,000-node thermal grid, both direct and iterative routes.
+Use --pulse for the long BLDC VIN test or --smoke to check the pulse harness.
+Only native Windows x64 runs can produce Windows scaling ratios.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+import ctypes
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import platform
+from statistics import median
+import subprocess
+import sys
+import sysconfig
+from tempfile import TemporaryDirectory
+from time import perf_counter, process_time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+if __package__:
+    from . import verify_hardware as hw
+else:
+    import verify_hardware as hw
+
+ROOT = hw.DESKTOP if (hw.DESKTOP/'solver').is_dir() else hw.DESKTOP.parent
+sys.path.insert(0, str(ROOT/'solver'))
+from pcbthermal.cpu_policy import cpu_profile, native_library_path
+
+
+WINDOWS = sys.platform == 'win32' and ctypes.sizeof(ctypes.c_void_p) == 8 and sysconfig.get_platform() == 'win-amd64'
+TEAMS = (1, 2, 4, 8)
+RESIDUAL_LIMIT = 1e-10
+
+
+def runtime_environment():
+    """A Windows Python executable also runs under Wine. Check the system DLL."""
+    if not WINDOWS:
+        return 'portable'
+    try:
+        ntdll = ctypes.WinDLL('ntdll.dll', winmode=0x800)
+        # Check the export without executing it. Only ERROR_PROC_NOT_FOUND
+        # distinguishes a missing Wine symbol from a failed Windows API probe.
+        lookup = ctypes.WinDLL('kernel32.dll', winmode=0x800, use_last_error=True).GetProcAddress
+        lookup.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lookup.restype = ctypes.c_void_p
+        ctypes.set_last_error(0)
+        if lookup(ntdll._handle, b'wine_get_version'):
+            return 'wine'
+        if ctypes.get_last_error() == 127:
+            return 'windows'
+    except (AttributeError, OSError, ValueError, TypeError, ctypes.ArgumentError):
+        pass
+    return 'unknown'
+
+
+ENVIRONMENT = runtime_environment()
+
+
+def configure_runtime(stack, args):
+    """Resolve optional DLLs before importing numerical packages in this worker."""
+    runtime = None
+    reason = 'Windows x64 required'
+    if WINDOWS:
+        os.environ['PCB_THERMAL_NATIVE_64BIT'] = '1'
+        root = args.amgcl_dir or os.environ.get('PCB_THERMAL_AMGCL_ROOT')
+        if root:
+            os.environ['PCB_THERMAL_AMGCL_ROOT'] = str(hw.local_directory(root))
+        reason = 'Pardiso disabled by environment'
+        if os.environ.get('PCB_THERMAL_DISABLE_PARDISO') != '1':
+            runtime = hw.mkl_runtime()
+            reason = 'No trusted MKL runtime found'
+    if runtime:
+        stack.enter_context(os.add_dll_directory(str(runtime.parent)))
+        os.environ['PYPARDISO_MKL_RT'] = str(runtime)
+        reason = 'Pardiso import failed'
+    else:
+        # Keep the self-check's trust policy. Do not search third-party DLL paths.
+        stack.enter_context(patch.dict(sys.modules, pypardiso=None))
+    return runtime, reason
+
+
+def direct_backend(fvm, factor):
+    return 'MKL-Pardiso' if isinstance(factor, fvm._PardisoFactor) else 'SuperLU'
+
+
+def matrix_sample(route, row, bench):
+    """Same SPD thermal operator and manufactured solution for both production routes."""
+    import numpy as np
+    from adaptive.boundaries import FrozenFactor
+    from verify_stage4_v25 import _spd_grid_matrix
+
+    fvm, memory = bench.fvm, bench.memory
+    nx, ny = 400, 250
+    n = nx*ny
+    estimate = memory.estimate_bytes('fvm', n, n) if route == 'direct' else 0
+    required = max(estimate, memory.process_rss_bytes() + (128 << 20))
+    ok, row['host_budget'] = memory.check_desktop_budget('cpu_benchmark', required)
+    hw.require(ok, 'Insufficient memory budget for the thermal grid')
+    matrix = _spd_grid_matrix(nx, ny, diag_scale=.1)
+    y, x = np.indices((ny, nx))
+    exact = (20. + 3.*np.cos(x*.01) + 2.*np.sin(y*.02)).ravel()
+    rhs = matrix @ exact
+    row.update(nodes=n, nnz=int(matrix.nnz))
+
+    # Time setup, one solve and cleanup together. Verification is outside.
+    cpu, wall = process_time(), perf_counter()
+    if route == 'direct':
+        factor = fvm.lu_factor(matrix)
+        try:
+            result = factor.solve(rhs)
+            row['backend'] = direct_backend(fvm, factor)
+        finally:
+            fvm._close_factor(factor)
+        if row['backend'] != 'MKL-Pardiso':
+            row['fallback'] = row['mkl_unavailable'] or 'Pardiso factor rejected'
+    else:
+        factor = FrozenFactor(SimpleNamespace(iterative=True), 0)
+        try:
+            stats = bench.engine._native_cpu_stats({}) if WINDOWS else None
+            factor.native_stats = stats
+            result = factor.solve(matrix, rhs, None)
+            row.update(backend=factor.cg_info['method'], native=stats, cg_iterations=factor.cg_iterations,
+                       fallback=stats.get('fallback') if stats else 'Windows x64 required',
+                       preconditioner_fallback=factor.cg_info.get('fallback'))
+        finally:
+            factor.close()
+    row.update(wall_s=perf_counter()-wall, cpu_s=process_time()-cpu)
+    row.update(hw.verify_solution(matrix, rhs, result, exact), peak_C=float(result.max()+25.))
+
+
+def pulse_input(args, bench):
+    if args.smoke:
+        data = bench.smoke()
+    elif args.request:
+        data = bench.read_request(args.request)
+    else:
+        import verify_stage4_v24 as fixture
+        from verify_v24_accuracy import BOARD_SHA
+        board = args.board or fixture.BOARD
+        hw.require(board.is_file(), 'BLDC fixture missing. Pass --board PATH or --request INPUT_JSON')
+        hw.require(bench.fingerprint(board) == BOARD_SHA, 'Unexpected BLDC fixture checksum')
+        with patch.object(fixture, 'BOARD', board):
+            data = bench.reconstructed()
+    data['electrical'].update(pause_after_mesh=False, save_stage_data=False)
+    return data
+
+
+def compare_pulse(bench, row, path, reference):
+    """Varying CPU backends are deliberate here. Compare physics on identical meshes."""
+    old = row if path == reference else json.loads(reference.read_bytes())
+    for key in ('input_sha256', 'meshes', 'field_layouts'):
+        hw.require(bench.digest(old[key]) == bench.digest(row[key]), f'Different pulse {key}')
+    a, b = old['metrics'], row['metrics']
+    for key in ('substeps_accepted', 'exceeded'):
+        hw.require(a[key] == b[key], f'Changed {key}')
+    for key, limit in bench.METRIC_LIMITS.items():
+        hw.require(abs(a[key]-b[key]) <= limit, f'Changed {key} beyond {limit}')
+        if key in bench.CONSERVATION_LIMITS:
+            hw.require(abs(b[key]) <= limit, f'{key} exceeds {limit}')
+    hw.require(abs(b['copper_W']-b['projected_W']) <= 1e-12, 'Joule projection failed')
+    e, f = a['first_exceeded'] or {}, b['first_exceeded'] or {}
+    hw.require(bool(e) == bool(f) and all(e.get(k) == f.get(k) for k in ('constraint', 'kind', 'name')),
+               'Changed first crossing')
+    if e.get('time_s') is not None and f.get('time_s') is not None:
+        hw.require(abs(e['time_s']-f['time_s']) <= max(e.get('time_tol_s', 1e-4), f.get('time_tol_s', 1e-4)),
+                   'First crossing moved outside its tolerance')
+    else:
+        hw.require(e.get('time_s') == f.get('time_s'), 'Missing first crossing time')
+    issues = []
+    differences = bench.compare_fields(old, row, reference, path, issues)
+    hw.require(not issues, ', '.join(issues))
+    row['max_error_K'] = max(d['max_abs'] for k, d in differences.items()
+                             if not k.startswith(('time_', 'accepted_')))
+    row['field_differences'] = differences
+
+
+def pulse_sample(args, row, bench):
+    import numpy as np
+    from adaptive.boundaries import FrozenFactor
+
+    data = pulse_input(args, bench)
+    row['input_sha256'] = bench.digest(data)
+    methods, direct = Counter(), Counter()
+    failures = set()
+    raw_solve, raw_lu = FrozenFactor.solve, bench.fvm.lu_factor
+    residual, extra = 0., 0.
+
+    def observed(self, matrix, rhs, *a, **kw):
+        nonlocal residual, extra
+        solution = raw_solve(self, matrix, rhs, *a, **kw)
+        start = perf_counter()
+        default = 'jacobi' if self.net.iterative or self.budget_fallback == 'cg' else 'direct'
+        methods[self.cg_info.get('method') or default] += 1
+        if self.cg_info.get('fallback'):
+            failures.add('preconditioner: ' + self.cg_info['fallback'])
+        if self.budget_fallback:
+            failures.add('direct_budget')
+        hw.require(solution.shape == rhs.shape, 'Unexpected thermal solve shape')
+        delta = matrix @ solution - rhs
+        value = float(np.linalg.norm(delta)/(1+np.linalg.norm(rhs)))
+        hw.require(math.isfinite(value) and value <= RESIDUAL_LIMIT, f'Rejected residual {value}')
+        residual = max(residual, value)
+        extra += perf_counter()-start
+        return solution
+
+    def lu(*a, **kw):
+        factor = raw_lu(*a, **kw)
+        direct[direct_backend(bench.fvm, factor)] += 1
+        return factor
+
+    path = args.output.with_suffix('.npz')
+    with patch.object(FrozenFactor, 'solve', observed), patch.object(bench.fvm, 'lu_factor', lu):
+        sample = bench.measure(data, fields_path=path)
+    metrics = sample['metrics']
+    hw.require(methods and sample['meshes'] and metrics['resolved'] and metrics['thermal_mesh'] == 'quadtree',
+               'Pulse did not complete a quadtree solve')
+    hw.require(not sample['fields_requested'] or sample['fields_bytes'], 'No display fields')
+    if bench.fvm.pardiso_stats()['fallbacks']:
+        failures.add('pardiso_rejected')
+    for run in sample['runs']:
+        for trial in run['trials']:
+            native = trial.get('native_amg') or {}
+            if native.get('fallback'):
+                failures.add(native['fallback'])
+            if native.get('memory_pauses'):
+                failures.add('memory_paused')
+            hw.require(not (trial.get('acceleration') or {}).get('gpu_calls'), 'Unexpected GPU work')
+    row.update({k: sample[k] for k in ('metrics', 'runs', 'meshes', 'field_data', 'field_layouts',
+                                       'wall_s', 'cpu_s', 'cg_iterations', 'cg_residual_W')})
+    row.update(backend='+'.join(sorted(methods)), thermal_calls=methods, direct_calls=direct,
+               fallback=', '.join(sorted(failures)) or None, residual_scaled=residual,
+               residual_check_s=extra, peak_C=metrics['peak_C'], nodes=sample['meshes'][0]['nodes'])
+    # The first sample checks its own absolute gates, checksums and finite fields too.
+    baseline = args.output.parent/'0.json'
+    compare_pulse(bench, row, args.output, baseline)
+
+
+def worker(args):
+    row = dict(status='failed', route=args.worker, threads=int(os.environ['PCB_THERMAL_CPU_THREADS']),
+               runtime_environment=ENVIRONMENT)
+    try:
+        with ExitStack() as stack:
+            runtime, reason = configure_runtime(stack, args)
+            import benchmark_bldc_pulse as bench
+
+            profile = cpu_profile()
+            hw.require(profile['threads'] == row['threads'], 'CPU budget shrank before worker started')
+            fvm = bench.fvm
+            stack.enter_context(fvm.mkl_threads(profile['threads']))
+            hashes = {runtime.name: bench.fingerprint(runtime)} if runtime else {}
+            for name in ('amg_cpu.dll', 'raster_cpu.dll'):
+                try:
+                    hashes[name] = bench.fingerprint(native_library_path(name))
+                except OSError:
+                    pass  # The solver records whether it needed a fallback.
+            row.update(cpu_profile=profile, cpu_model=bench.cpu_model(),
+                       thread_configuration=bench.thread_configuration(), dll_sha256=hashes,
+                       mkl_file=runtime.name if runtime else None,
+                       mkl_unavailable=None if fvm.USE_PARDISO else reason)
+            if args.worker == 'pulse':
+                pulse_sample(args, row, bench)
+            else:
+                matrix_sample(args.worker, row, bench)
+            row.update(pardiso=fvm.pardiso_stats(), mkl_pool_limit=fvm.current_mkl_threads(),
+                       peak_rss_bytes=bench.memory.peak_rss_bytes(),
+                       mean_active_cores=row['cpu_s']/row['wall_s'], status='passed')
+            if row['backend'] == 'MKL-Pardiso':
+                hw.require(row['pardiso']['numerical_runs'] > 0, 'No Pardiso factorization recorded')
+                hw.require(row['mkl_pool_limit'] in (None, row['threads']), 'Unexpected MKL pool limit')
+            if args.worker == 'iterative' and row['backend'] == 'amgcl':
+                native = row['native']
+                hw.require(native['calls'] and native['threads'] == row['threads'], 'No matching AMGCL call')
+    except Exception as exc:
+        row.update(status='failed', error=hw.exception_message(exc))
+    body = json.dumps(row, allow_nan=False)
+    with args.output.open('x', encoding='utf8') as output:
+        output.write(body)
+    return int(row['status'] != 'passed')
+
+
+def launch(args, folder, number, route, team):
+    path = folder/f'{number}.json'
+    env = dict(os.environ, PCB_THERMAL_DISABLE_GPU='1', MKL_DYNAMIC='FALSE', OMP_DYNAMIC='FALSE')
+    for key in ('PCB_THERMAL_CPU_THREADS', 'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT', 'MKL_NUM_THREADS',
+                'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS'):
+        env[key] = str(team)
+    cmd = [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()),
+           '--worker', route, '--output', str(path), '--report', str(args.report)]
+    if args.pulse:
+        cmd.append('--pulse')
+    if args.smoke:
+        cmd.append('--smoke')
+    for key in ('board', 'request', 'amgcl_dir'):
+        if value := getattr(args, key):
+            cmd.extend(['--'+key.replace('_', '-'), str(value)])
+    completed = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        row = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        row = dict(route=route, threads=team)
+    if completed.returncode or row.get('status') != 'passed':
+        row['status'] = 'failed'
+        row.setdefault('error', f'Worker exited {completed.returncode}. {completed.stdout[-800:].decode("utf8", "replace")}')
+    if 'field_data' in row:
+        row['field_sha256'] = row.pop('field_data')['sha256']
+        if number:
+            path.with_suffix('.npz').unlink(missing_ok=True)
+    return row
+
+
+def scaling_exclusion(row):
+    """Missing evidence excludes a timing ratio without discarding a valid solve."""
+    if ENVIRONMENT != 'windows' or row.get('runtime_environment') != 'windows':
+        return 'native Windows x64 unverified'
+    if not row.get('thread_configuration', {}).get('affinity'):
+        return 'unknown CPU affinity'
+    if row['route'] == 'direct':
+        if row.get('mkl_pool_limit') != row['threads']:
+            return 'unverified MKL thread limit'
+        dll = row.get('mkl_file')
+    else:
+        dll = 'amg_cpu.dll'
+    if not dll or not row.get('dll_sha256', {}).get(dll):
+        return 'missing solver DLL fingerprint'
+    return None
+
+
+def summarize(samples, repeats):
+    groups = {}
+    for row in samples:
+        groups.setdefault((row['route'], row['threads']), []).append(row)
+    table = []
+    anchors = {}
+    for (route, team), rows in sorted(groups.items()):
+        complete = len(rows) == repeats and all(r['status'] == 'passed' for r in rows)
+        config = {(r.get('backend'), tuple(sorted(r.get('direct_calls', {}))),
+                   tuple(sorted(r.get('dll_sha256', {}).items())),
+                   tuple(r.get('thread_configuration', {}).get('affinity') or ())) for r in rows}
+        stable = complete and len(config) == 1
+        entry = dict(route=route, threads=team, backend=rows[0]['backend'] if stable else 'inconsistent',
+                     status='passed' if stable else 'failed', samples=len(rows))
+        if stable:
+            times = [r['wall_s'] for r in rows]
+            entry.update(median_s=median(times), min_s=min(times), max_s=max(times),
+                         max_error_K=max(r['max_error_K'] for r in rows),
+                         max_residual_scaled=max(r['residual_scaled'] for r in rows),
+                         mean_active_cores_median=median(r['mean_active_cores'] for r in rows),
+                         fallback=sorted({r['fallback'] for r in rows if r.get('fallback')}))
+            # Do not attribute backend changes, mixed pulse work or a fallback to scaling.
+            if not entry['fallback'] and entry['backend'] in ('MKL-Pardiso', 'amgcl') and route != 'pulse':
+                first = 1 if route == 'direct' else 4
+                key = next(iter(config))
+                excluded = next(filter(None, map(scaling_exclusion, rows)), None)
+                if excluded:
+                    entry['scaling_excluded'] = excluded
+                elif team == first:
+                    anchors[key] = entry['median_s']
+                elif key in anchors:
+                    entry.update(reference_threads=first, speedup=anchors[key]/entry['median_s'])
+                else:
+                    entry['scaling_excluded'] = f'no matching {first}T reference'
+        table.append(entry)
+    return table
+
+
+def run(args):
+    profile = cpu_profile()
+    levels = [n for n in TEAMS if n <= profile['threads']]
+    case = 'smoke' if args.smoke else 'request' if args.request else 'bldc' if args.pulse or args.board else 'grid'
+    routes = ('direct', 'iterative') if case == 'grid' else ('pulse',)
+    report = dict(case=case, utc=datetime.now(timezone.utc).isoformat(), windows_x64=WINDOWS,
+                  runtime_environment=ENVIRONMENT,
+                  platform=platform.platform(), python=platform.python_version(), libraries=hw.library_inventory(),
+                  profile=profile, repeats=args.repeats, teams=levels, skipped=[n for n in TEAMS if n not in levels],
+                  reference='manufactured solution' if case == 'grid' else 'first 1-thread run',
+                  residual_limit=RESIDUAL_LIMIT, max_error_limit_K=hw.MAX_ERROR_K if case == 'grid' else 1e-4,
+                  samples=[])
+    print(ENVIRONMENT, case, 'teams', levels, 'repeats', args.repeats, flush=True)
+    if ENVIRONMENT != 'windows':
+        print('Validation only. Timings are local. Windows scaling disabled.', flush=True)
+    with TemporaryDirectory(prefix='pcb-cpu-') as temporary:
+        for i in range(args.repeats):
+            for n in levels if i % 2 == 0 else reversed(levels):
+                for route in routes:
+                    print(f'{i+1}/{args.repeats} {route} {n}T', flush=True)
+                    try:
+                        row = launch(args, Path(temporary), len(report['samples']), route, n)
+                    except OSError as exc:
+                        row = dict(status='failed', route=route, threads=n, error=hw.exception_message(exc))
+                    row['repeat'] = i+1
+                    report['samples'].append(row)
+                    if row['status'] != 'passed':
+                        print(row['error'], flush=True)
+                        if route == 'pulse' and len(report['samples']) == 1:
+                            return report
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    case = parser.add_mutually_exclusive_group()
+    case.add_argument('--pulse', action='store_true', help='BLDC 8 A pulse using the repository fixture')
+    case.add_argument('--board', type=Path, help='BLDC acceptance ZIP in a source kit')
+    case.add_argument('--request', type=Path, help='Archived smart CPU pulse input.json')
+    case.add_argument('--smoke', action='store_true', help='Small smart CPU pulse')
+    parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--amgcl-dir', type=Path, help='Trusted local absolute directory of built DLLs')
+    parser.add_argument('--report', type=Path, required=True, help='New JSON output path')
+    parser.add_argument('--no-pause', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--worker', choices=['direct', 'iterative', 'pulse'], help=argparse.SUPPRESS)
+    parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker:
+        return worker(args)
+    if args.repeats < 2 or args.report.exists() or not args.report.parent.is_dir():
+        parser.error('Use at least two repeats and a new report path in an existing directory')
+    report = run(args)
+    table = report['summary'] = summarize(report['samples'], args.repeats)
+    report['status'] = 'passed' if all(r['status'] == 'passed' for r in table) else 'failed'
+    report['windows_scaling_measured'] = any('speedup' in row for row in table)
+    with args.report.open('x', encoding='utf8') as output:
+        json.dump(report, output, indent=2, ensure_ascii=False, allow_nan=False)
+        output.write('\n')
+    print('Route       Team Backend              Median(s)      Max dT(K)   Max residual   Scaling')
+    names = {'amg': 'PyAMG-CG', 'jacobi': 'Jacobi-CG', 'amgcl': 'AMGCL'}
+    for row in table:
+        backend = '+'.join(names.get(k, k) for k in row['backend'].split('+'))
+        print(f"{row['route']:<11} {row['threads']:>3}T {backend:<20}", end=' ')
+        if row['status'] == 'passed':
+            ratio = f"{row['speedup']:.2f}x vs {row['reference_threads']}T" if 'speedup' in row else '-'
+            print(f"{row['median_s']:9.4f} {row['max_error_K']:13.3g} {row['max_residual_scaled']:14.3g}   {ratio}",
+                  *row['fallback'], row.get('scaling_excluded', ''))
+        else:
+            print('FAILED')
+    print(report['status'], args.report)
+    return int(report['status'] != 'passed')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

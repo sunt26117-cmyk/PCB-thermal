@@ -3,6 +3,7 @@ import test from 'node:test';
 import { assignLoop, assignReturns, bindResistor, boardRun, boardScenario, capacitanceSplit,
   checkReturns, componentChoices, missingTerms } from './si-board-links.js';
 import { multiConfig } from './signal-integrity-multi.js';
+import { closureRows } from './signal-integrity-screen.js';
 
 // Pin identities match the BLDC routing. Numerical inputs below are synthetic.
 function fixture() {
@@ -96,4 +97,40 @@ test('signed loop and high-impedance probe map require matching nets, polarity a
   const run = boardRun(state, true, false);
   assert.equal(run.provenance.known_terms_only, false);
   assert.deepEqual(run.receivers[0].couplings[0], { cm_pF: .3, mutual_nH: -.17, transfer_mOhm: -.014 });
+});
+
+test('closure height comparison keeps the nominal loop, its polarity and unresolved scenarios distinct', () => {
+  const { state } = fixture();
+  const pins = { start: 'P_1', end: 'Q_1', return_start: 'G_1', return_end: 'G_2' };
+  const cfg = { action: 'loop', reference: 'GND', mesh_mm: .75, contact_mm: .35, assume_closure: true,
+    source: { net: 'W', ...pins }, victim: { net: 'H_C', ...pins, start: 'P_2', end: 'Q_2' } };
+  const heights = [.5, 1, 1.5];
+  const cases = heights.flatMap((source_height_mm, i) => heights.map((victim_height_mm, j) => {
+    const unresolved = i === 0 && j === 2;
+    const fine_nH = (i * 3 + j - 6) / 100;
+    return { source_height_mm, victim_height_mm, status: unresolved ? 'unresolved' : 'estimated',
+      mutual_nH: unresolved ? null : fine_nH, fine_nH, delta_nH: .001 };
+  })).reverse();
+  const loop = { ...cfg, status: 'estimated', mutual_nH: -.02, closure_height_mm: 1, wire_radius_mm: .2,
+    closure_terms_nH: .4, closure_sensitivity: { heights_mm: heights, cases, resolved_count: 8, sign_change: true,
+      max_shift_nH: .04 } };
+  const rows = closureRows(cfg, loop);
+  assert.equal(rows[1][1].mutual_nH, -.02);
+  assert.equal(rows[0][2].mutual_nH, null);
+  assert.equal(rows[2][1].mutual_nH, .01);
+  for (const mismatch of [{ contact_mm: .4 }, { mesh_mm: .5 }, { mutual_nH: .02 }, { closure_height_mm: .5 },
+    { victim: { ...cfg.victim, return_end: 'G_7' } }, { assume_closure: false },
+    { closure_sensitivity: { ...loop.closure_sensitivity, cases: [cases[1], ...cases.slice(1)] } }]) {
+    assert.equal(closureRows(cfg, { ...loop, ...mismatch }), null);
+  }
+  assignLoop(state, loop);
+  cases.length = 0;
+  const { provenance, receivers } = boardRun(state, true, true);
+  const evidence = provenance.receivers[0].pairs[0].loop;
+  assert.equal(evidence.mesh_mm, .75);
+  assert.equal(evidence.closure_sensitivity.cases.length, 9);
+  assert.equal(evidence.closure_sensitivity.sign_change, true);
+  assert.equal(evidence.closure_terms_nH, .4);
+  assert.deepEqual(multiConfig(20, state.sources, receivers).receivers[0].couplings[0],
+    { cm_pF: .3, mutual_nH: -.02, transfer_mOhm: 0 });
 });

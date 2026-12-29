@@ -165,6 +165,57 @@ function renderGrid(container, cfg, result, openPair, locate) {
   }
 }
 
+// Match by actual height and directed pins, never by arrival order.
+export function closureRows(cfg, data) {
+  const study = data?.closure_sensitivity;
+  const axis = study?.heights_mm;
+  if (!Array.isArray(axis) || axis.length !== 3 || new Set(axis).size !== 3 ||
+      !axis.every(h => Number.isFinite(h) && h > 0) || !axis.includes(data.closure_height_mm) ||
+      !Array.isArray(study.cases) || study.cases.length !== axis.length ** 2 ||
+      data.action !== 'loop' || data.assume_closure !== true || data.closure_height_mm !== 1 ||
+      ['reference', 'mesh_mm', 'contact_mm'].some(k => cfg[k] !== data[k]) ||
+      ['source', 'victim'].some(key => ['net','start','end','return_start','return_end']
+        .some(pin => cfg[key][pin] !== data[key]?.[pin]))) return null;
+  const rows = axis.map(hs => axis.map(hv => study.cases.find(c =>
+    c?.source_height_mm === hs && c.victim_height_mm === hv)));
+  const center = axis.indexOf(data.closure_height_mm);
+  if (rows.some(row => row.some(c => !Number.isFinite(c?.delta_nH) ||
+      !(c.status === 'estimated' ? Number.isFinite(c.mutual_nH) && c.fine_nH === c.mutual_nH :
+        c.status === 'unresolved' && c.mutual_nH === null))) ||
+      rows[center][center].mutual_nH !== data.mutual_nH) return null;
+  return rows;
+}
+
+function renderClosure(result, cfg, data) {
+  const rows = closureRows(cfg, data);
+  if (!rows) throw Error('闭合高度、网格参数或回路方向与返回结果不符，请重新计算。');
+  const { heights_mm: heights, resolved_count: count, sign_change: flip, max_shift_nH: shift } = data.closure_sensitivity;
+  const grid = data.convergence;
+  const value = x => Number.isFinite(x) ? x.toPrecision(5) : '—';
+  const scroll = node('div', null, 'si-grid-scroll');
+  const table = node('table', null, 'si-screen-table');
+  const head = table.createTHead().insertRow();
+  for (const label of ['施扰 ↓ / 受扰 →', ...heights.map(mm)]) head.append(node('th', label));
+  const body = table.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    tr.append(node('th', mm(row[0].source_height_mm)));
+    for (const cell of row) {
+      const nominal = cell.source_height_mm === 1 && cell.victim_height_mm === 1;
+      const td = tr.insertCell();
+      td.append(node(nominal ? 'strong' : 'span', cell.status === 'estimated' ? value(cell.mutual_nH) : '待复核'),
+        node('small', (nominal ? '基准 · ' : '') + '网格差 ' + value(cell.delta_nH)));
+    }
+  }
+  scroll.append(table);
+  result.append(node('p', '基准粗网 ' + value(grid.coarse_nH) + ' nH，细网 ' + value(grid.fine_nH) +
+    ' nH。细网中含假设接线的积分项为 ' + value(data.closure_terms_nH) + ' nH。', 'si-help'),
+    node('h4', '闭合高度对照 · 互感及两档网格绝对差（nH）'), scroll,
+    node('p', count + ' / ' + heights.length ** 2 + ' 个组合通过网格核对。' +
+      (Number.isFinite(shift) ? '与两回路均为 1 mm 的基准相比，最大绝对变化为 ' + value(shift) + ' nH。' : '') +
+      (flip ? '通过核对的组合中互感有正有负，请复核真实闭合路径。' : ''), flip ? 'si-review' : 'si-help'));
+}
+
 function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
   if (data.action !== 'board_caps' || data.reference !== cfg.reference || data.er !== cfg.er ||
       !['aggressors','victims'].every(key => JSON.stringify(cfg[key]) === JSON.stringify(data[key]))) {
@@ -234,14 +285,25 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
     box.append(node('h4',label + '回路'),net,portBox);
     fields.append(box);
   }
+  function setting(title, value, min, max) {
+    const field = node('label', null, 'si-field');
+    const input = node('input');
+    Object.assign(input, { type: 'number', value, min, max, step: 'any', required: true, oninput: invalidate });
+    field.append(node('span', title + '（mm）'), input);
+    fields.append(field);
+    return input;
+  }
+  const mesh = setting('细网格间距', 1, .25, 1.5);
+  const contact = setting('接触直径', .35, .05, 5);
   const consent = node('label',null,'si-check');
   const allow = node('input');
   allow.type = 'checkbox';
   allow.onchange = invalidate;
   consent.append(allow,document.createTextNode('仅用于试算，接受板面外 1 mm 高、半径 0.2 mm 的直连闭合假设'));
   const calculate = button('计算有向互感', () => {
+    if (!mesh.reportValidity() || !contact.reportValidity()) return;
     const config = { action:'loop', reference:cfg.reference, assume_closure:allow.checked,
-      mesh_mm:1, contact_mm:.35 };
+      mesh_mm:mesh.valueAsNumber, contact_mm:contact.valueAsNumber };
     for (const [key, row] of Object.entries(rows)) {
       config[key] = Object.fromEntries(Object.entries(row).map(([k,el]) => [k,el.value]));
     }
@@ -252,13 +314,16 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed) {
     result.replaceChildren();
     run('screen', config, res => {
       const ok = res.status === 'estimated' && Number.isFinite(res.mutual_nH);
-      result.replaceChildren(node('h4', ok ? 'M = ' + res.mutual_nH.toPrecision(5) + ' nH' : '互感待复核'),
-        node('p', [...res.warnings, ...(res.limitations ?? [])].join(' '),'si-help'),
+      result.replaceChildren(node('h4', ok ? '基准 M = ' + res.mutual_nH.toPrecision(5) + ' nH' : '互感待复核'));
+      if (res.closure_sensitivity) renderClosure(result, config, res);
+      result.append(node('p', [...res.warnings, ...(res.limitations ?? [])].join(' '),'si-help'),
         createSignalDownloads(config, res));
-      if (ok) result.append(button('将有向互感带入该网对', () => transfer(res)));
+      if (ok) result.append(button(res.closure_sensitivity?.sign_change ?
+        '仅按 1 mm 假设带入该网对（其他高度变号）' : '将有向互感带入该网对', () => transfer(res)));
     });
   });
-  loop.append(fields,consent,calculate,result);
+  loop.append(fields, node('p','粗网格间距为细网格的两倍。两回路分别按 0.5、1、1.5 mm 高度对照，仅带入 1 mm 基准。','si-help'),
+    consent,calculate,result);
   output.append(loop);
 }
 

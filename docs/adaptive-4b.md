@@ -18,6 +18,8 @@
 
 ## V24
 
+桌面 CPU 的 8 A 脉冲重建、六 MOS 工况分区误差、真实热节点计数和双栅格参考解的验收边界见[桌面脉冲与真板网格核查](desktop-pulse-v24.md)。
+
 ### 复现实验
 
 Windows x64 下先在 PowerShell 执行 `$env:PCB_THERMAL_NATIVE_64BIT='1'`，与桌面启动器一致。否则命令行默认局部矩阵上限为 12 万而非 40 万，部分扩窗会被拒绝。仅重跑接缝用 `npm run test:stage4:v24 -- --seams-only --report seams-new.json`。

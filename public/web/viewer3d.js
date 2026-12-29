@@ -8,6 +8,7 @@
 // - Raycaster exact Float32Array temperature picking (never RGB reverse-mapped)
 
 import * as THREE from 'three';
+const hasCad = p => p?.ecu?.enabled || p?.ecu?.show_model;
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { assemblyMesh } from './ecu-view.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -543,7 +544,7 @@ export class PCBViewer3D {
     const w = this.boardMeta?.w || this.projectRef?.w || 100;
     const h = this.boardMeta?.h || this.projectRef?.h || 72;
     const total = this.stackInfo?.total || this.projectRef?.thick || 1.6;
-    const cad = this.projectRef?.ecu?.enabled;
+    const cad = hasCad(this.projectRef);
     const zScale = cad ? 1 : this.viewRef?.view3d?.zScale ?? 3.0;
     const explode = cad ? 0 : this.viewRef?.view3d?.explode ?? 0.0;
     const L = this.stackInfo?.L || this.projectRef?.layers || 2;
@@ -638,7 +639,7 @@ export class PCBViewer3D {
    */
   _computeStackHeights(project, board) {
     const L = board?.layers || project.layers || 2;
-    const cad = project.ecu?.enabled;
+    const cad = hasCad(project);
     const cuMm = (project.cu || Array(L).fill(35)).map((u) => Math.max(cad ? 0 : 0.012, Number(u || 35) / 1000));
     const gaps =
       board?.stackup_gaps && board.stackup_gaps.length === Math.max(0, L - 1)
@@ -930,12 +931,12 @@ export class PCBViewer3D {
       const lIdx = Math.max(0, Math.min(L - 1, Number(layer) - 1));
       const dir = lIdx === 0 ? 1 : -1;
       // An equivalent coefficient does not fix a physical thickness. Show the contact footprint only.
-      const tPad = project.ecu?.enabled ? 0.015 : 1.0;
+      const tPad = hasCad(project) ? 0.015 : 1.0;
       const geo = new THREE.BoxGeometry(a, tPad, c);
       const mesh = new THREE.Mesh(geo, timMat);
       mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), timEdgeMat));
       mesh.position.set(x - w / 2, layerY[lIdx] + dir * (tPad / 2 + 0.05), -(y - h / 2));
-      const lift = project.ecu?.enabled ? Number(project.cu[lIdx]) / 2000 : 0.05;
+      const lift = hasCad(project) ? Number(project.cu[lIdx]) / 2000 : 0.05;
       mesh.userData = { attachLayer: lIdx, offsetY: dir * (tPad / 2 + lift) };
       this.hardwareGroup.add(mesh);
     }
@@ -1008,7 +1009,7 @@ export class PCBViewer3D {
   }
 
   _buildEnclosure(project, w, h, total) {
-    if (project.ecu?.enabled) {
+    if (hasCad(project)) {
       this.enclosureGroup.add(assemblyMesh(project.ecu, w, h));
       return;
     }
@@ -1051,7 +1052,7 @@ export class PCBViewer3D {
   _buildBoundaries(project, w, h, total, fluxInfo) {
     this._clearGroup(this.boundaryGroup);
 
-    const cad = this.projectRef?.ecu?.enabled;
+    const cad = hasCad(this.projectRef);
     const zScale = cad ? 1 : this.viewRef?.view3d?.zScale ?? 3.0;
     const explode = cad ? 0 : this.viewRef?.view3d?.explode ?? 0.0;
     const L = this.stackInfo?.L || project.layers || 2;
@@ -1304,7 +1305,7 @@ export class PCBViewer3D {
     if (!view) return;
     this.viewRef = view;
     const v3 = view.view3d || {};
-    const cad = this.projectRef?.ecu?.enabled;
+    const cad = hasCad(this.projectRef);
     const zScale = cad ? 1 : Math.max(1, Math.min(15, Number(v3.zScale || 3.0)));
     const explode = cad ? 0 : Math.max(0, Math.min(18, Number(v3.explode || 0)));
     const solo = typeof v3.soloLayer === 'number' ? v3.soloLayer : -1;

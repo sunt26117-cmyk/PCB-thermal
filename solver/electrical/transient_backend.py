@@ -12,6 +12,31 @@ def _session(stats):
     return Session(stats)
 
 
+def extended_quadtree_requested(data):
+    """The experimental route must never be selected by 'auto' or an old project."""
+    cfg = data.get('electrical') or {}
+    return (cfg.get('transient_backend') == 'gpu' and cfg.get('quadtree_gpu') is True
+            and cfg.get('quadtree_gpu_extended') is True and cfg.get('thermal_mode') == 'smart'
+            and cfg.get('action', 'coupled') == 'coupled' and data.get('runMode') == 'pulse')
+
+
+def _verify_extended(matrix, rhs, result, main):
+    # Recheck the returned vector against the caller's actual full operator.
+    # In particular, neither an old factor nor its upper triangle is a reference.
+    if (not isinstance(result, np.ndarray) or result.shape != rhs.shape
+            or result.dtype != np.float64 or not np.isfinite(result).all()):
+        raise RuntimeError('invalid extended cuDSS result')
+    residual = matrix @ result - rhs
+    error = float(np.linalg.norm(residual, 1))
+    balance = abs(float(residual.sum()))
+    scaled = float(np.linalg.norm(residual) / (1. + np.linalg.norm(rhs)))
+    if not (error < 1e-10 and balance < 1e-10 and scaled < 1e-10):
+        raise RuntimeError('extended cuDSS residual rejected')
+    main['max_l1_W'] = max(main['max_l1_W'], error)
+    main['max_balance_W'] = max(main['max_balance_W'], balance)
+    main['max_scaled_residual'] = max(main['max_scaled_residual'], scaled)
+
+
 class TransientBackend:
     def __init__(self, data, eligible, *, quadtree=False):
         requested = (data.get('electrical') or {}).get('transient_backend', 'cpu')
@@ -21,6 +46,16 @@ class TransientBackend:
                           main=dict(factors=0, reuse=0, max_l1_W=0.),
                           probe=dict(factors=0, reuse=0, max_l1_W=0.))
         self.session = None
+        self.cpu_fallback = None
+        self.extended = self.quadtree and extended_quadtree_requested(data)
+        self.max_nodes = 700000 if self.extended else 500000
+        copper = (data.get('nonlinear') or {}).get('copperK') or {}
+        if self.quadtree and copper.get('enabled') and (not self.extended or copper.get('level', 1) != 1):
+            eligible = False
+        if self.extended:
+            self.stats.update(experimental_extended=True, max_nodes=self.max_nodes,
+                              variable_copper=bool(copper.get('enabled')))
+            self.stats['main'].update(refactors=0, max_scaled_residual=0., max_balance_W=0.)
         self.enabled = requested in ('auto', 'gpu')
         if self.enabled and self.quadtree:
             if not eligible:
@@ -36,6 +71,12 @@ class TransientBackend:
                 self.disable('native_windows_x64_required')
             elif os.getenv('PCB_THERMAL_DISABLE_GPU') == '1':
                 self.disable('disabled_by_environment')
+
+    def fallback_stats(self):
+        if self.enabled or self.cpu_fallback is None:
+            return None
+        self.cpu_fallback['gpu_fallback'] = self.stats.get('fallback')
+        return self.cpu_fallback
 
     def can_keep_probe(self, matrix):
         if sys.platform == 'emscripten' or os.getenv('PCB_THERMAL_DISABLE_PROBE_CACHE') == '1':
@@ -82,7 +123,7 @@ class TransientBackend:
             n = matrix.shape[0]
             if border:
                 self.disable('bordered_matrix')
-            if self.enabled and not (100000 <= n <= 500000 and 0 < matrix.nnz <= 6000000):
+            if self.enabled and not (100000 <= n <= self.max_nodes and 0 < matrix.nnz <= 6000000):
                 self.disable('outside_validated_size_range')
             if self.enabled:
                 rhs = np.asarray(rhs)
@@ -90,10 +131,18 @@ class TransientBackend:
                     rhs = rhs[:, 0]
                 if rhs.ndim != 1 or rhs.shape[0] != n:
                     self.disable('invalid_rhs')
+                elif self.extended and (matrix.shape != (n, n) or matrix.dtype != np.float64
+                                        or rhs.dtype != np.float64):
+                    self.disable('invalid FP64 operands')
             if self.enabled:
                 try:
-                    ok_host = memory.check_desktop_budget(
-                        'quadtree_gpu_host', 512*2**20 + 160*(matrix.nnz+n))[0]
+                    required = 512*2**20 + 160*(matrix.nnz+n)
+                    if self.extended:
+                        # Both the live CPU assembly and the last GPU snapshot
+                        # may still be resident during numerical refactorization.
+                        required += memory.process_rss_bytes()
+                        s['host_required_bytes'] = max(s.get('host_required_bytes', 0), int(required))
+                    ok_host = memory.check_desktop_budget('quadtree_gpu_host', required)[0]
                     reason = 'quadtree_host_budget'
                 except Exception as exc:
                     ok_host = False
@@ -106,6 +155,8 @@ class TransientBackend:
                     if self.session is None:
                         self.session = _session(s)
                     result = self.session.solve(matrix, np.ascontiguousarray(rhs), False)
+                    if self.extended:
+                        _verify_extended(matrix, rhs, result, s['main'])
                     if result is not None:
                         s['gpu_calls'] += 1
                         s['actual'] = 'mixed' if s['cpu_calls'] else 'gpu'

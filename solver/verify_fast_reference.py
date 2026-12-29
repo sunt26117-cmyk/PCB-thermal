@@ -1,11 +1,14 @@
 """Tiny iterative quadtree. No native DLL or large production board required."""
+from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
 
 import engine
 import pulse_reference
+from adaptive import coupled
 from adaptive.boundaries import FrozenFactor
 from adaptive.coupled import CGNotConverged
+from nonlinear_step import PicardStepper
 from verify_electrical import fixture
 
 
@@ -102,6 +105,106 @@ def verify():
         compare(base, fallback, retry=True)
 
 
+def verify_steady_sweeps():
+    try:
+        from pyamg.gallery import poisson
+    except ImportError:
+        print('PyAMG unavailable, skipping steady V-cycle regression')
+        return
+
+    matrix = poisson((8, 8), format='csr')
+    net = SimpleNamespace(iterative=True)
+    rhs = np.linspace(.1, 1., matrix.shape[0])
+    initial = np.full_like(rhs, .05)
+
+    baseline = FrozenFactor(net, 0)
+    baseline._setup_amg(matrix)
+    assert baseline.cg_info.get('method') == 'amg'
+    reference = baseline.solve(matrix, rhs, None, initial)
+
+    steady = FrozenFactor(net, 0)
+    steady.steady_sweeps = True
+    steady._setup_amg(matrix)
+    assert steady.cg_info.get('smoother') == 'forward_backward'
+    eye = np.eye(matrix.shape[0])
+    cycle = np.column_stack([steady.preconditioner @ e for e in eye])
+    np.testing.assert_allclose(cycle, cycle.T, rtol=0., atol=1e-14)
+    np.linalg.cholesky(cycle)
+
+    def check_solution(factor, solution):
+        residual = np.linalg.norm(rhs - matrix @ solution)
+        assert residual <= 1e-10 * (1 + np.linalg.norm(rhs))
+        np.testing.assert_allclose(factor.cg_residual, residual, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(solution, reference, rtol=1e-9, atol=1e-10)
+        return residual
+
+    reference_residual = check_solution(baseline, reference)
+    steady_residual = check_solution(steady, steady.solve(matrix, rhs, None, initial))
+
+    # Exercise the solve/rebuild path on the same matrix below the production
+    # AMG row threshold. Both the original and retry hierarchies are real.
+    cg_once = FrozenFactor._cg_once
+    cg = coupled.cg
+    runs = []
+    failing = FrozenFactor(net, 0)
+    failing.steady_sweeps = True
+
+    def enable_small_amg(factor, operator, load, guess, *, trial):
+        if not trial and not factor.cg_info:
+            factor._setup_amg(operator)
+        return cg_once(factor, operator, load, guess, trial=trial)
+
+    def inject(operator, load, *, x0, M, **kwargs):
+        assert operator is matrix and load is rhs and x0 is initial
+        runs.append((failing.cg_info.get('smoother'), M))
+        if len(runs) == 1:
+            # Successful CG status with an inaccurate vector must still fail
+            # the independent residual check and rebuild the default cycle.
+            return x0.copy(), 0
+        return cg(operator, load, x0=x0, M=M, **kwargs)
+
+    with patch.object(FrozenFactor, '_cg_once', enable_small_amg):
+        with patch.object(coupled, 'cg', inject):
+            retry = failing.solve(matrix, rhs, None, initial)
+        assert [mode for mode, _ in runs] == ['forward_backward', None]
+        assert runs[0][1] is not runs[1][1] and runs[1][1] is failing.preconditioner
+        assert failing.retries == 1 and not failing.steady_sweeps
+        assert failing.cg_info.get('method') == 'amg'
+        retry_residual = check_solution(failing, retry)
+
+        short = FrozenFactor(net, 0)
+        short.short_step = True
+        short.steady_sweeps = True
+        check_solution(short, short.solve(matrix, rhs, None, initial))
+        assert short.short_step and short.preconditioner is None
+
+    # The assembled copper pulse enables the option on its steady factor only.
+    from verify_copper_update import pulse_case
+    steady_calls, transient_calls = [], []
+    thermal_solve = FrozenFactor.solve
+    transient_solve = PicardStepper._cpu_solve
+
+    def watch_factor(factor, *args, **kwargs):
+        if not transient_calls:
+            steady_calls.append(factor.steady_sweeps)
+        return thermal_solve(factor, *args, **kwargs)
+
+    def watch_transient(stepper, *args, **kwargs):
+        transient_calls.append(stepper._probing)
+        result = transient_solve(stepper, *args, **kwargs)
+        assert stepper.factor is not None and not stepper.factor.steady_sweeps
+        return result
+
+    with patch.object(FrozenFactor, 'solve', watch_factor):
+        with patch.object(PicardStepper, '_cpu_solve', watch_transient):
+            result = engine.run(pulse_case())
+    assert result['electrical']['resolved'] and steady_calls and all(steady_calls)
+    assert set(transient_calls) == {False, True}
+    print('Steady V-cycle SPD, true residuals (original, new, retry)',
+          reference_residual, steady_residual, retry_residual)
+
+
 if __name__ == '__main__':
     verify()
+    verify_steady_sweeps()
     print('Fast reference guards and cold retry passed')

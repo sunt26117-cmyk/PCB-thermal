@@ -50,14 +50,116 @@ def _verify_telemetry_degradation():
     assert '显存' in translate_fallback_reason('NoRoom: insufficient VRAM headroom')
 
 
+def _verify_stalled_driver_shutdown():
+    from threading import Event, Timer
+
+    class Stalled:
+        def __init__(self):
+            self.entered, self.release, self.closed = Event(), Event(), Event()
+
+        def sample(self):
+            self.entered.set()
+            self.release.wait(8)
+            return dict(available=False, scope='whole_gpu')
+
+        def close(self):
+            self.release.wait(8)
+            self.closed.set()
+
+    nv = Stalled()
+    sampler = RuntimeTelemetrySampler(nvml_reader=nv)
+    sampler.set_busy(True, os.getpid())
+    assert nv.entered.wait(3)
+    watchdog = Timer(5, nv.release.set)
+    watchdog.start()
+    try:
+        start = time.monotonic()
+        sampler.close()
+        elapsed = time.monotonic() - start
+        assert elapsed < 4 and not nv.closed.is_set(), elapsed
+    finally:
+        nv.release.set()
+        watchdog.cancel()
+    assert nv.closed.wait(2)
+    print(f'Telemetry shutdown returned in {elapsed:.3f}s with simulated stalled driver')
+
+
+def _verify_worker_hardware():
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    import app_desktop as app
+    import progress
+    import runtime_status as status
+
+    bus = '0000:42:00.0'
+    events = []
+    with progress.progress_scope(events.append, min_interval_s=0.0), progress.task_scope('et_transient'):
+        progress.enter_phase('transient')
+        progress.emit_now(gpu_pci_bus_id=bus, gpu_device_name='Card B', actual_backend='gpu')
+        progress.emit_now(adaptive_solver='cg+amgcl', native_threads=4, actual_backend='mixed')
+    active = app._new_active_progress('test', 'run', 'CPU')
+    for event in events:
+        assert len(json.dumps(event, ensure_ascii=False).encode()) < 1024
+        app._apply_progress_payload(active, event, time.monotonic())
+    for output in (app._serialize_active_progress(active, time.monotonic()),
+                   app._finalize_progress(active, 'done', None, None)):
+        assert output['gpu_pci_bus_id'] == bus and output['gpu_device_name'] == 'Card B'
+        assert output['native_threads'] == 4
+
+    nv = Mock()
+    nv.nvmlInit_v2.return_value = 0
+
+    def count(ptr):
+        ptr._obj.value = 2
+        return 0
+
+    def selected(pci, ptr):
+        assert pci == bus.encode('ascii')
+        ptr._obj.value = 123
+        return 0
+
+    def read(handle, ptr):
+        assert handle.value == 123
+        ptr._obj.total = 4 << 30
+        ptr._obj.free = 3 << 30
+        ptr._obj.used = 1 << 30
+        return 0
+
+    nv.nvmlDeviceGetCount_v2.side_effect = count
+    nv.nvmlDeviceGetHandleByPciBusId_v2.side_effect = selected
+    nv.nvmlDeviceGetMemoryInfo.side_effect = read
+    nv.nvmlDeviceGetName.return_value = 1
+    reader = status._NvmlReader()
+    with (patch.object(status, 'sys', SimpleNamespace(platform='win32')),
+          patch.object(os.path, 'isfile', return_value=True),
+          patch.object(ctypes, 'WinDLL', create=True, return_value=nv)):
+        assert not reader.sample()['available']
+        sample = reader.sample(bus)
+        assert sample['available'] and sample['pci_bus_id'] == bus and sample['mem_used_mb'] == 1024
+        assert not reader.sample()['available']
+        nv.nvmlDeviceGetHandleByIndex_v2.assert_not_called()
+        nv.nvmlDeviceGetHandleByPciBusId_v2.assert_called_once()
+        reader.close()
+        assert nv.nvmlShutdown.call_count == nv.nvmlInit_v2.call_count
+
+
 def run():
     from verify_submodel import _base_payload
+    _verify_worker_hardware()
+    _verify_stalled_driver_shutdown()
     _verify_telemetry_degradation()
     server, port, runtime = start_server()
     base = f'http://127.0.0.1:{port}/api/'
     try:
         with urllib.request.urlopen(base + 'native-info', timeout=30) as res:
-            token = json.load(res)['token']
+            info = json.load(res)
+            token = info['token']
+            cpu = info['capabilities']['cpu']
+            assert cpu['native_threads'] in (0, 4, 8)
+            assert cpu['native_threads'] <= cpu['threads'] <= cpu['available']
+            assert cpu['threads'] == int(os.environ['OMP_NUM_THREADS'])
 
         def get_status(job_id=''):
             qs = f'?job={job_id}' if job_id else ''

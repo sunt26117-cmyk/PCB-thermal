@@ -9,6 +9,8 @@ MAX_PARTS = 256
 MAX_TRIANGLES = 300_000
 MAX_VERTICES = 600_000
 MAX_ENTITIES = 1_000_000
+MAX_HOLES = 512
+MAX_BORE_FACES = 2048
 _EXTERNAL = '不支持 STEP 外部引用，请在 CAD 中将全部零件导出为单个 STEP 文件。'
 
 
@@ -71,7 +73,8 @@ def _read_xde(data):
     reader.SetPropsMode(False)
     reader.SetGDTMode(False)
     reader.SetViewMode(False)
-    reader.SetMetaMode(False)
+    if hasattr(reader, 'SetMetaMode'):  # OCCT 7.9+
+        reader.SetMetaMode(False)
     if reader.ReadStream('assembly.step', io.BytesIO(data)) != IFSelect_RetDone:
         raise ValueError('无法读取 STEP 文件。')
     step = reader.ChangeReader()
@@ -102,12 +105,26 @@ def _read_xde(data):
     XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).GetFreeShapes(labels)
     parts = []
     vertices_left, triangles_left = MAX_VERTICES, MAX_TRIANGLES
+    holes_left = MAX_HOLES
     for root in labels:
         for solid, name in _instances(root, TopLoc_Location()):
             if len(parts) >= MAX_PARTS:
                 raise ValueError('STEP 超过 256 个实体，请仅导出所需外壳。')
             part_id = f'P{len(parts) + 1}'
             part = _part(solid, part_id, name, vertices_left, triangles_left)
+            # Optional aids only. Never suggest alignment from a truncated set.
+            if holes_left >= 0:
+                try:
+                    holes = _bores(solid)
+                    holes_left -= len(holes)
+                    if holes_left < 0:
+                        raise ValueError('too many bores')
+                    part['holes'] = holes
+                except Exception:
+                    holes_left = -1
+                    for previous in parts:
+                        previous.pop('holes', None)
+                    warnings.append('圆孔提取失败或数量超限，已跳过孔位识别，可手动定位。')
             vertices_left -= len(part['vertices']) // 3
             triangles_left -= len(part['indices']) // 3
             parts.append(part)
@@ -191,6 +208,48 @@ def _subshapes(solid, kind):
     while explorer.More():
         yield explorer.Current()
         explorer.Next()
+
+
+def _bores(solid):
+    """Full inward cylinders in assembly coordinates, including split faces."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopoDS import TopoDS
+
+    bands = {}
+    count = 0
+    for face in _subshapes(solid, TopAbs_FACE):
+        # The adaptor already includes the nested TopLoc placement.
+        surface = BRepAdaptor_Surface(TopoDS.Face_s(face), True)
+        if surface.GetType() != GeomAbs_Cylinder:
+            continue
+        cylinder = surface.Cylinder()
+        if (face.Orientation() == TopAbs_REVERSED) != cylinder.Position().Direct():
+            continue  # Material on the inside (post, external boss or fillet).
+        count += 1
+        if count > MAX_BORE_FACES:
+            raise ValueError('too many cylindrical faces')
+        lo, hi = surface.FirstVParameter(), surface.LastVParameter()
+        radius = cylinder.Radius()
+        axis = list(cylinder.Axis().Direction().Coord())
+        center = [x + (lo + hi) / 2 * n for x, n in zip(cylinder.Location().Coord(), axis)]
+        if hi <= lo or radius <= 0 or not all(map(math.isfinite, [*center, *axis, radius, hi-lo])):
+            continue
+        if max(axis, key=abs) < 0:
+            axis = [-n for n in axis]
+        # On a valid solid, non-overlapping patches of the same band must
+        # cover its entire lateral area. This rejects arcs and open slots.
+        key = tuple(round(n, 6) for n in [*center, *axis, radius, hi-lo])
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        band = bands.setdefault(key, [center, axis, radius, 0.])
+        band[3] += props.Mass() / (math.tau * radius * (hi-lo))
+    return [dict(center=center, axis=axis, diameter_mm=2*radius)
+            for center, axis, radius, coverage in bands.values()
+            if math.isclose(coverage, 1., rel_tol=1e-6)]
 
 
 def _part(solid, part_id, name, vertices_left, triangles_left):

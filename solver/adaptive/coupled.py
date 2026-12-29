@@ -362,16 +362,21 @@ def prepare(problem, d, circuit, info, artwork):
         if archive is not None:
             archive.electrical(circuit, board.ambient, float(d['electrical']['current_A']))
     shared_topology = getattr(getattr(circuit, 'topology', None), 'raster_topology', None)
+    # The offline dual-raster check builds a separate, board-aligned thermal
+    # topology. Its electrical mask must never be indexed at the thermal pitch.
+    shared_topology = getattr(circuit, '_verification_thermal_topology', shared_topology)
     focus = None
     if cfg.get('load_focus') is True:
         status = meta['load_focus'] = dict(active=False)
+        from electrical.transient_backend import extended_quadtree_requested
         electrical = d.get('electrical') or {}
         if (d['runMode'] == 'pulse' and electrical.get('action','coupled') == 'coupled'
-                and electrical.get('thermal_mode') == 'smart' and electrical.get('transient_backend') != 'gpu'
+                and electrical.get('thermal_mode') == 'smart'
+                and (electrical.get('transient_backend') != 'gpu' or extended_quadtree_requested(d))
                 and level >= 1 and not via_targets and radius <= 4*fine):
             focus = (circuit, status, power, d)
         else:
-            status['reason'] = '请使用 CPU 智能电热脉冲，指定加密区域、手动孔细化及超大半径沿用原网格'
+            status['reason'] = '工况分区需要智能电热脉冲，GPU 需开启四叉树扩展。手动孔细化及超大半径沿用原网格'
     stage('hotspots', '构建四叉树、平衡网格并检查铜岛')
     el = d.get('electrical') or {}
     kernels = None
@@ -420,6 +425,8 @@ def prepare(problem, d, circuit, info, artwork):
     if (ok_full and ref_dof['nx']*ref_dof['ny']*board.layers < 650000 and
             (ratio >= .85 or (coverage >= .70 and ratio >= .70 and direct >= baseline))):
         meta.update(reason='dense_refinement', budget_checks=budget_checks)
+        if meta.get('load_focus', {}).get('active'):
+            meta['load_focus'].update(active=False, reason='加密区域过密，已回退至整板细网格')
         return None, meta
     solver = cfg.get('solver', 'auto')
     if solver not in ('auto', 'cg', 'direct'):

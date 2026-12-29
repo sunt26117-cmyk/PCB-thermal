@@ -1008,6 +1008,7 @@
                   </select>
                 </label>
                 <div id="elNativeBackend" style="display:none">
+                  <p class="note-hint" id="elHardwareHint" hidden></p>
                   <label class="field">电热脉冲 · 瞬态热求解
                   <select id="elTransientBackend">
                     <option value="auto">自动选择</option>
@@ -1015,19 +1016,20 @@
                     <option value="gpu">优先 NVIDIA GPU（cuDSS）</option>
                   </select>
                   </label>
-                  <p class="note-hint">GPU 默认仅用于 Windows 大型固定规则热网格。动态热边界或显存不足时使用 CPU。显存预算 2 GiB，预留 3 GiB。</p>
+                  <p class="note-hint">Windows 固定矩阵可尝试 NVIDIA cuDSS。多卡按可用显存选一张，最多使用约 2 GiB 增量，按容量预留 1.5–3 GiB。驱动、显存或数值检查未通过时使用 CPU。</p>
                   <div id="elTreeGpuPanel" hidden>
                     <label><input id="elTreeGpu" type="checkbox"> 四叉树 GPU（实验）</label>
-                    <label><input id="elGpuCpuFallback" type="checkbox"> 超过 50 万节点时启用多核 CPU 回退</label>
-                    <p class="note-hint">请先选择「优先 NVIDIA GPU」。仅用于固定边界、10–50 万节点的迭代四叉树电热耦合脉冲，超出范围使用 CPU。</p>
+                    <label><input id="elTreeGpuExtended" type="checkbox"> 扩展到 70 万节点，支持分层温变铜（实验）</label>
+                    <label><input id="elGpuCpuFallback" type="checkbox"> 固定热矩阵在 GPU 不可用或超规模时尝试多核 CPU 回退</label>
+                    <p class="note-hint">仅用于固定换热边界的智能电热脉冲。常规范围为 10–50 万节点，扩展后为 10–70 万，支持按层平均温度更新铜热导率及工况分区。局部温变铜、超出预算或数值检查失败时使用 CPU。温变铜回退到常规 CPU 求解。</p>
                   </div>
                   <div id="elFastPulseCpuPanel" hidden>
                     <p class="note-hint">选择「仅 CPU」时，适用工况会勾选多核、二阶平滑和适用的外壳加速。可逐项关闭，初算会保留手动关闭的选项。</p>
                     <label><input id="elFastPulseCpu" type="checkbox"> CPU 多核与初值复用（实验）</label>
-                    <p class="note-hint">仅 CPU 开启多核后，热网络准备可并行计算共享铜宽、检查铜岛，其他步骤仍可能只占一核。固定热矩阵求解会尝试 8 线程 AMGCL，内存不足时回退，预算恢复后可重试。</p>
+                    <p class="note-hint">仅 CPU 开启多核后，热网络准备可并行计算共享铜宽、检查铜岛，其他步骤仍可能只占一核。固定热矩阵根据可用核心数和线程上限尝试 4 或 8 线程 AMGCL，内存不足时回退，预算恢复后可重试。</p>
                     <div id="elVariableCopperPanel" hidden>
                       <label><input id="elVariableCopperAmg" type="checkbox" aria-describedby="elVariableCopperHint"> 温变铜多核求解（实验）</label>
-                      <p class="note-hint" id="elVariableCopperHint">仅手动开启。先选「仅 CPU」并勾选「CPU 多核与初值复用」。需启用铜导热随温度变化的 L1 层均值，单电网裸板，无器件热源和散热块，固定时间步及其他热边界。每次迭代使用当前温度的热矩阵。脉冲瞬态中，AMGCL 内存不足时尝试 8 线程 Jacobi PCG，内存恢复后可重试 AMGCL。多核求解仍超预算或未通过残差校验时回退常规 CPU。</p>
+                      <p class="note-hint" id="elVariableCopperHint">仅手动开启。先选「仅 CPU」并勾选「CPU 多核与初值复用」。需启用铜导热随温度变化的 L1 层均值，单电网裸板，无器件热源和散热块，固定时间步及其他热边界。每次迭代使用当前温度的热矩阵。脉冲瞬态中，AMGCL 内存不足时按线程预算尝试 4 或 8 线程 Jacobi PCG，内存恢复后可重试 AMGCL。多核求解仍超预算或未通过残差校验时回退常规 CPU。</p>
                     </div>
                     <label><input id="elChebyshev" type="checkbox"> 二阶切比雪夫平滑（实验）</label>
                     <p class="note-hint">加速多核迭代求解。仅无扩展边界且步长连续相同时复用温升初值。</p>
@@ -1316,6 +1318,12 @@
             <div class="canvas-wrap">
               <div id="viewer3dHost"></div>
               <canvas id="triad3d" class="triad-3d" width="88" height="88" title="点击轴端切换视角，点击中心复位 ISO" aria-label="3D 坐标轴指示器"></canvas>
+              <nav id="ecuDock" aria-label="STEP 装配工具" hidden>
+                <button data-tool="import" title="导入 STEP / STP 装配">STEP ＋</button>
+                <button data-tool="move" title="移动整个装配或单独的零件"><svg viewBox="0 0 20 20"><path d="M2 10h16M10 2v16M5 7l-3 3 3 3M15 7l3 3-3 3M7 5l3-3 3 3M7 15l3 3 3-3"/></svg>移动</button>
+                <button data-tool="rotate" title="绕轴旋转或上下翻转"><svg viewBox="0 0 20 20"><path d="M17 9a7 7 0 1 0-2 6M17 4v5h-5"/></svg>旋转</button>
+                <button data-tool="align" title="对齐安装孔"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6"/><path d="M10 1v6m0 6v6M1 10h6m6 0h6"/></svg>对孔</button>
+              </nav>
               <div id="ansysLegend" class="ansys-legend">
                 <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>顶面对流</span>
                 <span class="legend-item"><span class="swatch" style="background:#34d399;"></span>底面对流</span>
@@ -1941,15 +1949,15 @@
 
   <dialog id="ecuDialog" aria-labelledby="ecuTitle">
     <header class="ecu-row">
-      <strong id="ecuTitle">ECU 外壳</strong>
+      <strong id="ecuTitle">STEP 装配与外壳</strong>
       <button type="button" class="btn" id="ecuImport">导入 STEP…</button>
       <input id="ecuFile" type="file" accept=".stp,.step" hidden>
       <span id="ecuFilename"></span>
       <button type="button" class="btn" id="ecuRemove">移除外壳</button>
     </header>
     <div id="ecuBody">
-      <div id="ecuResult"></div>
       <div id="ecuMain"></div>
+      <div id="ecuResult"></div>
     </div>
     <footer>
       <div id="ecuMessage" role="status"></div>

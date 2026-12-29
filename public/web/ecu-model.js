@@ -30,7 +30,10 @@ function checkGeometry(ecu) {
 export function validateEcu(ecu, checkMesh = true) {
   if (checkMesh) checkGeometry(ecu);
   if (typeof ecu.enabled !== 'boolean' || !vector(ecu.offset_mm, 3) ||
-      ![0, 90, 180, 270].includes(ecu.rotation_deg)) throw Error('请检查外壳旋转和平移量');
+      !Number.isFinite(ecu.rotation_deg) || [ecu.tilt_x_deg,ecu.tilt_y_deg].some(n => n!==undefined && !Number.isFinite(n)) ||
+      [ecu.offset_mm,...ecu.parts.map(p => p.shift_mm === undefined ? [0,0,0] : p.shift_mm)].some(v =>
+        !vector(v,3) || v.some(n => Math.abs(n)>1e7))) throw Error('请检查外壳旋转和平移量');
+  if (ecu.enabled && normalAxis(rotationMatrix(ecu))<0) throw Error('热耦合需要等效盖板与 PCB 平行。取消勾选热耦合可仅保存装配。');
   if (![ecu.air_cm3, ecu.inside, ecu.outside, ecu.pitch_mm].every(positive) ||
       ![ecu.seam_W_K, ecu.base_W_K].every(v => Number.isFinite(v) && v >= 0)) {
     throw Error('空气容积、换热系数和步长须为正数，热导须为非负数');
@@ -51,50 +54,87 @@ export function validateEcu(ecu, checkMesh = true) {
   }
 }
 
-function rotate(x, y, degrees) {
-  return degrees === 90 ? [-y, x] : degrees === 180 ? [-x, -y] : degrees === 270 ? [y, -x] : [x, y];
-}
+export const angles = ecu => [ecu.tilt_x_deg ?? 0, ecu.tilt_y_deg ?? 0, ecu.rotation_deg ?? 0];
+export const midpoint = b => b.slice(0,3).map((v,i) => (v+b[i+3])/2);
+const round = x => Number(x.toFixed(10));
+const add = (a,b) => a.map((x,i) => x+b[i]);
+const sub = (a,b) => a.map((x,i) => x-b[i]);
+const mul = (r,v) => r.map(row => row.reduce((s,x,i) => s+x*v[i],0));
+const inverse = r => r.map((_,i) => r.map(row => row[i]));
 
-// Solver transforms about the CAD origin. Compensate to keep the placed center fixed.
-export function rotateEcu(ecu, degrees) {
-  if (![0, 90, 180, 270].includes(degrees) || !vector(ecu.offset_mm, 3)) throw Error('请检查外壳旋转和平移量');
-  const [x, y, , X, Y] = ecu.bounds;
-  const center = angle => rotate((x + X) / 2, (y + Y) / 2, angle);
-  const before = center(ecu.rotation_deg), after = center(degrees);
-  for (let i = 0; i < 2; i++) ecu.offset_mm[i] = Number((ecu.offset_mm[i] + (before[i] - after[i])).toFixed(9));
-  ecu.rotation_deg = degrees;
+// CAD coordinates in mm. Local shifts follow the part when the assembly turns.
+export function rotationMatrix(ecu) {
+  const [x,y,z] = angles(ecu).map(v => (v%360)*Math.PI/180);
+  const [a,b,c] = [x,y,z].map(Math.cos), [u,v,w] = [x,y,z].map(Math.sin);
+  return [[c*b,c*v*u-w*a,c*v*a+w*u], [w*b,w*v*u+c*a,w*v*a-c*u], [-v,b*u,b*a]]
+    .map(row => row.map(n => Math.abs(n)<1e-14 ? 0 : n));
 }
-
-export function centerEcu(ecu, project, axes = 'xyz') {
-  const [x, y, z, X, Y, Z] = ecu.bounds;
-  const [cx, cy] = rotate((x + X) / 2, (y + Y) / 2, ecu.rotation_deg);
-  const target = [project.w / 2 - cx, project.h / 2 - cy, -(z + Z) / 2];
-  ecu.offset_mm = target.map((v, i) => axes.includes('xyz'[i]) ? Number(v.toFixed(6)) : ecu.offset_mm[i]);
+export function placedPoint(ecu, part, xyz) {
+  return add(mul(rotationMatrix(ecu), add(xyz,part?.shift_mm ?? [0,0,0])),ecu.offset_mm);
 }
+export function partTranslation(ecu,part) {
+  return mul(rotationMatrix(ecu),part.shift_mm ?? [0,0,0]);
+}
+export function translate(ecu, part, delta) {
+  if (part) part.shift_mm = add(part.shift_mm ?? [0,0,0],mul(inverse(rotationMatrix(ecu)),delta)).map(round);
+  else ecu.offset_mm = add(ecu.offset_mm,delta).map(round);
+}
+export function setAngles(ecu, xyz) {
+  if (!vector(xyz,3) || !vector(ecu.offset_mm,3)) throw Error('请检查外壳旋转和平移量');
+  const center = midpoint(ecu.bounds);
+  const before = placedPoint(ecu,null,center);
+  [ecu.tilt_x_deg,ecu.tilt_y_deg,ecu.rotation_deg] = xyz;
+  ecu.offset_mm = sub(before,mul(rotationMatrix(ecu),center)).map(round);
+}
+export function rotateEcu(ecu,degrees) {
+  setAngles(ecu,[...angles(ecu).slice(0,2),degrees]);
+}
+// A half-turn in board coordinates (not a mirror of the part geometry).
+export function flipEcu(ecu,axis) {
+  const [x,y,z] = angles(ecu);
+  setAngles(ecu,(axis === 'x' ? [x+180,-y,-z] : [x,y+180,-z]).map(v => v%360));
+  for (const p of ecu.parts) {
+    if (p.role === 'top') p.role = 'bottom';
+    else if (p.role === 'bottom') p.role = 'top';
+  }
+}
+export function centerEcu(ecu,project,axes='xyz') {
+  const target = sub([project.w/2,project.h/2,0],mul(rotationMatrix(ecu),midpoint(ecu.bounds)));
+  ecu.offset_mm = target.map((v,i) => axes.includes('xyz'[i]) ? round(v) : ecu.offset_mm[i]);
+}
+export const normalAxis = r => r[2].findIndex((v,i,row) => Math.abs(v)>0.999999999 &&
+  row.every((x,j) => j===i || Math.abs(x)<=1e-9));
 
-// Match the equivalent flat-wall construction. This is not a CAD collision test.
-export function plateClearances(ecu, project) {
-  const [tx, ty, tz] = ecu.offset_mm;
-  return ecu.parts.filter(p => ['top', 'bottom'].includes(p.role)).map(p => {
-    const [x, y, z, X, Y, Z] = p.bounds;
-    const [a,b] = rotate(x, y, ecu.rotation_deg);
-    const [c,d] = rotate(X, Y, ecu.rotation_deg);
-    const margin = Math.min(-tx - Math.min(a,c), -ty - Math.min(b,d),
-      Math.max(a,c) + tx - project.w, Math.max(b,d) + ty - project.h);
-    const gap = (p.role === 'top' ? Z + tz : -z - tz) - p.wall_mm - project.thick / 2;
-    return { role: p.role, gap, margin, valid: gap >= -1e-6 && margin >= -1e-5 && p.wall_mm <= Z - z + 1e-5 };
+// Test all board corners in the cover's own basis. A rotated AABB can hide exposed corners.
+export function plateClearances(ecu,project) {
+  const r = rotationMatrix(ecu), n = normalAxis(r);
+  if (n<0) return [];
+  const inv = inverse(r), axes = [0,1,2].filter(i => i!==n);
+  const corners = [0,project.w].flatMap(x => [0,project.h].map(y =>
+    mul(inv,sub([x,y,0],ecu.offset_mm))));
+  return ecu.parts.filter(p => ['top','bottom'].includes(p.role)).map(p => {
+    const b = p.bounds, shift = p.shift_mm ?? [0,0,0];
+    const margin = Math.min(...corners.flatMap(pt => axes.map(i =>
+      Math.min(pt[i]-shift[i]-b[i],b[i+3]+shift[i]-pt[i]))));
+    const center = placedPoint(ecu,p,midpoint(b))[2], height = b[n+3]-b[n];
+    const gap = (p.role==='top' ? center : -center)+height/2-p.wall_mm-project.thick/2;
+    return {role:p.role,gap,margin,valid:gap>=-1e-6 && margin>=-1e-5 && p.wall_mm<=height+1e-5};
   });
 }
 
-export function suggestCovers(parts) {
-  // The two largest XY footprints are candidates only. Smaller fasteners and PCBA remain references.
-  const footprint = b => (b[3] - b[0]) * (b[4] - b[1]);
-  const [a, b] = [...parts].sort((a, b) => footprint(b.bounds) - footprint(a.bounds));
+export function suggestCovers(parts,ecu={offset_mm:[0,0,0]}) {
+  const r = rotationMatrix(ecu);
+  const footprint = b => r[2].reduce((s,v,i) => {
+    const j = (i+1)%3, k = (i+2)%3;
+    return s+Math.abs(v)*(b[j+3]-b[j])*(b[k+3]-b[k]);
+  },0);
+  const [a,b] = [...parts].sort((a,b) => footprint(b.bounds)-footprint(a.bounds));
   if (!b) return;
-  const upper = a.bounds[2] + a.bounds[5] >= b.bounds[2] + b.bounds[5] ? a : b;
+  const z = p => placedPoint(ecu,p,midpoint(p.bounds))[2];
+  const upper = z(a)>=z(b) ? a : b;
   for (const p of parts) {
-    if (p === a || p === b) p.role = p === upper ? 'top' : 'bottom';
-    else if (p.role !== 'side') p.role = 'reference';
+    if (p===a || p===b) p.role = p===upper ? 'top' : 'bottom';
+    else if (p.role!=='side') p.role = 'reference';
   }
 }
 
@@ -119,7 +159,7 @@ export function createEcu(data, filename, project) {
 
 export function copyEcu(ecu) {
   // Mesh arrays are immutable and can be shared by the editor and project.
-  return { ...ecu, offset_mm: [...ecu.offset_mm], parts: ecu.parts.map(p => ({ ...p })) };
+  return { ...ecu, offset_mm: [...ecu.offset_mm], parts: ecu.parts.map(p => p.shift_mm ? { ...p, shift_mm: [...p.shift_mm] } : { ...p }) };
 }
 
 export function ecuSummary(ecu) {

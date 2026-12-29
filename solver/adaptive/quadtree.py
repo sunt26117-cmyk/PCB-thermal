@@ -40,26 +40,31 @@ class Mesh:
         return full if self.cover is None else full * self.cover
 
 
-def _neighbors(leaves, root, nx=None, ny=None):
+def _neighbors(leaves, root, nx=None, ny=None, *, balanced=False):
     # The smaller leaf finds a same-size or larger neighbour by ancestor lookup.
     lookup = {cell: i for i, cell in enumerate(leaves)}
-    limits = (nx, ny)
     for i, (x, y, size) in enumerate(leaves):
-        for axis, (u, v) in enumerate(((x, y), (y, x))):
-            limit = limits[axis]
-            for edge in (u - 1, u + size):
-                if limit is not None and (edge < 0 or edge >= limit):
-                    continue
-                side = size
-                while side <= root:
-                    a, b = edge // side * side, v // side * side
-                    key = (a, b, side) if axis == 0 else (b, a, side)
-                    j = lookup.get(key)
-                    if j is not None:
-                        if side > size or j < i:
-                            yield j, i, axis
-                        break
-                    side *= 2
+        # The same-size neighbour's origin and its touching pixel have the
+        # same ancestors on a dyadic lattice.
+        for a, b, axis, pixel, limit in (
+                (x - size, y, 0, x - 1, nx), (x + size, y, 0, x + size, nx),
+                (x, y - size, 1, y - 1, ny), (x, y + size, 1, y + size, ny)):
+            if limit is not None and not 0 <= pixel < limit:
+                continue
+            j = lookup.get((a, b, size))
+            if j is not None:
+                if j < i:
+                    yield j, i, axis
+                continue
+            side = size * 2
+            while side <= root:
+                j = lookup.get((a // side * side, b // side * side, side))
+                if j is not None:
+                    yield j, i, axis
+                    break
+                if balanced:
+                    break
+                side *= 2
 
 
 def _ordered_face(i, j, axis, size):
@@ -108,7 +113,48 @@ def _adjacent_faces_independent(mesh):
     return expected
 
 
-def validate_mesh_topology(mesh):
+def _validate_rectangular_faces(shape, origin, size, faces):
+    """Reconstruct shared edges independently of the tree and its neighbour walk."""
+    ny, nx = shape
+    n = len(size)
+    owner = np.full(shape, -1, dtype=np.intp)
+    for s in np.unique(size):
+        ids = np.flatnonzero(size == s)
+        x, y = origin[ids].T // s
+        h, w = ny // s, nx // s
+        blocks = owner[:h*s, :w*s].reshape(h, s, w, s)
+        blocks[y, :, x, :] = ids[:, None, None]
+    # Total area was checked on entry. Any duplicate or overlap must therefore
+    # leave at least one uncovered pixel, including at non-dyadic board edges.
+    if np.any(owner < 0):
+        raise ValueError('Leaf overlap or hole in rectangular mesh')
+
+    i, j, axis = faces.T
+    if (np.any(i == j) or np.any(i < 0) or np.any(i >= n) or
+            np.any(j < 0) or np.any(j >= n) or np.any((axis != 0) & (axis != 1))):
+        raise ValueError('Invalid face entry')
+    if np.any(size[i] < size[j]) or np.any(size[i] > 2 * size[j]):
+        raise ValueError('2:1 balance violation or reversed face')
+    if np.any((size[i] == size[j]) & (i > j)):
+        raise ValueError('Equal-size face must put the lower index first')
+
+    def pair_ids(a, b):
+        return np.minimum(a, b) * n + np.maximum(a, b)
+
+    for normal, grid in enumerate((owner, owner.T)):
+        left, right = grid[:, :-1], grid[:, 1:]
+        edge = left != right
+        # Several pixel edges can describe one leaf face. Every such face
+        # must occur exactly once on the right axis in the supplied table.
+        expected = np.unique(pair_ids(left[edge], right[edge]))
+        sel = axis == normal
+        actual = np.sort(pair_ids(i[sel], j[sel]))
+        if not np.array_equal(actual, expected):
+            raise ValueError(f'Face completeness mismatch on axis {normal}')
+    return True
+
+
+def validate_mesh_topology(mesh, *, full_rectangle=False):
     """Verify dyadic alignment, non-overlap, 2:1 balance, and complete shared faces."""
     ny, nx = mesh.shape
     origin = np.asarray(mesh.origin, dtype=np.intp)
@@ -125,6 +171,17 @@ def validate_mesh_topology(mesh):
         raise ValueError('Leaf origin out of bounds')
     if np.any(origin[:, 0] % size != 0) or np.any(origin[:, 1] % size != 0):
         raise ValueError('Leaf not dyadically aligned')
+    if full_rectangle:
+        pixels = int(nx) * int(ny)
+        if (np.any(origin[:, 0] + size > nx) or np.any(origin[:, 1] + size > ny)
+                or np.sum(size.astype(np.int64) ** 2) != pixels):
+            raise ValueError('Leaf coverage mismatch in rectangular mesh')
+        # Bound workspace by leaf count even on sparse grids. Keep the
+        # interval sweep for cut cells, omitted faces or large index ranges.
+        omitted = getattr(mesh, 'omitted_faces', None)
+        if (pixels <= 8 * n and n * n <= np.iinfo(np.intp).max
+                and mesh.face_aperture is None and (omitted is None or not np.size(omitted))):
+            return _validate_rectangular_faces(mesh.shape, origin, size, faces)
     seen_cells = set()
     for x, y, s in zip(origin[:, 0].tolist(), origin[:, 1].tolist(), size.tolist()):
         key = (x, y, s)
@@ -432,20 +489,51 @@ def _eval_cu_at(points_xy, board, source, masks, zones):
     return cu
 
 
+def _unbalanced_leaves(leaves, root, nx, ny):
+    """Find coarse leaves touching a leaf at most one quarter their size."""
+    split = set()
+    for x, y, size in leaves:
+        first = 4 * size
+        if first > root:
+            continue
+        # A coarse edge is aligned to its size. At most one of the two
+        # opposite edges of a fine leaf can align to a multiple of 4 * size.
+        for axis, u, v, limit in ((0, x, y, nx), (1, y, x, ny)):
+            if u % first == 0:
+                boundary, pixel = u, u - 1
+            elif (u + size) % first == 0:
+                boundary = pixel = u + size
+            else:
+                continue
+            if limit is not None and not 0 <= pixel < limit:
+                continue
+            side = first
+            while side <= root and boundary % side == 0:
+                a, b = pixel // side * side, v // side * side
+                cell = (a, b, side) if axis == 0 else (b, a, side)
+                if cell in leaves:
+                    split.add(cell)
+                    break
+                side *= 2
+    return split
+
+
 def _balance(leaves, root, max_leaves, *, nx=None, ny=None, pitch=None, sub=1,
              rings=None, leaf_cover=None, leaf_edge=None, board=None,
              source=None, masks=None, zones=None):
     while True:
-        faces = list(_neighbors(leaves, root, nx=nx, ny=ny))
-        sizes = [cell[2] for cell in leaves]
-        split = {j for j, i, _ in faces if sizes[j] > 2 * sizes[i]}
+        sizes = {cell[2] for cell in leaves}
+        largest = min(root, max(sizes, default=root))
+        split = (_unbalanced_leaves(leaves, largest, nx, ny)
+                 if 4 * min(sizes, default=root) <= largest else set())
         if not split:
+            faces = list(_neighbors(leaves, largest, nx=nx, ny=ny, balanced=True))
             return leaves, np.asarray(faces, dtype=np.intp).reshape(-1, 3)
         if max_leaves and len(leaves) + 3 * len(split) > max_leaves:
             raise ValueError('四叉树平衡加密超出内存预算')
         updated = {}
-        for index, (cell, material) in enumerate(leaves.items()):
-            if index not in split:
+        for cell, material in leaves.items():
+            if cell not in split:
                 updated[cell] = material
                 continue
             x, y, size = cell
@@ -1025,7 +1113,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                         raise ValueError('工况网格复核预算不足')
                     if mesh.residual_multi_island:
                         raise ValueError('工况网格存在未分离铜岛')
-                    validate_mesh_topology(mesh)
+                    validate_mesh_topology(mesh, full_rectangle=True)
                 except (ValueError, MemoryError) as exc:
                     load_focus[1].update(active=False, reason=str(exc) or '工况网格复核失败')
                     quadrant_targets = None

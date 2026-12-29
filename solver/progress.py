@@ -90,6 +90,9 @@ _ALLOWED_FIELDS = frozenset({
     'accepted_steps',
     'planned_steps',
     'picard_iteration',
+    'native_threads',
+    'gpu_pci_bus_id',
+    'gpu_device_name',
     'requested_backend',
     'actual_backend',
     'fallback_reason',
@@ -107,7 +110,7 @@ _ALLOWED_FIELDS = frozenset({
 })
 
 _INT_FIELDS = frozenset({'accepted_steps', 'planned_steps', 'picard_iteration', 'frames_done', 'frames_total',
-                         'cg_iterations'})
+                         'cg_iterations', 'native_threads'})
 _FLOAT_FIELDS = frozenset({'sim_time_s', 'sim_time_total_s', 'cg_residual_W',
                            'direct_est_mb', 'direct_budget_mb'})
 _MAX_STR_LEN = 180
@@ -229,9 +232,11 @@ class _Scope:
         st = self.state
         # The desktop caches the plan at task entry. Avoid repeating it in
         # detailed events so a translated diagnostic fits the 1 KiB envelope.
+        hardware = {k: st[k] for k in ('native_threads', 'gpu_pci_bus_id', 'gpu_device_name') if k in st}
         send_plan = self.phase_idx <= 1 or not (
-            st.get('adaptive_solver') or st.get('message') or self.sub_state_stack)
+            st.get('adaptive_solver') or st.get('message') or self.sub_state_stack or hardware)
         return {
+            **hardware,
             'job_id': self.job_id,
             'seq': self.seq,
             'task_type': self.task_type,

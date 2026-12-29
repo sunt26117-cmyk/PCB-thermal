@@ -196,8 +196,10 @@ export function assignLoop(state, data) {
   const pair = loopTarget(state, data);
   pair.mutual_nH = data.mutual_nH;
   pair.origins.mutual_nH = 'directed_loop';
-  const { source, victim, reference, method, status, mutual_nH, warnings, convergence, limitations } = data;
-  pair.loop = structuredClone({ source, victim, reference, method, status, mutual_nH, warnings, convergence, limitations });
+  const { source, victim, reference, method, status, mutual_nH, warnings, convergence, limitations,
+    mesh_mm, contact_mm, assume_closure, closure_height_mm, wire_radius_mm, closure_terms_nH, closure_sensitivity } = data;
+  pair.loop = structuredClone({ source, victim, reference, method, status, mutual_nH, warnings, convergence, limitations,
+    mesh_mm, contact_mm, assume_closure, closure_height_mm, wire_radius_mm, closure_terms_nH, closure_sensitivity });
 }
 
 export function checkReturns(state, data) {

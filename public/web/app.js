@@ -8,7 +8,7 @@ import { StateStore } from './state.js';
 import { createMeshReview, decodeThermalMesh, preparedMeshOverlay } from './thermal-mesh.js';
 import './electrical-panel.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, fmtResidualW,
-  actualTransientBackend, formatSolverProbe, isSolverProbe, recommendSolver, selectTransientBackend,
+  actualTransientBackend, desktopHardwareLabel, formatSolverProbe, isSolverProbe, recommendSolver, selectTransientBackend,
   solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings } from './solver-choice.js';
 import { validateProjectFile, saveRecovery, readRecovery, componentCategory, largeThermalPad, nextRegionName, fitRegion } from './project-tools.js';
 import { resultCsv, calculationReport, downloadResult } from './result-export.js';
@@ -64,6 +64,7 @@ import {
 } from './physics-utils.js';
 import {
   createDefaultElectrical,
+  fixedTreeCoefficients,
   schurBorderForProject,
   variableCopperCandidate,
   activeNetwork,
@@ -225,7 +226,7 @@ function buildHardwareText(prog, info, meshPhase) {
   // unavailable. Never label that run as CPU merely because telemetry is missing.
   if (actual === 'gpu' || actual === 'mixed') {
     const mixTxt = actual === 'mixed' ? '（混合 CPU）' : '';
-    return `实际后端：GPU · cuDSS FP64${mixTxt} · GPU 遥测不可用${gpu.reason ? `（${gpu.reason}）` : ''} · ${memPart}`;
+    return `实际后端：GPU · ${prog?.gpu_device_name || 'NVIDIA GPU'} · cuDSS FP64${mixTxt} · GPU 遥测不可用${gpu.reason ? `（${gpu.reason}）` : ''} · ${memPart}`;
   }
 
   if (prog?.adaptive_solver) {
@@ -989,7 +990,7 @@ function setupEcu() {
       useEcuSettings(p);
       store.markProjectDirty('geometry');
       syncFormFromState();
-      if (ecu?.enabled) {
+      if (ecu?.enabled || ecu?.show_model) {
         store.state.view.view3d.showEnclosure = $('chk3dEnc').checked = true;
         $('tabView3D').click();
         viewer3d?.setCameraPreset('iso');
@@ -1123,6 +1124,7 @@ async function refreshPreview({ resetCamera = false } = {}) {
     // Native detection may finish after the initial form sync.
     if (window.__NATIVE_DESKTOP__) {
       $('btnSignalIntegrity').style.display = '';
+      $('ecuDock').hidden = false;
       $('btnEcu').style.display = $('btnEcuBoundary').style.display = '';
     }
     if (window.__NATIVE_DESKTOP__ && $('elNativeBackend').style.display === 'none') syncElectricalForm();
@@ -1888,10 +1890,11 @@ function syncFormFromState() {
   for (const opt of $('selRunMode').options) {
     if (['multistage','periodic'].includes(opt.value)) opt.disabled = useEcu;
   }
-  $('rngZScale').disabled = $('rngExplode').disabled = useEcu;
+  const showCad = useEcu || Boolean(p.ecu?.show_model);
+  $('rngZScale').disabled = $('rngExplode').disabled = showCad;
   const view3d = store.state.view.view3d;
-  $('rngZScale').value = useEcu ? 1 : view3d.zScale;
-  $('rngExplode').value = useEcu ? 0 : view3d.explode;
+  $('rngZScale').value = showCad ? 1 : view3d.zScale;
+  $('rngExplode').value = showCad ? 0 : view3d.explode;
   $('lblZScale').textContent = Number($('rngZScale').value).toFixed(1) + '×';
   $('lblExplode').textContent = $('rngExplode').value + 'mm';
   $('enclosureFields').style.display = showEnc ? 'flex' : 'none';
@@ -2237,7 +2240,7 @@ function syncSolverRecommendation() {
   const result = rt.data;
   const thermal = result && ['coupled', 'ampacity'].includes(rt.action);
   const backend = thermal ? actualTransientBackend(result) : '';
-  const adaptive = thermal && result.thermal_mesh === 'quadtree' && backend !== 'GPU · cuDSS' ? adaptiveResultSolver(result) : '';
+  const adaptive = thermal && result.thermal_mesh === 'quadtree' && !backend.startsWith('GPU · cuDSS') ? adaptiveResultSolver(result) : '';
   const route = [backend || (adaptive ? 'CPU' : ''), adaptive].filter(Boolean).join(' · ');
   $('elSolverActual').textContent = route ? `${rt.stale ? '上次求解（已过期）' : '实际求解'} · ${route}` :
     thermal && result.thermal_mesh && project.runMode === 'steady' && !rt.stale ? '实际求解 · CPU 稳态热求解' :
@@ -2344,6 +2347,11 @@ function syncElectricalForm() {
   $('elAutoContinueMesh').checked = el.pause_after_mesh !== true;
   $('elTransientBackend').value = el.transient_backend ?? 'cpu';
   $('elNativeBackend').style.display = window.__NATIVE_DESKTOP__ ? '' : 'none';
+  if (window.__NATIVE_DESKTOP__) {
+    const hardware = desktopHardwareLabel(window.__SOLVER_CAPS__);
+    $('elHardwareHint').textContent = hardware;
+    $('elHardwareHint').hidden = !hardware;
+  }
   const smartPulse = mode === 'smart' && p.runMode === 'pulse' && $('selElAction').value === 'coupled';
   $('elAutoStepPanel').hidden = !smartPulse;
   $('elAutoStep').checked = el.auto_time_step === true;
@@ -2355,7 +2363,9 @@ function syncElectricalForm() {
   $('elTreeGpuPanel').hidden = !smartPulse;
   $('elTreeGpu').disabled = el.transient_backend !== 'gpu';
   $('elTreeGpu').checked = el.quadtree_gpu === true && !$('elTreeGpu').disabled;
-  $('elGpuCpuFallback').disabled = !$('elTreeGpu').checked;
+  $('elTreeGpuExtended').disabled = !$('elTreeGpu').checked || !window.__NATIVE_DESKTOP__;
+  $('elTreeGpuExtended').checked = el.quadtree_gpu_extended === true && !$('elTreeGpuExtended').disabled;
+  $('elGpuCpuFallback').disabled = !$('elTreeGpu').checked || !fixedTreeCoefficients(p);
   $('elGpuCpuFallback').checked = el.gpu_cpu_fallback === true && !$('elGpuCpuFallback').disabled;
   $('elChebyshev').disabled = !$('elFastPulseCpu').checked && !$('elGpuCpuFallback').checked;
   $('elChebyshev').checked = el.cpu_chebyshev === true && !$('elChebyshev').disabled;
@@ -2363,10 +2373,10 @@ function syncElectricalForm() {
   const forceCg = Boolean(window.__NATIVE_DESKTOP__ && smartPulse && ($('elFastPulseCpu').checked || $('elTreeGpu').checked));
   $('elAdaptiveSolverPanel').style.display = adaptive ? 'flex' : 'none';
   $('elLoadFocusPanel').hidden = !smartPulse;
-  $('elLoadFocus').disabled = el.transient_backend === 'gpu' || $('elRefineVias').checked;
+  $('elLoadFocus').disabled = (el.transient_backend === 'gpu' && !$('elTreeGpuExtended').checked) || $('elRefineVias').checked;
   $('elLoadFocus').checked = !$('elLoadFocus').disabled && el.adaptive_mesh?.load_focus === true;
   $('elLoadFocusNote').textContent = $('elLoadFocus').disabled
-    ? '请切换到自动或仅 CPU，并取消单独指定的过孔细化。'
+    ? '请取消单独指定的过孔细化。使用 GPU 时还需启用四叉树 GPU 扩展。'
     : '按各网铜损、器件功耗和散热路径保护核心区，合并远处简单铜边。初算后可在 2D 显示网格。接近限值时将用原网格复算。';
   $('elAdaptiveSolver').disabled = forceCg;
   $('elAdaptiveSolver').value = forceCg ? 'cg' : el.adaptive_mesh?.solver ?? 'auto';
@@ -6284,7 +6294,14 @@ function bindEvents() {
       store.markProjectDirty();
     };
     $('elTreeGpu').onchange = () => {
-      ensureElectrical().quadtree_gpu = $('elTreeGpu').checked;
+      const el = ensureElectrical();
+      el.quadtree_gpu = $('elTreeGpu').checked;
+      if (!el.quadtree_gpu) el.quadtree_gpu_extended = false;
+      store.markProjectDirty();
+      syncElectricalForm();
+    };
+    $('elTreeGpuExtended').onchange = () => {
+      ensureElectrical().quadtree_gpu_extended = $('elTreeGpuExtended').checked;
       store.markProjectDirty();
       syncElectricalForm();
     };

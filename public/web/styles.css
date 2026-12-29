@@ -3484,7 +3484,7 @@ dialog#sourcePadDialog { width: min(700px, 95vw); font-size: 12px; }
 #spRows input[type="text"] { width: 86px; }
 /* Windows STEP enclosure editor */
 #ecuDialog {
-  width: min(1060px, 95vw);
+  width: min(1320px, 95vw);
   max-height: 92vh;
   color: var(--text-primary);
   background: var(--bg-panel);
@@ -3511,9 +3511,10 @@ dialog#sourcePadDialog { width: min(700px, 95vw); font-size: 12px; }
 #ecuMessage, .ecu-warning { color: var(--warn-text, var(--accent)); overflow-wrap: anywhere; }
 #ecuMessage:not(:empty) { margin-bottom: 6px; max-height: 10vh; overflow-y: auto; }
 #ecuMain, .ecu-grid { display: grid; gap: 12px; }
-.ecu-grid { grid-template-columns: minmax(280px, 1fr) minmax(360px, 1.3fr); }
+.ecu-grid { grid-template-columns: minmax(300px, 1fr) clamp(384px, 32vw, 438px); }
+#ecuMain { grid-template-columns: minmax(0,1fr); }
 #ecuDialog section, .ecu-results { padding: 12px; min-width: 0; border: 1px solid var(--border-mid); border-radius: 6px; background: var(--bg-card); }
-#ecuCanvas { position: relative; height: clamp(245px, 32vh, 350px); overflow: hidden; background: var(--bg-input); border-radius: 5px; margin: 7px auto; }
+#ecuCanvas { position: relative; height: clamp(284px, 43vh, 550px); overflow: hidden; background: var(--bg-input); border-radius: 5px; margin: 7px auto; }
 #ecuPlacement .ecu-row { gap: 6px; margin-bottom: 6px; }
 #ecuPlacement .ecu-row b { margin-right: auto; }
 #ecuDialog #ecuPlacement select { width: auto; }
@@ -3539,6 +3540,58 @@ dialog#sourcePadDialog { width: min(700px, 95vw); font-size: 12px; }
 #ecuParts :is(th,td):first-child, .ecu-results :is(th,td):first-child { text-align: left; white-space: normal; min-width: 125px; max-width: 230px; overflow-wrap: anywhere; }
 #ecuParts th { position: sticky; top: 0; background: var(--bg-card-elev); }
 #ecuParts select { min-width: 94px; }
-.ecu-results { overflow: auto; margin-bottom: 12px; }
+.ecu-results { overflow: auto; margin-top: 12px; }
 @media (max-width: 800px) { .ecu-grid { grid-template-columns: 1fr; } }
 @media (max-width: 1240px) { #btnEcu, #btnSignalIntegrity { padding-inline: 5px; } }
+
+/* Keep the desktop STEP tools below the orientation cube and clear of the camera dock. */
+#ecuDock:not([hidden]) {
+  position: absolute;
+  z-index: 6;
+  right: 14px;
+  top: 108px;
+  display: grid;
+  padding: 4px;
+  gap: 2px;
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-pop);
+  max-height: calc(100% - 130px);
+  overflow: auto;
+}
+#ecuDock button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 33px;
+  min-width: 68px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--hud-fg);
+  background: transparent;
+  font: 500 12px var(--font-sans, sans-serif);
+  cursor: pointer;
+}
+#ecuDock button:first-child { font-weight: 700; color: var(--accent); }
+#ecuDock button:is(:hover,:focus-visible) { background: var(--accent-soft); }
+#ecuDock svg { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.6; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+#ecuPlacement .ecu-tabs { display: grid; grid-template-columns: 1fr 1.5fr 1fr; gap: 4px; background: var(--bg-input); padding: 4px; border-radius: 6px; }
+#ecuPlacement .ecu-tabs button { background: transparent; border-color: transparent; }
+#ecuPlacement .ecu-tabs button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-border); color: var(--text-primary); }
+#ecuPlacement .ecu-target { display: grid; grid-template-columns: 66px minmax(0,1fr); align-items: center; margin: 12px 0; }
+#ecuPlacement .ecu-revert { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border-mid); justify-content: space-between; }
+#ecuDialog #ecuPlacement .ecu-axis input { min-width: 0; width: 100%; }
+#ecuPlacement .ecu-axis:nth-child(1) label { color: #eb7c73; }
+#ecuPlacement .ecu-axis:nth-child(2) label { color: #33bd92; }
+#ecuPlacement .ecu-axis:nth-child(3) label { color: #579edc; }
+#ecuClearance { white-space: pre-line; }
+#ecuFitText { margin-block: 8px; overflow-wrap: anywhere; }
+#ecuFitText details { max-height: 106px; overflow: auto; font-size: 12px; }
+#ecuFitText summary { color: var(--accent); cursor: pointer; }
+#ecuCanvas canvas { display: block; }
+@media (max-height: 620px) {
+  #ecuDock:not([hidden]) { top: 100px; max-height: calc(100% - 112px); }
+  #ecuDock button { height: 26px; }
+}

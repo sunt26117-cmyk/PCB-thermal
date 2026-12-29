@@ -1,13 +1,12 @@
 """Windows CPU backend for a fixed SPD operator or a guarded K(T) sequence."""
 import ctypes as ct
-import os
-from pathlib import Path
 import sys
 from threading import Lock
 from time import perf_counter
 
 import numpy as np
 from pcbthermal import memory
+from pcbthermal.cpu_policy import cpu_profile, native_library_path
 
 
 def _bind(lib):
@@ -31,14 +30,16 @@ def _bind(lib):
 
 
 def _load_library():
-    if (sys.platform != 'win32' or ct.sizeof(ct.c_void_p) != 8
-            or os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1' or not getattr(sys, 'frozen', False)):
-        raise OSError('native Windows x64 EXE required')
-    path = Path(sys._MEIPASS) / 'amgcl' / 'amg_cpu.dll'
-    if not path.is_file():
-        raise OSError('AMGCL not bundled')
+    path = native_library_path('amg_cpu.dll')
     # Restrict dependency search to the DLL directory and System32.
     return _bind(ct.CDLL(str(path), winmode=0x1100))
+
+
+def _check_threads(threads):
+    # A native handle fixes its team size at creation. If affinity or an
+    # explicit process limit shrinks, let FrozenFactor fall back safely.
+    if sys.platform == 'win32' and not 1 <= threads <= cpu_profile()['threads']:
+        raise ValueError('cpu_thread_limit')
 
 
 def required_bytes(matrix):
@@ -62,6 +63,7 @@ def solve_diagonal(matrix, rhs, initial, threads):
     required = memory.process_rss_bytes() + 96*n + (64 << 20)
     if not memory.check_desktop_budget('diagonal_cg', required)[0]:
         raise MemoryError('diagonal CG host budget')
+    _check_threads(threads)
     matrix.check_format(full_check=True)
     b = np.require(rhs, dtype=np.float64, requirements=['C','A']).reshape(-1)
     x = np.zeros(n) if initial is None else np.array(initial, dtype=np.float64, order='C', copy=True).ravel()
@@ -91,6 +93,8 @@ class FixedAMG:
         ok, _ = memory.check_desktop_budget('amg_setup', required)
         if not ok:
             raise MemoryError('AMGCL host budget')
+        self.threads = stats['threads']
+        _check_threads(self.threads)
         start = perf_counter()
         self.lib = _load_library()
         self.changing = stats.get('variable_copper') is True
@@ -108,7 +112,7 @@ class FixedAMG:
                 or not np.isfinite(a.data).all() or a.diagonal().min() <= 0
                 or abs(a-a.T).max() > 1e-12*abs(a).max()):
             raise ValueError('AMGCL matrix validation failed')
-        args = n, a.indptr.ctypes.data, a.indices.ctypes.data, a.data.ctypes.data, stats['threads']
+        args = n, a.indptr.ctypes.data, a.indices.ctypes.data, a.data.ctypes.data, self.threads
         if stats.get('chebyshev') and not stats.get('chebyshev_fallback'):
             create = getattr(self.lib, 'create_chebyshev', None)
             if create is not None:
@@ -132,6 +136,7 @@ class FixedAMG:
         with self._lock:
             if not self.handle:
                 raise RuntimeError('AMGCL factor closed')
+            _check_threads(self.threads)
             return self._solve_with_image(matrix, rhs, initial)
 
     def _solve_with_image(self, matrix, rhs, initial):

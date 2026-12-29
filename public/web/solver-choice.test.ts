@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildElectricalPayload, createDefaultElectrical, setCpuOption } from './electrical-utils.js';
+import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption } from './electrical-utils.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother,
-  actualTransientBackend, formatSolverProbe, isSolverProbe, recommendSolver,
+  actualTransientBackend, desktopHardwareLabel, formatSolverProbe, isSolverProbe, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings } from './solver-choice.js';
 
 test('actual AMGCL smoothing uses hierarchy results, not the requested option', () => {
@@ -51,6 +51,51 @@ test('load focus requires explicit opt-in on a smart non-GPU coupled pulse', () 
   assert.equal(flag(), undefined);
   p.runMode = 'pulse';
   assert.equal(flag(), true);
+});
+
+test('GPU extension and load focus require explicit flags on a native smart pulse', () => {
+  const p = project();
+  const el = p.electrical;
+  Object.assign(el, { action:'coupled', transient_backend:'gpu', ports:[
+    { name:'A', layer:1, x_mm:1, y_mm:1, w_mm:.2, h_mm:.2 },
+    { name:'B', layer:1, x_mm:2, y_mm:2, w_mm:.2, h_mm:.2 },
+  ] });
+  Object.assign(el.adaptive_mesh, { load_focus:true });
+  const flags = () => {
+    const cfg = buildElectricalPayload(p);
+    return [cfg.quadtree_gpu, cfg.quadtree_gpu_extended, cfg.adaptive_mesh.load_focus];
+  };
+  const off = [undefined, undefined, undefined];
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __NATIVE_DESKTOP__:true } });
+    Object.assign(el, { quadtree_gpu_extended:true });
+    assert.deepEqual(flags(), off);
+    Object.assign(el, { quadtree_gpu:true, quadtree_gpu_extended:'true' });
+    assert.deepEqual(flags(), [true, undefined, undefined]);
+    Object.assign(el, { quadtree_gpu_extended:true });
+    assert.equal(serializeElectricalConfig(el).quadtree_gpu_extended, true);
+    assert.deepEqual(flags(), [true, true, true]);
+    Object.assign(el, { gpu_cpu_fallback:true, cpu_chebyshev:true });
+    assert.equal(buildElectricalPayload(p).fast_pulse_cpu, true);
+    const variable = { ...p, nonlinear:{ enabled:true, copperK:{ enabled:true, level:1 } } };
+    const request = buildElectricalPayload(variable);
+    assert.equal(request.quadtree_gpu_extended, true);
+    assert.equal(request.fast_pulse_cpu, undefined);
+    assert.equal(request.cpu_chebyshev, undefined);
+    p.runMode = 'steady';
+    assert.deepEqual(flags(), off);
+    p.runMode = 'pulse';
+    selectTransientBackend(p, 'cpu', caps);
+    selectTransientBackend(p, 'gpu', caps);
+    assert.equal(el.quadtree_gpu_extended, false);
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{} });
+    Object.assign(el, { quadtree_gpu:true, quadtree_gpu_extended:true });
+    assert.deepEqual(flags(), off);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
 });
 
 test('large fixed smart pulse recommends AMGCL and does not mutate its inputs', () => {
@@ -336,4 +381,31 @@ test('initial estimates and actual execution use independent reported values', (
   assert.equal(actualTransientBackend(withRuns({ requested: 'gpu', actual: 'gpu', gpu_calls: 0, gpu_seconds: 99 })), '');
   assert.equal(actualTransientBackend(withRuns({ cpu_calls: 3, gpu_calls: 0, fallback: 'bordered_matrix' })), 'CPU（带边界扩展矩阵）');
   assert.equal(actualTransientBackend(withRuns({ cpu_calls: 3 }, { gpu_calls: 1 })), 'GPU（cuDSS）+ CPU');
+  const extended = { experimental_extended:true, variable_copper:true, main:{ refactors:26 } };
+  assert.match(actualTransientBackend(withRuns({ ...extended, gpu_calls:28 })), /分层温变铜.*重分解 26 次/);
+  assert.equal(actualTransientBackend(withRuns({ ...extended, gpu_calls:0, cpu_calls:2,
+    fallback:'quadtree_host_budget' })), 'CPU（四叉树主存预算不足）');
+});
+
+test('desktop worker CPU limits and selected GPU flow through recommendations and actual routes', () => {
+  for (const [threads, team] of [[2, 0], [4, 4], [6, 4], [8, 8]]) {
+    const hw = { ...caps, cpus: 16, cpu: { threads, native_threads: team } };
+    const p = project();
+    const plan = recommendSolver(p, quadtree, hw);
+    assert.ok(desktopHardwareLabel(hw).includes('上限 ' + threads + ' 线程'));
+    assert.ok(desktopHardwareLabel(hw).includes(team ? 'AMGCL 可用 ' + team + ' 线程' : '常规 CPU'));
+    selectTransientBackend(p, 'cpu', hw);
+    assert.equal(p.electrical.fast_pulse_cpu, Boolean(team));
+    if (team) assert.match(plan.title, new RegExp('AMGCL ' + team + ' 线程'));
+    else assert.doesNotMatch(plan.title, /AMGCL/);
+  }
+  for (const method of ['cg+amgcl', 'cg+amgcl+schur', 'cg+diagonal_omp']) {
+    assert.match(adaptiveSolverLabel({ adaptive_solver: method, native_threads: 4 }), /4 线程/);
+  }
+  assert.match(actualAmgRoute([{ calls: 0, fallback: 'cpu_thread_limit' }]), /可用线程不足/);
+  const card = { device_name: 'Test Card', device_index: 1 };
+  const result = (gpu_calls: number) => ({ performance: { trials: [{ acceleration:
+    { ...card, gpu_calls, cpu_calls: 1 } }] } });
+  assert.match(actualTransientBackend(result(2)), /Test Card \[CUDA 1\]/);
+  assert.equal(actualTransientBackend(result(0)), 'CPU');
 });

@@ -44,6 +44,18 @@ def validate(result):
     assert result["status"] == "estimated", result
     assert result["convergence"]["relative_change"] <= .25
     assert result["convergence"]["reciprocity_error_nH"] <= 1e-8
+    study = result["closure_sensitivity"]
+    assert study["heights_mm"] == [.5, 1., 1.5]
+    positions = {(r["source_height_mm"], r["victim_height_mm"]): r for r in study["cases"]}
+    assert len(positions) == len(study["cases"]) == 9
+    nominal = positions[1., 1.]
+    assert nominal["mutual_nH"] == result["mutual_nH"]
+    assert nominal["closure_terms_nH"] == result["closure_terms_nH"]
+    board = nominal["fine_nH"] - nominal["closure_terms_nH"]
+    for case in study["cases"]:
+        assert case["reciprocity_error_nH"] < 1e-8
+        assert math.isclose(case["fine_nH"] - case["closure_terms_nH"], board, abs_tol=1e-10)
+        assert (case["status"] == "estimated") == (case["mutual_nH"] is not None)
     for path in (result["source"], result["victim"]):
         assert path["closure_error_A_mm"] < 1e-4
         for part in ("outgoing", "return_path"):
@@ -65,20 +77,39 @@ def analytic():
         right[0, [2, 3]] = right[0, [3, 2]]
     print("PASS finite parallel filaments, sign and external term")
 
+    # Include two different board faces and a fixed barrel. Rebuild each
+    # pair of vertical conductors directly, without using the sweep masks.
+    def leads(height, x):
+        return np.array([[x, 0., 0., 1.2, .3, .1, 0.],
+                         [x, 2., 0., -.02-height, 1., .2, 1.],
+                         [x, 3., 1.22+height, 1.2, 1., .2, 1.]])
+
+    heights = np.array([[0., 1.2, -.02-h, 1.22+h] for h in loop._HEIGHTS])
+    actual, external = loop._axial_sweep(leads(1., 0.), leads(1., 2.), heights)
+    for i, ha in enumerate(loop._HEIGHTS):
+        for j, hb in enumerate(loop._HEIGHTS):
+            ref = loop._parallel(leads(ha, 0.), leads(hb, 2.))
+            np.testing.assert_allclose([actual[i, j], external[i, j]], ref, rtol=0., atol=1e-13)
+    print("PASS axial height sweep against nine independent assemblies")
+
 
 def synthetic():
     d, board, cfg = fixture()
     src, dst = cfg["source"], cfg["victim"]
 
     def solve(a, b):
-        return validate(loop.estimate(d, board, dict(cfg, source=a, victim=b)))
+        result = loop.estimate(d, board, dict(cfg, source=a, victim=b))
+        validate(result)
+        return np.array([r["fine_nH"] for r in result["closure_sensitivity"]["cases"]]).reshape(3, 3)
 
-    m = solve(src, dst)
-    assert m > 0
+    with patch.object(loop, "_path", wraps=loop._path) as path:
+        m = solve(src, dst)
+        assert path.call_count == 8  # Two meshes, two loops, two copper paths.
+    assert m[1, 1] > 0 and np.ptp(m) > 1.
     for a, b, sign in ((dst, src, 1), (reverse(src), dst, -1),
                        (src, reverse(dst), -1), (reverse(src), reverse(dst), 1)):
-        assert math.isclose(solve(a, b), sign*m, abs_tol=1e-8, rel_tol=1e-8)
-    print("PASS reciprocal and reversed complete loops", m, "nH")
+        np.testing.assert_allclose(solve(a, b), sign*(m.T if a == dst else m), atol=1e-8, rtol=1e-8)
+    print("PASS reciprocal and reversed complete loops", m[1, 1], "nH")
 
     def refused(**options):
         val = loop.estimate(d, board, dict(cfg, **options))
@@ -96,9 +127,48 @@ def synthetic():
         refused(mesh_mm=.01)
         with patch.object(loop.g.memory, "check_desktop_budget", return_value=(False, {})):
             assert "预算" in refused()
-    with patch.object(loop, "_evaluate", side_effect=[(2., 0., 0., {}, {}), (-2., 0., 0., {}, {})]):
+    def evaluation(matrix):
+        return matrix, np.zeros_like(matrix), np.zeros_like(matrix), {}, {}
+
+    base = np.full((3, 3), 2.)
+    with patch.object(loop, "_evaluate", side_effect=[evaluation(base), evaluation(-base)]):
         assert "符号" in refused()
+    # A sign change outside the nominal case is a diagnostic. A failed
+    # variation cannot replace the original estimate or inflate its spread.
+    coarse, fine = base.copy(), base.copy()
+    coarse[0, 1] = fine[0, 1] = -1.
+    fine[1, 2] = 20.
+    coarse[2, 2] = fine[2, 2] = -1e-12
+    with patch.object(loop, "_evaluate", side_effect=[evaluation(coarse), evaluation(fine)]):
+        report = loop.estimate(d, board, cfg)
+    assert report["mutual_nH"] == 2. and report["status"] == "estimated"
+    study = report["closure_sensitivity"]
+    assert study["resolved_count"] == 7 and study["sign_change"] and study["max_shift_nH"] == 3.
+    assert sum(c["mutual_nH"] is None for c in study["cases"]) == 2
+    assert any("变号" in w for w in report["warnings"])
+    assert not loop._sensitivity(base, fine, base, base)[1]["sign_change"]
     print("PASS unconfirmed closure, invalid endpoints, budget and inconsistent signs rejected")
+
+
+def overlapping_paths():
+    # Parallel rails with only 0.7 mm of overlap along the current axis.
+    # Tilting the balance between the end leads and the shared return changes M's sign.
+    d, board, cfg = fixture()
+    cfg["mesh_mm"] = .25
+    board["pins"]["A"][1]["x"] = 10.
+    board["pins"]["B"][0]["x"] = 9.3
+    board["pins"]["R"].extend([dict(id="R2", x=10., y=7., layer=0),
+                               dict(id="R3", x=9.3, y=7., layer=0)])
+    cfg["source"]["return_start"] = "R2"
+    cfg["victim"]["return_end"] = "R3"
+    result = loop.estimate(d, board, cfg)
+    m = validate(result)
+    study = result["closure_sensitivity"]
+    assert study["sign_change"] and m < 0
+    case = next(c for c in study["cases"] if c["source_height_mm"] == .5 and c["victim_height_mm"] == 1.5)
+    assert case["mutual_nH"] > 0 and case["coarse_nH"] > 0
+    assert any("变号" in w for w in result["warnings"])
+    print("PASS partial overlap changes polarity with closure height", m, case["mutual_nH"], "nH")
 
 
 def bldc():
@@ -118,6 +188,11 @@ def bldc():
     assert result["source"]["outgoing"]["barrels"] > 0
     assert abs(result["closure_terms_nH"]) > .5*abs(m)
     assert any("外部布线" in w for w in result["warnings"])
+    study = result["closure_sensitivity"]
+    cases = [r["mutual_nH"] for r in study["cases"] if r["mutual_nH"] is not None]
+    assert len(cases) == 9 and min(cases) > 0 and not study["sign_change"]
+    assert min(cases) < m < max(cases)
+    print("BLDC height sensitivity, nH", min(cases), max(cases), "max shift", study["max_shift_nH"])
     print("PASS BLDC W and W_AD scenario", m, "nH, external terms", result["closure_terms_nH"],
           "nH, sensitivity", result["convergence"])
 
@@ -128,5 +203,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     analytic()
     synthetic()
+    overlapping_paths()
     if args.bldc:
         bldc()

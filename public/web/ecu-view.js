@@ -1,17 +1,21 @@
 import * as THREE from 'three';
+import { midpoint, rotationMatrix } from './ecu-model.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 const colors = { top: 0x61b7ff, bottom: 0xf7ac52, side: 0xa585ee, reference: 0x9da5af };
 
-export function placeAssembly(group, ecu, w, h) {
+export function placeAssembly(group, ecu, w, h, selected = -1) {
   const [x, y, z] = ecu.offset_mm;
-  // CAD XYZ -> viewer X, Z, -Y. Z rotation is performed around the CAD origin first.
-  group.rotation.set(-Math.PI / 2, 0, ecu.rotation_deg * Math.PI / 180, 'XYZ');
+  // Map PCB (x,y,z) to viewer (x,z,-y) after applying the solver rotation.
+  const [a,b,c] = rotationMatrix(ecu);
+  group.quaternion.setFromRotationMatrix(new THREE.Matrix4().set(...a,0, ...c,0, ...b.map(v => -v),0, 0,0,0,1));
   group.position.set(x - w / 2, z, h / 2 - y);
   group.children.forEach((mesh, i) => {
-    const role = ecu.parts[i].role;
-    mesh.material.color.setHex(colors[role]);
-    mesh.material.opacity = role === 'reference' ? 0.12 : 0.38;
+    const { role, shift_mm } = ecu.parts[i];
+    mesh.position.fromArray(mesh.userData.anchor);
+    if (shift_mm) mesh.position.add(new THREE.Vector3(...shift_mm));
+    mesh.material.color.setHex(selected===i ? 0x42e9de : colors[role]);
+    mesh.material.opacity = selected===i ? 0.78 : role === 'reference' ? 0.12 : 0.38;
   });
 }
 
@@ -19,12 +23,16 @@ export function assemblyMesh(ecu, w, h) {
   const group = new THREE.Group();
   for (const part of ecu.parts) {
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(part.vertices, 3));
+    // Subtract distant CAD origins in double precision before packing GPU vertices.
+    const anchor = midpoint(part.bounds);
+    const vertices = Float32Array.from(part.vertices, (v,i) => v-anchor[i%3]);
+    geo.setAttribute('position', new THREE.BufferAttribute(vertices,3));
     geo.setIndex(part.indices);
     const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
       side: THREE.DoubleSide, flatShading: true, transparent: true, depthWrite: false, roughness: 0.58,
     }));
     mesh.name = part.id;
+    mesh.userData.anchor = anchor;
     group.add(mesh);
   }
   placeAssembly(group, ecu, w, h);
@@ -32,13 +40,11 @@ export function assemblyMesh(ecu, w, h) {
 }
 
 // XYZ are board axes. Move the housing only, independently of the orbit camera.
-function translationHandles(host, camera, controls, group, bounds, onMove) {
+function translationHandles(host, camera, controls, pivot, onMove) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:hidden';
   host.append(svg);
   const axes = [new THREE.Vector3(1,0,0), new THREE.Vector3(0,0,-1), new THREE.Vector3(0,1,0)];
-  const center = new THREE.Vector3(...bounds.slice(0,3).map((x,i) => (x + bounds[i+3]) / 2));
-  const pivot = () => group.localToWorld(center.clone());
   const ray = new THREE.Raycaster();
   let drag;
   function along(e, plane, axis) {
@@ -134,13 +140,56 @@ export function assemblyPreview(host, project, board, ecu, onMove) {
     geo.rotateX(-Math.PI/2).translate(0, -thick/2, 0);
   } else geo = new THREE.BoxGeometry(w, thick, h);
   scene.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x169c76 })));
-  const handles = onMove && translationHandles(host, camera, controls, group, ecu.bounds, onMove);
+  let selected = -1;
+  function pivot() {
+    if (selected>=0) return group.children[selected].getWorldPosition(new THREE.Vector3());
+    return group.localToWorld(new THREE.Vector3(...midpoint(ecu.bounds)));
+  }
+  const handles = onMove && translationHandles(host, camera, controls, pivot, onMove);
+  // Project both sets of hole centres onto the PCB mid-plane so that a
+  // perfect XY match is visible even with the perspective camera tilted.
+  const guides = new THREE.Group();
+  scene.add(guides);
+  function markHoles(pcb=[],step=[]) {
+    while (guides.children.length) {
+      const old = guides.children[0];
+      guides.remove(old);
+      old.material.dispose();
+      old.geometry.dispose();
+    }
+    for (const [points, color, cross] of [[pcb,0xffdb52,false],[step,0x62e8ff,true]]) {
+      if (!points.length) continue;
+      const vertices = [];
+      for (const {x,y,d} of points) {
+        const u = x-w/2, v = h/2-y, r = Math.max(d/2,Math.min(w,h)*0.009);
+        if (cross) vertices.push(u-r,0,v,u+r,0,v,u,0,v-r,u,0,v+r);
+        else for (let i=0;i<24;i++) for (const j of [i,i+1]) {
+          const t = Math.PI*j/12;
+          vertices.push(u+r*Math.cos(t),0,v+r*Math.sin(t));
+        }
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position',new THREE.Float32BufferAttribute(vertices,3));
+      const marker = new THREE.LineSegments(geometry,new THREE.LineBasicMaterial({
+        color, depthTest:false, depthWrite:false, transparent:true,
+      }));
+      marker.renderOrder = 2;
+      guides.add(marker);
+    }
+    render();
+  }
   const render = () => { renderer.render(scene, camera); handles?.draw(); };
-  const size = new THREE.Box3().setFromObject(group).getSize(new THREE.Vector3());
-  function reset() {
-    const d = Math.max(w, h, size.x, size.y, size.z) * 2.65;
-    camera.position.set(d * 0.55, d * 0.48, d * 0.65);
-    controls.target.set(0, 0, 0);
+  function reset(view='iso') {
+    const bounds = new THREE.Box3().setFromObject(group);
+    bounds.expandByPoint(new THREE.Vector3(w/2,thick/2,h/2));
+    bounds.expandByPoint(new THREE.Vector3(-w/2,-thick/2,-h/2));
+    bounds.getCenter(controls.target);
+    const size = bounds.getSize(new THREE.Vector3());
+    const d = Math.max(size.x,size.y,size.z) * 2.16 / Math.min(1,camera.aspect);
+    camera.far = Math.max(5000,d*5);
+    camera.updateProjectionMatrix();
+    const dir = view==='top' ? [0,1,0.00001] : view==='front' ? [0,0,1] : [0.55,0.48,0.65];
+    camera.position.set(...dir).multiplyScalar(d).add(controls.target);
     controls.update();
     render();
   }
@@ -155,8 +204,8 @@ export function assemblyPreview(host, project, board, ecu, onMove) {
   controls.addEventListener('change', render);
   reset();
   return {
-    reset,
-    update() { placeAssembly(group, ecu, w, h); render(); },
+    reset, markHoles,
+    update(index = -1) { selected = index; placeAssembly(group, ecu, w, h, index); render(); },
     dispose() {
       observer.disconnect();
       handles?.remove();

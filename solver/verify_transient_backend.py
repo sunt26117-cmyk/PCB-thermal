@@ -96,8 +96,9 @@ def board(mode):
     if mode == 'cpu':
         assert stats['cpu_probe_hits'] > 0 and stats['gpu_calls'] == 0
     else:
+        from verify_gpu_devices import verify_vram_stats
         assert stats['actual'] == 'gpu' and stats['probe']['reuse'] > 0 and stats['main']['reuse'] > 0
-        assert stats['min_free_mib'] >= 3072 and stats['observed_delta_mib'] <= 2048
+        verify_vram_stats(stats)
     return r, np.frombuffer(engine.LAST_FIELD_BYTES, dtype='<f4').copy()
 
 

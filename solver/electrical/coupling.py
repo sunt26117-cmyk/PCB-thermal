@@ -249,7 +249,7 @@ def probe_solver(project):
     return _run_electrical_impl(project, fine=fine, probe=True)
 
 
-def _run_electrical_impl(project, fine=False, probe=False):
+def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None):
     import engine
     start = perf_counter()
     cfg = dict(project['electrical'])
@@ -290,7 +290,10 @@ def _run_electrical_impl(project, fine=False, probe=False):
     if d.get('files'):
         d['rasterMM'] = min(cfg['pixel_mm'], d['cell']/10, d.get('rasterMM') or .2)
     artwork = {}
-    problem, notes = engine.board(d, artwork=artwork)
+    # A private, in-process verification harness can lock the DC raster
+    # independently. Never read hooks or override objects from project data.
+    dc_data = d if _verification is None else _verification.dc_input(d)
+    problem, notes = engine.board(dc_data, artwork=artwork)
     topo = Topology(problem, artwork, cfg)
     topology_done = perf_counter()
     if action == 'pick':
@@ -327,6 +330,8 @@ def _run_electrical_impl(project, fine=False, probe=False):
     adaptive = requested.get('enabled') and not fine
     if adaptive:
         d['adaptive_mesh'] = requested
+    if _verification is not None:
+        _verification.before_mesh(d, circuit)
     progress.enter_phase('thermal_mesh')
     ctx = engine.prepare(d, distributed=True, circuit=circuit if adaptive else None)
     meta = ctx['info'].get('adaptive_mesh')
@@ -337,6 +342,8 @@ def _run_electrical_impl(project, fine=False, probe=False):
     spacing = meta['fine_cell_mm'] if meta else d['cell']
     mapping_start = perf_counter()
     circuit.map_to_heat(ctx['net'])
+    if _verification is not None:
+        _verification.prepared(ctx, circuit)
     if meta and 'prepare_seconds' in meta:
         meta['prepare_seconds']['joule_mapping'] = perf_counter() - mapping_start
     if progress.is_active():
@@ -453,6 +460,8 @@ def _run_electrical_impl(project, fine=False, probe=False):
                      matrix_builds=transient.get('matrix_builds', 0),
                      matrix_reuses=transient.get('matrix_reuses', 0))
         summary = load.summary(result)
+        if _verification is not None:
+            _verification.trial(ctx, load, result, summary)
         if not report:
             return summary
         thermal_ctx = dict(
