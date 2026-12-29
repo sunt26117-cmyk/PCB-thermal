@@ -48,6 +48,10 @@ def check_summary():
         groups = cpu.summarize(records*2, 2)
         assert all('speedup' not in r for r in groups[:3])
         assert groups[3]['speedup'] == 2. and groups[3]['reference_threads'] == 4
+        assert cpu.measured_choices(groups)['amgcl']['threads'] == 8
+        near = [records[2], dict(records[3], wall_s=3.9)]
+        assert cpu.measured_choices(cpu.summarize(near*2, 2))['amgcl']['threads'] == 4
+        assert not cpu.measured_choices(cpu.summarize(near+records[2:], 2))
         for change in (dict(fallback='runtime failure'), dict(dll_sha256={'amg_cpu.dll': 'changed'}),
                        dict(status='failed'), dict(backend='amg')):
             altered = [*records[:-1], dict(records[-1], **change)]
@@ -71,6 +75,7 @@ def check_summary():
         with patch.object(cpu, 'ENVIRONMENT', env):
             groups = cpu.summarize((direct + records)*2, 2)
             assert all(r['status'] == 'passed' and 'speedup' not in r for r in groups)
+            assert not cpu.measured_choices(groups)
 
 
 def check_pulse(folder):

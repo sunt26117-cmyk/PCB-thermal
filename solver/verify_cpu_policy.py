@@ -14,7 +14,9 @@ from pcbthermal import cpu_policy as policy
 
 def check_profiles():
     def check(topology, teams, **limits):
-        with patch.object(policy, '_topology', return_value=topology), patch.dict(os.environ, limits, clear=True):
+        with (patch.object(policy, '_topology', return_value=topology),
+              patch.object(policy, '_windows_limits', return_value={}),
+              patch.dict(os.environ, limits, clear=True)):
             result = policy.cpu_profile()
             assert json.loads(json.dumps(result, allow_nan=False)) == result
             assert dict(os.environ) == limits
@@ -93,6 +95,74 @@ def rejects(error, fn, *args):
     raise AssertionError(f'{fn} unexpectedly accepted {args}')
 
 
+def check_cpu_sets():
+    """Variable-length Windows CPU sets, SMT, hybrid and job quota intersections."""
+    import struct
+
+    def record(key, group, index, core, eff=0, flags=0, size=32):
+        return struct.pack('<IIIHBBxxBB', size, 0, key, group, index, core, eff, flags).ljust(size, b'\0')
+
+    # Group 0 has one core with two siblings and four single-thread cores.
+    data = (record(100, 0, 0, 0, 1, 1, 40) + record(101, 0, 1, 0, 1)
+            + record(102, 0, 2, 1) + record(103, 0, 3, 2)
+            + record(104, 0, 4, 3, flags=2) + record(105, 0, 5, 4, flags=6)
+            + struct.pack('<II', 8, 1) + record(110, 1, 0, 0, 1))
+    read = policy._cpu_sets
+    p = read(data, set(), 0, 63)
+    assert (p['cpu_set_threads'], p['cpu_set_cores']) == (5, 4)
+    assert p['efficiency_classes'] == {'1': 1, '0': 3}
+    assert read(data, {100, 101}, 0, 63)['cpu_set_cores'] == 1
+    assert read(data, {101, 102, 103}, 0, 5)['cpu_set_threads'] == 1
+    assert read(data, set(), 1, 1)['cpu_set_threads'] == 1
+    assert read(data, {110}, 0, 1)['cpu_set_cores'] == 1
+    for bad in (b'', data[:-1], bytes(8), data+data, record(1, 0, 64, 0)):
+        rejects(ValueError, read, bad, set(), 0, 63)
+    rejects(ValueError, read, data, {999}, 0, 63)
+    assert policy._job_limit(5, 2500, 16) == 4
+    assert policy._job_limit(17, 3750 << 16 | 1000, 16) == 6
+    assert policy._job_limit(5, 10, 16) == 1
+    for mode, rate in [(0, 1), (1, 2500), (3, 1), (5, 10001), (5, 0)]:
+        assert policy._job_limit(mode, rate, 16) is None
+
+    # Exercise the real ctypes adapter with Windows-compatible test records.
+    api = Mock()
+    def quota(handle, kind, out, size, done):
+        assert kind == 15 and size == 8
+        out[0], out[1] = 5, 1875
+        return 1
+    def selected(handle, ids, n, needed):
+        needed._obj.value = 5
+        if n:
+            ids[:] = (100, 101, 102, 103, 105)
+        return int(n > 0)
+    def mask(handle, proc, host):
+        proc._obj.value = host._obj.value = 63
+        return 1
+    def sets(buf, n, needed, handle, flags):
+        needed._obj.value = len(data)
+        if n:
+            buf.raw = data
+        return int(n > 0)
+    api.QueryInformationJobObject.side_effect = quota
+    api.GetProcessDefaultCpuSets.side_effect = selected
+    api.GetSystemCpuSetInformation.side_effect = sets
+    api.GetProcessAffinityMask.side_effect = mask
+    with (patch.object(policy, '_windows_api', return_value=(api, None)),
+          patch.object(policy, '_topology', return_value=(16, 16, 8, 8)),
+          patch.object(policy, 'sys', SimpleNamespace(platform='win32')),
+          patch.dict(os.environ, clear=True)):
+        cpu = policy.cpu_profile()
+        assert (cpu['available'], cpu['available_physical'], cpu['threads'], cpu['reason']) == (5, 4, 3, 'job_limit')
+        api.QueryInformationJobObject.side_effect = OSError
+        cpu = policy.cpu_profile()
+        assert cpu['native_threads'] == 4 and cpu['reason'] == 'cpu_sets'
+        os.environ['PCB_THERMAL_CPU_THREADS'] = '2'
+        assert policy.cpu_profile()['threads'] == 2
+        api.GetSystemCpuSetInformation.side_effect = OSError
+        assert policy.cpu_profile()['threads'] == 1
+    print('CPU sets, processor groups, hybrid cores, changing restrictions and Windows job caps passed')
+
+
 def check_native():
     import engine
     import numpy as np
@@ -106,6 +176,7 @@ def check_native():
           patch.object(native_amg, 'sys', win), patch.object(native_raster, 'sys', win),
           patch.object(sysconfig, 'get_platform', return_value='win-amd64'),
           patch.object(policy, '_topology', return_value=(16, 16, 8, 8)),
+          patch.object(policy, '_windows_limits', return_value={}),
           patch.object(ct, 'CDLL', return_value=dll) as loader,
           patch.dict(os.environ, clear=True)):
         base = Path(folder).resolve()
@@ -174,4 +245,5 @@ if __name__ == '__main__':
     print('Host CPU policy', json.dumps(policy.cpu_profile(), sort_keys=True))
     check_profiles()
     check_windows_masks()
+    check_cpu_sets()
     check_native()

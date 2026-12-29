@@ -424,6 +424,9 @@ test('initial estimates and actual execution use independent reported values', (
 });
 
 test('desktop worker CPU limits and selected GPU flow through recommendations and actual routes', () => {
+  const restricted = desktopHardwareLabel({...caps, cpu:{threads:3, native_threads:0,
+    available_physical:5, efficiency_classes:{0:3, 1:2}, cpu_set_restricted:true, reason:'job_limit'}});
+  assert.match(restricted, /3 线程.*5 个物理核.*2 类核心.*CPU 集合受限.*Windows 作业限额.*常规 CPU/);
   for (const [threads, team] of [[2, 0], [4, 4], [6, 4], [8, 8]]) {
     const hw = { ...caps, cpus: 16, cpu: { threads, native_threads: team } };
     const p = project();

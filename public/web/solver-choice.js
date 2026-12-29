@@ -32,7 +32,17 @@ function nativeThreads(caps) {
 export function desktopHardwareLabel(caps) {
   if (!caps?.cpu) return '';
   const team = caps.amgcl && nativeThreads(caps);
-  const cpu = `CPU 上限 ${caps.cpu.threads} 线程`;
+  const profile = caps.cpu;
+  const classes = Object.keys(profile.efficiency_classes || {}).length;
+  const count = profile.available_physical;
+  const details = [
+    count && `可用 ${count} 个物理核`,
+    classes > 1 && `${classes} 类核心`,
+    profile.cpu_set_restricted && 'CPU 集合受限',
+    profile.reason === 'job_limit' && 'Windows 作业限额',
+    profile.reason === 'unknown_topology' && '核心信息不完整',
+  ].filter(Boolean);
+  const cpu = `CPU 上限 ${profile.threads} 线程` + (details.length ? `（${details.join('，')}）` : '');
   const solver = team ? `AMGCL 可用 ${team} 线程` : '常规 CPU 求解';
   const gpu = caps.cudss ? '已找到 cuDSS，求解时检查显卡与显存' : '未启用 cuDSS';
   return [cpu, solver, gpu].join(' · ');

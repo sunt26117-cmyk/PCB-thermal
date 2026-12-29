@@ -12,6 +12,10 @@ if not exist ".venv\Scripts\python.exe" (
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m PyInstaller --clean --noconfirm BLDC_PCB_Thermal.spec
 if errorlevel 1 goto fail
+".venv\Scripts\python.exe" verify_manifest.py "dist\BLDC_PCB_Thermal_v1.0.exe"
+if errorlevel 1 goto fail
+copy /y check_multicore.cmd dist\check_multicore.cmd >nul
+if errorlevel 1 goto fail
 echo Built dist\BLDC_PCB_Thermal_v1.0.exe
 pause
 exit /b 0

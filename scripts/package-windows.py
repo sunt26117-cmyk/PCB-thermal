@@ -3,6 +3,7 @@
 import argparse
 import csv
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -65,6 +66,7 @@ def cad_files(cad_root):
 def verify_exe(exe, amgcl_root, nvidia, cad=None):
     from PyInstaller.archive.readers import CArchiveReader
 
+    subprocess.run([sys.executable, str(LAUNCHER / 'verify_manifest.py'), str(exe)], check=True)
     archive = CArchiveReader(str(exe))
     entries = {name.replace('\\', '/'): name for name in archive.toc}
     cuda_names = {Path(name).name.lower() for name in GPU_DLLS}
@@ -121,6 +123,7 @@ def build(variant, output, amgcl_root, cuda_root, cad_root=None):
                     '--workpath', str(work), 'BLDC_PCB_Thermal.spec'],
                    cwd=LAUNCHER, env=env, check=True)
     verify_exe(exe, amgcl_root, nvidia, cad)
+    shutil.copyfile(LAUNCHER / "check_multicore.cmd", output / "check_multicore.cmd")
 
 
 def gpu_addon(output, cuda_root):

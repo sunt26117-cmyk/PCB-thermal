@@ -43,8 +43,9 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
     for name in ('BLDC_PCB_Thermal.spec', 'CAD-NOTICES.md', 'README_WINDOWS_EXE.txt',
                  'app_desktop.py', 'runtime_status.py', 'build_exe.bat', 'run_native.bat',
                  'requirements.txt', 'requirements-cad.txt', 'requirements-gpu.txt',
-                 'benchmark_cpu.bat', 'benchmark_cpu.py', 'verify_cpu_benchmark.py',
-                 'check_hardware.bat', 'verify_hardware.py', 'verify_mesh_ipc.py', 'verify_runtime.py'):
+                 'check_multicore.cmd', 'benchmark_cpu.bat', 'benchmark_cpu.py', 'verify_cpu_benchmark.py',
+                 'check_hardware.bat', 'verify_hardware.py', 'verify_manifest.py',
+                 'verify_mesh_ipc.py', 'verify_runtime.py'):
         zf.write(desktop_dir / name, prefix + name)
     for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'si-loop-sensitivity.md',
                  'electrothermal-acceleration.md', 'desktop-pulse-v24.md',

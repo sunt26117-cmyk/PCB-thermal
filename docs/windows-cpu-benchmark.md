@@ -50,3 +50,17 @@ $env:PCB_THERMAL_AMGCL_ROOT = (Resolve-Path .\amgcl).Path
 - MKL Pardiso 用 1 线程中位耗时作分子，AMGCL 用 4 线程中位耗时作分子。无合格配对时显示 `-`，证据缺失或没有匹配基线时可查看 `summary[].scaling_excluded`。脉冲可混合多种后端，只列耗时。`windows_scaling_measured=true` 表示报告中至少有一组合格的线程比值。
 - 默认网格最大温升差上限为 1e-7 K。脉冲温场差上限为 1e-4 K，输出与接受步的时间差上限为 1e-9 s，焦耳热投影误差上限为 1e-12 W。热方程的归一化残差 `‖Ax−b‖₂ / (1+‖b‖₂)` 须不超过 1e-10。脉冲对比用于核查跨线程一致性，绝对物理精度仍需独立参考。
 - 数值超差、同档实际后端不一致或子进程失败时，检查 JSON 中失败样本的 `error` 与退出码。可运行 `.\.venv\Scripts\python.exe -B verify_cpu_benchmark.py` 核查统计和拒绝逻辑。
+
+## 完整版 EXE 的本机自检
+
+将 `check_multicore.cmd` 和 `BLDC-PCB-Thermal-x64-Multicore.exe` 放在同一文件夹，双击脚本。也支持标准构建名 `BLDC_PCB_Thermal_v1.0.exe`。请先退出其它计算任务，笔记本接上电源。无需安装 Python。结果放在 `%LOCALAPPDATA%\PCB-Thermal\cpu-check` 下的 TXT 与 JSON，均留在本机。可直接运行以下命令，两个输出文件都需用新路径。
+
+```powershell
+Start-Process .\BLDC-PCB-Thermal-x64-Multicore.exe -Wait -ArgumentList '--cpu-check --repeats 3 --report cpu.json --summary-file cpu.txt'
+```
+
+启动时读取物理核、进程亲和性、当前处理器组中的默认 CPU 集合和 Windows 作业对象的硬配额。保留现有 8 线程上限。超线程同核只计一次，排除分配给别的进程的核心。大小核按 Windows 报告的效率类别显示，不强制绑核。在新任务开始时重查降低的预算。旧版系统缺少 CPU 集合 API 时沿用亲和性和物理核，无法确认可用核心时只用单线程。环境变量可以收紧预算。
+
+直接法若可用线程为 3、5、6、7，还测这个实际上限。AMGCL 保持已经验证的 4/8 线程，其余档位允许通用迭代法。每次网格子测试限时 180 秒。多核自检单独进程依次执行，对每个解独立核对残差和误差。报告中的线程上限、实际后端和平均用核量意义不同。
+
+只有原生 Windows、同后端、无回退且测量可比时才列出建议。任一档极差超过其中位数的 25% 则该后端暂不推荐。在最快中位耗时的 5% 范围内，建议较少的线程。该建议只针对测试网格，不改系统、亲和性或工程设置。实际 BLDC 用例仍需用相同板图、边界、负载和完整时间段单独对照。

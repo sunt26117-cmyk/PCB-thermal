@@ -1,0 +1,138 @@
+name: Windows x64 CPU acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-cpu.yml
+      - solver/pcbthermal/cpu_policy.py
+      - desktop/benchmark_cpu.py
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      PCB_THERMAL_NATIVE_64BIT: '1'
+      PCB_THERMAL_DISABLE_GPU: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r desktop/requirements.txt
+      - name: Build native CPU libraries from pinned headers
+        shell: cmd
+        working-directory: desktop/amgcl
+        run: |
+          set "REV=99a44ca31adb3434c043e35838d824e642b77de5"
+          git init -q amgcl || exit /b 1
+          git -C amgcl fetch --depth=1 https://github.com/ddemidov/amgcl.git %REV% || exit /b 1
+          git -C amgcl checkout --detach %REV% || exit /b 1
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DAMGCL_NO_BOOST /DNDEBUG /I amgcl /LD amg_cpu.cpp /Fe:amg_cpu.dll || exit /b 1
+          cl /nologo /std:c++17 /O2 /EHsc /MD /fp:precise /openmp /DNOMINMAX /DNDEBUG /LD raster_cpu.cpp /Fe:raster_cpu.dll || exit /b 1
+          python smoke.py
+      - run: python -B solver/verify_cpu_policy.py
+      - run: python -B desktop/verify_cpu_benchmark.py
+      - run: python -B desktop/verify_runtime.py
+      - name: Check actual process affinity on Windows
+        shell: python
+        run: |
+          import sys, psutil
+          sys.path.insert(0, 'desktop')
+          import app_desktop as app
+          from threadpoolctl import threadpool_info
+          from pcbthermal.cpu_policy import cpu_profile
+          p = psutil.Process()
+          allowed = p.cpu_affinity()
+          original = cpu_profile()
+          print('Initial process', original)
+          runtime = app._SolverRuntime()
+          runtime.ensure_loaded()
+          def read_pools():
+              return [(i['internal_api'], i['num_threads']) for i in threadpool_info()
+                      if i['user_api'] == 'blas']
+          initial_pools = read_pools()
+          assert initial_pools, 'Expected a numerical runtime'
+          try:
+              for count in (1, 2, 4, 8, len(allowed), 1):
+                  if count > len(allowed):
+                      continue
+                  p.cpu_affinity(allowed[:count])
+                  result = cpu_profile()
+                  assert 1 <= result['threads'] <= result['available'] <= count
+                  assert result['native_threads'] <= result['threads']
+                  assert result['raster_threads'] <= result['threads']
+                  with runtime._cpu_scope():
+                      pools = read_pools()
+                      print('Allowed processors', count, result, pools)
+                      assert pools and all(0 < n <= result['threads'] for _, n in pools)
+                  assert read_pools() == initial_pools
+          finally:
+              p.cpu_affinity(allowed)
+          assert cpu_profile()['threads'] == original['threads']
+      - name: Exercise hardware and direct/CG solves
+        shell: pwsh
+        run: |
+          $env:PCB_THERMAL_AMGCL_ROOT = (Resolve-Path desktop/amgcl).Path
+          python -B desktop/verify_hardware.py --report hardware.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B desktop/app_desktop.py --cpu-check --repeats 3 --report grid.json --summary-file grid.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content grid.txt
+          python -B desktop/app_desktop.py --cpu-check --smoke --repeats 2 --report pulse.json
+      - name: Require native Windows and eligible backends
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          grid, pulse = [json.loads(Path(f'{name}.json').read_text(encoding='utf-8')) for name in ('grid','pulse')]
+          for report in (grid, pulse):
+              assert report['runtime_environment'] == 'windows' and report['status'] == 'passed'
+          for row in grid['samples']:
+              if row['route'] == 'direct':
+                  assert row['backend'] == 'MKL-Pardiso' and row['mkl_pool_limit'] == row['threads']
+              elif row['threads'] >= 4:
+                  assert row['backend'] == 'amgcl' and not row.get('fallback')
+      - name: Exercise the frozen CPU launcher from the desktop kit
+        shell: pwsh
+        run: |
+          $env:PCB_THERMAL_AMGCL_ROOT = (Resolve-Path desktop/amgcl).Path
+          $env:PCB_THERMAL_BUNDLE_AMGCL = '1'
+          Expand-Archive -LiteralPath public/BLDC_PCB_Thermal_Windows_EXE_Kit.zip -DestinationPath cpu-kit
+          Push-Location cpu-kit/BLDC_PCB_Thermal_Windows_EXE_Kit
+          python -m PyInstaller --noconfirm --log-level WARN BLDC_PCB_Thermal.spec
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = (Resolve-Path dist/BLDC_PCB_Thermal_v1.0.exe).Path
+          python verify_manifest.py $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          $run = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path -Wait -PassThru -ArgumentList '--cpu-check --repeats 2 --report frozen.json --summary-file frozen.txt'
+          if ($run.ExitCode) { exit $run.ExitCode }
+          Get-Content frozen.txt
+          $report = Get-Content -Raw frozen.json | ConvertFrom-Json
+          if ($report.status -ne 'passed' -or $report.runtime_environment -ne 'windows') { throw 'Invalid EXE report' }
+          foreach ($row in $report.samples) {
+            if ($row.route -eq 'direct' -and ($row.backend -ne 'MKL-Pardiso' -or $row.mkl_pool_limit -ne $row.threads)) { throw 'EXE Pardiso path' }
+            if ($row.route -eq 'iterative' -and $row.threads -ge 4 -and $row.backend -ne 'amgcl') { throw 'EXE AMGCL path' }
+          }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cpu-reports
+          path: |
+            hardware.json
+            grid.json
+            grid.txt
+            pulse.json
+            frozen.json
+            frozen.txt

@@ -85,7 +85,7 @@ if str(PATHS["solver"]) not in sys.path:
 from pcbthermal.cpu_policy import cpu_profile
 
 _CPU = cpu_profile()
-for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "BLIS_NUM_THREADS"):
     os.environ[_var] = str(_CPU["threads"])
 
 # Ensure modern JS module MIME types are registered on Windows registry-impaired machines
@@ -396,7 +396,8 @@ def solver_capabilities():
     from importlib.util import find_spec
     frozen = bool(getattr(sys, 'frozen', False))
     base = PATHS['base']
-    return dict(cpus=_CPU['available'], cpu=_CPU,
+    current = cpu_profile()
+    return dict(cpus=current['available'], cpu=current,
                 amgcl=_amgcl_available(),
                 cad=(base/'cad'/'OCP'/'__init__.py').is_file() if frozen else find_spec('OCP') is not None,
                 cudss=_cudss_available())
@@ -435,6 +436,14 @@ class _SolverRuntime:
             self._backend = fvm.solver_backend_name()
             self._loaded = True
 
+    @staticmethod
+    def _cpu_scope():
+        # A reused solver worker may have been restricted after DLL startup.
+        # Do not undo the solver's inner single-thread scopes for CG/AMG.
+        from pcbthermal import fvm
+        now = cpu_profile()['threads']
+        return fvm.mkl_threads(now if now < _CPU['threads'] else None)
+
     @property
     def backend_name(self) -> str:
         try:
@@ -449,7 +458,7 @@ class _SolverRuntime:
         self.ensure_loaded()
         with self._lock:
             self._engine.LAST_FIELD_BYTES = None
-            with self._progress.progress_scope(progress_emit, job_id=job_id):
+            with self._cpu_scope(), self._progress.progress_scope(progress_emit, job_id=job_id):
                 if action == "ecu-step":
                     # The parent retires this worker after importing, including
                     # on cancellation. Never accept a library path from the UI.
@@ -1046,6 +1055,14 @@ def start_server(port: int = 0) -> tuple[ThreadingHTTPServer, int, _ProcessRunti
 
 
 def main() -> None:
+    if sys.argv[1:2] == ['--cpu-check']:
+        # The same frozen EXE launches fresh benchmark workers. No web server,
+        # webview, Python installation or GPU context is needed in this mode.
+        if __package__:
+            from . import benchmark_cpu
+        else:
+            import benchmark_cpu
+        raise SystemExit(benchmark_cpu.main(sys.argv[2:]))
     parser = argparse.ArgumentParser(description="BLDC PCB Thermal CAE Native 64-bit Desktop")
     parser.add_argument("--port", type=int, default=0, help="Local 127.0.0.1 port (0 = auto)")
     parser.add_argument("--browser", action="store_true", help="Open in default web browser instead of desktop window")

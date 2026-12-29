@@ -70,7 +70,7 @@ def configure_runtime(stack, args):
     reason = 'Windows x64 required'
     if WINDOWS:
         os.environ['PCB_THERMAL_NATIVE_64BIT'] = '1'
-        root = args.amgcl_dir or os.environ.get('PCB_THERMAL_AMGCL_ROOT')
+        root = None if getattr(sys, 'frozen', False) else args.amgcl_dir or os.environ.get('PCB_THERMAL_AMGCL_ROOT')
         if root:
             os.environ['PCB_THERMAL_AMGCL_ROOT'] = str(hw.local_directory(root))
         reason = 'Pardiso disabled by environment'
@@ -292,8 +292,11 @@ def launch(args, folder, number, route, team):
     for key in ('PCB_THERMAL_CPU_THREADS', 'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT', 'MKL_NUM_THREADS',
                 'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS'):
         env[key] = str(team)
-    cmd = [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()),
-           '--worker', route, '--output', str(path), '--report', str(args.report)]
+    if getattr(sys, 'frozen', False):
+        cmd = [sys.executable, '--cpu-check']
+    else:
+        cmd = [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve())]
+    cmd.extend(['--worker', route, '--output', str(path), '--report', str(args.report)])
     if args.pulse:
         cmd.append('--pulse')
     if args.smoke:
@@ -301,7 +304,13 @@ def launch(args, folder, number, route, team):
     for key in ('board', 'request', 'amgcl_dir'):
         if value := getattr(args, key):
             cmd.extend(['--'+key.replace('_', '-'), str(value)])
-    completed = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # A hung driver or OpenMP runtime must not stall a desktop self-check.
+    # Full board replays have a separate, user-selected workload duration.
+    try:
+        completed = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   timeout=180 if route != 'pulse' else None)
+    except subprocess.TimeoutExpired:
+        return dict(status='failed', route=route, threads=team, error='CPU grid worker exceeded 180 s')
     try:
         row = json.loads(path.read_bytes())
     except (OSError, ValueError):
@@ -371,6 +380,47 @@ def summarize(samples, repeats):
     return table
 
 
+def measured_choices(table):
+    """Compare within a backend only. A small timing lead does not justify extra cores."""
+    choices = {}
+    for backend, anchor in (('MKL-Pardiso', 1), ('amgcl', 4)):
+        rows = [r for r in table if r['backend'] == backend and r['status'] == 'passed'
+                and not r.get('fallback') and not r.get('scaling_excluded')
+                and (r['threads'] == anchor or r.get('reference_threads') == anchor)]
+        if len(rows) < 2 or not any(r['threads'] == anchor for r in rows):
+            continue
+        fastest = min(r['median_s'] for r in rows)
+        # Exclude noisy samples from recommendations, not from the raw measurements.
+        if any(r['max_s'] - r['min_s'] > .25*r['median_s'] for r in rows):
+            continue
+        pick = min((r for r in rows if r['median_s'] <= 1.05*fastest), key=lambda r: r['threads'])
+        choices[backend] = dict(threads=pick['threads'], reference_threads=anchor,
+                                speedup=pick.get('speedup', 1.0), median_s=pick['median_s'])
+    return choices
+
+
+def readout(report):
+    profile = report['profile']
+    lines = [f"PCB Thermal  多核自检    {report['runtime_environment']}    {report['status']}",
+             f"可用物理核 {profile['available_physical'] or '未知'}    求解上限 {profile['threads']} 线程",
+             "求解路径 / 线程上限 / 实际后端 / 耗时中位数 / 平均用核 / 最大温差 / 相对残差"]
+    for row in report['summary']:
+        label = f"{row['route']}  {row['threads']}T  {row['backend']}"
+        if row['status'] != 'passed':
+            lines.append(label+'  失败，详见 JSON')
+            continue
+        lines.append(f"{label}  {row['median_s']:.4f} s  {row['mean_active_cores_median']:.2f} 核  "
+                     f"{row['max_error_K']:.3g} K  {row['max_residual_scaled']:.3g}"
+                     + ('  有回退' if row['fallback'] else ''))
+    if report['grid_recommendations']:
+        lines.append('10 万节点测试建议，仅供同类问题参考，不自动修改工程或系统设置。')
+        for name, pick in report['grid_recommendations'].items():
+            lines.append(f"{name}  {pick['threads']}T  相对 {pick['reference_threads']}T 为 {pick['speedup']:.2f} 倍")
+    else:
+        lines.append('暂无可比较的稳定 Windows 多核数据，保留自动线程预算。')
+    return '\n'.join(lines)+'\n'
+
+
 def run(args):
     profile = cpu_profile()
     levels = [n for n in TEAMS if n <= profile['threads']]
@@ -383,13 +433,19 @@ def run(args):
                   reference='manufactured solution' if case == 'grid' else 'first 1-thread run',
                   residual_limit=RESIDUAL_LIMIT, max_error_limit_K=hw.MAX_ERROR_K if case == 'grid' else 1e-4,
                   samples=[])
-    print(ENVIRONMENT, case, 'teams', levels, 'repeats', args.repeats, flush=True)
+    teams = sorted(set(levels + [profile['threads']])) if case == 'grid' else levels
+    report['teams'] = teams
+    print(ENVIRONMENT, case, 'teams', teams, 'repeats', args.repeats, flush=True)
     if ENVIRONMENT != 'windows':
         print('Validation only. Timings are local. Windows scaling disabled.', flush=True)
     with TemporaryDirectory(prefix='pcb-cpu-') as temporary:
         for i in range(args.repeats):
-            for n in levels if i % 2 == 0 else reversed(levels):
+            # Test the actual direct-solver limit on 3/5/6/7-core hosts too.
+            # The native iterative DLL accepts only 4- and 8-thread teams.
+            for n in teams if i % 2 == 0 else reversed(teams):
                 for route in routes:
+                    if route != 'direct' and n not in levels:
+                        continue
                     print(f'{i+1}/{args.repeats} {route} {n}T', flush=True)
                     try:
                         row = launch(args, Path(temporary), len(report['samples']), route, n)
@@ -404,7 +460,7 @@ def run(args):
     return report
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     case = parser.add_mutually_exclusive_group()
     case.add_argument('--pulse', action='store_true', help='BLDC 8 A pulse using the repository fixture')
@@ -414,21 +470,34 @@ def main():
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--amgcl-dir', type=Path, help='Trusted local absolute directory of built DLLs')
     parser.add_argument('--report', type=Path, required=True, help='New JSON output path')
+    parser.add_argument('--summary-file', type=Path, help='New, human-readable UTF-8 text file')
     parser.add_argument('--no-pause', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--worker', choices=['direct', 'iterative', 'pulse'], help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if getattr(sys, 'frozen', False) and args.amgcl_dir:
+        parser.error('Packaged CPU checks use bundled libraries only')
     if args.worker:
         return worker(args)
     if args.repeats < 2 or args.report.exists() or not args.report.parent.is_dir():
         parser.error('Use at least two repeats and a new report path in an existing directory')
+    if args.summary_file and (args.summary_file.exists() or not args.summary_file.parent.is_dir()
+                              or args.summary_file.resolve() == args.report.resolve()):
+        parser.error('Use a separate new summary path in an existing directory')
     report = run(args)
     table = report['summary'] = summarize(report['samples'], args.repeats)
-    report['status'] = 'passed' if all(r['status'] == 'passed' for r in table) else 'failed'
+    report['status'] = 'passed' if table and all(r['status'] == 'passed' for r in table) else 'failed'
+    report['tested_threads'] = {route: sorted(r['threads'] for r in table if r['route']==route)
+                                for route in sorted({r['route'] for r in table})}
     report['windows_scaling_measured'] = any('speedup' in row for row in table)
+    report['grid_recommendations'] = (measured_choices(table) if report['windows_scaling_measured']
+                                      and report['status'] == 'passed' else {})
     with args.report.open('x', encoding='utf8') as output:
         json.dump(report, output, indent=2, ensure_ascii=False, allow_nan=False)
         output.write('\n')
+    if args.summary_file:
+        with args.summary_file.open('x', encoding='utf-8-sig') as summary:
+            summary.write(readout(report))
     print('Route       Team Backend              Median(s)      Max dT(K)   Max residual   Scaling')
     names = {'amg': 'PyAMG-CG', 'jacobi': 'Jacobi-CG', 'amgcl': 'AMGCL'}
     for row in table:
