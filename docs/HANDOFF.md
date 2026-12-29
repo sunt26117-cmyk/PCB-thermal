@@ -4,6 +4,10 @@
 
 ## L 版交接
 
+**Windows L2 完整版**　[`613b538` 构建](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624994420) · [完整 ZIP](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624994420/artifacts/18189326898) · [实测与校验值](handoff/desktop/win64l2-exe.json)。Actions 下载有保留期。解压后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，窗口显示 `v1.0 L2 · 完整版`。937,066,011 字节，EXE SHA-256 为 `b96ec8cef82fd500618f1a0e04b4849c7878a0cb4736dca725d38cb987d526c8`。仅完整 ZIP 和分卷合并 ZIP 的压缩格式有差别，核对时优先使用解压后的 EXE 摘要。
+
+本版通过 [Windows 桌面仿真](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624995265)、[多核](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624995301)和[通用检查](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52624995264)。在 Windows Server 2022 的两物理核上，成品自动选 CG 的 655,627 节点公开 BLDC 仅通流试验，前置稳态 11/11、主步 70/70 采到双线程，35 个接受步，2 s 工况用时 68.78 s。该试验没有六颗 MOS 的附加损耗。短线性自检三次中位单线程 2.18 s、双线程 2.72 s，初始化成本会影响短任务。实体窗口、L4 切换、项目重启后免重算恢复、回收站还原及 STEP 读取均已核验。
+
 **L2 更新**　高精度越限探测在主步内存恢复后可重新启用原生多核。分开显示求解回退和缓存受限。工况分区在 3 倍铜图像素边界不再受浮点舍入影响，未分区时会解释是否因边长比、板框或开槽而保留原网格。[七组 PCB2 初算](pcb2-focus.md#从初算判断节点数)包含 112 万行的可复现设置，内存预检与运行时线程采样分开记录。
 
 **L1 更新**　固定金属外壳开启高精度越限定位时，旧版虽有多核主步，额外的中点探测仍在单核求解。L1 给主步和探测分别分配原生分块 PCG，保留前置稳态 Schur 补，在运行详情分开显示实测线程。PCB2 追加外壳、100 mV 阈值的两核单次对照中，161 次主步与 131 次探测线性求解全部实测双线程，耗时从 454.87 s 降到 271.25 s，末态最大差 5.77×10⁻¹¹ K。[结果和复现](win64l-large-board.md#l1-追加对照--固定金属外壳和高精度越限定位) · [数据](handoff/desktop/pcb2-fixed-probes.json)。
