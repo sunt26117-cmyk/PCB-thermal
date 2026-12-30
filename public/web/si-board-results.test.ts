@@ -66,3 +66,13 @@ test('only complete receivers expose channel breakdown alongside source contribu
   assert.ok(series.some(([key]) => key === 'common_mV'));
   assert.equal(boardReceiverChart(detail, baseline, true).chart.capacitive_mV, undefined);
 });
+
+test('a routed coupling cell shows direct closure, signed change, and unresolved comparison', () => {
+  const pair = { cm_pF: 0, mutual_nH: -1, transfer_mOhm: 0,
+    harness_sensitivity: { direct_mutual_nH: 2, delta_nH: -3, sign_change: true } };
+  assert.deepEqual(boardPairTerms(pair, false).slice(-2), [
+    { missing: false, text: '直连 M 2 nH' }, { missing: false, text: '线束 ΔM -3 nH · 变号' },
+  ]);
+  assert.equal(boardPairTerms({ ...pair, harness_sensitivity: {
+    direct_mutual_nH: null, delta_nH: null, sign_change: false } }, false).at(-1).missing, true);
+});

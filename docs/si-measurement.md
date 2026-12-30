@@ -22,6 +22,7 @@ python -B scripts/compare-si-waveforms.py --sim SI-waveform.csv --scope scope.cs
 
 - 标准输出为 JSON。窗口内各自取绝对值最大的实际数据点，并列取最早者。`peak_mV` 保留符号，`peak_abs_mV` 为幅值。`peak_at_edge` 为真时请检查是否截断尖峰。多次开关时宜分窗核对同一边沿。
 - `scope_minus_simulation` 按示波器减仿真计算，`peak_ns` 正值表示实测峰出现较晚。`sample_mV` 是指定时刻的电压差。落在两点之间时线性插值，`sample_bracket_ns` 给出所用时间点，`nearest_sample_offset_ns` 为最近记录时刻减指定时刻。
+- 每个配对通道的 `window` 给出整段时间的平均偏差 `mean_mV`、均方根误差 `rmse_mV`、同一时刻的最大绝对误差 `max_abs_mV`、该处带符号差值 `worst_signed_mV` 及时间 `worst_ns`。两个脉冲即使峰值相同，有时间错位时仍会产生全窗误差。程序合并两组采样时刻并裁剪窗口两端。假设每段内两条曲线均为直线，以段长加权积分，两端差值为 a、b 的一段对均方误差的贡献为 `段长 / 窗长 × (a² + ab + b²) / 3`，密集采样的部分不会额外增权。
 - `filter` 中的变化为装滤波器后减去未滤波值，峰值降幅以未滤波幅值为分母，分母为零时返回 `null`。
 - 两份数据都须覆盖整个窗口，窗内各至少 3 点。示波器与窗口相交的采样间隔还须满足用户指定的上限。条件不满足则说明原因并以非零状态退出。仿真导出为非均匀时间序列，含模型极值与指定采样点，建议沿用分析 JSON 的 `sample_ns`。
 

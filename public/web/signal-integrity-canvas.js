@@ -103,7 +103,10 @@ export function createBoardPainter(canvas) {
     }
 
     const layers = highlights.filter(item => item.layer === layer);
-    const netRole = name => Object.keys(selection).find(role => selection[role] === name) || 'other';
+    const netRole = name => {
+      const role = Object.keys(selection).find(key => selection[key] === name);
+      return role?.startsWith('ground_') ? 'ground' : role || 'other';
+    };
     for (const item of layers) {
       if (!paths.has(item)) {
         const path = new Path2D();
@@ -223,7 +226,7 @@ export function createBoardPainter(canvas) {
       ctx.rotate(Math.atan2(ey - y, ex - x));
       ctx.strokeStyle = ctx.fillStyle = capacitor ? '#fce599' : boardColors[role];
       ctx.lineWidth = capacitor ? 2.5 : 1.5;
-      ctx.setLineDash(type === 'return' ? [5, 4] : []);
+      ctx.setLineDash(type === 'return' ? [5, 4] : type === 'harness' ? [2, 2] : []);
       ctx.beginPath();
       ctx.moveTo(0, 0);
       if (type === 'resistor') {
@@ -243,7 +246,7 @@ export function createBoardPainter(canvas) {
       }
       ctx.lineTo(length, 0);
       ctx.stroke();
-      if (!name && length >= 12) {
+      if (!name && type !== 'harness' && length >= 12) {
         ctx.beginPath();
         ctx.moveTo(length * .6 + 5, 0);
         ctx.lineTo(length * .6 - 4, -4);
@@ -321,7 +324,7 @@ export function paintWave(canvas, result, range, enabled, thresholds, cursor, ex
     ctx.moveTo(left, py);
     ctx.lineTo(width - right, py);
     ctx.stroke();
-    ctx.fillText(formatValue(value, 2), left - 7, py + 3);
+    ctx.fillText(formatValue(value, 2), left - 7, py + 3, left - 9);
   }
   ctx.fillText('mV', left - 7, 14);
   ctx.textAlign = 'center';

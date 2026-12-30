@@ -275,8 +275,8 @@ def _one(board, gaps, thickness, er, pitch, names, nsrc, ref, margin):
     return charges,meta
 
 
-def extract(d, board, cfg, *, extra_victims=()):
-    sources,victims,_,ref,ports = screen._selection(board,cfg)
+def extract(d, board, cfg, *, extra_victims=(), references=()):
+    sources,victims,_,ref,ports = screen._selection(board,cfg,references=references)
     if not ref:
         raise ValueError('全板提取需要指定参考网')
     if extra_victims:
@@ -288,7 +288,8 @@ def extract(d, board, cfg, *, extra_victims=()):
                     for v in extra_victims)):
             raise ValueError('每条串阻路径须指定另一侧的测量脚及参考脚')
         more = [v.get('net') for v in extra_victims]
-        _, extra, _, _, pins = screen._selection(board, dict(cfg, victims=more, endpoints=extra_victims))
+        _, extra, _, _, pins = screen._selection(board, dict(cfg, victims=more, endpoints=extra_victims),
+                                                 references=references)
         if set(extra) & set(victims):
             raise ValueError('串阻另一侧不能复用已选受扰网')
         victims.extend(extra)
@@ -311,12 +312,16 @@ def extract(d, board, cfg, *, extra_victims=()):
         for chain in chains:
             for edge in chain['links']:
                 adj = edge['to_net']
-                if edge['kind']=='R' and adj not in names and adj!=ref and len(names)<24:
+                if edge['kind']=='R' and adj not in names and adj!=ref and adj not in references and len(names)<24:
                     names.append(adj)
+    # Keep a distinct zero-potential terminal for each return in a multi-net
+    # solve so their areas and any raster shorts are screened separately.
+    checked = list(references) if len(references) > 1 else []
+    field_ref = ref if ref in references or not references else references[0]
     matrices,meshes = [],[]
     for h in (1.5*pitch,pitch):
         progress.emit_now(message=f'全板互容筛查，XY 最小网格 {h:.3g} mm')
-        m,meta = _one(board,gaps,d['thick'],er,h,names,len(sources),ref,margin)
+        m,meta = _one(board,gaps,d['thick'],er,h,names+checked,len(sources),field_ref,margin)
         matrices.append(m)
         meshes.append(meta)
     cells = []
@@ -324,6 +329,9 @@ def extract(d, board, cfg, *, extra_victims=()):
         for j,victim in enumerate(names[len(sources):],len(sources)+1):
             coarse,fine = [-float(m[i,j]) for m in matrices]
             flags = []
+            if any(set(checked).intersection(mesh['area_unresolved'] + mesh['barrel_conflicts'])
+                   for mesh in meshes):
+                flags.append('参考铜网面积或孔壁未在网格中独立解析')
             if any(sh.dwithin(a,b,1.5*pitch) for a,b in
                    zip(board['nets'][src],board['nets'][victim])
                    if not a.is_empty and not b.is_empty):
@@ -347,5 +355,6 @@ def extract(d, board, cfg, *, extra_victims=()):
         notes.append('金属化槽孔沿实际轮廓取一格宽的等势壁，开口内部为空气。两档网格均要求槽宽至少两格。')
     if not d.get('gaps') and nl>1:
         notes.append('未提供生产介厚，按均匀介厚试算。')
-    return dict(aggressors=sources,victims=victims,reference=ref,er=er,chains=chains,cells=cells,
+    return dict(aggressors=sources,victims=victims,reference=field_ref,references=list(references) or [ref],
+                er=er,chains=chains,cells=cells,
                 meshes=meshes,margin_mm=margin,method='board_electrostatic_fvm',warnings=notes)

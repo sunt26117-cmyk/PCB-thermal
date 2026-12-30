@@ -32,24 +32,41 @@ def _route(row, ports, reference):
     start, end, return_start, return_end = ports[:4]
     links = [(end, return_start), (return_end, start)]
     if 'bridge' in row:
-        pad, other_pad = ports[4:]
+        pad, other_pad = ports[4:6]
         outgoing = [("outgoing", row["net"], (start, pad)),
                     ("outgoing_after", row["bridge"]["other_net"], (other_pad, end))]
         links.append((pad, other_pad))
     else:
         outgoing = [("outgoing", row["net"], (start, end))]
-    return outgoing + [("return_path", reference, (return_start, return_end))], links
+    reference = row.get('reference', reference)
+    if 'reference_link' not in row:
+        return outgoing + [("return_path", reference, (return_start, return_end))], links
+    # A single star connection fixes the current in both return segments.
+    # A terminal on the jumper pad itself has no intervening copper drop.
+    a, b = ports[-2:]
+    links.append((a, b))
+    if return_start['id'] != a['id']:
+        outgoing.append(("return_path", row['end_reference'], (return_start, a)))
+    if b['id'] != return_end['id']:
+        outgoing.append(("return_after", reference, (b, return_end)))
+    return outgoing, links
 
 
-def _selection(board, cfg, reference, label, contact, *, allow_bridge=False):
+def _selection(board, cfg, reference, label, contact, *, allow_bridge=False, board_route=False):
     row = cfg.get(label)
     g._check(isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip()
                                            for k in _KEYS), "每个回路须指定铜网、去程和回程的起止引脚")
     net = row["net"]
+    route_keys = ("reference", "end_reference", "reference_link", "harness")
+    g._check(board_route or not any(k in row for k in route_keys),
+             "分网回流和线束须在板图瞬态中绑定")
+    reference = row.get("reference", reference)
+    end_reference = row.get("end_reference", reference)
     g._check(net in board["nets"] and net != reference, "去程铜网须已导通，且与参考网不同")
     layers = len(board["nets"][reference])
     g._check(len(board["nets"][net]) == layers, "铜层顺序不一致")
     selected = {k: row[k] for k in _KEYS}
+    selected.update({k: row[k] for k in route_keys if k in row})
     end_net = net
     if "bridge" in row:
         bridge = row["bridge"]
@@ -61,10 +78,14 @@ def _selection(board, cfg, reference, label, contact, *, allow_bridge=False):
                  "串阻必须跨接两个不同且独立于参考网的铜网")
         selected["bridge"] = dict(bridge)
     ports = [g._locate(row[key], label+" "+key, board, target, contact)
-             for key, target in zip(_KEYS[1:], (net, end_net, reference, reference))]
+             for key, target in zip(_KEYS[1:], (net, end_net, end_reference, reference))]
     if "bridge" in selected:
         ports.extend(g._locate(bridge[key], label+" "+key, board, target, contact)
                      for key, target in (("pad", net), ("other_pad", end_net)))
+    if "reference_link" in selected:
+        link = selected["reference_link"]
+        ports.extend(g._locate(link[target], label+" 参考跨接焊盘", board, target, contact)
+                     for target in (end_reference, reference))
     paths, links = _route(selected, ports, reference)
     for _, _, (a, b) in paths:
         g._check(a["id"] != b["id"], "同一铜网的起止引脚不能相同")
@@ -202,7 +223,7 @@ def _path(board, net, ports, stack, pitch, sheets, vertical):
                 drive_mOhm=1000*float(volts[drive[0]]-volts[drive[1]]))
 
 
-def _loop(board, reference, selection, stack, pitch, shape, heights):
+def _loop(board, reference, selection, stack, pitch, shape, heights, shift):
     row, ports = selection
     sheets = {}
     vertical = []
@@ -214,24 +235,40 @@ def _loop(board, reference, selection, stack, pitch, shape, heights):
                 sheets[k] = np.zeros((2, *shape))
         progress.emit_now(message=f"回路单位电流 · {net} · {ends[0]['id']} → {ends[1]['id']} · {pitch:g} mm")
         info[name] = _path(board, net, ends, stack, pitch, sheets, vertical)
-    ncu = len(stack[0])
-    links = []
-    for a, b in connections:
-        k = a["layer"]
-        level = ncu if k == 0 else ncu+1
-        if level not in sheets:
-            sheets[level] = np.zeros((2, *shape))
-        pa, pb = [a["x"], a["y"]], [b["x"], b["y"]]
-        _wires(sheets[level], np.array([pa]), np.array([pb]), np.ones(1), pitch/2)
-        vertical.extend([(*pa, heights[k], heights[level], 1., _RADIUS, True),
-                         (*pb, heights[level], heights[k], 1., _RADIUS, True)])
-        links.append(dict(start=a["id"], end=b["id"], layer=k, span_mm=math.dist(pa, pb)))
-    info["assumed_links"] = links
+    # All copper has been deposited at the original board datum. Shift by
+    # whole cells only, keeping the mesh phase fixed for off-board harnesses.
+    if any(shift):
+        for k, grid in sheets.items():
+            sheets[k] = np.roll(grid, shift, axis=(1, 2))
+    info["assumed_links"] = _links(sheets, vertical, connections, row.get('harness', {}),
+                                   pitch, shape, heights, shift)
     lateral = sum(x.sum(axis=(1, 2)) for x in sheets.values())
     axial = sum((b-a)*amps for _, _, a, b, amps, _, _ in vertical)
     info["closure_error_A_mm"] = float(np.linalg.norm([*lateral, axial]))
     g._check(info["closure_error_A_mm"] < 1e-4, "回路电流元未闭合，拒绝估值")
     return sheets, np.array(vertical), info
+
+
+def _links(sheets, vertical, connections, harness, pitch, shape, heights, shift):
+    ncu = len(heights)-2
+    links = []
+    waypoints = [harness.get("end", []), harness.get("start", [])[::-1]]
+    for index, (a, b) in enumerate(connections):
+        k = a["layer"]
+        level = ncu if k == 0 else ncu+1
+        if level not in sheets:
+            sheets[level] = np.zeros((2, *shape))
+        pa, pb = [a["x"], a["y"]], [b["x"], b["y"]]
+        points = waypoints[index] if index < 2 else []
+        xy = np.array([pa, *points, pb]) + np.asarray(shift)*(pitch/2)
+        _wires(sheets[level], xy[:-1], xy[1:], np.ones(len(xy)-1), pitch/2)
+        vertical.extend([(*pa, heights[k], heights[level], 1., _RADIUS, True),
+                         (*pb, heights[level], heights[k], 1., _RADIUS, True)])
+        links.append(dict(start=a["id"], end=b["id"], layer=k, span_mm=math.dist(pa, pb)))
+        if points:
+            links[-1].update(waypoints_mm=points,
+                             planar_length_mm=float(np.linalg.norm(np.diff(xy, axis=0), axis=1).sum()))
+    return links
 
 
 def _parallel(a, b):
@@ -341,30 +378,55 @@ def _integral(left, right, heights, h):
     return .1*forward, .1*reverse, .1*external
 
 
-def _grid(board, pitch, layers):
-    shape = tuple(math.ceil(board[k]*2/pitch)+2 for k in ("width_mm", "height_mm"))
+def _grid(board, pitch, layers, loops):
+    points = [p for row, _ in loops for path in row.get("harness", {}).values() for p in path]
+    lo = np.min([[0., 0.], *points], axis=0)
+    hi = np.max([[board["width_mm"], board["height_mm"]], *points], axis=0)
+    # Keep one guard cell on the negative edges for fractional pitches.
+    shift = tuple(1+math.ceil(-v*2/pitch) if v < 0. else 0 for v in lo)
+    shape = tuple(math.ceil(v*2/pitch)+s+2 for v, s in zip(hi, shift))
     count = math.prod(shape)
     g._check(count <= 350000 and count*(layers+2)**2 <= 6_000_000,
              "互感积分规模超出预算，请增大网格间距或精简板图")
     _budget(count*(800+192*(layers+2)))
-    return shape
+    return shape, shift
 
 
-def _evaluate(board, reference, loops, stack, pitch, heights):
-    shape = _grid(board, pitch, len(stack[0]))
-    left, right = [_loop(board, reference, loop, stack, pitch, shape, heights[_NOMINAL]) for loop in loops]
+def _evaluate(board, reference, loops, stack, pitch, heights, direct=None):
+    shape, shift = _grid(board, pitch, len(stack[0]), loops)
+    left, right = [_loop(board, reference, loop, stack, pitch, shape, heights[_NOMINAL], shift)
+                   for loop in loops]
     progress.emit_now(message=f"有向回路 Neumann 积分、闭合高度与互易检查 · {pitch:g} mm")
-    m, reverse, external = _integral(left, right, heights, pitch/2)
-    g._check(np.isfinite([m, reverse, external]).all() and
-             np.all(abs(m-reverse) <= 1e-8*np.maximum(1., abs(m))), "互感积分未通过互易检查")
-    return m, abs(m-reverse), external, left[2], right[2]
+
+    def checked():
+        m, reverse, external = _integral(left, right, heights, pitch/2)
+        g._check(np.isfinite([m, reverse, external]).all() and
+                 np.all(abs(m-reverse) <= 1e-8*np.maximum(1., abs(m))), "互感积分未通过互易检查")
+        return m, abs(m-reverse), external
+
+    actual = checked()
+    if direct is not None:
+        # Keep identical sheet currents, vertical leads and integration grid.
+        # Only the two external planes can change when omitting XY waypoints.
+        for (row, ports), (sheets, _, _) in zip(loops, (left, right)):
+            if row.get('harness'):
+                for level in (len(stack[0]), len(stack[0])+1):
+                    sheets.pop(level, None)
+                _, connections = _route(row, ports, reference)
+                _links(sheets, [], connections, {}, pitch, shape, heights[_NOMINAL], shift)
+        direct.append(checked())
+    return *actual, left[2], right[2]
 
 
-def _sensitivity(coarse, fine, external, errors):
+def _sensitivity(coarse, fine, external, errors, shared_link=False):
     """Report only mesh-screened scenarios as estimates, never as confidence bounds."""
     rows = []
     for i, hs in enumerate(_HEIGHTS):
         for j, hv in enumerate(_HEIGHTS):
+            if shared_link and i != j:
+                # A single physical star jumper has one height, even when
+                # driven in opposite directions by the two unit loops.
+                continue
             c, f = float(coarse[i, j]), float(fine[i, j])
             delta = abs(c-f)
             ok = c*f > 0 and abs(f) > 1e-9 and delta <= .25*abs(f)
@@ -372,7 +434,7 @@ def _sensitivity(coarse, fine, external, errors):
                              delta_nH=delta, reciprocity_error_nH=float(errors[i, j]),
                              closure_terms_nH=float(external[i, j]),
                              status="estimated" if ok else "unresolved", mutual_nH=f if ok else None))
-    nominal = rows[_NOMINAL*len(_HEIGHTS)+_NOMINAL]
+    nominal = next(r for r in rows if r['source_height_mm'] == r['victim_height_mm'] == _HEIGHT)
     resolved = [r["mutual_nH"] for r in rows if r["status"] == "estimated"]
     base = nominal["mutual_nH"]
     change = max(abs(v-base) for v in resolved) if base is not None and len(resolved)>1 else None
@@ -381,7 +443,7 @@ def _sensitivity(coarse, fine, external, errors):
                          max_shift_nH=change)
 
 
-def estimate(d, board, cfg, *, allow_bridge=False):
+def estimate(d, board, cfg, *, allow_bridge=False, board_route=False):
     """Return a JSON-safe screening estimate, or no number and an explanation."""
     notes = list(board.get("warnings", []))
     result = dict(status="unavailable", mutual_nH=None, warnings=notes,
@@ -404,10 +466,11 @@ def estimate(d, board, cfg, *, allow_bridge=False):
         stack = g._stack(d, len(board["nets"][reference]))
         t, z, _ = stack
         heights = np.array([np.r_[z, -.5*t[0]-h, z[-1]+.5*t[-1]+h] for h in _HEIGHTS])
-        loops = [_selection(board, cfg, reference, label, contact, allow_bridge=allow_bridge and label == "victim")
+        loops = [_selection(board, cfg, reference, label, contact, allow_bridge=allow_bridge and label == "victim",
+                            board_route=board_route)
                  for label in ("source", "victim")]
         g._check(loops[0][0]["net"] != loops[1][0]["net"], "两回路须选择不同的去程铜网")
-        used_nets = [reference, *(r["net"] for r, _ in loops)]
+        used_nets = [r.get(k, reference) for r, _ in loops for k in ("net", "reference", "end_reference")]
         bridge = loops[1][0].get("bridge")
         if bridge:
             g._check(bridge["other_net"] != loops[0][0]["net"], "串阻接收侧铜网不能与施扰网相同")
@@ -420,13 +483,23 @@ def estimate(d, board, cfg, *, allow_bridge=False):
         result.update(reference=reference, source=loops[0][0], victim=loops[1][0], unit_current_A=1.,
                       mesh_mm=pitch, contact_mm=contact, assume_closure=True,
                       closure_height_mm=_HEIGHT, wire_radius_mm=_RADIUS)
-        notes.append("假设去程终点接回程起点、回程终点接去程起点。每对端点垂直引至板面外 1 mm 后直连，有效半径 0.2 mm，未核实器件及线束。")
+        notes.append("去程终点接回程起点、回程终点接去程起点。基准按垂直引至板面外 1 mm 后经过指定折点，无折点时直连。有效半径 0.2 mm。")
+        if any("reference_link" in r for r, _ in loops):
+            notes.append("跨参考网的回程经过指定跨接焊盘，按相同闭合高度直连。")
         if d.get("vias") or d.get("manual_via_count"):
             notes.append("仅使用导入钻孔，未合并手工过孔。")
-        _grid(board, pitch, len(t))
-        m0, re0, _, _, _ = _evaluate(board, reference, loops, stack, 2*pitch, heights)
-        m1, re1, ext, source, victim = _evaluate(board, reference, loops, stack, pitch, heights)
-        nominal, study = _sensitivity(m0, m1, ext, np.maximum(re0, re1))
+        _grid(board, pitch, len(t), loops)
+        shared = all('reference_link' in r for r, _ in loops)
+        direct = [] if any(r.get('harness') for r, _ in loops) else None
+        m0, re0, _, _, _ = _evaluate(board, reference, loops, stack, 2*pitch, heights, direct)
+        m1, re1, ext, source, victim = _evaluate(board, reference, loops, stack, pitch, heights, direct)
+        nominal, study = _sensitivity(m0, m1, ext, np.maximum(re0, re1), shared)
+        if shared:
+            notes.append('两回路使用同一跨接，闭合高度仅比较三组同步变化。')
+        if direct:
+            (a, ea, _), (b, eb, ext_b) = direct
+            base, control = _sensitivity(a, b, ext_b, np.maximum(ea, eb), shared)
+            result['direct_sensitivity'] = dict(control, nominal_status=base['status'])
         coarse, fine = nominal["coarse_nH"], nominal["fine_nH"]
         delta, external = nominal["delta_nH"], nominal["closure_terms_nH"]
         relative = delta/abs(fine) if abs(fine) > 1e-12 else None

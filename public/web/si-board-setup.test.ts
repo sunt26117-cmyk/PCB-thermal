@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bindSetup, newPath, newSetup, receiverShunts, resistors, reversePath, shunts, transientConfig, validateSetup } from './si-board-setup.js';
+import { bindSetup, missingNetMessage, newPath, newSetup, receiverShunts, resistors, reversePath, shunts, transientConfig, validateSetup } from './si-board-setup.js';
 
 function net(name: string, ...ids: string[]) {
   return { name, pins: ids.map(id => ({ id, layer: 0 })) };
@@ -246,4 +246,79 @@ test('board engine selection and external component validation do not affect leg
     { ...resistor, kind: 'TVS' }, { ...resistor, kind: 'constructor' }, { ...resistor, connection: 'float' }])
     assert.throws(() => run([item]), /外接/);
   assert.throws(() => run(Array(13).fill(resistor)), /12/);
+});
+
+test('separate and linked references bind their pads and keep actual route direction on reversal', () => {
+  const { board, setup } = fixture();
+  const receiver = { ...setup.receivers[0], reference: 'AGND', port: {
+    ...setup.receivers[0].port, ref_start: 'J4_1', ref_end: 'J4_2' } };
+  const source = { ...setup.sources[0], end_reference: 'AGND',
+    port: { ...setup.sources[0].port, ref_end: 'J4_2' },
+    harness: { end: [['-1', 3], [0, '2.5']] } };
+  const link = { net: 'GND', pad: 'J1_1', other_net: 'AGND', other_pad: 'J4_2', resistance_mOhm: '12.5' };
+  const split = { ...setup, receivers: [receiver] };
+  assert.equal(transientConfig(split, board, true).receivers[0].reference, 'AGND');
+  assert.throws(() => transientConfig({ ...split, reference_link: link }, board, true), /未使用/);
+  const crossed = { ...split, sources: [source] };
+  assert.throws(() => transientConfig(crossed, board, true, true), /单点跨接/);
+  const saved = { ...crossed, reference_link: link };
+  const bound = bindSetup(saved, board);
+  assert.deepEqual(bound, { setup: saved, lost: false });
+  const cfg = transientConfig(bound.setup, board, true);
+  assert.equal(cfg.reference_link.resistance_mOhm, 12.5);
+  assert.deepEqual(cfg.sources[0].harness.end, [[-1, 3], [0, 2.5]]);
+  reversePath(source, setup.reference);
+  const reversed = transientConfig(saved, board, true);
+  assert.equal(reversed.sources[0].reference, 'AGND');
+  assert.equal(reversed.sources[0].end_reference, 'GND');
+  assert.deepEqual(reversed.sources[0].harness.start, cfg.sources[0].harness.end);
+  reversePath(source, setup.reference);
+  assert.deepEqual(transientConfig(saved, board, true), cfg);
+  const missingPin = { nets: board.nets.map(n => ({ ...n, pins: n.pins.filter(p => p.id !== 'J4_2') })) };
+  const changed = bindSetup(saved, missingPin);
+  assert.equal(changed.lost, true);
+  assert.equal(changed.setup.reference_link.other_pad, '');
+  assert.equal(changed.setup.sources[0].port.ref_end, '');
+  assert.equal(changed.setup.receivers[0].port.ref_start, 'J4_1');
+});
+
+test('an external harness and per-end reference remain present with a custom stimulus', () => {
+  const { board, setup } = fixture();
+  const stimulus = { voltage: { kind: 'pwl', points: [[0, 0], [10, 5]] },
+    current: { kind: 'sine', amplitude: 1, offset: 0, frequency_kHz: 2, phase_deg: 0 } };
+  const source = { ...setup.sources[0], stimulus, reference: 'AGND',
+    port: { ...setup.sources[0].port, ref_start: 'J4_1', ref_end: 'J4_2' },
+    harness: { start: [['1', 2]] } };
+  const run = (s: object) => transientConfig({ ...setup, sources: [s] }, board, true);
+  const cfg = run(source);
+  assert.equal(cfg.engine, 'ngspice');
+  assert.equal(cfg.sources[0].reference, 'AGND');
+  assert.deepEqual(cfg.sources[0].harness.start, [[1, 2]]);
+  for (const point of [['', 1], [1001, 1], [null, 1], ['Infinity', 0], ['x', 'y']])
+    assert.throws(() => run({ ...source, harness: { start: [point] } }), /线束/);
+  assert.throws(() => run({ ...source, harness: { start: Array(17).fill([0, 0]) } }), /16/);
+  assert.throws(() => run({ ...source, reference: 'ADC_SENSE', port: {
+    ...source.port, ref_start: 'J3_1', ref_end: 'J3_2' } }), /不同的网络/);
+  assert.throws(() => run({ ...source, end_reference: 'GND' }), /失效/);
+});
+
+
+test('missing net guidance reports the actual connectivity conflict or how to supply pin data', () => {
+  const board = { conflicts: [['PGND', 'GND']], split: { ADC: 3 } };
+  assert.match(missingNetMessage(board, 'GND'), /PGND.*共铜/);
+  assert.match(missingNetMessage(board, 'ADC'), /3 个分离铜岛/);
+  assert.match(missingNetMessage(board, 'SENSOR'), /FlyingProbeTesting.json/);
+});
+
+
+test('a formerly separate reference pad moved to the default net needs a new selection', () => {
+  const { setup, board } = fixture();
+  const source = { ...setup.sources[0], reference: 'AGND', port: {
+    ...setup.sources[0].port, ref_start: 'J4_1', ref_end: 'J4_2' } };
+  board.nets.find(n => n.name === 'AGND')!.name = 'OBSOLETE';
+  board.nets.find(n => n.name === 'GND')!.pins.push({ id: 'J4_1', layer: 0 }, { id: 'J4_2', layer: 0 });
+  const bound = bindSetup({ ...setup, sources: [source] }, board);
+  assert.equal(bound.lost, true);
+  assert.equal(bound.setup.sources[0].port.ref_start, '');
+  assert.equal(bound.setup.sources[0].port.ref_end, '');
 });

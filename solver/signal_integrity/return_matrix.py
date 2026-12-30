@@ -68,7 +68,7 @@ def _column(board, net, ports, probes, pitch, t, z, plate, rho):
     return column, metrics
 
 
-def solve_returns(d, board, cfg):
+def solve_returns(d, board, cfg, *, allow_unprobed=False):
     """Compute signed transfer in mΩ. Signed simultaneous currents are optional."""
     g._check(hasattr(s,'constrained_delaunay_triangles') and s.geos_version >= (3,10,0),
              '共地求解需要 Shapely 2.1 及 GEOS 3.10 或更高版本')
@@ -78,7 +78,9 @@ def solve_returns(d, board, cfg):
     net = cfg.get('net')
     g._check(isinstance(net,str) and net in board['nets'], '请选择已核实导通的单一铜网')
     drives = _pairs(cfg,'drives',16,'回流激励')
-    probes = _pairs(cfg,'probes',64,'高阻探针')
+    # An isolated return can contribute drive loss without being sensed by
+    # any receiver. Do not invent a probe on that net for board transients.
+    probes = [] if allow_unprobed and cfg.get('probes') == [] else _pairs(cfg,'probes',64,'高阻探针')
     pitch = g._number(cfg.get('mesh_mm',1.),.25,3.,'网格间距 mm')
     diameter = g._number(cfg.get('contact_mm',.4),.05,5.,'接触直径 mm')
     temp = g._number(cfg.get('temperature_C',20.),-50.,200.,'铜温 ℃')

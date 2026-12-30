@@ -5,6 +5,7 @@ import { button, node } from './signal-integrity-screen.js';
 import { createSignalDownloads } from './si-export.js';
 import { downloadResult } from './result-export.js';
 import { describeElement } from './si-ladder.js';
+import { references } from './si-board-routing.js';
 import { boardSpiceDeck } from './si-board-spice.js';
 
 const SOURCE_COLORS = ['#64b3ff', '#f6c976', '#c99fff', '#84d887', '#ff979a', '#9db6c7'];
@@ -19,10 +20,16 @@ const fmt = (value, unit, digits = 4) => finite(value) ? formatValue(value, digi
 
 export function boardPairTerms(pair, series) {
   const capacitive = series ? SERIES_CAP_TERMS : CAP_TERMS;
-  return [...capacitive, ...LOOP_TERMS].map(([key, label, unit]) => {
+  const terms = [...capacitive, ...LOOP_TERMS].map(([key, label, unit]) => {
     const missing = !finite(pair[key]);
     return { missing, text: label + ' ' + (missing ? '未取得' : fmt(pair[key], unit, 6)) };
   });
+  const w = pair.harness_sensitivity;
+  if (w) {
+    terms.push({ missing: !finite(w.direct_mutual_nH), text: '直连 M ' + fmt(w.direct_mutual_nH, 'nH', 6) },
+      { missing: !finite(w.delta_nH), text: '线束 ΔM ' + fmt(w.delta_nH, 'nH', 6) + (w.sign_change ? ' · 变号' : '') });
+  }
+  return terms;
 }
 
 export function boardFilterNotes(receiver, baseline) {
@@ -168,9 +175,10 @@ function warningDetails(label, messages) {
 const route = (start, end) => start + ' → ' + end;
 const receiverName = receiver => receiver.series ? route(receiver.name, receiver.series.other_net) : receiver.name;
 
-function addPort(heading, port) {
+function addPort(heading, row, fallback) {
+  const port = row.port, ref = references(row, fallback);
   heading.append(node('small', route(port.start, port.end)),
-    node('small', '回流 ' + route(port.ref_end, port.ref_start)));
+    node('small', '回流 ' + route(ref.end + ' / ' + port.ref_end, ref.start + ' / ' + port.ref_start)));
 }
 
 export function createBoardResults(root, { onLocate }) {
@@ -301,10 +309,10 @@ export function createBoardResults(root, { onLocate }) {
   function makeMatrix() {
     const { grid, body: rows } = table(['受扰端 ↓ / 施扰源 →', ...cfg.sources.map(source => source.name)], 'si-screen-table');
     grid.setAttribute('aria-label', '耦合矩阵');
-    for (const [j, source] of cfg.sources.entries()) addPort(grid.tHead.rows[0].cells[j + 1], source.port);
+    for (const [j, source] of cfg.sources.entries()) addPort(grid.tHead.rows[0].cells[j + 1], source, cfg.reference);
     for (const [i, receiver] of cfg.receivers.entries()) {
       const tr = rows.insertRow();
-      addPort(rowHeader(tr, receiverName(receiver)), receiver.port);
+      addPort(rowHeader(tr, receiverName(receiver)), receiver, cfg.reference);
       for (const [j, pair] of result.matrix[i].entries()) {
         const values = boardPairTerms(pair, receiver.series);
         const source = cfg.sources[j];
@@ -440,8 +448,13 @@ export function createBoardResults(root, { onLocate }) {
     }
     result = data;
     cfg = config;
-    reference.textContent = '参考网 ' + cfg.reference + ' · Cm 互容 · M 有向互感 · Rt 有向回流转移电阻。' +
+    reference.textContent = '默认参考网 ' + cfg.reference + ' · Cm 互容 · M 有向互感 · Rt 有向回流转移电阻。' +
       '选择矩阵单元在板图定位对应端口。' + (data.extraction_reused ? '本次复用已提取的耦合参数。' : '');
+    if (cfg.reference_link) {
+      const l = cfg.reference_link;
+      reference.textContent += ' 单点跨接 ' + route(l.net + ' / ' + l.pad, l.other_net + ' / ' + l.other_pad) +
+        '，电阻 ' + fmt(l.resistance_mOhm, 'mΩ', 6) + '。';
+    }
     makeMatrix();
     makeSummary();
     if (data.known_terms_only || data.omitted?.length) {

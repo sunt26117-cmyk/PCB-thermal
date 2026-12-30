@@ -9,7 +9,7 @@ import json
 import math
 
 import progress
-from . import board_caps, ground, loop_inductance, return_matrix, waveform
+from . import board_caps, board_routes, ground, loop_inductance, return_matrix, waveform
 
 
 _TERMS = ('cm_pF', 'mutual_nH', 'transfer_mOhm')
@@ -29,26 +29,31 @@ def _net(board, name, label):
         raise ValueError(f'{label} {name} 未核实导通，请检查飞针数据、X2 焊盘和镀孔')
 
 
-def _port(board, row, label, reference, contact, bridge=None):
+def _port(board, row, label, reference, contact, link, bridge=None):
     name = row['name']
     _net(board, name, label)
     port = row.get('port')
     if not isinstance(port, dict) or set(port) != set(_PORT) or any(
             not isinstance(port[k], str) or not port[k].strip() for k in _PORT):
         raise ValueError(f'{label} {name} 请逐一指定去程起止引脚和两端的参考引脚')
-    loop = dict(net=name, start=port['start'], end=port['end'],
+    start_ref, end_ref = board_routes.references(row, reference)
+    loop = dict(net=name, start=port['start'], end=port['end'], reference=start_ref, end_reference=end_ref,
                 return_start=port['ref_end'], return_end=port['ref_start'])
+    if start_ref != end_ref:
+        loop['reference_link'] = {link['net']: link['pad'], link['other_net']: link['other_pad']}
+    if 'harness' in row:
+        loop['harness'] = board_routes.harness(row['harness'])
     if bridge:
         loop['bridge'] = bridge
     try:
         # Also check actual contact areas and the outer layer of each link,
         # before starting any numerical work or consulting the extraction memo.
         _, contacts = loop_inductance._selection(board, {label: loop}, reference, label, contact,
-                                                 allow_bridge=bool(bridge))
+                                                 allow_bridge=bool(bridge), board_route=True)
     except ValueError as exc:
         path = ' → '.join((loop['start'], loop['end'], loop['return_start'], loop['return_end']))
         raise ValueError(f'{label} {name}（{path}）{exc}') from exc
-    return dict(net=name, port=dict(port), loop=loop,
+    return dict(net=name, port=dict(port), loop=loop, reference=start_ref, end_reference=end_ref,
                 contacts=[return_matrix._public(p) for p in contacts])
 
 
@@ -114,9 +119,17 @@ def _validate(d, board, cfg):
             raise ValueError('板上瞬态仅支持绑定焊盘的器件，不能叠加手填滤波参数')
     if any(s.get('component') is not None or s.get('series') is not None for s in [cfg, *sources]):
         raise ValueError('仅可在受扰路径绑定串联电阻和并联电容')
+    if 'harness' in cfg or 'end_reference' in cfg or any('reference_link' in r for r in sources+receivers):
+        raise ValueError('线束和出口参考须按路径指定，参考跨接须全板统一指定')
     reference = cfg.get('reference')
-    _net(board, reference, '共同参考')
-    names = [r['name'] for r in sources+receivers] + [reference]
+    _net(board, reference, '默认参考')
+    pairs = [board_routes.references(r, reference) for r in sources+receivers]
+    for pair in pairs:
+        for net in pair:
+            _net(board, net, '端口参考')
+    link = board_routes.validate_link(cfg, pairs)
+    refs = sorted({net for pair in pairs for net in pair})
+    names = [r['name'] for r in sources+receivers] + sorted(set(refs) | {reference})
     occupied = set(names)
     if len(occupied) != len(names):
         raise ValueError('施扰、受扰、参考网须互不重复，每网仅支持一条路径')
@@ -127,12 +140,13 @@ def _validate(d, board, cfg):
     if type(height) not in (float, int) or height not in loop_inductance._HEIGHTS:
         raise ValueError('板外闭合高度请选择 0.5、1 或 1.5 mm')
     contact = ground._number(cfg.get('contact_mm'), .05, 5., '接触直径 mm')
-    settings = dict(reference=reference, contact_mm=contact, closure_mm=float(height),
+    settings = dict(reference=reference, references=refs, reference_link=link,
+                    contact_mm=contact, closure_mm=float(height),
                     er=ground._number(cfg.get('er'), 1., 15., '相对介电常数 Dk'),
                     pitch_mm=ground._number(cfg.get('pitch_mm', .16), .1, .5, '电场网格 mm'),
                     mesh_mm=ground._number(cfg.get('mesh_mm'), .25, 1.5, '回路细网格 mm'),
                     temperature_C=ground._number(cfg.get('temperature_C'), -50., 200., '铜温 ℃'),
-                    sources=[_port(board, s, '施扰源', reference, contact) for s in sources],
+                    sources=[_port(board, s, '施扰源', reference, contact, link) for s in sources],
                     receivers=[])
 
     # The two engines share only the board extraction. Reject unsupported
@@ -157,9 +171,16 @@ def _validate(d, board, cfg):
         waveform._number(row, 'receiver_ohm', 1e-4, 1e9)
         waveform._number(row, 'limit_mV', 1e-9, 1e9)
         waveform._number(row, 'sample_ns', 0., stop)
-        bridge, load = _circuit(board, row, reference, occupied, mounted)
-        settings['receivers'].append(_port(board, row, '受扰端', reference, contact, bridge))
+        _, end_ref = board_routes.references(row, reference)
+        bridge, load = _circuit(board, row, end_ref, occupied, mounted)
+        settings['receivers'].append(_port(board, row, '受扰端', reference, contact, link, bridge))
         loads.append(load)
+    # Reject a too-large off-board route before launching the field solve.
+    for s in settings['sources']:
+        for r in settings['receivers']:
+            if s['loop'].get('harness') or r['loop'].get('harness'):
+                loops = [(p['loop'], p['contacts']) for p in (s, r)]
+                loop_inductance._grid(board, settings['mesh_mm'], len(board['layers']), loops)
     return settings, loads
 
 
@@ -168,9 +189,9 @@ def _mutual(d, board, settings, source, receiver):
     report = loop_inductance.estimate(d, board, dict(
         source=source['loop'], victim=receiver['loop'], reference=settings['reference'],
         mesh_mm=settings['mesh_mm'], contact_mm=settings['contact_mm'], assume_closure=True),
-        allow_bridge='bridge' in receiver['loop'])
+        allow_bridge='bridge' in receiver['loop'], board_route=True)
     # The legacy estimate reports the 1 mm case. Select both heights from
-    # the actual nine-case sweep, without changing the meaning of that report.
+    # the actual sweep, keeping both loops at one height on a shared jumper.
     study = report.get('closure_sensitivity')
     if not study:
         # Invalid paths, budgets and failed unit-current solves cannot be
@@ -207,11 +228,12 @@ def _extract(d, board, settings, partial):
         bridge = r['loop'].get('bridge')
         net = bridge['other_net'] if bridge else r['net']
         target = extra if bridge else endpoints
-        target.append(dict(net=net, pin=r['port']['end'], reference_pin=r['port']['ref_end']))
+        target.append(dict(net=net, pin=r['port']['end'], reference_pin=r['port']['ref_end'],
+                           reference_net=r['end_reference']))
     caps = board_caps.extract(d, board, dict(
         aggressors=[s['net'] for s in sources], victims=[r['net'] for r in receivers],
         endpoints=endpoints, reference=ref, er=settings['er'], pitch_mm=settings['pitch_mm']),
-        extra_victims=extra)
+        extra_victims=extra, references=settings['references'])
     cells = {(c['aggressor'], c['victim']): c for c in caps['cells']}
 
     def capacitance(a, b, net, side):
@@ -245,13 +267,7 @@ def _extract(d, board, settings, partial):
             else:
                 capacitances[a, b] = dict(cm_pF=ca)
 
-    returns = return_matrix.solve_returns(d, board, dict(
-        net=ref, mesh_mm=settings['mesh_mm'], contact_mm=settings['contact_mm'],
-        temperature_C=settings['temperature_C'],
-        drives=[dict(id=f'S{j+1}', source=s['port']['ref_end'], sink=s['port']['ref_start'])
-                for j, s in enumerate(sources)],
-        probes=[dict(id=f'V{i+1}', positive=r['port']['ref_start'], negative=r['port']['ref_end'])
-                for i, r in enumerate(receivers)]))
+    returns = board_routes.solve(d, board, settings)
     # Keep full solver diagnostics with their own evidence. In particular
     # the return solver describes a unit response, never a missing PWM input.
     warnings = list(board['warnings'])
@@ -261,6 +277,12 @@ def _extract(d, board, settings, partial):
         warnings.append('只使用导入钻孔，未合并手动添加的过孔。')
     warnings.append('全板静电场将未激励铜钳到交流地。回流按固定铜温的直流分布计算，'
                     '未建模高频回流、趋肤及邻近效应。网格差不能作为误差上界。')
+    if len(settings['references']) > 1:
+        warnings.append('参考网分别求解。无共用铜段和共用跨接的网对直流转移电阻为零。'
+                        '静电场假定各参考均为交流地，不适用于参考共模电位未知的浮地系统。')
+    if settings['reference_link']:
+        warnings.append('跨网回程仅允许一个指定的星形连接，按给定直流电阻和直连几何计算。'
+                        '未计并联回流、频变器件阻抗和参考之间的寄生电容。')
     matrix, critical = [], []
     for i, r in enumerate(receivers):
         row = []
@@ -275,10 +297,29 @@ def _extract(d, board, settings, partial):
                 critical.append(f'{a} → {b} 的互感随板外闭合高度变号，请核对接线和回流方向。')
             if m is not None and abs(case['closure_terms_nH']) > .5*abs(m):
                 critical.append('有网对的板外连接积分项超过总互感绝对值的一半，实际布线可能改变符号。')
+            routed = {}
+            if 'direct_sensitivity' in loop:
+                h = settings['closure_mm']
+                control = loop['direct_sensitivity']
+                direct = None
+                if control['nominal_status'] == 'estimated':
+                    direct = next(c['mutual_nH'] for c in control['cases']
+                                  if c['source_height_mm'] == c['victim_height_mm'] == h)
+                comparable = direct is not None and m is not None
+                changed = comparable and direct*m < 0
+                routed['harness_sensitivity'] = dict(
+                    direct_mutual_nH=direct, delta_nH=m-direct if comparable else None, sign_change=changed)
+                if changed:
+                    critical.append(f'{a} → {b} 的互感相对直连变号，请核对板外线束。')
+                if direct is None:
+                    warnings.append(f'{a} → {b} 的直连对照未通过两档网格复核，无法评估线束差异。')
             row.append(dict(source=a, receiver=b, source_port=s['port'], receiver_port=r['port'],
+                            source_reference=s['reference'], source_end_reference=s['end_reference'],
+                            receiver_reference=r['reference'], receiver_end_reference=r['end_reference'],
                             closure_mm=settings['closure_mm'], closure_case=case, mutual_nH=m,
                             transfer_mOhm=returns['transfer_mOhm'][i][j],
-                            drive_mOhm=returns['drives'][j]['drive_mOhm'], loop=loop, **capacitances[a,b]))
+                            drive_mOhm=returns['drives'][j]['drive_mOhm'], loop=loop,
+                            **routed, **capacitances[a,b]))
         if not any(cell.get(k) is not None for cell in row for k in (*_TERMS, 'cm_source_pF', 'cm_input_pF')):
             raise ValueError(f"{r['net']} 缺少全部耦合项，不能计算波形")
         matrix.append(row)
@@ -356,13 +397,16 @@ def solve(d, board, cfg, memo=None):
     warnings = list(data['warnings'])
     if omitted:
         warnings.insert(0, '仅计算已知项，缺项不代表零耦合。波形和超限时间不能用于达标判断。')
-    warnings.append(f"按两回路各 {settings['closure_mm']:g} mm 的板外高度假设直连闭合。"
+    warnings.append(f"按两回路各 {settings['closure_mm']:g} mm 的板外高度闭合，无折点时按直连。"
                     "回流按去程终点参考脚流向起点参考脚，"
                     "探针取受扰起点参考减终点参考。共阻项和互感项采用同一施扰电流。")
     if has_series:
         warnings.append('串阻两侧各用一个集中节点，分别计入互容。整条回路的互感电动势'
                         '统一施加在戴维南源端，未分段分配。对照组保持相同铜图与端口，串阻短接且不装并联电容。')
     warnings.append('仅接入已绑定的器件。其余焊盘保留铜面寄生，未自动接入其他器件、跨网支路或线束。')
+    if any(p['loop'].get('harness') for p in settings['sources'] + settings['receivers']):
+        warnings.append('线束按板图坐标的折线投影，仅改变互感积分，未计线束电容、电阻、传输延时或屏蔽。'
+                        '直连对照保持相同端口和闭合高度。')
     input_caps = [load['input_pF'] + (load['filter_pF'] if load.get('filter_cap_side') == 'input' else 0.)
                   for load in loads]
     evidence = dict(board_sha256=_board_id(d), layers=list(board['layers']),

@@ -64,7 +64,7 @@ def suggestions(board):
             for role, items in rows.items()}
 
 
-def _selection(board, cfg):
+def _selection(board, cfg, *, references=()):
     chosen = []
     for key in ('aggressors', 'victims'):
         names = cfg.get(key)
@@ -87,7 +87,13 @@ def _selection(board, cfg):
                 raise ValueError('接收脚须属于已选受扰网')
             net = row['net']
             record = dict(net=net)
-            for key, name in (('pin', net), ('reference_pin', ref)):
+            end_ref = ref
+            if references:
+                end_ref = row.get('reference_net', ref)
+                if end_ref not in references:
+                    raise ValueError('接收端参考脚须属于已选参考网')
+                record['reference_net'] = end_ref
+            for key, name in (('pin', net), ('reference_pin', end_ref)):
                 value = row.get(key)
                 if value is not None and value != '' and (
                         not isinstance(value, str) or not name or

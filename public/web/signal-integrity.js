@@ -622,7 +622,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     const statusKey = kind === 'highlight' ? 'inspect' : kind;
     working = { kind, token, statusKey };
     setStatus(statusKey, ({board_pick: '核对当前层的铜面和焊盘…',
-      board_transient: '提取互容、互感与共地电阻，求解周期瞬态…', board_caps: '计算全板互容与网格敏感性…', loop: '计算有向闭合回路互感…'})[config.action] || ({
+      board_transient: '提取互容、互感与转移电阻，计算受扰波形…', board_caps: '计算全板互容与网格敏感性…', loop: '计算有向闭合回路互感…'})[config.action] || ({
       inspect: '读取铜层和网表…', pair: '分析铜边间距和覆盖…', ground: '求解共地回路…',
       wave: '计算周期波形…', multi: '计算各受扰端波形…', highlight: '读取参考网铜面…',
       screen: '筛查铜网与接收脚…', returns: '计算单位回流响应…', field: '计算局部电场灵敏度…',
@@ -666,7 +666,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       fitBoard();
       setStatus('inspect', nets().length
         ? '已读取 ' + data.layers.length + ' 层、' + nets().length + ' 个可信网。'
-        : '未识别可信网名。请在工程中导入带网名的飞针或焊盘资料。', nets().length ? '' : 'warn');
+        : '未识别可信网名。请导入同版 Gerber X2 焊盘属性或含 FlyingProbeTesting.json 的 Gerber ZIP。', nets().length ? '' : 'warn');
       appendWarning(id('inspect-warnings'), data.warnings);
       quiet(() => {
         screen.reset(data);

@@ -168,7 +168,84 @@ def check_advanced(page, run, screenshots, spice_dir):
           'peak mV', active['peak_abs_mV'], 'baseline mV', baseline['peak_abs_mV'])
 
 
-def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False):
+def check_routes(page, run, screenshots):
+    # All four rails and contact IDs come from the synthetic X2 artwork.
+    # Give both loops the same single physical return jumper R ↔ D.
+    for role in ('sources', 'receivers'):
+        group = page.locator('.si-tr-' + role)
+        group.locator('.si-tr-route summary').click()
+        group.locator('[data-route-field="end_reference"]').select_option('D')
+        assert page.input_value(f'[data-pad="{role}.ref_end"]') == ''
+        page.select_option(f'[data-pad="{role}.ref_end"]', 'JD_2')
+    assert page.input_value('[data-component="shunt"]') == ''
+    source = page.locator('.si-tr-sources .si-tr-route')
+    point = page.locator('[data-target="sources.harness_start"]')
+    point.click()
+    canvas = page.locator('#si-board-canvas')
+    box = canvas.bounding_box()
+    canvas.click(position={'x': box['width'] / 2, 'y': box['height'] / 2})
+    assert abs(float(source.locator('[data-waypoint="start.0.0"]').input_value()) - 5) < .05
+    for i, xy in enumerate(((-1, 1), (0, 8))):
+        if i:
+            source.get_by_role('button', name='添加坐标').first.click()
+        for axis, value in enumerate(xy):
+            source.locator(f'[data-waypoint="start.{i}.{axis}"]').fill(str(value))
+    page.locator('.si-tr-physics summary').click()
+    page.fill('[data-setting="mesh_mm"]', '.5')
+    page.fill('[data-setting="contact_mm"]', '.3')
+    page.locator('.si-tr-submit input').last.check()
+    page.click('#si-transient-run')
+    assert '单点跨接' in page.locator('#si-transient-status').inner_text()
+    link = page.locator('.si-tr-link')
+    link.locator('summary').click()
+    link.get_by_role('button', name='指定跨接').click()
+    for key, value in [('net', 'R'), ('pad', 'JR_2'), ('other_net', 'D'), ('other_pad', 'JD_1')]:
+        link.locator(f'[data-route-field="{key}"]').select_option(value)
+    link.locator('[data-setting="resistance_mOhm"]').fill('12.5')
+    if screenshots:
+        page.click('#si-board-out')
+        page.locator('.si-tr-sources').evaluate('el => el.scrollIntoView({block: "start"})')
+        assert source.evaluate('el => el.scrollWidth <= el.clientWidth + 1')
+        assert source.locator('label,button').evaluate_all(
+            'items => items.every(el => el.scrollWidth <= el.clientWidth + 1)')
+        page.screenshot(path=screenshots / 'linked-ports.png')
+        page.locator('.si-tr-physics summary').click()
+        page.locator('.si-tr-setup').evaluate('el => el.scrollTop = 0')
+        assert link.evaluate('el => el.scrollWidth <= el.clientWidth + 1')
+        page.screenshot(path=screenshots / 'linked-jumper.png')
+    cfg, res = run()
+    assert not res['omitted'], res['omitted']
+    cell = res['matrix'][0][0]
+    assert cell['source_end_reference'] == cell['receiver_end_reference'] == 'D'
+    assert cell['transfer_mOhm'] < -12.5 and cell['mutual_nH'] > 0
+    sensitivity = cell['harness_sensitivity']
+    assert math.isclose(cell['mutual_nH'] - sensitivity['direct_mutual_nH'], sensitivity['delta_nH'])
+    assert cfg['sources'][0]['harness']['start'] == [[-1, 1], [0, 8]]
+    assert cfg['reference_link']['resistance_mOhm'] == 12.5
+    view = page.locator('.si-board-results:visible')
+    assert 'D / JD_2' in view.locator('.si-screen-table').inner_text()
+    assert '线束 ΔM' in view.locator('.si-screen-table').inner_text()
+    assert '单点跨接 R / JR_2 → D / JD_1' in view.inner_text()
+    if screenshots:
+        assert view.evaluate('el => el.scrollWidth <= el.clientWidth + 1')
+        assert view.locator('.si-grid-cell, [data-wave-tools] button').evaluate_all(
+            'items => items.every(el => el.scrollWidth <= el.clientWidth + 1)')
+        page.screenshot(path=screenshots / 'linked-result.png')
+        view.locator('[data-wave-tools]').evaluate('el => el.scrollIntoView({block: "start"})')
+        page.screenshot(path=screenshots / 'linked-waveform.png')
+    view.locator('.si-grid-cell').first.click()
+    saved = page.evaluate('panel.getDraft()')
+    page.evaluate('saved => panel.restoreDraft(saved)', saved)
+    page.wait_for_selector('#si-transient-run:enabled')
+    assert page.evaluate('panel.getDraft().board.transient') == saved['board']['transient']
+    assert not page.locator('.si-tr-submit input').last.is_checked()
+    again_cfg, again = run()
+    assert cfg == again_cfg and again['matrix'][0][0]['mutual_nH'] == cell['mutual_nH']
+    print('PASS two reference nets, bound star jumper, board-picked harness, signed coupling and draft re-run',
+          'M nH', cell['mutual_nH'], 'direct nH', sensitivity['direct_mutual_nH'], 'Rt mOhm', cell['transfer_mOhm'])
+
+
+def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False):
     if bldc:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -176,6 +253,8 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False)
         preview = engine.run(dict(_base_payload(), **payload, rasterMM=.1), preview=True)
     else:
         payload = artwork(with_series=True)
+        if metadata:
+            payload['files'][0]['text'] = re.sub(r'%TO\.[NP],[^%]+%', '', payload['files'][0]['text'])
         preview = None
     calls = []
     failures = []
@@ -205,6 +284,32 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False)
     page.click('#launch')
     page.click('#si-tab-wave')
     page.locator('#si-view-wave').get_by_text('从当前板计算').click()
+    if metadata:
+        page.locator('#si-transient-status').get_by_text('当前板没有可定位的可信铜网', exact=False).wait_for()
+        assert page.locator('#si-transient-run').is_disabled()
+        assert 'FlyingProbeTesting.json' in page.locator('#si-transient-status').inner_text()
+        assert calls[-1][1]['nets'] == [] and not failures, failures
+        # The next revision supplies X2 net names but A still lacks its second pin ID.
+        full = artwork(with_series=True)
+        payload.update(full)
+        original = full['files'][0]['text']
+        payload['files'][0]['text'] = original.replace('%TO.P,JA,2*%', '%TD.P*%')
+        page.click('#si-inspect')
+        page.wait_for_selector('#si-transient-run:enabled')
+        field = page.locator('[data-net-role="sources"]')
+        field.fill('A')
+        field.press('Enter')
+        page.locator('.si-tr-pin-note').get_by_text('A 仅有 1 个已核实焊盘', exact=False).wait_for()
+        assert page.locator('[data-pad="sources.end"] option[value="JA_2"]').count() == 0
+        payload['files'][0]['text'] = original
+        page.click('#si-inspect')
+        page.wait_for_selector('#si-transient-run:enabled')
+        assert field.input_value() == 'A'
+        assert page.locator('[data-pad="sources.end"] option[value="JA_2"]').count() == 1
+        assert not page.locator('.si-tr-pin-note').count()
+        assert not page.locator('.si-tr-submit input').last.is_checked()
+        print('PASS unnamed artwork disables extraction, incomplete pins show guidance, and rereading repaired X2 restores the verified pad')
+        return
     page.wait_for_selector('#si-transient-run:enabled', timeout=60000)
     canvas = page.locator('#si-board-canvas')
 
@@ -291,6 +396,11 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False)
         assert calls[-1][0]['action'] == 'board_transient'
         return calls[-1]
 
+    if routes:
+        check_routes(page, run, screenshots)
+        assert not failures, failures
+        return
+
     if advanced:
         check_advanced(page, run, screenshots, spice_dir)
         assert not failures, failures
@@ -366,6 +476,8 @@ if __name__ == '__main__':
     parser.add_argument('--ngspice', help='Optional external ngspice executable to compare peak and sample')
     parser.add_argument('--spice-dir', type=Path, help='Save the checked ngspice download to this directory')
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument('--metadata', action='store_true', help='Check a board exported without net or pin metadata')
+    scenario.add_argument('--routes', action='store_true', help='Use split reference nets, a single jumper and a routed harness')
     scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
     scenario.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
     args = parser.parse_args()
@@ -375,9 +487,9 @@ if __name__ == '__main__':
         args.spice_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(**(dict(executable_path=args.browser) if args.browser else dict(channel='msedge')))
-        page = browser.new_page(viewport=dict(width=1366, height=850))
+        page = browser.new_page(viewport=dict(width=1366, height=768 if args.routes else 850))
         try:
-            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice, args.advanced)
+            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice, args.advanced, args.routes, args.metadata)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

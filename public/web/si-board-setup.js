@@ -1,4 +1,5 @@
 // Saved drafts contain only editable inputs. Never reuse extracted data or consent.
+import { references, checkRouteDraft, readRoute, checkLinkDraft, readReferenceLink } from './si-board-routing.js';
 import { readLadder } from './si-ladder.js';
 import { validateStimulus, readStimulus } from './si-board-stimulus.js';
 import { WAVE_FIELDS } from './signal-integrity-core.js';
@@ -10,6 +11,7 @@ export const SETTINGS = ['frequency_kHz', 'er', 'pitch_mm', 'mesh_mm', 'temperat
 export const FIELDS = new Map([...WAVE_FIELDS,
   ['duration_ns', '仿真时长', 'ns', 50000, .01, 1e9],
   ['step_ns', '最大步长', 'ns', 2, .001, 1e9],
+  ['resistance_mOhm', '跨接电阻', 'mΩ', '', 0, 1e6],
   ['phase_deg', '相位延后', '°', 0, -360, 360],
   ['er', '介电常数 Dk', '', '', 1, 15],
   ['pitch_mm', '电场细网格', 'mm', 0.16, 0.10, 0.5],
@@ -31,7 +33,18 @@ export function needsSpice(s) {
   return s.sources.some(r => r.stimulus) || s.receivers.some(r => r.ladder?.length);
 }
 
-export function reversePath(row) {
+export function reversePath(row, fallback) {
+  if (row.end_reference) {
+    const refs = references(row, fallback);
+    row.reference = refs.end;
+    row.end_reference = refs.start;
+    if (row.reference === fallback) delete row.reference;
+    if (refs.start === refs.end) delete row.end_reference;
+  }
+  if (row.harness) {
+    const { start, end } = row.harness;
+    row.harness = { ...(end ? { start: end } : {}), ...(start ? { end: start } : {}) };
+  }
   const { start, end, ref_start, ref_end } = row.port;
   row.port = { start: end, end: start, ref_start: ref_end, ref_end: ref_start };
   if (row.series) {
@@ -81,7 +94,8 @@ export function receiverShunts(board, row, reference) {
 }
 
 export function terminalNet(row, key, reference) {
-  if (key.startsWith('ref_') || key === 'ground_pad') return reference;
+  if (key === 'ref_start') return references(row, reference).start;
+  if (key === 'ref_end' || key === 'ground_pad') return references(row, reference).end;
   if (row.series && (key === 'end' || key === 'other_pad' ||
       (key === 'pad' && row.component?.side !== 'source'))) return row.series.other_net;
   return row.name;
@@ -107,6 +121,8 @@ export function validateSetup(s) {
         editable(row.component, ['value_pF']))));
   assert(record(s) && text(s.reference) && editable(s, SETTINGS) &&
     paths(s.sources, SOURCE) && paths(s.receivers, RECEIVER), '板图瞬态的网络、端口或器件配置不完整');
+  for (const row of [...s.sources, ...s.receivers]) checkRouteDraft(row);
+  checkLinkDraft(s.reference_link);
   assert(s.engine === undefined || ['auto', 'ngspice'].includes(s.engine), '不支持的板图求解器');
   for (const key of ['duration_ns', 'step_ns']) {
     assert(s[key] === undefined || editable(s, [key]), '瞬态时间设置无效');
@@ -137,30 +153,43 @@ export function bindSetup(saved, board) {
   Object.assign(s, copy(saved, SETTINGS));
   for (const key of ['engine', 'duration_ns', 'step_ns']) if (saved[key] !== undefined) s[key] = saved[key];
   s.reference = keep(saved.reference, nets.has(saved.reference));
+  if (saved.reference_link) {
+    const link = saved.reference_link;
+    s.reference_link = { resistance_mOhm: link.resistance_mOhm };
+    for (const [key, pad] of [['net', 'pad'], ['other_net', 'other_pad']]) {
+      s.reference_link[key] = keep(link[key], nets.has(link[key]));
+      s.reference_link[pad] = keep(link[pad], nets.get(link[key])?.has(link[pad]));
+    }
+  }
   const restore = (row, keys) => {
     const name = keep(row.name, nets.has(row.name));
     const out = { name, port: blankPort(), ...copy(row, keys) };
+    for (const key of ['reference', 'end_reference'])
+      if (row[key]) out[key] = keep(row[key], nets.has(row[key]));
+    if (row.harness) out.harness = structuredClone(row.harness);
+    const ref = references(out, s.reference);
     if (row.stimulus) out.stimulus = structuredClone(row.stimulus);
     if (row.ladder?.length) out.ladder = readLadder(row.ladder, true);
     const r = row.series;
     if (r) {
       if (name && (!r.pad || nets.get(name).has(r.pad)) && (!r.other_net || nets.has(r.other_net)) &&
           (!r.other_pad || nets.get(r.other_net)?.has(r.other_pad)) &&
-          (r.virtual || resistors(board, name, s.reference).some(item => item.ref === r.ref &&
+          (r.virtual || resistors(board, name, ref.end).some(item => item.ref === r.ref &&
             item.pad === r.pad && item.other_net === r.other_net && item.other_pad === r.other_pad))) {
         out.series = { ...copy(r, ['kind', 'ref', 'pad', 'other_pad', 'other_net', 'value_ohm']), virtual: !!r.virtual };
       } else lost = true;
     }
     for (const key of Object.keys(out.port)) {
       const net = terminalNet(out, key, s.reference);
-      out.port[key] = keep(row.port[key], nets.get(net)?.has(row.port[key]));
+      const originalNet = terminalNet(row, key, saved.reference);
+      out.port[key] = keep(row.port[key], net === originalNet && nets.get(net)?.has(row.port[key]));
     }
     const c = row.component;
     if (c) {
       const where = terminalNet(row, 'pad', s.reference);
-      if (name && (!r || out.series) && s.reference && (!c.pad || nets.get(where)?.has(c.pad)) &&
-          (!c.ground_pad || nets.get(s.reference).has(c.ground_pad)) &&
-          (c.virtual || shunts(board, where, s.reference).some(item =>
+      if (name && (!r || out.series) && ref.end && ref.end === references(row, saved.reference).end && (!c.pad || nets.get(where)?.has(c.pad)) &&
+          (!c.ground_pad || nets.get(ref.end)?.has(c.ground_pad)) &&
+          (c.virtual || shunts(board, where, ref.end).some(item =>
             item.ref === c.ref && item.pad === c.pad && item.ground_pad === c.ground_pad))) {
         out.component = { ...copy(c, ['kind', 'ref', 'pad', 'ground_pad', 'value_pF']), virtual: !!c.virtual };
         if (r) out.component.side = c.side ?? 'input';
@@ -187,15 +216,18 @@ export function transientConfig(s, board, confirmed, partial) {
   const read = (obj, keys) => Object.fromEntries(keys.map(k => [k, number(k, obj[k])]));
   const { reference } = rowSet;
   assert(reference, '请选择实际回流参考网');
-  const nets = new Set([reference]);
+  const refs = [...rowSet.sources, ...rowSet.receivers].map(r => references(r, reference));
+  const link = readReferenceLink(rowSet, refs);
+  const nets = new Set([reference, ...refs.flatMap(r => [r.start, r.end])]);
   const path = (row, keys) => {
     const { name, port, component } = row;
     assert(name && !nets.has(name), '请为各施扰、受扰回路和参考网选择不同的网络');
     nets.add(name);
     assert(Object.values(port).every(Boolean), name + ' · 请选齐入口、出口及两端对应的参考脚');
     assert(port.start !== port.end && port.ref_start !== port.ref_end, name + ' · 入口与出口不能是同一脚');
-    if (row.stimulus) return { name, port, stimulus: readStimulus(row.stimulus) };
-    const data = { name, port, ...read(row, keys) };
+    const route = readRoute(row);
+    if (row.stimulus) return { name, port, ...route, stimulus: readStimulus(row.stimulus) };
+    const data = { name, port, ...route, ...read(row, keys) };
     if (row.ladder?.length) data.ladder = readLadder(row.ladder);
     if (row.series) {
       const r = row.series;
@@ -214,6 +246,7 @@ export function transientConfig(s, board, confirmed, partial) {
   const keys = rowSet.sources.every(row => row.stimulus) ? SETTINGS.slice(1) : SETTINGS;
   const config = { action: 'board_transient', periodic: true, reference, ...read(rowSet, keys),
     sources: rowSet.sources.map(r => path(r, SOURCE)), receivers: rowSet.receivers.map(r => path(r, RECEIVER)) };
+  if (link) config.reference_link = link;
   if (rowSet.engine === 'ngspice' || needsSpice(rowSet)) {
     Object.assign(config, { engine: 'ngspice', periodic: false }, read(rowSet, ['duration_ns', 'step_ns']));
     assert(config.step_ns <= config.duration_ns && config.duration_ns / config.step_ns <= 500000,
@@ -223,4 +256,13 @@ export function transientConfig(s, board, confirmed, partial) {
   assert([.5, 1, 1.5].includes(config.closure_mm), '板外闭合高度请选择 0.5、1 或 1.5 mm');
   assert(confirmed === true, '请先确认叠层、端口方向、闭合假设和实际工况');
   return { ...config, confirmed: true, known_terms_only: partial === true };
+}
+
+// The inspection only publishes nets with unambiguous copper connectivity.
+export function missingNetMessage(board, name) {
+  const conflict = (board?.conflicts || []).find(names => names.includes(name));
+  if (conflict) return name + ' 与 ' + conflict.filter(n => n !== name).join('、') + ' 共铜。请核实原始网表和铜层。';
+  if (Object.hasOwn(board?.split ?? {}, name))
+    return name + ' 分布在 ' + board.split[name] + ' 个分离铜岛。请核实镀孔、层序和网表。';
+  return '找不到可信网络 ' + name + '。请核对网名，或从同版 PCB 导出带网名、位号和脚号的 X2 焊盘或 FlyingProbeTesting.json 后重新导入。';
 }

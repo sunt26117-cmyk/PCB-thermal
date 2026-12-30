@@ -30,7 +30,7 @@
     "test:stage3h": "python -B solver/verify_stage3_hardening.py",
     "test:memory": "python -B -X utf8 solver/verify_memory_pardiso.py",
     "test:si-spice": "python -B -X utf8 solver/verify_si_stimulus.py && python -B -X utf8 solver/verify_si_spectrum.py && python -B -X utf8 solver/verify_si_spice.py",
-    "test:si-board": "python -B -X utf8 solver/verify_si_board_contacts.py && python -B -X utf8 solver/verify_si_board_transient.py",
+    "test:si-board": "python -B -X utf8 solver/verify_si_board_contacts.py && python -B -X utf8 solver/verify_si_board_routes.py && python -B -X utf8 solver/verify_si_board_transient.py",
     "test:stage4": "python -B solver/verify_stage4_v25.py",
     "test:stage4:v24": "python -B -X utf8 solver/verify_stage4_v24.py",
     "test:seam-location": "python -B -X utf8 solver/verify_seam_location.py",

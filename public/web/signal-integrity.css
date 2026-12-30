@@ -369,3 +369,7 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 .si-spectrum-axis { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 .si-spectrum .si-button + .si-button { margin-left: 8px; }
 @media (max-width: 640px) { .si-spectrum-axis span:nth-child(even) { display: none; } }
+
+.si-tr-route, .si-tr-link, .si-tr-route .si-control-group { margin-top: 8px; }
+.si-tr-waypoint { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 5px; align-items: end; }
+.si-tr-pin-note { grid-column: 1 / -1; color: var(--warn-text); }
