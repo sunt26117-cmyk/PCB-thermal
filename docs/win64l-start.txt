@@ -1,10 +1,10 @@
-BLDC PCB Thermal 1.0 L5 · Windows x64 完整版
+BLDC PCB Thermal 1.0 L6 · Windows x64 完整版
 
 解压与启动
 
 1. 请将整个 release 文件夹解压到本地可写目录。双击 BLDC_PCB_Thermal_v1.0.exe。
    已内置 Python、MKL、原生多核求解器、STEP、ngspice 和 cuDSS 运行库。首次解包需要一些时间和磁盘空间。
-   请在窗口标题或页头核对“v1.0 L5 · 完整版”。旧版可执行文件可能与本版同名。
+   请在窗口标题或页头核对“v1.0 L6 · 完整版”。旧版可执行文件可能与本版同名。
 2. Windows 10/11 x64 请使用 Microsoft Edge WebView2 常青运行时。
    https://developer.microsoft.com/microsoft-edge/webview2/
 3. 多核计算和 ngspice 需要 Visual C++ x64 运行库。缺少 VCOMP140.DLL 或提示 OpenMP 不可用时，
@@ -15,7 +15,9 @@ BLDC PCB Thermal 1.0 L5 · Windows x64 完整版
 
 板图信号瞬态
 
-1. 在信号完整性 → 板图瞬态选择施扰与受扰端口和共同参考。展开激励可选 PWM，或单独设置电压、电流波形。
+1. 在信号完整性 → 板图瞬态选择施扰与受扰端口和默认参考网。展开激励可选 PWM，或单独设置电压、电流波形。
+   展开“参考网与板外线束”可分别选择入口、出口参考网，点选板外线束折点。
+   同一回路跨两个参考网时，请在“参考网单点跨接”中核实两端焊盘和电阻。仅支持一条星形跨接。
 2. 指定时长、自定义激励和接收端外接电路使用 ngspice 41。电路从直流工作点启动，检查最大步长减半后的峰值。
 3. 复用现有解析 PWM 算法时提供周期稳态与各源贡献。两种模式采用相同板图寄生提取，均需核对接线和回流假设。
 4. 内置程序来自 conda-forge win-64/ngspice-exe-41-h295a5eb_0.conda，许可证在 EXE 的 licenses/ngspice/COPYING。
