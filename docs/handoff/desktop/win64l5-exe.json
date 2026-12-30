@@ -1,0 +1,63 @@
+{
+  "commit": "318fc9972b1cbfbe41c37b568dafefd460ce3d9f",
+  "executable": "BLDC_PCB_Thermal_v1.0.exe",
+  "bytes": 940064279,
+  "sha256": "10e6cd9bf21fa38d920e3180d2125282267a6007706d816814df348a228f5583",
+  "archive_verified": true,
+  "amgx_external": true,
+  "workflow_run": 52724875489,
+  "artifact": 18231207683,
+  "evidence_artifact": 18230742438,
+  "windows_public_bldc": [
+    {
+      "case": "BLDC 100 mm VIN 8 A",
+      "heat_s": 2.0,
+      "wall_s": 64.90699999999993,
+      "steps": 35,
+      "peak_C": 25.733677598780872,
+      "max_step_balance_W": 5.900835375882707e-14,
+      "resolved": true,
+      "selection": {
+        "solver": "cg",
+        "auto_reason": "large_pulse_amgcl",
+        "budget_fallback": null,
+        "auto_cpu_skip": null,
+        "auto_cpu_limit": null
+      },
+      "cpu": {
+        "rows": 655627,
+        "nnz": 4565857,
+        "steady_team_samples": 11,
+        "main_amg_samples": 70,
+        "main_short_samples": 0,
+        "main_team_samples": 70,
+        "main_min_observed_threads": 2
+      }
+    },
+    {
+      "case": "BLDC 100 mm VIN 8 A, six 1 W loads",
+      "heat_s": 2.0,
+      "wall_s": 265.0,
+      "steps": 168,
+      "peak_C": 53.42548753293151,
+      "max_step_balance_W": 5.419664717010164e-12,
+      "resolved": true,
+      "selection": {
+        "solver": "cg",
+        "auto_reason": "large_pulse_amgcl",
+        "budget_fallback": null,
+        "auto_cpu_skip": null,
+        "auto_cpu_limit": null
+      },
+      "cpu": {
+        "rows": 1095276,
+        "nnz": 7587654,
+        "steady_team_samples": 13,
+        "main_amg_samples": 332,
+        "main_short_samples": 4,
+        "main_team_samples": 336,
+        "main_min_observed_threads": 2
+      }
+    }
+  ]
+}

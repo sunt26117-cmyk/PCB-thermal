@@ -1,0 +1,119 @@
+{
+  "source": "L5 / Linux x64 / two OpenMP threads. L3 historical fallback as reference. Single runs with different background loads.",
+  "same_input_mesh_and_steps": true,
+  "comparisons": {
+    "display_0": {
+      "max_K": 4.76837158203125e-07,
+      "p95_K": 8.673617379884035e-18,
+      "hotspot_K": 0.0
+    },
+    "powered_0": {
+      "max_K": 4.207167947356538e-11,
+      "p95_K": 2.5410784587620583e-12,
+      "hotspot_K": 1.1798562127296464e-11
+    },
+    "probes_0": {
+      "max_K": 1.6639134514662146e-11,
+      "p95_K": 7.964295889451023e-12,
+      "hotspot_K": 1.1858958259836072e-11
+    }
+  },
+  "before": {
+    "status": "fallback",
+    "wall_s": 1274.2774449979916,
+    "cpu_s": 2203.73882475,
+    "mean_active_cores": 1.7294026771018247,
+    "peak_rss_bytes": 2777972736.0,
+    "metrics": {
+      "resolved": true,
+      "peak_C": 53.08153229054673,
+      "board_peak_C": 53.08153229054673,
+      "sample_s": 2.0,
+      "max_drop_mV": 20.7337780215701,
+      "copper_W": 0.16587022416099573,
+      "projected_W": 0.1658702241609957,
+      "kcl_error_A": 6.588365408788377e-10,
+      "power_error_W": 4.566069744527113e-13,
+      "exceeded": false,
+      "first_exceeded": null,
+      "substeps_accepted": 161,
+      "thermal_mesh": "quadtree",
+      "balance_W": 4.243716489327198e-12,
+      "max_step_balance_W": 4.243716489327198e-12
+    },
+    "main_step_cpu": {
+      "calls": 4,
+      "team_samples": 316,
+      "min_observed_threads": 2
+    },
+    "cpu": {
+      "calls": 20,
+      "steady_calls": 16,
+      "diagonal_calls": 312,
+      "fallback": "AMGCL host budget",
+      "memory_pauses": 1,
+      "main_amg_samples": 4,
+      "main_diagonal_samples": 312,
+      "main_team_samples": 316,
+      "main_min_observed_threads": 2,
+      "setups": 2
+    },
+    "accepted_steps": 161,
+    "transient_iterations": 322,
+    "pre_transient_s": 82.77121325299959,
+    "transient_and_pack_s": 1146.3713499830046,
+    "cg_iterations": 48657
+  },
+  "after": {
+    "status": "measured",
+    "wall_s": 529.7142686340085,
+    "cpu_s": 903.79085232,
+    "mean_active_cores": 1.7061855906782255,
+    "peak_rss_bytes": 1585729536.0,
+    "metrics": {
+      "resolved": true,
+      "peak_C": 53.08153229055853,
+      "board_peak_C": 53.08153229055853,
+      "sample_s": 2.0,
+      "max_drop_mV": 20.733778024161932,
+      "copper_W": 0.16587022420227376,
+      "projected_W": 0.16587022420227374,
+      "kcl_error_A": 4.107310047629653e-10,
+      "power_error_W": 5.164757510556228e-13,
+      "exceeded": false,
+      "first_exceeded": null,
+      "substeps_accepted": 161,
+      "thermal_mesh": "quadtree",
+      "balance_W": 2.453148795211746e-12,
+      "max_step_balance_W": 2.453148795211746e-12
+    },
+    "main_step_cpu": {
+      "calls": 322,
+      "team_samples": 322,
+      "min_observed_threads": 2
+    },
+    "cpu": {
+      "calls": 334,
+      "steady_calls": 16,
+      "short_calls": 4,
+      "short_amg_reuses": 2,
+      "shared_graph_stages": 19,
+      "compact_pulse": true,
+      "stage_refresh_deferrals": 52,
+      "main_amg_samples": 318,
+      "main_short_samples": 4,
+      "main_team_samples": 322,
+      "main_min_observed_threads": 2,
+      "reused_time_steps": 12,
+      "setups": 6
+    },
+    "accepted_steps": 161,
+    "transient_iterations": 322,
+    "pre_transient_s": 89.18840874699526,
+    "transient_and_pack_s": 382.6357690730074,
+    "cg_iterations": 3126
+  },
+  "commit": "318fc9972b1cbfbe41c37b568dafefd460ce3d9f",
+  "nodes": 1826472,
+  "nnz": 12527380
+}

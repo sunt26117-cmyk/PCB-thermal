@@ -1,6 +1,6 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-## L5 本地集成验收
+## L5 集成与交付
 
 基线为 [L4 源码 95a6f5f](https://github.com/sunt26117-cmyk/PCB-thermal/commit/95a6f5f)。[上一版 L4 完整包](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52709531320/artifacts/18222949725)有保留期，需登录 GitHub。以下新功能在 L5 源码中。构建结果请按提交号查看 [Windows 完整版工作流](https://github.com/sunt26117-cmyk/PCB-thermal/actions/workflows/windows-full.yml)。浏览器单文件与历史 EXE 均未替换。
 
@@ -10,12 +10,29 @@
 | 2 · 接收端电路 | [ngspice](si-spice-engine.md) 可接板上 R、C 以及出口至芯片输入的 R、L、C、磁珠、端接、单向 TVS | 沿用 [Gerber 端口与提取](si-board-transient.md)。快速 PWM 保留周期稳态。有限时窗按初始工作点启动，基线与当前工况同次计算 |
 | 4 · 大板 CPU | [内存与短步复用](amg-reuse.md)，固定裸板、智能加密、仅 CPU、自动时间步、大板多核 | 当前矩阵与残差逐次重算，预条件器复用。保留回退、重试与事件探测保护 |
 
+**最终 CPU 验收**　PCB2 182 万节点、2 s 标准工况端到端 529.71 s，历史 L3 为 1,274.28 s。L5 在 Linux 同源两线程下 322/322 主步均采到双线程，零预算回退，末态全场温差最大 4.21×10⁻¹¹ K。[实测数据](handoff/desktop/pcb2-l5-2s.json)仅含汇总。电流、负载和热边界仍采用假设工况。[Windows 原生多核验收](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52724875739)和[桌面仿真](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52724875688)均已通过，Windows 使用公开夹具和合成矩阵。
+
+### Windows x64 完整包
+
+[下载 L5 完整 ZIP](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52724875489/artifacts/18231207683) · [构建与验收](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52724875489) · [验收记录](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52724875489/artifacts/18230742438) · [版本与校验值](handoff/desktop/win64l5-exe.json)
+
+源码 `318fc99`。GitHub 下载需登录且有保留期。解压整个 ZIP 后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，核对标题「v1.0 L5 · 完整版」。文件为 940,064,279 字节，EXE SHA-256 为 `10e6cd9bf21fa38d920e3180d2125282267a6007706d816814df348a228f5583`。内置 MKL、AMGCL、STEP、ngspice 和 cuDSS。AMGX 仍需外部运行库。未进行 NVIDIA 实卡性能验证。
+
+Windows Server 2022 的两核运行机使用打包后的 EXE，从公开 BLDC Gerber 导入 100 mm 四层板。VIN 8 A、智能加密、仅 CPU、自动选型与自动时间步、通电 2 s。以下两行的负载和网格均不同，各自独立验收。
+
+| 工况 | 热节点 | 接受步 | 实测双线程主步 | 耗时 | 板峰温 |
+|---|---:|---:|---:|---:|---:|
+| VIN 通流 | 655,627 | 35 | 70/70 | 64.907 s | 25.7337 °C |
+| VIN 通流、六颗 MOS 各 1 W，细化铜边 | 1,095,276 | 168 | 336/336 | 265.0 s | 53.4255 °C |
+
+成品内置 ngspice 对公开板 W → H_A 算得基线 0.192306 mV、滤波后 0.016139 mV。Windows 多核自检、命令行重放、WebView2 原生窗口、STEP 导入及 Edge 操作验证通过。归档件与源码分开保存。
+
 ### 接手复测
 
 - 按桌面环境安装依赖。源码启动前指定可信的 `PCB_THERMAL_NGSPICE` 绝对路径。切换到板图瞬态，核实端口及参考脚、激励、仿真时长、步长及滤波器连接。保存的工程不会自动确认工况。
 - `npm run test:si-spice -- --bldc` 和 `npm run test:si-board` 分别覆盖有限时窗和周期稳态。公开四层 BLDC 的 W → H_A，R3 为 100 Ω，C6 为 1 nF，20 kHz PWM，50 µs 窗口，最大步长 0.75 ns。Linux ngspice 44.2 与 Wine 运行的 Windows 控制台 41 均为基线 0.192306 mV、滤波后 0.016139 mV。该结果用于电路计算复核。实物信号、回流路径、板外闭合与器件参数仍需实测校准。
 - 公开 BLDC 的混合激励示例使用 0–12 V 折线、2 MHz 及 0.08 A 峰值的正弦电流，保留 R3/C6，出口附加 100 nH 串联电感、220 pF 并联电容。工程复开后 2 µs 时窗内最强频点为 2 MHz。最大步长从 0.5 ns 减到 0.25 ns，峰值从 0.014874234 mV 变为 0.014874225 mV。端口和元件设置均为示例假设。
-- 原生 Windows 验证入口为 `.github/workflows/windows-full.yml`。先验 Windows ngspice 的 SHA-256 和许可证，再核查归档成员，最后用 `scripts/smoke-exe.py --bldc-si` 经打包后的桌面接口导入真板并复核峰值。发布前需取得该任务的实际通过记录。EXE 和用户私板不纳入源码提交。
+- 原生 Windows 验证入口为 `.github/workflows/windows-full.yml`。先验 Windows ngspice 的 SHA-256 和许可证，再核查归档成员，最后用 `scripts/smoke-exe.py --bldc-si` 经打包后的桌面接口导入真板并复核峰值。本次构建的归档及成品实测均已通过。EXE 和用户私板不纳入源码提交。
 - 早期的[局部原生四叉树](native-thermal-window.md)和[板图 PWM 操作](si-board-transient.md)仍适用。下方 L3 及更早的交付信息保留作历史对照。
 
 **接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L 系列基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
