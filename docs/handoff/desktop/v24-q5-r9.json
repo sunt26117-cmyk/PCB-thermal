@@ -1,0 +1,67 @@
+{
+  "status": "diagnostic_only",
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "scope": "One L1 square. Distinct whole-board grids. No uniform convergence inference.",
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "thermal_sha256": "486545790fa0bedc4618bbea344eea99f9eda54a43dfca9794accf27141479ce",
+  "uniform_cell_sha256_lf": "2ee041e66d66f14f349ce0b5b5326bc7ab235c263fa31e46e2e6b6f233fe70c6",
+  "round": 9,
+  "layer": 1,
+  "bounds_xyxy_um": [
+    29300,
+    89000,
+    29400,
+    89100
+  ],
+  "coarse": {
+    "report_sha256": "6a4b9800d65084daef496069727911d9f17a0bf757ff367314ce34ea6afdb1c0",
+    "fields_sha256": "4cb23ee27d0cab58f5d922d2f824a34688e66e29830df854159a93a410109abb",
+    "cells": 16,
+    "pitch_um": 25.0,
+    "area_um2": 10000,
+    "mos_W": 0.00031709777777768933,
+    "joule_W": 0.0
+  },
+  "fine": {
+    "report_sha256": "02c3b03bb1c6b7a8e174f958e729453b78f165a468ce3cb06804560966a334a9",
+    "fields_sha256": "f8f07ac4b58c2bd085c7bb3959c0dbb9014e96fce84c88a40d8ea77d956b4c3e",
+    "cells": 64,
+    "pitch_um": 12.5,
+    "area_um2": 10000,
+    "mos_W": 0.00031709777777768933,
+    "joule_W": 0.0
+  },
+  "trials": [
+    {
+      "current_A": 0,
+      "uniform100_C": 69.61294862346261,
+      "uniform50_C": 72.71500340997281,
+      "coarse_C": 73.3765934292184,
+      "fine_C": 73.24765286868745,
+      "coarse_minus_fine_K": 0.1289405605309497,
+      "fine_minus_uniform50_K": 0.5326494587146442,
+      "fine_minus_uniform100_K": 3.634704245224839
+    },
+    {
+      "current_A": 10,
+      "uniform100_C": 72.51713671713705,
+      "uniform50_C": 75.76269145805323,
+      "coarse_C": 76.46364750703765,
+      "fine_C": 76.33227487634697,
+      "coarse_minus_fine_K": 0.13137263069067728,
+      "fine_minus_uniform50_K": 0.569583418293746,
+      "fine_minus_uniform100_K": 3.8151381592099227
+    },
+    {
+      "current_A": 35,
+      "uniform100_C": 110.54520163047442,
+      "uniform50_C": 115.71259790804466,
+      "coarse_C": 116.93527003991059,
+      "fine_C": 116.77642815223096,
+      "coarse_minus_fine_K": 0.15884188767962826,
+      "fine_minus_uniform50_K": 1.0638302441863061,
+      "fine_minus_uniform100_K": 6.23122652175654
+    }
+  ]
+}

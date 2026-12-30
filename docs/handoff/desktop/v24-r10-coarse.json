@@ -1,0 +1,76 @@
+{
+  "solver_sha256": "1072d97dfe66cac725d9c4a5519f9a7d3bc0aa3989a3a8f89e4f6503aa73fbcf",
+  "board_sha256": "cc2ffb404d876df493a10e06c10501db216d11221bfc951b9cc5c7ebd105cb8d",
+  "mask_sha256": "c1f52c304bc2e4ed042628b0e4a4d6564bcf592dcfd2211803f3e6e564127828",
+  "split_sha256": "0a9220a1719c5188b282bd54e5da960550dd5b3bf7b737d77d4bc4f6d49ad78b",
+  "fields_sha256": "36e59c080561f3a16ed29e118493a7da88ba3719d72b64074ca98d9f33e2e85c",
+  "versions": {
+    "numpy": "2.3.5",
+    "scipy": "1.17.0",
+    "pyamg": "5.4.1",
+    "pypardiso": null,
+    "mkl": null
+  },
+  "thermal_sha256": "486545790fa0bedc4618bbea344eea99f9eda54a43dfca9794accf27141479ce",
+  "rows": 1997184,
+  "nnz": 14199624,
+  "capacity_J_K": 34.10939239575595,
+  "raw_capacity_J_K": 34.10939239575596,
+  "mapping_error": 4.3298697960381105e-15,
+  "peak_rss_bytes": 1465331712.0,
+  "seconds": 1001.8536003339977,
+  "symmetry": 2.0976376655644976e-17,
+  "constant_defect_W": 6.949862980574172e-17,
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "status": "diagnostic_only",
+  "scope": "Linux x64, frozen R10 coarse grid only, concurrent test load. No fine-grid or ampacity claim.",
+  "report_sha256": "addc80411facf14951cc3322c2015201a397b37c7eadfdd9c8607b79ca36d0dd",
+  "trials": [
+    {
+      "current_A": 0.0,
+      "peak_C": 94.81841292452643,
+      "hot": {
+        "layer": 1,
+        "x_mm": 10.375,
+        "y_mm": 30.325000000000003
+      },
+      "copper_W": 0.0,
+      "balance_W": 1.0887113433000195e-10,
+      "max_projection_error_W": 0.0,
+      "linear_iterations": 534,
+      "iterations": 16,
+      "max_dT_K": 6.918670578670572e-07
+    },
+    {
+      "current_A": 10.0,
+      "peak_C": 96.61678375988805,
+      "hot": {
+        "layer": 1,
+        "x_mm": 10.375,
+        "y_mm": 30.325000000000003
+      },
+      "copper_W": 0.3223569408461891,
+      "balance_W": 1.5418027965452552e-10,
+      "max_projection_error_W": 1.1102230246251565e-16,
+      "linear_iterations": 543,
+      "iterations": 16,
+      "max_dT_K": 6.99609643106669e-07
+    },
+    {
+      "current_A": 35.0,
+      "peak_C": 148.05091415397467,
+      "hot": {
+        "layer": 1,
+        "x_mm": 27.825000000000003,
+        "y_mm": 88.62500000000001
+      },
+      "copper_W": 4.483140335652099,
+      "balance_W": 5.651340728718424e-09,
+      "max_projection_error_W": 8.881784197001252e-16,
+      "linear_iterations": 665,
+      "iterations": 18,
+      "max_dT_K": 4.993206772496706e-07
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+{
+  "status": "diagnostic_only",
+  "formal_pass": false,
+  "ampacity_verified": false,
+  "source_run": 52620945876,
+  "fixture_sha256": "dde7fc3eb1c6914695229b256765afa5f7483ff68188100c334a59b14f6a073f",
+  "current_A": 36.0,
+  "results": [
+    {
+      "grid": "R9",
+      "window_mm": 3,
+      "lanes": {
+        "coarse": {
+          "rows": 4004,
+          "iterations": 25,
+          "residual_W": 1.0430946471157165e-13,
+          "capacity_J_K": 0.030345378211553923,
+          "local_input_W": 6.665748072002617e-05
+        },
+        "fine": {
+          "rows": 16016,
+          "iterations": 21,
+          "residual_W": 1.677462964540244e-13,
+          "capacity_J_K": 0.03034537821155392,
+          "local_input_W": 6.665748072002617e-05
+        }
+      },
+      "central_1mm_max_K": 1.036549926426872,
+      "target_signed_K": 1.036549926426872
+    },
+    {
+      "grid": "R10",
+      "window_mm": 3,
+      "lanes": {
+        "coarse": {
+          "rows": 8365,
+          "iterations": 23,
+          "residual_W": 1.3270309330570829e-13,
+          "capacity_J_K": 0.030345378211553923,
+          "local_input_W": 6.665748072002617e-05
+        },
+        "fine": {
+          "rows": 33460,
+          "iterations": 21,
+          "residual_W": 1.3536722198899398e-13,
+          "capacity_J_K": 0.030345378211553923,
+          "local_input_W": 6.665748072002617e-05
+        }
+      },
+      "central_1mm_max_K": 0.15276753936281295,
+      "target_signed_K": -0.019449273999143202
+    },
+    {
+      "grid": "R9",
+      "window_mm": 4,
+      "lanes": {
+        "coarse": {
+          "rows": 6160,
+          "iterations": 26,
+          "residual_W": 7.735045243206784e-14,
+          "capacity_J_K": 0.05397968652606372,
+          "local_input_W": 0.00011444907253417128
+        },
+        "fine": {
+          "rows": 24640,
+          "iterations": 23,
+          "residual_W": 5.882257571657168e-14,
+          "capacity_J_K": 0.05397968652606372,
+          "local_input_W": 0.00011444907253417128
+        }
+      },
+      "central_1mm_max_K": 1.0451000959805299,
+      "target_signed_K": 1.0451000959805299
+    },
+    {
+      "grid": "R10",
+      "window_mm": 4,
+      "lanes": {
+        "coarse": {
+          "rows": 10864,
+          "iterations": 25,
+          "residual_W": 9.57901293008323e-14,
+          "capacity_J_K": 0.05397968652606373,
+          "local_input_W": 0.00011444907253417128
+        },
+        "fine": {
+          "rows": 43456,
+          "iterations": 21,
+          "residual_W": 1.7568639685411336e-13,
+          "capacity_J_K": 0.053979686526063726,
+          "local_input_W": 0.00011444907253417128
+        }
+      },
+      "central_1mm_max_K": 0.16817487306813206,
+      "target_signed_K": -0.04151368922342158
+    }
+  ]
+}

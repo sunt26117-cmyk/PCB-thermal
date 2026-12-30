@@ -1,0 +1,124 @@
+name: Windows V24 frozen R10
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PCB_THERMAL_NATIVE_64BIT: '1'
+  PCB_THERMAL_DISABLE_GPU: '1'
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+
+jobs:
+  fixed:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        grid: [coarse, fine]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 503709801d18dd2fd399bc7c6ce339c2a9175349
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt numpy==2.6.0 scipy==1.18.1
+      - run: python -B scripts/verify-v24-margin.py --source pinned --self-test
+      - name: Reproduce the old failure and recheck the two local cut widths
+        if: matrix.grid == 'coarse'
+        run: python -B scripts/audit-v24-margin-window.py --source pinned --out local-window.json
+      - name: Recompute the three fixed currents on the frozen geometry
+        run: python -B scripts/verify-v24-margin.py --source pinned --solve ${{ matrix.grid }} --out result
+      - uses: actions/upload-artifact@v4
+        with:
+          name: registered-${{ matrix.grid }}
+          path: result/
+          compression-level: 1
+          if-no-files-found: error
+
+  validation:
+    needs: fixed
+    runs-on: windows-2022
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        grid: [coarse, fine]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 503709801d18dd2fd399bc7c6ce339c2a9175349
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt numpy==2.6.0 scipy==1.18.1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: registered-*
+          path: fixed
+      - name: Check fixed gates, retest 20/36 A, solve 30/35.5 A and bracket 150 C
+        run: >-
+          python -B scripts/verify-v24-margin.py --source pinned --fixed fixed
+          --validate ${{ matrix.grid }} --out result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checked-${{ matrix.grid }}
+          path: result/
+          compression-level: 1
+          if-no-files-found: warn
+
+  compare:
+    needs: validation
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 503709801d18dd2fd399bc7c6ce339c2a9175349
+          path: pinned
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r pinned/desktop/requirements.txt numpy==2.6.0 scipy==1.18.1
+      - uses: actions/download-artifact@v4
+        with:
+          path: lanes
+      - run: python -B scripts/audit-v24-q5.py --input lanes --out q5.json
+      - name: Recheck every native volume, the previous worst footprint and both brackets
+        run: >-
+          python -B scripts/verify-v24-margin.py --source pinned --fixed lanes
+          --compare lanes/checked-coarse lanes/checked-fine --out comparison.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nested-only-summary
+          path: |
+            comparison.json
+            q5.json
+          if-no-files-found: error
