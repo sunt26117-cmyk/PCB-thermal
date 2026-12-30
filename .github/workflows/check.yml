@@ -21,7 +21,7 @@ jobs:
           python-version: '3.12'
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
-      - run: python -m pip install numpy scipy shapely psutil threadpoolctl
+      - run: python -m pip install numpy scipy shapely psutil threadpoolctl pyamg==5.4.1
       - run: npm run lint
       - run: npm run check:frozen-browser
       - run: python -B scripts/compare-si-waveforms.py --self-test
