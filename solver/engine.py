@@ -1045,13 +1045,18 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         T0_layers = np.full((b.layers, ny, nx), float(d['ambient']), dtype=float)
         apply_nonlinear_state(net, base_state, T0_layers, d)
 
+    compact_pulse = (context.get('compact_pulse') and native_stats and native_stats.get('step_reuse')
+                     and run_mode == 'pulse' and auto_time and not tree_backend)
+
     def build_system(Q_board_unit, power_vec=None):
-        if getattr(net, 'aggregate_steady', False):
-            # Shared immutable board columns. The matrix product below owns
-            # the mutable RHS. No package, block or shell rows were requested.
+        aggregate = getattr(net, 'aggregate_steady', False)
+        if aggregate:
             from adaptive.coupled import aggregate_eligible
             if not aggregate_eligible(net.problem, d) or not net.iterative or net._mapped_faces is None:
                 raise ValueError('分层聚合仅可用于已映射的固定裸板稳态 CG')
+        if aggregate or compact_pulse:
+            # Shared immutable board columns. The matrix product below owns
+            # the mutable RHS. No package, block or shell rows were requested.
             K_sys, C_sys, Q_sys = net.K, net.C.ravel(), Q_board_unit
             amb_g, aux_idx, bdr = net.g_amb.ravel(), [], 0
             info['aux_names'] = []
@@ -1540,7 +1545,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             )
         return info
 
-    if native_stats and native_stats.get('schur_border') and getattr(net, '_fixed_faces', None) is not None:
+    if compact_pulse or (native_stats and native_stats.get('schur_border') and getattr(net, '_fixed_faces', None) is not None):
         # Steady diagnostics and the first output frame have consumed these
         # vectors. Keep the assembled system, Q and the independent unit loads.
         theta0 = change = pic_res = steady = component = None
@@ -1658,7 +1663,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             native_stats.setdefault('steady_team_samples', 0)
             native_stats.setdefault('main_team_samples', 0)
             stepper.log['native_amg'] = native_stats
-            if (border and native_stats.get('schur_border') == border
+            if compact_pulse:
+                # Reuse K and the original unit columns. The steady RHS
+                # includes Joule power and must never become a source map.
+                stepper.system = base_matrix, C, Q_ext_unit, base_ground, 0, None
+                native_stats['compact_pulse'] = True
+            elif (border and native_stats.get('schur_border') == border
                     and stepper.fixed_matrix and stepper._cache_adaptive_matrix):
                 # Same fixed extend() as the reference solve. Q itself includes
                 # the last Picard load; only the unit columns may be reused.

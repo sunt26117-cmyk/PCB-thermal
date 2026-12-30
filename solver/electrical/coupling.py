@@ -474,12 +474,23 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         load = JouleLoad(circuit, ctx, data, current, event_refine=report)
         # Only the standalone pulse owns this one-use transient network.
         if (report and action == 'coupled' and mode == 'smart' and d['runMode'] == 'pulse'
-                and cfg.get('bordered_amg_cpu') is True and cfg.get('fast_pulse_cpu') is True
                 and cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu')
                 and getattr(ctx['net'], 'iterative', False) and hasattr(ctx['net'], 'mesh')):
             from adaptive.bordered_amg import enclosure_border
-            if enclosure_border(d):
-                ctx['net'].finalize_fixed_pulse()
+            from adaptive.native_amg import large_requested
+            # All barrel and source mappings are complete. A fixed board
+            # needs only the hanging-face terms during subsequent solves.
+            net = ctx['net']
+            compact = (cfg.get('auto_time_step') is True and large_requested(d, net.K)
+                       and not net.boundary.variable and net.boundary.law is None
+                       and net.K.format == 'csr' and net.K.has_canonical_format
+                       and d.get('mode') == 'load' and not cfg.get('save_stage_data')
+                       and (d.get('environment') or {}).get('mode', 'bare') == 'bare'
+                       and not any(d.get(k) for k in ('packages', 'packagePaths', 'heatsinkBlocks', 'ecu')))
+            if compact or (cfg.get('bordered_amg_cpu') is True and cfg.get('fast_pulse_cpu') is True
+                           and enclosure_border(d)):
+                net.finalize_fixed_pulse()
+                ctx['compact_pulse'] = compact and net._fixed_faces is not None
         ctx['joule'] = load
         engine.LAST_FIELD_BYTES = None
         trial = dict(current_A=float(current), report=report)

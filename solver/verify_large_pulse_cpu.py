@@ -320,7 +320,8 @@ def native_large(lib):
                      [-36636, -336, -1, 0, 1, 336, 36636], shape=(n, n), format='csr')
     assert K.nnz == 6_013_702 and not native_amg.supported_size(K)
     C = np.linspace(.001, .004, n)
-    stats = dict(large_board=True, step_reuse=True, calls=0, setups=0, threads=threads, chebyshev=True)
+    stats = dict(large_board=True, step_reuse=True, calls=0, setups=0, threads=threads,
+                 steady_calls=0, steady_team_samples=0, chebyshev=True)
     start = perf_counter()
     worst = 0.
     with patch.object(native_amg, '_load_library', return_value=lib), \
@@ -358,10 +359,200 @@ def fallback():
     lib.short_status = 40
     retry = sequence(lib, [(.001, .5)], n=100000)
     assert retry['short_retries'] == retry['calls'] == 1
+    # After a short PCG rejection the two BE half-steps and the following
+    # midpoint have identical dt*weight. Reuse the resulting hierarchy even
+    # though all three are under the short-step threshold.
+    dt = 2./3060
+    startup = [(dt/2, 1.)] * 4 + [(dt, .5)] * 2
+    mixed = sequence(lib, startup, n=100000)
+    assert mixed['calls'] == 6 and mixed['setups'] == mixed['short_retries'] == 1, mixed
+    assert mixed['short_amg_reuses'] == 1 and not mixed.get('fallback')
+    tail = sequence(lib, [startup[0], (np.nextafter(dt, 0.), .5), (.75*dt, .5)], n=100000)
+    assert tail['setups'] == tail['short_retries'] == 2 and tail['short_amg_reuses'] == 1
+    # An unavailable reuse budget must still close the hierarchy and retry
+    # this exact midpoint through the ordinary guarded diagonal path.
+    denied = sequence(lib, [startup[0], startup[-1]], n=100000, deny={'amg_reuse'})
+    assert denied['short_retries'] == denied['memory_pauses'] == denied['diagonal_calls'] == 1
+    lib.stale = True
+    stale = sequence(lib, [startup[0], startup[-1]], n=100000)
+    assert stale['calls'] == 1 and 'solution rejected' in stale['fallback']
     paused = sequence(lib, steps, deny={'amg_reuse'})
     assert paused['calls'] == paused['memory_pauses'] == paused['diagonal_calls'] == 1
     skipped = sequence(lib, steps[:1], deny={'amg_setup', 'diagonal_cg'})
     assert skipped['memory_pauses'] == skipped['diagonal_budget_skips'] == 1 and not skipped['calls']
+
+
+def refresh_budget():
+    """A discretionary refresh must not evict a usable hierarchy under pressure."""
+    n = 32
+    k = sparse.diags(np.linspace(1., 2., n), format='csr')
+    cap, source = np.full(n, .04), np.linspace(.01, .1, n)
+    net = network(k)
+    net.correction_rhs = lambda state, hanging: np.zeros_like(state)
+    ground = k.diagonal()
+
+    def run(denied):
+        checks = []
+        stats = dict(large_board=True, step_reuse=True, threads=2, calls=0, setups=0,
+                     steady_team_samples=0)
+
+        def budget(stage, required):
+            checks.append(stage)
+            if stage == 'amg_refresh':
+                assert required == native_amg.required_bytes(stepper._stage[1]) + 64*n
+            return stage not in deny, dict(stage=stage)
+
+        def advance(dt):
+            nonlocal state, start
+            checks.clear()
+            new, _, _ = stepper.advance(state, start, dt, 1.)
+            a = sparse.diags(cap/dt) + .5*k
+            np.testing.assert_allclose(a @ (new-state), source-k@state, atol=1.e-12, rtol=0.)
+            state, start = new, start+dt
+
+        with patch.object(native_amg, 'LARGE_MIN_ROWS', 1), \
+                patch.object(native_amg, '_load_library', return_value=DiagonalLibrary()), \
+                patch.object(memory, 'process_rss_bytes', return_value=1024), \
+                patch.object(memory, 'check_desktop_budget', side_effect=budget), \
+                PicardStepper(net, None, pulse(), None, {}, joule=object()) as stepper:
+            stepper.system = k, cap, None, ground, 0, None
+            stepper._assemble = lambda *_: (k, cap, source, ground, 0, source, None, None, None, None)
+            stepper.log['native_amg'] = stats
+            state, start, deny = np.zeros(n), 0., set()
+            advance(.01)
+            owner = stepper.factor.native
+            advance(.02)
+            assert 'amg_refresh' not in checks and stepper.factor.native is owner
+            deny = {'amg_refresh', 'amg_setup'}
+            advance(.02)
+            assert 'amg_refresh' in checks and 'amg_reuse' in checks and 'amg_setup' not in checks
+            assert stepper.factor.native is owner and stats['stage_refresh_deferrals'] == 1
+            assert 'fallback' not in stats and 'memory_paused' not in stats
+            checks.clear()
+            stepper.probe_step(state, start, .02, 1.)
+            assert 'amg_refresh' not in checks and stepper.factor.native is owner
+            deny = denied
+            advance(.02)
+            assert 'amg_refresh' in checks
+            if 'amg_reuse' in deny:
+                assert stats['fallback'] == 'AMGCL reuse budget' and stats['diagonal_calls']
+            elif 'amg_setup' in deny:
+                assert stats['fallback'] == 'AMGCL host budget' and stats['diagonal_calls']
+            else:
+                assert stats['stage_refreshes'] == 1 and stats['setups'] == 2
+                assert stepper.factor.native is not owner and owner.handle is None
+                deny = {'amg_refresh'}
+                advance(.05)  # Beyond the 2x window, replacement is mandatory.
+                assert 'amg_refresh' not in checks and stats['setups'] == 3
+
+    run(set())
+    run({'amg_refresh', 'amg_reuse'})
+    run({'amg_setup'})
+
+
+def fixed_graph():
+    from nonlinear_step import _fixed_stage
+    k = sparse.diags([-.2, 1., -.2], [-1, 0, 1], shape=(64, 64), format='csr')
+    saved = k.copy()
+    cap = np.linspace(.001, .004, 64)
+    stages = []
+    for dt, weight in ((.00033, 1.), (.00066, .5), (.02, .5)):
+        stage = _fixed_stage(k, cap, dt, weight)
+        assert np.shares_memory(k.indices, stage.indices) and np.shares_memory(k.indptr, stage.indptr)
+        assert not stage.indices.flags.writeable and not stage.indptr.flags.writeable
+        assert not np.shares_memory(k.data, stage.data)
+        for other in stages:
+            assert not np.shares_memory(other.data, stage.data)
+        stages.append(stage)
+        assert (stage != sparse.diags(cap/dt) + weight*k).nnz == 0
+    np.testing.assert_array_equal(stages[0].data, 2*stages[1].data)
+    assert (k != saved).nnz == 0 and k.indices.flags.writeable and k.indptr.flags.writeable
+    assert _fixed_stage(k.tocsc(), cap, .01, .5) is None
+    k[5, 5] = 0.
+    k.eliminate_zeros()
+    assert _fixed_stage(k, cap, .01, .5) is None
+
+
+def stage_memory():
+    """Compare traced allocations for one stage at the upper-budget row/nnz count."""
+    import tracemalloc
+    from nonlinear_step import _fixed_stage
+    n, nnz = 1_826_472, 12_527_380
+    if not memory.check_desktop_budget('stage_test', memory.process_rss_bytes()+80*nnz+128*n)[0]:
+        raise MemoryError('Insufficient memory for the optional large synthetic assembly')
+    k = sparse.diags([-.2, -.1, -.15, 1., -.15, -.1, -.2],
+                     [-128409, -552, -1, 0, 1, 552, 128409], shape=(n, n), format='csr')
+    assert k.nnz == nnz
+    cap = np.linspace(.001, .004, n)
+    dt, weight = 2./3060, .5
+    peaks = {}
+    for label, build in (('original', lambda: (sparse.diags(cap/dt) + weight*k).tocsr()),
+                         ('shared', lambda: _fixed_stage(k, cap, dt, weight))):
+        tracemalloc.start()
+        try:
+            stage = build()
+            peaks[label] = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        if label == 'original':
+            ref = stage
+        else:
+            assert (stage != ref).nnz == 0
+            assert np.shares_memory(k.indices, stage.indices) and np.shares_memory(k.indptr, stage.indptr)
+    print('Stage assembly', n, nnz, 'traced peak bytes', peaks)
+
+
+def short_switch(lib):
+    """Replay the first PCB2 dt/weight switch on a synthetic stiff SPD line."""
+    from nonlinear_step import _fixed_stage
+    n, dt = 100_000, 2./3060
+    k = sparse.diags([-1., 2.001, -1.], [-1, 0, 1], shape=(n, n), format='csr')
+    cap = np.linspace(1.e-5, 2.e-5, n)
+    truth = np.random.default_rng(35).normal(0., .1, n)
+    real_budget = memory.check_desktop_budget
+
+    def run(discard):
+        stats = dict(large_board=True, step_reuse=True, setups=0, calls=0, threads=2,
+                     steady_calls=0, steady_team_samples=0, chebyshev=True)
+
+        def budget(stage, required):
+            ok, detail = real_budget(stage, required)
+            # Deny a second setup and recovery, never grant extra memory.
+            if stage in ('amg_setup', 'amg_recovery') and stats['setups']:
+                return False, dict(detail, budget_bytes=0)
+            return ok, detail
+
+        with patch.object(native_amg, 'LARGE_MIN_ROWS', 1), \
+                patch.object(native_amg, '_load_library', return_value=lib), \
+                patch.object(memory, 'check_desktop_budget', side_effect=budget), \
+                PicardStepper(network(k), None, pulse(), None, {}, joule=object()) as stepper:
+            stepper.log['native_amg'] = stats
+            worst = 0.
+            for i, key in enumerate([(dt/2, 1.)]*4 + [(dt, .5)]*2 + [(2*dt, .5)]):
+                if i == 4 and discard:
+                    # Control: reproduce the original unconditional disposal
+                    # when the new stage still qualified for a short trial.
+                    stepper.factor.close()
+                a = _fixed_stage(k, cap, *key)
+                rhs = a @ truth
+                x = stepper._cpu_solve(a, rhs, 0, key, None, None)
+                residual = float(np.linalg.norm(rhs-a@x))
+                assert residual < 1.e-10*(1+np.linalg.norm(rhs))
+                worst = max(worst, residual)
+                assert np.max(abs(x-truth)) < 1.e-8
+            print('Short switch', 'discard' if discard else 'reuse', 'iterations',
+                  stepper.log['cg_iterations'], 'worst residual', worst, 'AMG calls', stats['calls'])
+            assert stats['setups'] == 1 and stats['main_team_samples'] == 7
+            assert stats['main_min_observed_threads'] == 2
+            return stats
+
+    control, current = run(True), run(False)
+    assert control['calls'] == 4 and control['main_diagonal_samples'] == 3
+    assert control['fallback'] == 'AMGCL host budget'
+    assert control['main_setup_budget']['margin_bytes'] < 0 <= current['main_setup_budget']['margin_bytes']
+    assert current['calls'] == current['main_amg_samples'] == 7
+    assert current['short_retries'] == current['short_amg_reuses'] == 1
+    assert 'fallback' not in current and not current.get('diagonal_calls')
 
 
 class SmallCG:
@@ -589,6 +780,29 @@ def prediction_guards():
         assert _midpoint_seed(a, rhs, start, end) is None
 
 
+def compact_equivalence():
+    from copy import deepcopy
+    from adaptive.coupled import CoupledNetwork
+    data, cfg = coupled_payload(True, 'pulse')
+    data.update(packages={}, heat=.04, cool=0., fields=True)
+    cfg.update(thermal_mode='smart', transient_backend='cpu', auto_time_step=True, large_board_cpu=True)
+    cfg['adaptive_mesh']['solver'] = 'cg'
+    with patch.object(native_amg, 'LARGE_MIN_ROWS', 1), patch.object(native_amg, 'FixedAMG', SmallCG):
+        with patch.object(CoupledNetwork, 'finalize_fixed_pulse', return_value=None):
+            ref = engine.run(deepcopy(data))
+            fields = engine.LAST_FIELD_BYTES
+        out = engine.run(data)
+    log = out['nonlinear_log']['transient']
+    stats = log['native_amg']
+    assert stats['compact_pulse'] and stats['shared_graph_stages'] == log['matrix_builds']
+    assert not ref['nonlinear_log']['transient']['native_amg'].get('compact_pulse')
+    assert fields and fields == engine.LAST_FIELD_BYTES
+    assert out['t'] == ref['t'] and out['electrical']['resolved']
+    for name in ('peak_C', 'board_peak_C', 'max_drop_mV', 'copper_W', 'projected_W'):
+        assert abs(out['electrical'][name] - ref['electrical'][name]) < 1.e-9, name
+    assert log['max_balance_W'] < 1.e-6
+
+
 def coupled(*, large, fast=False, reject=False, history=False, estimate=False):
     data, cfg = coupled_payload(True, 'pulse')
     data.update(heat=2., cool=2., fields=False, steps=12)
@@ -634,6 +848,7 @@ def coupled(*, large, fast=False, reject=False, history=False, estimate=False):
     assert abs(r['electrical']['projected_W'] - r['electrical']['copper_W']) < 1.e-10
     if large:
         stats = log['native_amg']
+        assert not stats.get('compact_pulse')  # This fixture includes a Cauer chain.
         assert bool(stats.get('estimate_transient')) == (fast and estimate and not reject)
         assert stats['large_board'] and stats['calls'] > stats['setups'] and stats['reused_time_steps'] > 0
         if history:
@@ -658,11 +873,18 @@ def coupled(*, large, fast=False, reject=False, history=False, estimate=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dll', type=Path, help='Optional native OpenMP library')
+    parser.add_argument('--stage-memory', action='store_true', help='Run just the 1.83M-row assembly comparison')
     args = parser.parse_args()
+    if args.stage_memory:
+        stage_memory()
+        raise SystemExit(0)
     with patch('electrical.transient_backend._session', side_effect=AssertionError('unexpected GPU session')):
         auto_selection()
         routing()
         operators(DiagonalLibrary())
+        refresh_budget()
+        fixed_graph()
+        compact_equivalence()
         estimate_selection()
         fallback()
         stage_roundoff()
@@ -674,6 +896,7 @@ if __name__ == '__main__':
         if args.dll:
             lib = native_amg._bind(ct.CDLL(str(args.dll.resolve(strict=True)), winmode=0x1100))
             operators(lib)
+            short_switch(lib)
             native_large(lib)
         reference = coupled(large=False)
         accelerated = coupled(large=True)

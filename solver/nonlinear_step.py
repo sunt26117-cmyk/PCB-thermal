@@ -236,6 +236,24 @@ def advance_linear_cn_step(lu, C_vec, x_prev, Q_step, dt, startup=False,
     return x_next, x_prev, res
 
 
+def _fixed_stage(K, C, dt, weight):
+    """Share the canonical graph, never a previous step's numerical values."""
+    if not sp.isspmatrix_csr(K) or K.dtype != np.float64 or not K.has_canonical_format:
+        return None
+    diag = K.diagonal()
+    if not np.all(diag > 0):
+        # setdiag would have to insert a missing entry into the shared graph.
+        return None
+    indices, indptr = K.indices.view(), K.indptr.view()
+    indices.flags.writeable = indptr.flags.writeable = False
+    matrix = sp.csr_matrix((weight * K.data, indices, indptr), shape=K.shape, copy=False)
+    matrix.has_canonical_format = True
+    diag *= weight
+    diag += C / dt
+    matrix.setdiag(diag)
+    return matrix
+
+
 def _copper_stage(K, C, dt, weight):
     """Build a new operator from this iteration's conductances, including both faces."""
     matrix = K.tocsr(copy=True)
@@ -688,13 +706,21 @@ class PicardStepper:
                 # versus the original operator is bounded by 2. Keep just
                 # its SPD preconditioner. solve_current always sees today's A.
                 reference = getattr(factor, 'mass_reference', 0.)
-                reuse = (stats and stats.get('step_reuse') and not short
+                # A short trial may already have failed on the BE half-step.
+                # At the following midpoint dt doubles and weight halves:
+                # today's operator is a scalar multiple of that same system.
+                # Stage endpoints can differ by a few ulps. The tolerance
+                # applies only to preconditioning, never to dt or matrix values.
+                reuse = (stats and stats.get('step_reuse')
+                         and (not short or (not border and abs(scale-reference) <= 1.e-12*reference))
                          and (not border or (stats.get('fixed_block') and stats.get('block_border') == border))
                          and self._cache_adaptive_matrix and factor is not None
                          and factor.native_stats is stats and getattr(factor.native, 'changing', False)
                          and reference > 0 and reference*.5 <= scale <= reference*2.
                          and not stats.get('fallback'))
                 if reuse:
+                    if short:
+                        stats['short_amg_reuses'] = stats.get('short_amg_reuses', 0) + 1
                     stats['reused_time_steps'] = stats.get('reused_time_steps', 0) + 1
                 else:
                     if getattr(factor, 'native', None) is not None:
@@ -929,9 +955,27 @@ class PicardStepper:
                 and self.factor_scale == (dt, weight) and getattr(self.factor, 'native', None) is not None):
             built = getattr(self.factor, 'mass_reference', 0.)
             if built > 0 and not built*.8 <= dt*weight <= built*1.25:
-                self.factor.close()
-                self.factor = self.factor_scale = None
-                stats['stage_refreshes'] = stats.get('stage_refreshes', 0) + 1
+                refresh = True
+                if (stats.get('large_board') and not self.factor.border
+                        and self.factor.native_stats is stats and getattr(self.factor.native, 'changing', False)
+                        and built*.5 <= dt*weight <= built*2.
+                        and self._stage is not None and self._stage[0] == self.factor_scale):
+                    from adaptive.native_amg import LARGE_MIN_ROWS, required_bytes
+                    matrix = self._stage[1]
+                    if matrix.shape[0] >= LARGE_MIN_ROWS:
+                        # This replacement is optional. Count the live hierarchy
+                        # in RSS and reserve eight FP64 vectors for the upcoming
+                        # Picard assembly. Recheck on each repeated step. Both
+                        # actual paths retain their own setup/reuse checks.
+                        required = required_bytes(matrix) + 64*matrix.shape[0]
+                        refresh, budget = memory.check_desktop_budget('amg_refresh', required)
+                        if not refresh:
+                            stats['stage_refresh_deferrals'] = stats.get('stage_refresh_deferrals', 0) + 1
+                            stats['last_deferred_refresh'] = budget
+                if refresh:
+                    self.factor.close()
+                    self.factor = self.factor_scale = None
+                    stats['stage_refreshes'] = stats.get('stage_refreshes', 0) + 1
         # Only the Krylov initial vector changes. Never predict the Picard state
         # or let an event probe consume the accepted main-step increment.
         main = self._warm_enabled and not self._probing
@@ -1021,6 +1065,11 @@ class PicardStepper:
                         matrix = self._pattern.stage(K, C, dt, weight)
                     except (PatternUnavailable, MemoryError) as exc:
                         self._discard_pattern(exc)
+                if (matrix is None and adaptive_cache and not border and not self._probing
+                        and cpu.get('compact_pulse') and self.system is not None and K is self.system[0]):
+                    matrix = _fixed_stage(K, C, dt, weight)
+                    if matrix is not None:
+                        cpu['shared_graph_stages'] = cpu.get('shared_graph_stages', 0) + 1
                 if matrix is None:
                     if current_csr and (gpu_copper or self._warm_copper) and K.has_canonical_format:
                         matrix = _copper_stage(K, C, dt, weight)

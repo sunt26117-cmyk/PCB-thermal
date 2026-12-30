@@ -282,7 +282,15 @@ class FixedAMG:
         _validate_storage(matrix)
         # Reserve a snapshot and conversion scratch in addition to the PyAMG budget.
         required = block_required_bytes(matrix) if border else required_bytes(matrix)
-        ok, _ = memory.check_desktop_budget('amg_setup', required)
+        ok, budget = memory.check_desktop_budget('amg_setup', required)
+        if self.large and stats.get('step_reuse') and budget and 'budget_bytes' in budget:
+            # Keep the tightest actual admission snapshot in each phase.
+            # Do not infer freed pages from handle size or a prior peak RSS.
+            phase = 'main' if 'steady_team_samples' in stats else 'steady'
+            key = phase + '_setup_budget'
+            margin = int(budget['budget_bytes'] - required)
+            if key not in stats or margin < stats[key]['margin_bytes']:
+                stats[key] = dict(budget, margin_bytes=margin)
         if not ok:
             raise MemoryError('AMGCL host budget')
         self.threads = stats['threads']
