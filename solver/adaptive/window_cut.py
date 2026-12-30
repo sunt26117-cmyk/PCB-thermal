@@ -58,6 +58,7 @@ class _WindowRecorder(SlimBoundaryStripRecorder):
         self.active_g = net_g.active
         self.mesh = net_f.mesh
         self.drop = getattr(net_f, 'window_drop', None)
+        self.islands = getattr(net_f, 'islands', None)
         self.b_layers, nodes = np.divmod(idx_B_cut, len(self.mesh.size))
         leaves, self.inv_idx = np.unique(nodes, return_inverse=True)
         self.stencil_B = self._stencil(self.mesh.origin[leaves] + .5)
@@ -90,7 +91,9 @@ class _WindowRecorder(SlimBoundaryStripRecorder):
 
     def start_segment(self, t0, theta_global_full, q_cut_g):
         if self.theta_init_fine is None:
-            self.theta_init_fine = self._interpolate(theta_global_full, display=False).ravel()
+            initial = self._interpolate(theta_global_full, display=False).ravel()
+            self.theta_init_fine = (initial if self.islands is None else
+                                    np.r_[initial, initial[self.islands.extra]])
         super().start_segment(t0, theta_global_full, q_cut_g)
 
     def seam_values(self, state, rows, cols, layers):
@@ -193,7 +196,12 @@ def retain_fixed_cut(net, info):
 def compute_q_cut(net_f, theta_board_f, info):
     """Signed conductive watts leaving I, excluding B-B corner and physical faces."""
     cut = _crossings(net_f, info)
-    t = np.asarray(theta_board_f, dtype=float).reshape(net_f.C.shape)
+    islands = getattr(net_f, 'islands', None)
+    state = np.asarray(theta_board_f, dtype=float)
+    if islands is not None:
+        t = (islands.avg @ state).reshape(net_f.window_drop.shape)
+    else:
+        t = state.reshape(net_f.C.shape)
     jump = t[:, cut.i] - t[:, cut.j]
     if cut.correction is not None:
         jump[:, cut.columns] += (cut.correction @ t.T).T
@@ -217,9 +225,18 @@ def compute_q_cut(net_f, theta_board_f, info):
     q = jump * conductance
     copper = jump * direct
     sides = {name: float(q[:, cut.side == k].sum()) for k, name in enumerate(_SIDES)}
+    split_q = split_cu = 0.
+    if islands is not None:
+        for a, b, total, cu, side, sign in islands.cut:
+            dt = sign * (state[a]-state[b])
+            face = float(dt @ total)
+            sides[_SIDES[side]] += face
+            split_q += face
+            split_cu += float(dt @ cu)
     via = cut.via_g * (t.ravel()[cut.u] - t.ravel()[cut.v])
     return dict(total_W=sum(sides.values()) + float(via.sum()), via_W=float(via.sum()),
                 via_abs_terms_W=float(np.abs(via).sum()), sides=sides,
-                by_node_layer=dict(copper_layers_W=float(q[:layers].sum()),
+                by_node_layer=dict(copper_layers_W=float(q[:layers].sum()) + split_q,
                                    laminate_layers_W=float(q[layers:].sum())),
-                by_medium=dict(copper_W=float(copper.sum()), dielectric_W=float((q-copper).sum())))
+                by_medium=dict(copper_W=float(copper.sum()) + split_cu,
+                               dielectric_W=float((q-copper).sum()) + split_q - split_cu))

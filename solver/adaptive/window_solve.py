@@ -7,6 +7,7 @@ from .coupled import CoupledNetwork, _ports
 from .recovery import gradient_operators
 from .window_mesh import build_window
 from .window_laminate import adapt
+from .window_islands import split
 
 
 class WindowNetwork(CoupledNetwork):
@@ -24,10 +25,32 @@ class WindowNetwork(CoupledNetwork):
         self.active = self.owner >= 0
         self._reconstruction = None
 
+    def layer_values(self, state):
+        if hasattr(self, 'islands'):
+            state = self.islands.avg @ state[:self.C.size]
+        return state[:self.board_size].reshape(-1, len(self.mesh.size))
+
+    def correction_rhs(self, state, hanging=None):
+        if not hasattr(self, 'islands'):
+            return super().correction_rhs(state, hanging)
+        if self.correction is None:
+            return np.zeros(self.C.size)
+        # The protective halo puts every split terminal away from hanging
+        # faces. Gradients still sample one cell average per physical site.
+        t = (self.islands.avg @ state[:self.C.size]).reshape(self.window_drop.shape)
+        jump = (self.correction @ t.T).T
+        if self._mapped_faces is None:
+            edges = self.hanging + np.arange(self.nl)[:, None]*self.links.foil.shape[1]
+            a, b, g = self.start[edges].ravel(), self.end[edges].ravel(), self.G[edges]
+        else:
+            a, b, g = self._mapped_faces
+        flux = (jump*g).ravel()
+        return np.bincount(b, flux, minlength=self.C.size) - np.bincount(a, flux, minlength=self.C.size)
+
     def window_field(self, state):
         """Conservative linear reconstruction inside whole coarse leaves only."""
         mesh = self.mesh
-        u = state[:self.board_size].reshape(-1, len(mesh.size))
+        u = self.layer_values(state)
         out = u[:, self.owner]
         out[:, ~self.active] = 0.
         if self._reconstruction is None:
@@ -60,13 +83,18 @@ def prepare(problem, data, info, master, budget, limit, face_workers):
         net = WindowNetwork(problem, mesh)
         if net.C.size > limit:
             raise ValueError('含介质的四叉树节点数超过局部上限')
-        estimate = budget(net.nl, len(mesh.size))
+        groups = mesh.island_groups
+        extra = sum(int(group.max())-1 for group in groups.values())
+        if net.C.size+extra > limit:
+            raise ValueError('含独立铜岛的四叉树节点数超过局部上限')
+        estimate = budget(net.nl, len(mesh.size)+(extra+net.nl-1)//net.nl)
         workers = face_workers(estimate)
         with copper.face_workers(workers):
             adapt(net, info)
+        del mesh.island_groups
         from .window_cut import cut_indices, retain_fixed_cut
         active = int(np.count_nonzero(~net.window_drop)) - len(cut_indices(net, info))
-        if 100 * active > 85 * net.window_reference:
+        if not groups and 100 * active > 85 * net.window_reference:
             return None, '计入介质分层后局部自由度节省不足 15%'
         net.attach_boundary(dict(data, nonlinear=active_config(data)),
                             list(contacts(data, problem.board)))
@@ -74,6 +102,9 @@ def prepare(problem, data, info, master, budget, limit, face_workers):
         net.boundary.master = master
         ports = dict(w=data['width'], h=data['height'], notes=[])
         unit, probes = _ports(net, data, ports)
+        if groups:
+            unit, probes = split(net, info, groups, unit, probes, data, ports['ports'], meta)
+            meta['reduction_bypassed'] = 100*(active+meta['island_nodes']) > 85*net.window_reference
         net.window_pairs = net.links.layer_pairs
         retain_fixed_cut(net, info)
         net.mesh.raster_topology = None
@@ -135,7 +166,7 @@ class WindowOperator:
         self.state[self.board] = x[:len(self.board)]
         self.state[self.cut] = b[:len(self.cut)]
         if self.missing:
-            t = self.state.reshape(self.net.C.shape)
+            t = self.state[:self.net.window_drop.size].reshape(self.net.window_drop.shape)
             for layer, a, z, fraction, ids in self.missing:
                 t[layer, ids] = (1.-fraction)*t[a, ids] + fraction*t[z, ids]
         return self.net.correction_rhs(self.state, self.hanging)[self.board]

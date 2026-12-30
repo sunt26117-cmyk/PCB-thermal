@@ -11,6 +11,7 @@ from . import quadtree
 from .boundaries import contacts
 from .projection import layer_islands
 from .window_laminate import plan
+from .window_islands import patches
 
 
 def _raster_edges(seed, rt, pitch):
@@ -143,12 +144,11 @@ def build_window(problem, d, info):
                         and mesh.copper[z.layer].all()):
                     mesh.cut_copper.pop(z.layer, None)
         mesh.window_plans = plans
-        if mesh.residual_multi_island:
-            return decline(f'{mesh.residual_multi_island} 个细窗单元内仍有多个铜岛')
+        mesh.island_groups = patches(mesh) if rt is not None else {}
         reference = int(np.sum(mesh.size.astype(np.int64)**2))
         meta.update(reference=reference, leaves=reference,
                     protected=int(np.count_nonzero(mesh.size == 1)))
-        if 100 * len(mesh.size) > 85 * reference:
+        if not mesh.island_groups and 100 * len(mesh.size) > 85 * reference:
             return decline('切面、铜边及热源保护后自由度节省不足 15%')
         if mesh.cut_copper and _drawn_conflict(problem, mesh):
             return decline('细窗单元内仍有多个绘制铜岛')

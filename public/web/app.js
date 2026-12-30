@@ -49,6 +49,7 @@ import {
   evaluateThermalVerdict,
   findActiveTopHotspots,
   formatPeakMemory,
+  formatSubmodelFlux,
   formatSubmodelMesh,
   formatSubmodelSolver,
   submodelDesktopOptions,
@@ -4285,9 +4286,11 @@ function renderResultTabs() {
       const qualityRows = windows.filter((item) => item.quality).map((item, i) => {
         const q = item.quality;
         const mesh = formatSubmodelMesh(item.perf);
+        const flux = formatSubmodelFlux(q);
         return `<li>窗口 ${i + 1} · ${escapeHtml(item.sources.join('、'))} ·
           ${q.rating === 'pass' ? '一致性检查通过' : '需复核'} · 最大接缝温差
-          ${q.seam_max_K.toFixed(3)} K · 最大热流差 ${q.max_cut_delta_W.toPrecision(4)} W
+          ${q.seam_max_K.toFixed(3)} K · 最大净热流差 ${q.max_cut_delta_W.toPrecision(4)} W
+          ${flux ? `<br>截断热流差占稳态功率　${escapeHtml(flux)}` : ''}
           ${mesh ? `<br>${escapeHtml(mesh)}` : ''}</li>`;
       }).join('');
       const win = sub.window || {};
@@ -4362,7 +4365,7 @@ function renderResultTabs() {
         ? `<div style="margin-top:6px;overflow-x:auto;">
             <table class="mini-table" style="font-size:11px;">
               <thead>
-                <tr><th>轮次</th><th>外扩 (mm)</th><th>粗网格边界</th><th>接缝 ΔT (K)</th><th>截断热流差 (%)</th><th>质量状态</th><th>备注</th></tr>
+                <tr><th>轮次</th><th>外扩 (mm)</th><th>粗网格边界</th><th>接缝 ΔT (K)</th><th>截断热流差占稳态功率</th><th>质量状态</th><th>备注</th></tr>
               </thead>
               <tbody>
                 ${trials.map((tr, ti) => {
@@ -4377,7 +4380,7 @@ function renderResultTabs() {
                     <td class="mono">${Number(tr.margin_mm ?? 0).toFixed(1)}</td>
                     <td class="mono">${escapeHtml(bTxt || '—')}</td>
                     <td class="mono">${q0?.seam_max_K != null ? Number(q0.seam_max_K).toFixed(3) : '—'}</td>
-                    <td class="mono">${q0?.cut_pct_of_steady_power != null ? Number(q0.cut_pct_of_steady_power).toFixed(2) : '—'}</td>
+                    <td class="mono">${escapeHtml(formatSubmodelFlux(q0) || '—')}</td>
                     <td>${escapeHtml(rTxt)}</td>
                     <td>${escapeHtml(noteTxt)}</td>
                   </tr>`;
@@ -7366,6 +7369,8 @@ function bindEvents() {
       add('p', `局部窗口 ${index + 1} · ${item.sources.join('、')} · ${q?.rating === 'pass' ? '通过一致性检查' : '需复核'} · 接缝最大温差 ${q?.seam_max_K?.toFixed(3) ?? '—'} K`);
       const mesh = formatSubmodelMesh(item.perf);
       if (mesh) add('p', mesh);
+      const flux = formatSubmodelFlux(q);
+      if (flux) add('p', `截断热流差占稳态功率　${flux}`);
     });
     if ((report.marginTrials || []).length) {
       add('h2', '子模型扩边试算轮次');

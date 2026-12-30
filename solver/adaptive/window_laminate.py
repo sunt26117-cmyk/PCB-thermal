@@ -164,7 +164,20 @@ def _raster_faces(net):
     for k in source.layers:
         fill = net.metal_area[k]/mesh.area
         mixed = (fill > 1e-10) & (fill < 1-1e-10)
-        ids = np.flatnonzero(unit & (mixed[i] | mixed[j] | (mesh.copper[k, i] != mesh.copper[k, j])))
+        changed_face = unit & (mixed[i] | mixed[j] | (mesh.copper[k, i] != mesh.copper[k, j]))
+        # The pixel problem has one electrode at the *centre* of each cell.
+        # It would insert half a gap resistance between a split Cu patch and
+        # the continuous bank it touches. Those faces use the registered
+        # Cu width. The terminal solve accounts for the internal gap once.
+        if mesh.island_groups:
+            split = np.zeros(len(mesh.size), bool)
+            split[[cell for layer, cell in mesh.island_groups if layer == k]] = True
+            # A lone tip in the neighbouring cell may stop short of that
+            # cell's centre. Keep its pixel resistance in that case.
+            bank = split | (fill >= 1-1e-10)
+            direct = bank[i] & bank[j] & (split[i] | split[j])
+            changed_face &= ~(direct & (links.foil_copper[k] > 0))
+        ids = np.flatnonzero(changed_face)
         if not ids.size:
             continue
         t = board.copper_thickness[k]
@@ -186,6 +199,21 @@ def _raster_faces(net):
         # Preserve the existing continuity test for the copper-only diagnostic.
         # Total conductance is the upscaled pixel solution, including resin.
         original = links.foil[k, ids] + links.substrate[k, ids]
+        # A grayscale upscaling solve does not know blocked topology edges.
+        # Keep the certified foil/resin stencil where one of its two cells
+        # contains an explicit cut. This also protects single-island cells.
+        rt = mesh.raster_topology
+        if rt.blocked_x[k].any() or rt.blocked_y[k].any() or rt.cut_pixels[k].any():
+            blocked = rt.cut_pixels[k].copy()
+            blocked[:, :-1] |= rt.blocked_x[k]
+            blocked[:, 1:] |= rt.blocked_x[k]
+            blocked[:-1] |= rt.blocked_y[k]
+            blocked[1:] |= rt.blocked_y[k]
+            rx = copper._average_matrix(rt.nx, 0., rt.pitch, net.nx, mesh.pitch[0]*1000).astype(bool)
+            ry = copper._average_matrix(rt.ny, rt.y_origin, rt.pitch, net.ny, mesh.pitch[1]*1000).astype(bool)
+            guarded = (rx @ (ry @ blocked).T).T
+            guard = guarded[y, x] | guarded[y+(~is_x), x+is_x]
+            g[guard] = original[guard]
         ratio = g / original
         links.foil_copper[k, ids] *= ratio
         links.foil[k, ids] *= ratio

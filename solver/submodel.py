@@ -745,7 +745,8 @@ def _partition_submodel_indices(net_f, win_info, aux_map, cross_hs_names, n_tota
         from adaptive.window_cut import cut_indices
         n_board_nodes = net_f.C.size
         idx_B_cut = cut_indices(net_f, win_info)
-        interior = ~net_f.window_drop.ravel()
+        interior = np.ones(n_board_nodes, bool)
+        interior[:net_f.window_drop.size] = ~net_f.window_drop.ravel()
         interior[idx_B_cut] = False
         idx_I_board = np.flatnonzero(interior)
     else:
@@ -952,11 +953,16 @@ def compute_q_cut_local(net_f, theta_board_f, win_info, gx_f=None, gy_f=None, cu
     )
 
 
+def _side_mismatch(local, coarse):
+    """Differences before opposite cuts can cancel in the net heat balance."""
+    return {s: local['sides'][s]-coarse['sides'][s] for s in ('left', 'right', 'bottom', 'top')}
+
+
 def compare_q_cut(q_local, q_global, power_in_sub_W):
     """Compare local vs global Q_cut across total net flux, 4 individual sides, and copper/dielectric."""
     ref_scale = max(abs(q_global['total_W']), 0.05 * max(power_in_sub_W, 1e-6), 1e-6)
     net_diff = q_local['total_W'] - q_global['total_W']
-    sides_diff = {s: q_local['sides'][s] - q_global['sides'][s] for s in ('left', 'right', 'bottom', 'top')}
+    sides_diff = _side_mismatch(q_local, q_global)
     max_side_abs = max(abs(v) for v in sides_diff.values())
     sum_abs_sides = sum(abs(v) for v in sides_diff.values())
     med_diff = {
@@ -1404,6 +1410,7 @@ class _DomainPeak:
         if hasattr(net, 'mesh'):
             x, y = net.mesh.origin.T
             active = active[y, x]
+        self.islands = getattr(net, 'islands', None)
         self.active = active
         self.ambient = float(ambient)
         self.layers = net.problem.board.layers
@@ -1414,6 +1421,9 @@ class _DomainPeak:
     def record(self, time, state):
         field = state[:self.layers * self.active.size].reshape(self.layers, *self.active.shape)
         board = self.ambient + float(np.max(field, where=self.active, initial=-np.inf))
+        if self.islands is not None:
+            size, stop = self.islands.avg.shape
+            board = max(board, self.ambient + float(state[size:stop].max()))
         if board > self.board:
             self.board, self.time = board, float(time)
         self.peak = max(self.peak, board)
@@ -1896,7 +1906,8 @@ def _run_local_submodel_pass(
                         q_global = recorder.segments[seg_i]['q_cut'][len(wf_t)]
                         out['cut_history'].append(dict(t_s=t_now, local_W=q_local['total_W'],
                                                        global_W=q_global['total_W'],
-                                                       delta_W=q_local['total_W'] - q_global['total_W']))
+                                                       delta_W=q_local['total_W'] - q_global['total_W'],
+                                                       sides_diff_W=_side_mismatch(q_local, q_global)))
                         wf_t.append(t_now)
                         wf_P.append(powers_sub.copy())
                         t_hist.append(t_now)
@@ -2052,6 +2063,8 @@ def _setup_window(d, g_ctx, win_info, notes, retained, cache):
         # A different pulse duration can require a larger boundary history.
         net = sub_ctx['net']
         leaves = len(net.mesh.size) if hasattr(net, 'mesh') else None
+        if hasattr(net, 'islands'):
+            leaves += (len(net.islands.extra)+net.nl-1)//net.nl
         sub_ctx['estimated_bytes'] = _window_budget(net.problem, d, net.nl, net.nx, net.ny, retained, leaves)
     net_f = sub_ctx['net']
 
@@ -2514,7 +2527,7 @@ def _describe_window(d, g_ctx, w, notes, peak_local_bytes, peak_os_bytes, do_out
         if hasattr(net_f, 'mesh'):
             # Peaks use physical leaf temperatures. All seam samples are
             # unit leaves. Reconstruct slopes only for requested plot frames.
-            return vec[:net_f.board_size].reshape(L, -1)[:, net_f.owner[i0:i1, j0:j1]]
+            return net_f.layer_values(vec)[:, net_f.owner[i0:i1, j0:j1]]
         return vec[:nl_f*ny_f*nx_f].reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1]
 
     steady_board_f = interior(local_res['steady_full'])
@@ -2522,6 +2535,12 @@ def _describe_window(d, g_ctx, w, notes, peak_local_bytes, peak_os_bytes, do_out
     act_I = net_f.active[i0:i1, j0:j1]
     max_steady_board_rise = float(steady_board_f[:, act_I].max()) if act_I.any() else 0.0
     max_end_board_rise = float(end_board_f[:, act_I].max()) if act_I.any() else 0.0
+
+    if hasattr(net_f, 'islands'):
+        first, stop = net_f.islands.avg.shape
+        terminals = np.r_[net_f.islands.extra, first:stop]
+        max_steady_board_rise = max(max_steady_board_rise, float(local_res['steady_full'][terminals].max()))
+        max_end_board_rise = max(max_end_board_rise, float(local_res['end_full'][terminals].max()))
 
     # In-submodel source pad temperatures (weighted by unit source footprint)
     sub_src_names = [s[0] for s in sub_ctx['d']['sources']]
@@ -2540,10 +2559,16 @@ def _describe_window(d, g_ctx, w, notes, peak_local_bytes, peak_os_bytes, do_out
     delta_K = seam_quality['seam_max_K']
     differences = [abs(local_res['q_cut_steady']['total_W'] - global_res['q_cut_steady']['total_W'])]
     differences.extend(abs(row['delta_W']) for row in local_res['cut_history'])
-    mismatch = 100 * max(differences) / max(abs(p_in_sub), 1e-6)
+    side_errors = [_side_mismatch(local_res['q_cut_steady'], global_res['q_cut_steady'])]
+    side_errors.extend(row['sides_diff_W'] for row in local_res['cut_history'])
+    worst_side = max(max(map(abs, row.values())) for row in side_errors)
+    worst_sum = max(sum(map(abs, row.values())) for row in side_errors)
+    scale = 100. / max(abs(p_in_sub), 1e-6)
+    mismatch = scale * max(differences)
+    side_pct = scale * worst_sum
     cfg = d.get('submodel') or {}
     issues = []
-    if mismatch > float(cfg.get('flux_tol_pct', 5.)): issues.append('cut_flux')
+    if max(mismatch, side_pct) > float(cfg.get('flux_tol_pct', 5.)): issues.append('cut_flux')
     if delta_K > float(cfg.get('seam_tol_K', 1.)): issues.append('seam_temperature')
     if do_outer and outer_status != 'converged': issues.append('power_feedback')
     if any(min(row[4:6]) < 3 * max(win_info['dx_f'], win_info['dy_f'])
@@ -2563,7 +2588,9 @@ def _describe_window(d, g_ctx, w, notes, peak_local_bytes, peak_os_bytes, do_out
         issues.append('energy')
     return dict(
         quality=dict(rating='review' if issues else 'pass', reasons=sorted(set(issues)),
-                     **seam_quality, max_cut_delta_W=max(differences), cut_pct_of_steady_power=mismatch),
+                     **seam_quality, max_cut_delta_W=max(differences), cut_pct_of_steady_power=mismatch,
+                     max_side_delta_W=worst_side, max_sum_abs_side_delta_W=worst_sum,
+                     side_pct_of_steady_power=side_pct),
         coupling_mode=COUPLING_MODE_LABEL if do_outer else "单向热边界（无外层功耗反馈）",
         shell_boundary_note=SHELL_BOUNDARY_LABEL if sub_ctx['env_mode'] != 'bare' else "裸板对流边界",
         window=win_info,
@@ -2772,7 +2799,7 @@ def _pack_window(d, raw, include_global=True):
         if hasattr(net_f, 'mesh'):
             # Peaks use physical leaf temperatures. All seam samples are
             # unit leaves. Reconstruct slopes only for requested plot frames.
-            return vec[:net_f.board_size].reshape(L, -1)[:, net_f.owner[i0:i1, j0:j1]][None, ...].astype(np.float32)
+            return net_f.layer_values(vec)[:, net_f.owner[i0:i1, j0:j1]][None, ...].astype(np.float32)
         return np.asarray(vec[:size_f], dtype=np.float32).reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1][None, ...]
 
     send_fields = d.get('fields') is not False and not d.get('checkOnly')

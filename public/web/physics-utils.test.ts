@@ -34,6 +34,7 @@ import {
   findActiveTopHotspots,
   buildSourceAuditRows,
   formatPeakMemory,
+  formatSubmodelFlux,
   formatSubmodelMesh,
   formatSubmodelSolver,
   submodelDesktopOptions,
@@ -720,6 +721,20 @@ test('submodel reports separate coarse and local backends, CPU use and configure
   const serial = formatSubmodelSolver({ phases: { coarse: phases.coarse, local: phases.coarse }, mkl_thread_limit: 4 });
   assert.ok(!serial.includes('MKL'));
   assert.ok(!formatPeakMemory({ peak_os_mb: 140, peak_python_mb: null }).summary.includes('—'));
+});
+
+test('native Q3 window reports extra island nodes and gross and net flux separately', () => {
+  const summary = formatSubmodelMesh({ mesh: { mode: 'native', leaves: 33469, reference: 32522,
+    xy_leaves: 5580, xy_reference: 5580, island_nodes: 947, island_cut_cells: 80,
+    multi_island_cells: 925, multi_island_layer_cells: 1023, island_via_contacts: 12, reduction_bypassed: true } });
+  for (const field of ['33469 / 32522', '5580 / 5580', '多铜岛平面单元 925', '逐层多岛单元 1023',
+    '新增独立铜岛节点 947', '定温截断带单元 80', '铜岛过孔接触 12', '放宽自由度缩减要求'])
+    assert.ok(summary.includes(field), summary);
+  assert.doesNotMatch(summary, /减少/);
+  assert.equal(formatSubmodelFlux({ cut_pct_of_steady_power: .0236, side_pct_of_steady_power: 1.674 }),
+    '净差 0.0236% · 各边绝对差之和 1.674%');
+  assert.equal(formatSubmodelFlux({ cut_pct_of_steady_power: 0 }), '净差 0%');
+  assert.equal(formatSubmodelFlux(undefined), '');
 });
 
 test('window diagnostics distinguish accepted PCG solves, direct fallback, mesh savings and cache hits', () => {

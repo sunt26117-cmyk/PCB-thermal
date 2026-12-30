@@ -19,7 +19,8 @@ import submodel_cache
 from adaptive.coupled import CoupledNetwork
 from pcbthermal import fvm, memory
 import submodel
-from verify_submodel import _base_payload, neck_payload
+from verify_submodel import (_base_payload, neck_payload, _gerber_rect, _wrap_gerber,
+                             _make_outline_gerber)
 
 
 def solve(case, smart):
@@ -219,6 +220,173 @@ def check_neck():
     assert max(native['steady_energy_balance_W'], native['max_transient_balance_W']) < 1e-8
 
 
+
+def check_gap():
+    """Two banks, one 100 µm gap, two probes in the same 500 µm cell."""
+    from adaptive.window_cut import compute_q_cut, cut_indices
+    from adaptive.window_islands import _terminals
+    d = _base_payload(width=48., height=40., cu=(35, 35), cell=2., heat=.03, cool=.01, steps=4)
+    top = _wrap_gerber([_gerber_rect(1, 1, 24.2, 39), _gerber_rect(24.3, 1, 47, 39)])
+    d.update(rasterMM=.05, files=[dict(name='top.gtl', text=top),
+                    dict(name='bottom.gbl', text=_wrap_gerber([_gerber_rect(1, 1, 47, 39)]))],
+             edge=dict(name='edge.gko', text=_make_outline_gerber([(0, 0), (48, 0), (48, 40), (0, 40)])),
+             sources=[['Q', 1, 20., 20., 3., 3., .5]],
+             probes=[['left', 1, 24.1, 20.25, .1, .2], ['right', 1, 24.4, 20.25, .1, .2]],
+             submodel=dict(smart_mesh=True, window_strategy='fixed', reuse_cache=False, cpu_solver='direct'))
+    result = submodel.run_submodel(d, margin_mm=12., fine_cell_mm=.5, bidirectional_power=False)
+    net = result['_sub_ctx']['net']
+    win = result['window']
+    mesh = result['perf']['mesh']
+    assert mesh['mode'] == 'native' and mesh['island_nodes'] == win['ny_f']-2, mesh
+    assert mesh['island_cut_cells'] == 2 and mesh['xy_leaves'] < mesh['xy_reference']
+    i = int((20.25-win['sub_y0'])/.5)
+    j = int((24.25-win['sub_x0'])/.5)
+    u, v = net.islands.avg[net.owner[i, j]].indices
+    # The only same-cell coupling is finite resin. An opposite bank must
+    # have no direct path to a neighbour across the gap.
+    assert 0. < -net.K[u, v] < .001
+    assert net.K[u, net.owner[i, j+1]] == net.K[v, net.owner[i, j-1]] == 0.
+    assert net.K[u, net.owner[i, j-1]] < -.01 and net.K[v, net.owner[i, j+1]] < -.01
+    np.testing.assert_allclose(result['_local_res']['steady_probes'],
+                               result['_local_res']['steady_full'][[u, v]], rtol=1e-10)
+    left, right = result['_local_res']['steady_probes']
+    assert left > right + 1.
+    assert result['steady_energy_balance_W'] < 1e-8 and result['max_transient_balance_W'] < 1e-8
+    np.testing.assert_allclose(net.K @ np.ones(net.C.size),
+        net.g + np.r_[net.window_drop.ravel(), np.zeros(mesh['island_nodes'])], atol=1e-12)
+    # Compare the independent, signed per-side cut audit to K_IB for
+    # arbitrary temperatures. Opposite sides must not cancel a warning.
+    cut = cut_indices(net, win)
+    interior = np.ones(net.C.size, bool)
+    interior[cut] = False
+    state = np.random.default_rng(42).uniform(0., 40., net.C.size)
+    audit = compute_q_cut(net, state, win)
+    rows = net.K[interior][:, cut].tocoo()
+    watts = rows.data @ (state[cut[rows.col]] - state[interior][rows.row])
+    np.testing.assert_allclose([audit['total_W'], sum(audit['sides'].values()),
+                                sum(audit['by_medium'].values())], watts, atol=1e-12)
+    quality = result['quality']
+    assert quality['cut_pct_of_steady_power'] < 5 < quality['side_pct_of_steady_power']
+    assert quality['rating'] == 'review' and 'cut_flux' in quality['reasons'], quality
+    assert all(len(row['sides_diff_W']) == 4 for row in result['q_cut_history'])
+    # Even a blocked adjacency with no intervening bare pixel cannot
+    # conduct at copper strength. The two parallel edges are dielectric.
+    for metal in (.01, 10.):
+        _, _, _, g = _terminals(np.array([[1, 2], [1, 2]]), 1e-4, metal)
+        np.testing.assert_allclose(g, [2e-4], atol=1e-14)
+    print(f'Gerber gap: {left-right:.5g} K across two terminals, cut audit {abs(audit["total_W"]-watts):.3g} W')
+
+
+def check_dense_cell():
+    """A diagonal chain stays separate, including the ten-island BLDC case."""
+    from types import SimpleNamespace
+    from adaptive.window_islands import MAX_PATCHES, patches, _terminals
+    foil = np.zeros((1, 10, 10), bool)
+    art = SimpleNamespace(foil=foil, source_layers=[0], nx=10, ny=10, pitch=.05,
+                          blocked_x=np.zeros((1, 10, 9), bool), blocked_y=np.zeros((1, 9, 10), bool))
+    mesh = SimpleNamespace(raster_topology=art, origin=np.zeros((1, 2), int), shape=(1, 1),
+                           pitch=np.array([.0005, .0005]), size=np.array([1]), cover=None,
+                           residual_multi_island=1)
+    np.fill_diagonal(foil[0], True)
+    labels = patches(mesh)[0, 0]
+    assert len(np.unique(labels[foil[0]])) == 10
+    basis, _, _, g = _terminals(labels, .0001, .014)
+    np.testing.assert_allclose(basis.sum(axis=2), 1., atol=1e-12)
+    assert g.size == 45 and g.min() >= 0. and g.max() < .001
+    foil[:] = False
+    foil[0, ::2, ::2] = True
+    with np.testing.assert_raises_regex(ValueError, f'超过 {MAX_PATCHES} 个'):
+        patches(mesh)
+
+
+def check_island_contacts():
+    """A via and a small heater must land exclusively on the left bank."""
+    from pcbthermal import copper
+    from pcbthermal.model import Problem
+    from adaptive.window_solve import prepare
+
+    p = Problem.new(10., 10., 2)
+    plane = np.full((200, 200), 255, np.uint8)
+    top = plane.copy()
+    top[:, 104:106] = 0
+    p.imported = copper.imported_from_rasters([top, plane], .05)
+    p.add_via(5.10, 5.25, .15)
+    d = _base_payload(width=10., height=10., cu=(35, 35), cell=1.)
+    d.update(copperOnly=True, sources=[['Q', 1, 5.1, 5.25, .1, .1, 1.]], submodel=dict(smart_mesh=True))
+    p.add_heater(1, 1., rect=(5.05, 5.2, 5.15, 5.3), name='Q')
+    info = dict(dx_f=.5, dy_f=.5, nx_f=20, ny_f=20,
+                cut_edges=dict(left=False, right=False, bottom=False, top=False))
+    sub, reason = prepare(p, d, info, p.board, lambda *_: 0, 10000, lambda _: 1)
+    assert sub, reason
+    net = sub['net']
+    cell = net.owner[10, 10]
+    u, v = net.islands.avg[cell].indices
+    assert sub['native_mesh']['island_via_contacts'] == 1
+    np.testing.assert_allclose(sub['Q_unit_board'][[u, v], 0], [1., 0.], atol=1e-12)
+    assert net.K[u, cell+len(net.mesh.size)] < -.001 and net.K[v, cell+len(net.mesh.size)] == 0.
+    ref = fvm.Network(p, 20, 20, assemble=False)
+    np.testing.assert_allclose(net.C.sum(), ref.C.sum(), rtol=1e-8)
+
+
+def check_q3(reference=False):
+    """Public four-layer BLDC board with six 1 W MOSFETs, two inside this window."""
+    from verify_board_seams import payload
+    d, _ = payload(2.)
+    d.update(rasterMM=.1, submodel=dict(smart_mesh=True, window_strategy='fixed',
+                                      reuse_cache=False, cpu_solver='direct'))
+    def run(pitch):
+        return submodel.run_submodel(d, margin_mm=11., fine_cell_mm=pitch, target_names=['Q3'],
+                                     bidirectional_power=False)
+
+    result = run(.5)
+    mesh = result['perf']['mesh']
+    assert mesh['mode'] == 'native' and mesh['multi_island_cells'] == 925, mesh
+    assert mesh['island_via_contacts'] > 0 and mesh['reduction_bypassed']
+    assert mesh['reference'] == 32522 and mesh['leaves'] == 32522 + mesh['island_nodes']
+    assert result['sources'] == ['Q1', 'Q3']
+    assert abs(result['energy']['steady']['input_W'] - 2.) < 1e-12
+    assert result['steady_energy_balance_W'] < 1e-8
+    np.testing.assert_allclose(result['energy']['steady']['cut_W'],
+                               result['_local_res']['q_cut_steady']['total_W'], atol=1e-10)
+    assert 'seam_temperature' in result['quality']['reasons']
+    assert result['quality']['rating'] == 'review'
+    print('BLDC Q3', mesh, result['probe_steady_rise_K'], result['quality'], result['energy']['steady'])
+    if not reference:
+        return
+
+    def values(case):
+        net, local = case['_sub_ctx']['net'], case['_local_res']
+        state = local['steady_full']
+        copper = (net.window_field(state) if hasattr(net, 'mesh') else
+                  state[:net.C.size].reshape(net.C.shape)[:4])
+        assert case['sources'] == ['Q1', 'Q3'] and case['steady_energy_balance_W'] < 1e-8
+        return copper[:, 1:-1, 1:-1].copy(), np.asarray(local['steady_probes']).copy()
+
+    # Keep the physical interior fixed. Otherwise the finer automatic
+    # planner may pick a different cut around the components.
+    native = values(result)
+    del result
+    d['submodel']['smart_mesh'] = False
+    ctx = submodel._prepare_global_network(d)
+    win = submodel._plan(d, ctx, 11., .5, ['Q3'])
+    assert (win['nx_f'], win['ny_f'], win['sub_x0'], win['sub_y0']) == (62, 90, 27.5, 21.5)
+    with patch.object(submodel, '_prepare_global_network', return_value=ctx):
+        ordinary = values(run(.5))
+        # Each side still has one prescribed cell, now 0.25 mm wide.
+        win.update(dx_f=.25, dy_f=.25, mx=8, my=8, nx_f=122, ny_f=178,
+                   sub_x0=27.75, sub_x1=58.25, sub_y0=21.75, sub_y1=66.25, sub_w=30.5, sub_h=44.5)
+        with patch.object(submodel, '_plans', return_value=[win]):
+            fine, probes = values(run(.25))
+    mean = fine.reshape(4, 88, 2, 60, 2).mean(axis=(2, 4))
+    for name, (field, measured) in [('uniform', ordinary), ('native', native)]:
+        error = abs(field-mean)
+        probe = max_delta(probes, measured)
+        print('Q3 vs 0.25 mm', name, 'probe K', probe, 'RMS K', float(np.sqrt(np.mean(error**2))),
+              'max local K', float(error.max()))
+        if name == 'native':
+            assert probe <= 1. and np.isfinite(error).all()
+
+
 def benchmark_worker(mode):
     start = perf_counter()
     result = solve('benchmark', mode == 'native')
@@ -259,6 +427,8 @@ def benchmark():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--benchmark', action='store_true')
+    parser.add_argument('--q3', action='store_true', help='Also solve the public BLDC window')
+    parser.add_argument('--q3-reference', action='store_true', help='Compare Q3 to a 0.25 mm fixed-interior solve')
     parser.add_argument('--worker', choices=['uniform', 'native'], help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
@@ -268,6 +438,11 @@ if __name__ == '__main__':
             check(test_case)
         check_ui()
         check_neck()
+        check_gap()
+        check_dense_cell()
+        check_island_contacts()
+        if args.q3 or args.q3_reference:
+            check_q3(args.q3_reference)
         if args.benchmark:
             benchmark()
         print('PASS native thermal windows')

@@ -1816,11 +1816,27 @@ export function formatSubmodelMesh(perf) {
     items.push(`求解自由度 / 均匀参考自由度 ${mesh.leaves} / ${mesh.reference}`);
     if (mesh.leaves < mesh.reference) items.push(`减少 ${(100 * (1 - mesh.leaves / mesh.reference)).toFixed(1)}%`);
   }
+  if (Number.isInteger(mesh.multi_island_cells) && mesh.multi_island_cells > 0) {
+    if (Number.isInteger(mesh.xy_leaves) && Number.isInteger(mesh.xy_reference))
+      items.push(`平面叶元 / 均匀参考单元 ${mesh.xy_leaves} / ${mesh.xy_reference}`);
+    items.push(`多铜岛平面单元 ${mesh.multi_island_cells}`);
+    if (Number.isInteger(mesh.multi_island_layer_cells)) items.push(`逐层多岛单元 ${mesh.multi_island_layer_cells}`);
+    if (Number.isInteger(mesh.island_cut_cells)) items.push(`其中定温截断带单元 ${mesh.island_cut_cells}`);
+    if (Number.isInteger(mesh.island_via_contacts)) items.push(`铜岛过孔接触 ${mesh.island_via_contacts}`);
+  }
+  if (Number.isInteger(mesh.island_nodes) && mesh.island_nodes > 0) items.push(`新增独立铜岛节点 ${mesh.island_nodes}`);
+  if (mesh.reduction_bypassed === true) items.push('为保留独立铜岛，已放宽自由度缩减要求');
   if (mesh.mode !== 'native' && typeof mesh.native_reason === 'string' && mesh.native_reason) {
     items.push(`原生四叉树回退原因：${mesh.native_reason}`);
   }
   if (typeof mesh.reason === 'string' && mesh.reason) items.push(mesh.reason);
   return items.join(' · ');
+}
+
+export function formatSubmodelFlux(quality) {
+  const fields = [['cut_pct_of_steady_power', '净差'], ['side_pct_of_steady_power', '各边绝对差之和']];
+  return fields.filter(([key]) => Number.isFinite(quality?.[key]))
+    .map(([key, label]) => `${label} ${Number(quality[key].toPrecision(4))}%`).join(' · ');
 }
 
 export function formatSubmodelSolver(perf) {
