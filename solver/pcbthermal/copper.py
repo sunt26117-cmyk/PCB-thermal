@@ -1125,11 +1125,99 @@ def span_is_whole_board(span, stack):
     return lo <= stack[0] and hi >= stack[1]
 
 
+_RASTER_STATS = ContextVar("thermal_raster_stats", default=None)
+_RASTER_WORKER = ContextVar("thermal_raster_worker", default=False)
+
+
+@contextmanager
+def parallel_rasters():
+    """Opt in for the current thermal submodel only. Nested scopes share counters."""
+    stats = _RASTER_STATS.get()
+    if stats is not None:
+        yield stats
+        return
+    stats = dict(calls=0, parallel_calls=0, max_workers=0, layers=0, memory_limited=0)
+    token = _RASTER_STATS.set(stats)
+    try:
+        yield stats
+    finally:
+        _RASTER_STATS.reset(token)
+
+
+def _raster_workers(stats, layers, window, pixel_mm, supersample, voids, topology, fraction, ram, base):
+    import os
+    if (len(layers) < 2 or os.environ.get("PCB_THERMAL_NATIVE_64BIT") != "1"
+            or np.dtype(np.intp).itemsize < 8 or _RASTER_WORKER.get() or _FACE_POOL.get() is not None):
+        return 1
+    from . import gerber, memory
+    from .cpu_policy import cpu_profile
+    rows, cols = gerber.pixel_counts(window, pixel_mm)
+    px = rows * cols
+    if px < 16384:
+        return 1
+    limit = min(len(layers), cpu_profile()['raster_threads'])
+    if limit < 2:
+        return 1
+    # Each worker owns a tile, a coverage and the temporary packing buffers.
+    # Rasterization, masking and packing happen sequentially within each layer.
+    estimate = gerber.estimate_raster_bytes(window, pixel_mm, supersample=supersample,
+                                            n_ops=max(len(lay.ops) for lay in layers))
+    scratch = max(estimate.peak_bytes, (64 if voids else 6) * px)
+    if topology is not None:
+        # Inherited cuts can materialize nonzero indices and Python integer
+        # lists for the cropped parent mask, even if the child is coarser.
+        scale = pixel_mm / topology.pitch
+        candidates = (math.ceil(rows * scale) + 6) * (math.ceil(cols * scale) + 6)
+        scratch = max(scratch, px + 112 * candidates + 64 * (rows + cols))
+    # Allow for stacks and zlib, and retain even incompressible base64 results.
+    scratch += 4 << 20
+    resident = max(memory.process_rss_bytes(), base or 0)
+    budget = min(memory.desktop_budget_bytes(), memory.limit_bytes(fraction, ram))
+    room = budget - resident - 2 * px * len(layers)
+    workers = max(1, min(limit, int(room // scratch)))
+    stats['memory_limited'] += int(workers < limit)
+    return workers
+
+
+def _raster_layers(layers, window, pixel_mm, supersample, draw, *, voids=False,
+                   topology=None, fraction=None, ram=None, base=None):
+    """Draw and pack independently, preserving file order and serial errors."""
+    stats = _RASTER_STATS.get()
+    indices = range(len(layers))
+    if stats is None:
+        return list(map(draw, indices))
+    workers = _raster_workers(stats, layers, window, pixel_mm, supersample, voids, topology, fraction, ram, base)
+    stats['calls'] += 1
+    stats['layers'] += len(layers)
+    stats['max_workers'] = max(stats['max_workers'], workers)
+    if workers == 1:
+        return list(map(draw, indices))
+    from concurrent.futures import ThreadPoolExecutor
+    # Resolve the lazy cache before sharing parsed layers, including duplicates.
+    for layer in layers:
+        layer.op_boxes()
+
+    def run(k):
+        # Keep counters on the submitting thread even on runtimes that
+        # inherit ContextVars when creating a thread.
+        owner = _RASTER_STATS.set(None)
+        token = _RASTER_WORKER.set(True)
+        try:
+            return draw(k)
+        finally:
+            _RASTER_WORKER.reset(token)
+            _RASTER_STATS.reset(owner)
+
+    stats['parallel_calls'] += 1
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="thermal-raster") as pool:
+        return list(pool.map(run, indices))
+
+
 def import_copper(layers, outline=None, drills=(), pixel_mm=None, cell_mm=2.0, supersample=4, mapping=DEFAULT_MAPPING, names=None, thickness_um=35.0,
                   fraction=None, ram=None, base=None):
     """!
     @brief Import the copper of a Gerber set: rasterise every copper layer to a coverage mask, pack it, and collect the board box, the outline and the plated holes.
-    @details No GUI. Layers are drawn one at a time and only the packed text is kept (one byte per pixel of working memory beyond the layer being drawn). The memory guard
+    @details No GUI. Layers are drawn one at a time by default. Desktop submodels may draw independent layers concurrently within the memory budget. The memory guard
              is asked BEFORE anything is drawn (`memory.check_import`): the raster is about 1 byte per pixel and layer, and the face construction of the run adds its own term.
              The box of the board is the bounding box of the outline (or, without one, of the copper); the raster is anchored at its top-left corner. With a non-rectangular outline
              the copper outside it is cleared. Panels (several boards in the outline) are refused: import one board.
@@ -1235,17 +1323,19 @@ def import_copper(layers, outline=None, drills=(), pixel_mm=None, cell_mm=2.0, s
                     hit = (xs[None, :] - px_s) ** 2 + (ys[:, None] - py_s) ** 2 <= rad * rad
                 cov[r0:r1, c0:c1][hit] = 0
 
-    packed = []
-    for lay in layers:
+    def draw(k):
+        lay = layers[k]
         msg = gerber.check_sample_spacing(lay, pixel_mm, supersample)
-        if msg:
-            warnings.append(msg)
         cov = gerber.rasterize(lay, window, pixel_mm, supersample)
         if inside is not None:
             cov[~inside] = 0
         _clear_drilled_voids(cov)
-        packed.append(pack_coverage(cov))                                          # keep the text, free the array before the next layer is drawn
-        del cov
+        return pack_coverage(cov), msg
+
+    results = _raster_layers(layers, window, pixel_mm, supersample, draw, voids=bool(cut_voids),
+                             fraction=fraction, ram=ram, base=base)
+    packed = [mask for mask, _ in results]
+    warnings.extend(msg for _, msg in results if msg)
     n = len(layers)
     roles = ["top"] + ["inner"] * max(n - 2, 0) + (["bottom"] if n > 1 else [])
     entries = [{"name": (names[k] if names else (layers[k].name or f"copper {k + 1}")), "role": roles[k], "index": k, "mask": packed[k], "thickness_um": float(thickness_um)}

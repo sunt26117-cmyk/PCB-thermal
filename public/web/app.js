@@ -45,10 +45,13 @@ import {
   computeHeatsinkEquivalent,
   computeMeshPresetsAndStats,
   createCauerPackage,
+  createDefaultProject,
   evaluateThermalVerdict,
   findActiveTopHotspots,
   formatPeakMemory,
+  formatSubmodelMesh,
   formatSubmodelSolver,
+  submodelDesktopOptions,
   getPackageName,
   normalizeCauerPackage,
   parsePowerCsv,
@@ -1131,6 +1134,7 @@ function buildSolverPayload(overrides = {}, preview = false) {
     ...thermalInputs(p),
     submodel: {
       enabled: !p.ecu?.enabled && !explicitMesh && Boolean(p.submodel?.enabled),
+      ...(window.__NATIVE_DESKTOP__ ? submodelDesktopOptions(p.submodel) : {}),
       window_strategy: ['adaptive', 'fixed', 'full_board'].includes(p.submodel?.window_strategy)
         ? p.submodel.window_strategy
         : (p.submodel?.adaptive ? 'adaptive' : 'fixed'),
@@ -2045,17 +2049,7 @@ function syncFormFromState() {
   syncSnapshotControls();
 
   // Submodeling settings
-  const sub = p.submodel || {
-    enabled: false,
-    window_strategy: 'fixed',
-    margin_mm: 15,
-    fine_cell_mm: 0.5,
-    bidirectional_power: true,
-    flux_tol_pct: 5,
-    seam_tol_K: 1,
-    max_margin_trials: 3,
-    target_source: '',
-  };
+  const sub = p.submodel || createDefaultProject().submodel;
   const subStrat = ['adaptive', 'fixed', 'full_board'].includes(sub.window_strategy)
     ? sub.window_strategy
     : (sub.adaptive ? 'adaptive' : 'fixed');
@@ -2071,6 +2065,9 @@ function syncFormFromState() {
     if ($('inSubMaxTrials')) $('inSubMaxTrials').value = String(sub.max_margin_trials ?? 3);
     $('chkSubBidir').checked = sub.bidirectional_power !== false;
     $('chkSubMulti').checked = Boolean(sub.multi_window);
+    $('chkSubSmartMesh').checked = sub.smart_mesh === true;
+    $('selSubCpuSolver').value = sub.cpu_solver ?? 'auto';
+    $('chkSubReuseCache').checked = sub.reuse_cache !== false;
     for (const input of $('submodelFields').querySelectorAll('input, select')) input.disabled = !sub.enabled;
     if (sub.enabled && subStrat === 'full_board') {
       $('selSubMargin').disabled = true;
@@ -4286,9 +4283,11 @@ function renderResultTabs() {
       const windows = res.data.submodel_windows || [sub];
       const qualityRows = windows.filter((item) => item.quality).map((item, i) => {
         const q = item.quality;
+        const mesh = formatSubmodelMesh(item.perf);
         return `<li>窗口 ${i + 1} · ${escapeHtml(item.sources.join('、'))} ·
           ${q.rating === 'pass' ? '一致性检查通过' : '需复核'} · 最大接缝温差
-          ${q.seam_max_K.toFixed(3)} K · 最大热流差 ${q.max_cut_delta_W.toPrecision(4)} W</li>`;
+          ${q.seam_max_K.toFixed(3)} K · 最大热流差 ${q.max_cut_delta_W.toPrecision(4)} W
+          ${mesh ? `<br>${escapeHtml(mesh)}` : ''}</li>`;
       }).join('');
       const win = sub.window || {};
       const msh = sub.mesh || {};
@@ -4402,7 +4401,7 @@ function renderResultTabs() {
             ${energyRows}
             <strong>耦合口径</strong>：${escapeHtml(sub.coupling_mode || '')} · <strong>外壳边界</strong>：${escapeHtml(sub.shell_boundary_note || '')}<br>
             <strong>子模型窗口</strong>：X [${Number(win.x_I_min ?? 0).toFixed(1)}, ${Number(win.x_I_max ?? 0).toFixed(1)}] × Y [${Number(win.y_I_min ?? 0).toFixed(1)}, ${Number(win.y_I_max ?? 0).toFixed(1)}] mm（面积占比 ${(areaRatio * 100).toFixed(1)}% · 截断边 ${nCut}/4）<br>
-            <strong>细网格与性能</strong>：局部 ${msh.local_nx}×${msh.local_ny} (${msh.local_cells} 单元 · ${msh.dx_f_mm}×${msh.dy_f_mm} mm · 过孔 ${msh.vias_in_submodel ?? 0}) · 耗时 ${perf.elapsed_ms ?? '—'} ms · ${escapeHtml(memInfo.summary)} · 边界历史 ${perf.boundary_history_kb ?? '—'} KB<br>
+            <strong>细网格与性能</strong>：${perf.mesh?.mode === 'smart' ? '局部参考网格' : '局部'} ${escapeHtml(msh.local_nx)}×${escapeHtml(msh.local_ny)} (${escapeHtml(msh.local_cells)} 单元 · ${escapeHtml(msh.dx_f_mm)}×${escapeHtml(msh.dy_f_mm)} mm · 过孔 ${escapeHtml(msh.vias_in_submodel ?? 0)}) · 耗时 ${escapeHtml(perf.elapsed_ms ?? '—')} ms · ${escapeHtml(memInfo.summary)} · 边界历史 ${escapeHtml(perf.boundary_history_kb ?? '—')} KB<br>
             ${solverSummary ? `<strong>本次计算</strong>　${escapeHtml(solverSummary)}<br>` : ''}
             <strong>窗口策略与终止</strong>：${escapeHtml(stratLabel)} · 试算 ${trials.length || 1} 轮 · 终止原因：${escapeHtml(subStopTxt)}<br>
             ${outerTxt}
@@ -6506,24 +6505,21 @@ function bindEvents() {
 
   // Adaptive Thermal Submodeling controls
   if ($('chkSubmodel')) {
-    const ensureSub = () => {
-      const p = store.state.project;
-      if (!p.submodel) {
-        p.submodel = {
-          enabled: false,
-          window_strategy: 'fixed',
-          margin_mm: 15,
-          fine_cell_mm: 0.5,
-          bidirectional_power: true,
-          adaptive: false,
-          multi_window: false,
-          flux_tol_pct: 5,
-          seam_tol_K: 1,
-          max_margin_trials: 3,
-          target_source: '',
-        };
-      }
-      return p.submodel;
+    const ensureSub = () => (store.state.project.submodel ??= createDefaultProject().submodel);
+    const showDesktopOptions = () => { $('subDesktopOptions').hidden = false; };
+    if (window.__NATIVE_DESKTOP__) showDesktopOptions();
+    else window.addEventListener('pcb-desktop-ready', showDesktopOptions, { once: true });
+    $('chkSubSmartMesh').onchange = () => {
+      ensureSub().smart_mesh = $('chkSubSmartMesh').checked;
+      store.markProjectDirty();
+    };
+    $('selSubCpuSolver').onchange = () => {
+      ensureSub().cpu_solver = $('selSubCpuSolver').value;
+      store.markProjectDirty();
+    };
+    $('chkSubReuseCache').onchange = () => {
+      ensureSub().reuse_cache = $('chkSubReuseCache').checked;
+      store.markProjectDirty();
     };
     $('chkSubmodel').onchange = () => {
       const sub = ensureSub();
@@ -7362,9 +7358,13 @@ function bindEvents() {
       });
     }
     const windows = report.submodel_windows || (report.submodel ? [report.submodel] : []);
+    const solverSummary = formatSubmodelSolver(report.submodel?.perf);
+    if (solverSummary) add('p', solverSummary);
     windows.forEach((item, index) => {
       const q = item.quality;
       add('p', `局部窗口 ${index + 1} · ${item.sources.join('、')} · ${q?.rating === 'pass' ? '通过一致性检查' : '需复核'} · 接缝最大温差 ${q?.seam_max_K?.toFixed(3) ?? '—'} K`);
+      const mesh = formatSubmodelMesh(item.perf);
+      if (mesh) add('p', mesh);
     });
     if ((report.marginTrials || []).length) {
       add('h2', '子模型扩边试算轮次');

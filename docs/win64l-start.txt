@@ -1,10 +1,10 @@
-BLDC PCB Thermal 1.0 L3 · Windows x64 完整版
+BLDC PCB Thermal 1.0 L4 · Windows x64 完整版
 
 解压与启动
 
 1. 请将整个 release 文件夹解压到本地可写目录。双击 BLDC_PCB_Thermal_v1.0.exe。
    已内置 Python、MKL、原生多核求解器、STEP 和 cuDSS 运行库。首次解包需要一些时间和磁盘空间。
-   请在窗口标题或页头核对“v1.0 L3 · 完整版”。旧版可执行文件可能与本版同名。
+   请在窗口标题或页头核对“v1.0 L4 · 完整版”。旧版可执行文件可能与本版同名。
 2. Windows 10/11 x64 请使用 Microsoft Edge WebView2 常青运行时。
    https://developer.microsoft.com/microsoft-edge/webview2/
 3. 多核计算需要 Visual C++ x64 运行库。缺少 VCOMP140.DLL 或提示 OpenMP 不可用时，
@@ -23,6 +23,12 @@ BLDC PCB Thermal 1.0 L3 · Windows x64 完整版
 “保留原智能网格”表示未额外合并冷区，原有的局部加密继续有效。
 双击 check_multicore.cmd，选 2 可单独做约 87 万行的合成矩阵自检。
 报告保存在 %LOCALAPPDATA%\PCB-Thermal\cpu-check。该测试仅用于核对本机后端。
+
+L4 局部子模型
+   “热仿真 → 局部子模型”支持复用求解缓存、局部 CPU 求解器和窗内智能加密。
+   建议先使用自动选型和缓存。修改功耗后重新求解，查看摘要中的网格命中和线程记录。
+   窗内智能加密按细网格步长保留关键区域，节省不足 15% 时自动保留均匀细网格。
+   智能压缩生效时走直接法。最终定额建议关闭智能加密复核。GPU 配置沿用 L3。
 
 L3 热源附近铜边细化
 

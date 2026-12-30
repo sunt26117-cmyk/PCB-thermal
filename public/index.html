@@ -800,6 +800,28 @@
                     <option value="">全部热源</option>
                   </select>
                 </div>
+                <div id="subDesktopOptions" hidden>
+                  <label class="check-label">
+                    <input id="chkSubSmartMesh" type="checkbox" aria-describedby="subSmartHint">
+                    <span>窗内智能加密</span>
+                  </label>
+                  <p class="note-hint" id="subSmartHint">以局部细网格为最细步长，远离特征的均质区自动粗化。节省不足时回退到均匀细网格。可配合自适应扩边。</p>
+                  <div class="form-grid-2">
+                    <div class="field">
+                      <label for="selSubCpuSolver">局部 CPU 求解器</label>
+                      <select id="selSubCpuSolver" aria-describedby="subCpuHint">
+                        <option value="auto">自动</option>
+                        <option value="direct">直接法</option>
+                        <option value="amgcl">AMGCL / PCG</option>
+                      </select>
+                    </div>
+                    <label class="check-label">
+                      <input id="chkSubReuseCache" type="checkbox" checked>
+                      <span>复用求解缓存</span>
+                    </label>
+                  </div>
+                  <p class="note-hint" id="subCpuHint">智能加密生效时使用直接法。均匀网格可用 AMGCL，库不可用或校验失败时自动回退到直接法。</p>
+                </div>
                 <details id="submodelAdvanced" class="sub-box">
                   <summary class="summary-sub">高级参数（收敛容差与窗口选项）</summary>
                   <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">

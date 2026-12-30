@@ -151,7 +151,7 @@ class Canvas:
             return None
         xs = self.x0 + (np.arange(j0, j1) + self.col0 + 0.5) * self.pix
         ys = self.y0 - (np.arange(i0, i1) + self.row0 + 0.5) * self.pix
-        X, Y = np.meshgrid(xs, ys)
+        X, Y = np.meshgrid(xs, ys, copy=False)
         return slice(i0, i1), slice(j0, j1), X, Y
 
     def _apply(self, sl, inside, dark):
@@ -233,19 +233,27 @@ class Canvas:
         near = (hi >= yc.min()) & (lo <= yc.max())
         x_a, y_a, x_b, y_b, lo, hi = x_a[near], y_a[near], x_b[near], y_b[near], lo[near], hi[near]
         inside = np.zeros((nrow, ncol), bool)
-        for k in range(nrow):                                  # Scanline: crossings of the row centre with the edges, then fill between pairs
-            sel = (lo <= yc[k]) & (yc[k] < hi)
-            if not sel.any():
-                continue
-            xs = np.sort(x_a[sel] + (yc[k] - y_a[sel]) * (x_b[sel] - x_a[sel]) / (y_b[sel] - y_a[sel]))
-            if len(xs) % 2:
-                xs = xs[:-1]
-            j = np.ceil((xs - self.x0) / self.pix - 0.5).astype(int) - self.col0 - cols.start        # first pixel centre at or right of every crossing
-            j = np.clip(j, 0, ncol)
-            diff = np.zeros(ncol + 1, int)
-            np.add.at(diff, j[0::2], 1)
-            np.add.at(diff, j[1::2], -1)
-            inside[k] = np.cumsum(diff[:ncol]) > 0
+        # The centres descend in y. Every edge crosses a contiguous run
+        # of rows, including lo and excluding hi. Toggle parity at each
+        # crossing, including repeated crossings on the same pixel.
+        first = np.searchsorted(-yc, -hi, side='right')
+        stop = np.searchsorted(-yc, -lo, side='right')
+        counts = stop - first
+        ends = np.cumsum(counts)
+        # Bound scratch even for highly convoluted pours and clipped tiles.
+        start = 0
+        while start < len(ends):
+            offset = ends[start-1] if start else 0
+            end = max(start + 1, int(np.searchsorted(ends, offset + 65536, side='right')))
+            edge = np.repeat(np.arange(start, end), counts[start:end])
+            k = np.arange(offset, ends[end-1]) - ends[edge] + stop[edge]
+            xs = x_a[edge] + (yc[k] - y_a[edge]) * (x_b[edge] - x_a[edge]) / (y_b[edge] - y_a[edge])
+            j = np.ceil((xs - self.x0) / self.pix - 0.5).astype(int) - self.col0 - cols.start
+            keep = j < ncol
+            np.logical_xor.at(inside, (k[keep], np.maximum(0, j[keep])), True)
+            start = end
+        bits = inside.view(np.uint8)
+        np.bitwise_xor.accumulate(bits, axis=1, out=bits)
         self._apply((rows, cols), inside, dark)
 
 

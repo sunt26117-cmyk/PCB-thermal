@@ -331,6 +331,7 @@ class PicardStepper:
         self.unit = unit
         self.aux = aux
         self.interior = interior
+        self.interior_solve = self.interior_projection = None
         self.boundary = boundary
         self.master = master
         self.fixed_matrix = hasattr(net, 'mesh') or not (self.cfg.get('autoNaturalConv')
@@ -621,6 +622,8 @@ class PicardStepper:
                 progress.emit_now(actual_backend='cpu', thermal_mesh='quadtree', fallback_reason=None)
 
     def _solve(self, matrix, rhs, border, factor_scale, signature, initial):
+        if self.interior_solve is not None and not self._probing:
+            return self.interior_solve(matrix, rhs)
         accel = self._accelerator
         if accel is not None:
             if self._refine_stage is not None and not self._probing:
@@ -1127,6 +1130,9 @@ class PicardStepper:
                 log['max_dT_K'] = max(log['max_dT_K'], delta)
                 log['max_dP_pct'] = max(log['max_dP_pct'], 100 * dp)
                 residual = matrix @ increment - rhs
+                if self.interior_projection is not None:
+                    log['max_fine_defect_W'] = max(log.get('max_fine_defect_W', 0.), float(np.max(abs(residual))))
+                    residual = self.interior_projection.T @ residual
                 if hasattr(self.net, 'mesh'):
                     change = self.net.correction_rhs(average - film_state, hanging)
                     residual[:len(change)] -= change

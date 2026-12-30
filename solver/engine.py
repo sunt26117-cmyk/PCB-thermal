@@ -469,7 +469,7 @@ def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False, isolat
 
 
 def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0, _steady_reference=None,
-            isolated_fvm=False):
+            isolated_fvm=False, _network_factory=None):
     # This object is supplied by the in-process verifier only, never a request key.
     use_cg = _steady_reference is not None
     if use_cg:
@@ -622,7 +622,7 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
         ctx['notes'].append('自适应热网格回退至整板细网格：' + meta['reason'])
         return ctx
 
-    net = fvm.Network(p, nx, ny)
+    net = (_network_factory or fvm.Network)(p, nx, ny)
     if net.nl != L:
         estimate = info['estimated_bytes'] = check_budget(p, d, net.nl, nx, ny, extra_bytes, **budget_options)
     info['nodes'] = net.K.shape[0]

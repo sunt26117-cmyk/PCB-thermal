@@ -17,6 +17,9 @@ Implements:
   directional flux cancellation.
 """
 from contextlib import contextmanager
+import submodel_cache
+import submodel_cpu
+import submodel_mesh
 import gc
 import math
 import os
@@ -397,19 +400,19 @@ def _build_submodel_gerber_copper(gerber_layers, edge_outline, board_box_mm, win
     if edge_outline is not None and abs(edge_outline.area_mm2 - (board_box_mm[2] - bx0) * (board_box_mm[3] - by0)) > 1e-3:
         inside = copper._inside_mask(edge_outline.polygons, win, pix_mm, rows, cols)
 
-    packed = []
     from pcbthermal.raster_topology import inherited_cut_mask
-    for k, lay in enumerate(gerber_layers):
-        cov = gerber.rasterize(lay, win, pix_mm, supersample)
+
+    def draw(k):
+        cov = gerber.rasterize(gerber_layers[k], win, pix_mm, supersample)
         if inside is not None:
             cov[~inside] = 0
         if main_topology is not None:
             # Gerber fixes the upper edge and rounds the number of rows up.
             bottom_mm = win_info['sub_y1'] - cov.shape[0] * pix_mm
             inherited_cut_mask(main_topology, cov, win_info['sub_x0'], bottom_mm, pix_mm, k)
-        packed.append(copper.pack_coverage(cov))
-        del cov
+        return copper.pack_coverage(cov)
 
+    packed = copper._raster_layers(gerber_layers, win, pix_mm, supersample, draw, topology=main_topology)
     n = len(gerber_layers)
     roles = ["top"] + ["inner"] * max(n - 2, 0) + (["bottom"] if n > 1 else [])
     entries = [
@@ -451,6 +454,16 @@ def _face_workers(raster_shape, estimate):
         if memory.check_desktop_budget('submodel_faces', base + (count - 1) * 128 * 1024**2)[0]:
             return count
     return 1
+
+
+def _window_budget(sub_p, d, dense_layers, nx_f, ny_f, retained):
+    steps = int(d.get('steps', 12))
+    mode = d.get('runMode', 'pulse')
+    count = steps if mode == 'pulse' else min(steps, 12)
+    total = sum(len(_stage_dts_for_segment(seg['duration'], count, seg['is_first'], mode)) * count
+                for seg in _build_segment_schedule(d, []))
+    strip = 2 * (nx_f + ny_f) * dense_layers
+    return check_budget(sub_p, d, dense_layers, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
 
 
 def _build_submodel_network(
@@ -568,19 +581,13 @@ def _build_submodel_network(
     # Build local Network on exact (nx_f, ny_f)
     check_budget(sub_p, d, sub_p.board.layers, nx_f, ny_f, extra=retained)
     _, dense_layers, _, _ = fvm.unknowns(sub_p, min(dx_f, dy_f), grid=(nx_f, ny_f))
-    steps = int(d.get('steps', 12))
-    mode = d.get('runMode', 'pulse')
-    count = steps if mode == 'pulse' else min(steps, 12)
-    total = sum(len(_stage_dts_for_segment(seg['duration'], count, seg['is_first'], mode)) * count
-                for seg in _build_segment_schedule(d, []))
-    strip = 2 * (nx_f + ny_f) * dense_layers
-    estimate = check_budget(sub_p, d, dense_layers, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
+    estimate = _window_budget(sub_p, d, dense_layers, nx_f, ny_f, retained)
     mark_envelopes(sub_p, d, local=True)
     workers = _face_workers(sub_raster_shape, estimate + retained)
     with copper.face_workers(workers):
         net_f = fvm.Network(sub_p, nx_f, ny_f)
     if net_f.nl > dense_layers:
-        estimate = check_budget(sub_p, d, net_f.nl, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
+        estimate = _window_budget(sub_p, d, net_f.nl, nx_f, ny_f, retained)
     if net_f.nl * nx_f * ny_f > MAX_SUBMODEL_CELLS:
         raise ValueError('包含介质节点后局部矩阵超限，请调粗细网格或缩小窗口')
 
@@ -1157,11 +1164,11 @@ def _eval_waveform_at(t_grid, p_vals, t_val):
     return float((1.0 - f) * p_vals[lo] + f * p_vals[hi])
 
 
-def _prepare_global_network(d):
+def _prepare_global_network(d, cache=None):
     """Build global coarse problem, Network, Q_unit_board, W_board, and parsed Gerber objects."""
     if d.get('mode') != 'load':
         raise ValueError('子模型仅支持同时发热模式')
-    return prepare(d)
+    return prepare(d, _network_factory=cache.network if cache is not None else None)
 
 
 def _build_segment_schedule(d, notes):
@@ -1494,7 +1501,7 @@ def _run_local_submodel_pass(
     base_state_f,
     snap_targets=None,
     *,
-    linear_factor,
+    linear_factor, direct_factor,
 ):
     """Solve local fine submodel via exact Dirichlet block elimination (steady + transient CN)."""
     net_f = sub_ctx['net']
@@ -1530,6 +1537,14 @@ def _run_local_submodel_pass(
     K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
     n_tot = K_sys.shape[0]
 
+    mesh_stats = {}
+    P = submodel_mesh.projection(sub_ctx, idx_I, mesh_stats)
+    if P is not None:
+        # A projected consistent mass matrix may have positive off-diagonals.
+        # Use SPD direct solves, not the native graph-Laplacian-only PCG path.
+        def linear_factor(matrix):
+            return submodel_mesh.ProjectedFactor(P, matrix, direct_factor)
+
     base_p_sub = np.array([float(s[6]) for s in sub_d['sources']], dtype=float)
     theta_B_steady = global_res['theta_B_steady']
 
@@ -1548,6 +1563,15 @@ def _run_local_submodel_pass(
             else None
         )
 
+        last_matrix = last_factor = None
+
+        def solve_interior(matrix, rhs):
+            nonlocal last_matrix, last_factor
+            if last_matrix is not matrix and (last_matrix is None or (last_matrix != matrix).nnz):
+                last_factor = linear_factor(matrix)
+                last_matrix = matrix
+            return last_factor.solve(rhs)
+
         def _local_picard_step(cur_theta_I, _it):
             nonlocal K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys, local_film
             cur_full = np.zeros(n_tot, dtype=float)
@@ -1560,11 +1584,11 @@ def _run_local_submodel_pass(
                 shell_in_C=shell_in_steady_C, air_C=amb + global_res['steady_aux'].get('Air', 0.0)
             )
             powers_sub, temps, warnings = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
-            # Re-assemble and re-factorize K_II on every Picard iteration (Rule #1!)
+            # Reassemble the live operator. Reuse only an identical matrix.
             K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
             Q_I = (Q_sys @ powers_sub)[idx_I]
             rhs = Q_I - K_IB @ theta_B_steady
-            theta_I_new = fvm.direct_solve(K_II, rhs)
+            theta_I_new = solve_interior(K_II, rhs)
             return dict(theta_new=theta_I_new, powers=powers_sub, Q_I=Q_I, fb_temps=temps, power_warnings=warnings)
 
         def _local_picard_conv(relaxed_theta_I, _powers, dT, dP, step_info):
@@ -1616,7 +1640,11 @@ def _run_local_submodel_pass(
 
     # Exact steady interior residual & Q_cut
     Q_I_final = (Q_sys @ steady_powers_sub)[idx_I]
-    steady_residual_W = float(np.max(np.abs(K_II @ steady_full[idx_I] + K_IB @ steady_full[idx_B] - Q_I_final)))
+    residual = K_II @ steady_full[idx_I] + K_IB @ steady_full[idx_B] - Q_I_final
+    if P is not None:
+        mesh_stats['steady_fine_defect_W'] = float(np.max(abs(residual)))
+        residual = P.T @ residual
+    steady_residual_W = float(np.max(np.abs(residual)))
     gx_f, gy_f = net_f._lateral_links()
     cu_shares_f = _copper_sheet_shares(net_f)
     q_cut_steady_local = compute_q_cut_local(net_f, steady_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
@@ -1625,6 +1653,7 @@ def _run_local_submodel_pass(
     steady_energy_balance_W = abs(steady_budget['error_W'])
 
     out = dict(
+        mesh_stats=mesh_stats,
         picard=picard if is_nl else None,
         eff_h_steady=local_film if is_nl else None,
         energy=dict(steady=steady_budget, worst_step=None),
@@ -1705,6 +1734,9 @@ def _run_local_submodel_pass(
     if is_nl:
         stepper = PicardStepper(net_f, base_state_f, sub_d, Q_unit_f, aux_map, idx_I, idx_B, master_board,
                                 on_accept=accepted)
+        if P is not None or stepper.fixed_matrix:
+            stepper.interior_solve = solve_interior
+            stepper.interior_projection = P
         out['transient'] = stepper.log
 
     try:
@@ -1757,6 +1789,10 @@ def _run_local_submodel_pass(
                                 B_mat=B_II, K_IB=K_IB, b_prev=theta_B_prev,
                                 b_mid=theta_B_mid, b_next=theta_B_next, A_mat=A_II,
                             )
+                            if P is not None:
+                                mesh_stats['max_transient_fine_defect_W'] = max(
+                                    mesh_stats.get('max_transient_fine_defect_W', 0.), bal_err)
+                                bal_err = lu_II.residual
                             audit_B = theta_B_mid if startup else theta_B_prev
                             budget = measure(Q_I_step, 0.5 * (audit_I + theta_I_next),
                                              0.5 * (audit_B + theta_B_next),
@@ -1904,34 +1940,44 @@ def _plans(d, ctx, margin, cell, targets):
     return [info for _, info in groups]
 
 
-def _setup_window(d, g_ctx, win_info, notes, retained):
+def _setup_window(d, g_ctx, win_info, notes, retained, cache):
     from types import SimpleNamespace
     net_g = g_ctx['net']
     notes.extend(win_info['warnings'])
     copper_seam_jump = _check_copper_seam_warning(net_g, win_info, notes)
 
-    main_topology = g_ctx.get('raster_topology')
-    if main_topology is None and g_ctx.get('gerber_layers'):
-        from pcbthermal.raster_topology import RasterTopology
-        main_topology = RasterTopology(
-            g_ctx['prob'],
-            dict(gerber_layers=g_ctx['gerber_layers'], board_box_mm=g_ctx['board_box_mm'],
-                 non_plated=g_ctx.get('non_plated', [])),
-        )
-        g_ctx['raster_topology'] = main_topology
+    window_key = tuple(win_info[k] for k in ('sub_x0', 'sub_y0', 'sub_w', 'sub_h', 'nx_f', 'ny_f')) + (
+        tuple(win_info['in_source_indices']), tuple(win_info['in_probe_indices']))
+    sub_ctx = cache.window(window_key, win_info, d, notes)
+    if sub_ctx is None:
+        start_notes = len(notes)
+        main_topology = g_ctx.get('raster_topology')
+        if main_topology is None and g_ctx.get('gerber_layers'):
+            from pcbthermal.raster_topology import RasterTopology
+            main_topology = RasterTopology(
+                g_ctx['prob'],
+                dict(gerber_layers=g_ctx['gerber_layers'], board_box_mm=g_ctx['board_box_mm'],
+                     non_plated=g_ctx.get('non_plated', [])),
+            )
+            g_ctx['raster_topology'] = main_topology
 
-    # Build local fine submodel once (reused across outer power feedback iterations!)
-    sub_ctx = _build_submodel_network(
-        d,
-        g_ctx['prob'],
-        win_info,
-        gerber_layers=g_ctx['gerber_layers'],
-        edge_outline=g_ctx['edge_outline'],
-        board_box_mm=g_ctx['board_box_mm'],
-        retained=retained,
-        notes=notes,
-        main_topology=main_topology,
-    )
+        # Build local fine submodel once (reused across outer power feedback iterations!)
+        sub_ctx = _build_submodel_network(
+            d,
+            g_ctx['prob'],
+            win_info,
+            gerber_layers=g_ctx['gerber_layers'],
+            edge_outline=g_ctx['edge_outline'],
+            board_box_mm=g_ctx['board_box_mm'],
+            retained=retained,
+            notes=notes,
+            main_topology=main_topology,
+        )
+        cache.put_window(window_key, sub_ctx, notes[start_notes:])
+    else:
+        # A different pulse duration can require a larger boundary history.
+        net = sub_ctx['net']
+        sub_ctx['estimated_bytes'] = _window_budget(net.problem, d, net.nl, net.nx, net.ny, retained)
     net_f = sub_ctx['net']
 
     base_state_f = _build_base_state(net_f, sub_ctx['d'])
@@ -1970,13 +2016,21 @@ def run_submodel(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirecti
                  outer_max_iter=6, outer_relax=.6, outer_tol_pct=.25, theta_init_global=None):
     import progress
     if d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu':
+        submodel_cache.clear()
         raise ValueError('ECU 外壳需使用整板求解或智能四叉树，不能截断外壳热路')
-    with progress.task_scope('submodel', '局部子模型 · 求解中'):
-        return _run_submodel_impl(
-            d, margin_mm=margin_mm, fine_cell_mm=fine_cell_mm, target_names=target_names,
-            bidirectional_power=bidirectional_power, outer_max_iter=outer_max_iter,
-            outer_relax=outer_relax, outer_tol_pct=outer_tol_pct, theta_init_global=theta_init_global,
-        )
+    with progress.task_scope('submodel', '局部子模型 · 求解中'), copper.parallel_rasters() as raster:
+        try:
+            result = _run_submodel_impl(
+                d, margin_mm=margin_mm, fine_cell_mm=fine_cell_mm, target_names=target_names,
+                bidirectional_power=bidirectional_power, outer_max_iter=outer_max_iter,
+                outer_relax=outer_relax, outer_tol_pct=outer_tol_pct, theta_init_global=theta_init_global,
+            )
+        except BaseException:
+            submodel_cache.clear()
+            raise
+        for row in [result, *result.get('_additional_windows', [])]:
+            row['perf']['raster'] = raster
+        return result
 
 
 def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirectional_power=True,
@@ -1989,7 +2043,8 @@ def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bid
                (margin_mm, cfg.get('flux_tol_pct', 5), cfg.get('seam_tol_K', 1))):
         raise ValueError('Invalid window margin or consistency tolerances')
     strategy = _resolve_window_strategy(cfg)
-    ctx = _prepare_global_network(d)
+    cache = submodel_cache.begin(d, _NATIVE_64 and cfg.get('reuse_cache') is True)
+    ctx = _prepare_global_network(d, cache)
     if strategy == 'full_board':
         margin_mm = max(float(ctx['w']), float(ctx['h']))
         count = 1
@@ -2024,7 +2079,7 @@ def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bid
 
         results = _solve_windows(d, ctx, margin_mm, fine_cell_mm, target_names, bidirectional_power,
                                  outer_max_iter, outer_relax, outer_tol_pct, theta_init_global,
-                                 preplanned_infos=infos, phases=phases)
+                                 preplanned_infos=infos, phases=phases, cache=cache)
         trials.append(dict(
             round=attempt + 1,
             margin_mm=round(float(margin_mm), 3),
@@ -2077,9 +2132,10 @@ def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bid
     elapsed = _time.perf_counter() - started
     cpu_s = _time.process_time() - cpu_started if cpu_started is not None else None
     for r in results:
-        perf = r['perf']
+        perf = r.setdefault('perf', {})
         perf['elapsed_ms'] = round(1000 * elapsed, 2)
         perf['phases'] = phases
+        perf['cache'] = cache.stats
         if cpu_s is not None and elapsed > 0:
             perf['mean_active_cores'] = round(cpu_s / elapsed, 2)
             perf['mkl_thread_limit'] = fvm.current_mkl_threads() if fvm.USE_PARDISO else None
@@ -2104,6 +2160,7 @@ def _solve_windows(
     theta_init_global=None,
     preplanned_infos=None,
     phases=None,
+    cache=None,
 ):
     """Run Adaptive Thermal Submodeling end-to-end and return full engineering diagnostics.
 
@@ -2114,6 +2171,8 @@ def _solve_windows(
       back to global coarse model with relaxation and divergence guard when nonlinear P(T)
       is active).
     """
+    if cache is None:
+        cache = submodel_cache.begin(d, False)
     if phases is None:
         phases = {'coarse': {}, 'local': {}}
     peak_local_bytes = 0
@@ -2130,7 +2189,7 @@ def _solve_windows(
     for info in infos:
         if windows:
             check_budget(g_ctx['prob'], d, net_g.nl, net_g.nx, net_g.ny, extra=retained)
-        windows.append(_setup_window(d, g_ctx, info, notes, retained))
+        windows.append(_setup_window(d, g_ctx, info, notes, retained, cache))
         retained += windows[-1].sub['estimated_bytes']
     indices = [i for info in infos for i in info['in_source_indices']]
 
@@ -2167,9 +2226,16 @@ def _solve_windows(
         coarse['seconds'] = coarse.get('seconds', 0.) + (_time.perf_counter() - start)
         start = _time.perf_counter()
         for w in windows:
-            with fvm.record_direct_factors(local), _linear_factors() as factor:
-                w.local = _run_local_submodel_pass(d, w.sub, b_g, w.info, w.recorder, w.coarse, w.base,
-                                                  snap_targets, linear_factor=factor)
+            mode = (d.get('submodel') or {}).get('cpu_solver', 'auto')
+            with fvm.record_direct_factors(local), _linear_factors() as fresh, \
+                    submodel_cpu.create_session(mode, local) as select:
+                def direct(a):
+                    return cache.factor(a, fresh, d.get('runMode') == 'steady')
+
+                w.local = _run_local_submodel_pass(
+                    d, w.sub, b_g, w.info, w.recorder, w.coarse, w.base, snap_targets,
+                    linear_factor=lambda a: select(a, direct), direct_factor=direct)
+
             w.local['snapshot_meta'] = snap_meta
             w.local['snap_key_marks'] = snap_key_marks
         local['seconds'] = local.get('seconds', 0.) + (_time.perf_counter() - start)
@@ -2470,6 +2536,7 @@ def _describe_window(d, g_ctx, w, notes, peak_local_bytes, peak_os_bytes, do_out
             history=outer_log,
         ),
         perf=dict(
+            mesh=local_res['mesh_stats'],
             face_worker_limit=sub_ctx['face_workers'],
             peak_python_mb=round(peak_local_bytes / (1024.0 * 1024.0), 3) if tracemalloc.is_tracing() else None,
             peak_os_mb=round(peak_os_bytes / (1024.0 * 1024.0), 3) if peak_os_bytes is not None else None,
@@ -2493,6 +2560,7 @@ def run_submodel_ui(d):
     existing 2D/3D/Charts/KPI/Export workbench plus full Phase 2A engineering diagnostics.
     """
     if d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu':
+        submodel_cache.clear()
         raise ValueError('ECU 外壳需使用整板求解或智能四叉树，不能截断外壳热路')
     import engine as _eng
     import progress
@@ -2516,6 +2584,8 @@ def _run_submodel_ui_pure(d, sub_cfg):
     if target_names is not None and len(target_names) == 0:
         target_names = None
 
+    if _NATIVE_64 and 'reuse_cache' not in sub_cfg:
+        d = dict(d, submodel=dict(sub_cfg, reuse_cache=True))
     raw = run_submodel(
         d,
         margin_mm=margin_mm,

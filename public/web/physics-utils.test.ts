@@ -34,7 +34,9 @@ import {
   findActiveTopHotspots,
   buildSourceAuditRows,
   formatPeakMemory,
+  formatSubmodelMesh,
   formatSubmodelSolver,
+  submodelDesktopOptions,
   CAUER_PRESETS,
   createCauerPackage,
   BUK7Q6R0_CAUER,
@@ -688,6 +690,26 @@ test('buildSourceAuditRows and formatPeakMemory handle available and missing sol
   assert.equal(wasmMem.scope, 'wasm_python_tracemalloc');
 });
 
+test('desktop window mesh, CPU and cache choices survive project reload independently of margin adaptation', () => {
+  const store = new StateStore();
+  const defaults = { smart_mesh: false, cpu_solver: 'auto', reuse_cache: true };
+  assert.deepEqual(submodelDesktopOptions(store.state.project.submodel), defaults);
+  store.loadProject({ submodel: { enabled: true, adaptive: true } });
+  assert.deepEqual(submodelDesktopOptions(store.state.project.submodel), defaults);
+  for (const cpu_solver of ['amgcl', 'direct']) {
+    const saved = { smart_mesh: true, cpu_solver, reuse_cache: false };
+    Object.assign(store.state.project.submodel, saved);
+    store.loadProject(JSON.parse(store.serializeProject()));
+    const sub = store.state.project.submodel;
+    assert.equal(sub.window_strategy, 'adaptive');
+    assert.deepEqual(submodelDesktopOptions(sub), saved);
+    const request = verificationRequest({ submodel: sub }, { submodel: { mesh: { dx_f_mm: 0.5, dy_f_mm: 0.5 } } }, 'mesh');
+    assert.deepEqual(submodelDesktopOptions(request.body.submodel), saved);
+  }
+  store.loadProject({ submodel: { cpu_solver: 'invalid', smart_mesh: 'false', reuse_cache: null } });
+  assert.deepEqual(submodelDesktopOptions(store.state.project.submodel), defaults);
+});
+
 test('submodel reports separate coarse and local backends, CPU use and configured limits', () => {
   assert.equal(formatSubmodelSolver({ elapsed_ms: 10 }), '');
   const phases = { coarse: { superlu: 2, seconds: 0.3 }, local: { pardiso: 9, seconds: 2.1, symbolic_reuses: 8 } };
@@ -698,6 +720,26 @@ test('submodel reports separate coarse and local backends, CPU use and configure
   const serial = formatSubmodelSolver({ phases: { coarse: phases.coarse, local: phases.coarse }, mkl_thread_limit: 4 });
   assert.ok(!serial.includes('MKL'));
   assert.ok(!formatPeakMemory({ peak_os_mb: 140, peak_python_mb: null }).summary.includes('—'));
+});
+
+test('window diagnostics distinguish accepted PCG solves, direct fallback, mesh savings and cache hits', () => {
+  assert.equal(formatSubmodelMesh({}), '');
+  assert.match(formatSubmodelMesh({ mesh: { mode: 'smart', leaves: 150, reference: 200 } }),
+    /窗内智能加密.*150 \/ 200.*25\.0%/);
+  assert.match(formatSubmodelMesh({ mesh: { mode: 'uniform', leaves: 200, reference: 200, reason: '节省不足' } }),
+    /均匀细网格.*节省不足/);
+  const native = { calls: 4, iterations: 21, warm_starts: 2, max_residual_W: 1e-10, threads: 8,
+    actual_threads: 7, team_samples: 3, min_observed_threads: 6, fallback: 'solution_rejected' };
+  const phases = { coarse: { superlu: 1 }, local: { native, pardiso: 1 } };
+  const cache = { enabled: true, global_hit: true, window_hits: 2, factor_hits: 7 };
+  const summary = formatSubmodelSolver({ phases, cache, raster: { max_workers: 4 } });
+  for (const item of ['细窗 AMGCL/PCG + MKL Pardiso', '校验通过 4 次', '迭代 21 次', '热启动 2 次',
+    '1.00e-10 W', '请求 8 线程', '末次实测 7 线程', '实测最少 6 线程', '回退到直接法（解未通过校验）', '光栅化最多 4 线程',
+    '粗板命中', '窗口命中 2 次', '因子命中 7 次']) assert.ok(summary.includes(item), summary);
+  native.calls = 0;
+  const fallback = formatSubmodelSolver({ phases, cache: { enabled: false } });
+  assert.match(fallback, /细窗 MKL Pardiso.*回退到直接法.*求解缓存已关闭/);
+  assert.doesNotMatch(fallback, /AMGCL\/PCG|校验通过|实测|缓存命中/);
 });
 
 test('BUK7Q6R0-40H fits Fig. 5 single shot at fixed mounting base and Table 6 max', () => {

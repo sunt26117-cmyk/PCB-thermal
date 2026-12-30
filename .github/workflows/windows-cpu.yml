@@ -14,6 +14,11 @@ on:
       - .github/workflows/windows-cpu.yml
       - solver/pcbthermal/cpu_policy.py
       - solver/adaptive/native_amg.py
+      - solver/submodel*.py
+      - solver/verify_submodel*.py
+      - solver/verify_raster_workers.py
+      - solver/pcbthermal/gerber/raster.py
+      - solver/pcbthermal/copper.py
       - solver/verify_large_pulse_cpu.py
       - solver/verify_border_block.py
       - desktop/amgcl/**
@@ -90,6 +95,10 @@ jobs:
       - run: python -B solver/verify_border_block.py --dll desktop/amgcl/amg_cpu.dll --coupled --large
       - run: python -B solver/verify_memory_recovery.py --dll desktop/amgcl/amg_cpu.dll --probe-only
       - run: python -B solver/verify_amg_kernel.py --dll desktop/amgcl/amg_cpu.dll
+      - name: Verify submodel caching, mesh and CPU fallback
+        env:
+          PCB_THERMAL_AMGCL_ROOT: ${{ github.workspace }}\desktop\amgcl
+        run: npm run test:submodel-desktop
       - run: python -B desktop/verify_cpu_benchmark.py
       - run: python -B desktop/verify_runtime.py
       - name: Check actual process affinity on Windows

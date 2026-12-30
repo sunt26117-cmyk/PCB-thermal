@@ -1295,6 +1295,14 @@ export function buildStarterBoardItems(wMm, hMm, layers = 2, isSampleBldc = fals
   return { sources, probes, packages, multistage };
 }
 
+export function submodelDesktopOptions(sub) {
+  return {
+    smart_mesh: sub?.smart_mesh === true,
+    cpu_solver: ['auto', 'direct', 'amgcl'].includes(sub?.cpu_solver) ? sub.cpu_solver : 'auto',
+    reuse_cache: sub?.reuse_cache !== false,
+  };
+}
+
 /**
  * Default BLDC 4-layer 3-phase bridge + shunt resistor demo project.
  * Sized for crisp 3D visualization, multi-layer heat spreading, and fast Pyodide solve.
@@ -1409,6 +1417,7 @@ export function createDefaultProject() {
     },
     submodel: {
       enabled: false,
+      ...submodelDesktopOptions(),
       window_strategy: 'fixed', // 'adaptive' | 'fixed' | 'full_board'
       margin_mm: 15,
       fine_cell_mm: 0.5,
@@ -1491,6 +1500,7 @@ export function migrateProjectV061(raw) {
   p.submodel = {
     ...base.submodel,
     ...rawSub,
+    ...submodelDesktopOptions(rawSub),
     window_strategy: windowStrategy,
     adaptive: windowStrategy === 'adaptive',
   };
@@ -1797,16 +1807,50 @@ export function buildSourceAuditRows(sources, ports) {
   });
 }
 
+export function formatSubmodelMesh(perf) {
+  const mesh = perf?.mesh;
+  if (!['smart', 'uniform'].includes(mesh?.mode)) return '';
+  const items = [mesh.mode === 'smart' ? '窗内智能加密' : '均匀细网格'];
+  if (Number.isInteger(mesh.leaves) && Number.isInteger(mesh.reference) && mesh.reference > 0) {
+    items.push(`求解自由度 / 原自由度 ${mesh.leaves} / ${mesh.reference}`);
+    if (mesh.leaves < mesh.reference) items.push(`减少 ${(100 * (1 - mesh.leaves / mesh.reference)).toFixed(1)}%`);
+  }
+  if (typeof mesh.reason === 'string' && mesh.reason) items.push(mesh.reason);
+  return items.join(' · ');
+}
+
 export function formatSubmodelSolver(perf) {
   const phases = perf?.phases;
   if (!phases?.coarse || !phases.local) return '';
   const describe = (name, phase) => {
-    const methods = [phase.pardiso > 0 && 'MKL Pardiso', phase.superlu > 0 && 'SuperLU'].filter(Boolean);
+    const methods = [phase.native?.calls > 0 && 'AMGCL/PCG', phase.pardiso > 0 && 'MKL Pardiso',
+      phase.superlu > 0 && 'SuperLU'].filter(Boolean);
     const seconds = Number.isFinite(phase.seconds) ? ` ${phase.seconds.toFixed(2)} s` : '';
     const reuse = phase.symbolic_reuses > 0 ? `，复用结构 ${Number(phase.symbolic_reuses)} 次` : '';
     return `${name} ${methods.join(' + ') || '其他'}${seconds}${reuse}`;
   };
   const items = [describe('粗板', phases.coarse), describe('细窗', phases.local)];
+  const native = phases.local.native;
+  if (native?.calls > 0) {
+    items.push(`PCG 校验通过 ${Number(native.calls)} 次`);
+    if (Number.isInteger(native.iterations)) items.push(`累计迭代 ${native.iterations} 次`);
+    if (native.warm_starts > 0) items.push(`热启动 ${Number(native.warm_starts)} 次`);
+    if (Number.isFinite(native.max_residual_W)) items.push(`最大残差 ${native.max_residual_W.toExponential(2)} W`);
+    if (native.threads > 0) items.push(`AMGCL 请求 ${Number(native.threads)} 线程`);
+    if (native.actual_threads > 0) items.push(`末次实测 ${Number(native.actual_threads)} 线程`);
+    if (native.team_samples > 1 && native.min_observed_threads > 0) {
+      items.push(`实测最少 ${Number(native.min_observed_threads)} 线程（${Number(native.team_samples)} 次采样）`);
+    }
+  }
+  if (native?.fallback) {
+    const reasons = {
+      cpu_thread_limit: '线程数受限', thread_limit_changed: '线程上限变化',
+      native_library: '运行库不可用', memory_budget: '内存预算不足', allocation: '内存分配失败',
+      solution_rejected: '解未通过校验', true_residual: '残差未达标', convergence: '未收敛',
+    };
+    const reason = Object.hasOwn(reasons, native.fallback) ? reasons[native.fallback] : native.fallback;
+    items.push(`AMGCL 回退到直接法（${reason}）`);
+  }
   if (Number.isFinite(perf.elapsed_ms) && Number.isFinite(phases.coarse.seconds) && Number.isFinite(phases.local.seconds)) {
     const rest = Math.max(0, perf.elapsed_ms / 1000 - phases.coarse.seconds - phases.local.seconds);
     items.push(`建网及其他 ${rest.toFixed(2)} s`);
@@ -1816,6 +1860,12 @@ export function formatSubmodelSolver(perf) {
     items.push(`MKL 线程上限 ${Number(perf.mkl_thread_limit)}`);
   }
   if (perf.face_worker_limit > 1) items.push(`铜层建网线程上限 ${Number(perf.face_worker_limit)}`);
+  if (perf.raster?.max_workers > 0) items.push(`光栅化最多 ${Number(perf.raster.max_workers)} 线程`);
+  const cache = perf.cache;
+  if (cache?.enabled === false) items.push('求解缓存已关闭');
+  if (cache?.enabled === true) {
+    items.push(`求解缓存：粗板${cache.global_hit ? '命中' : '未命中'}，窗口命中 ${Number(cache.window_hits)} 次，因子命中 ${Number(cache.factor_hits)} 次`);
+  }
   return items.join(' · ');
 }
 
