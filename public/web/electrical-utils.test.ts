@@ -13,6 +13,7 @@ import {
   sourcePatchResultLabel,
   highLossCandidate,
   highLossResultLabel,
+  netCoarsenResultLabel,
   variableCopperCandidate,
   bindStageArchiveOption,
   renderStageArchive,
@@ -22,6 +23,30 @@ import {
 } from './electrical-utils.js';
 import { createDefaultProject, migrateProjectV061 } from './physics-utils.js';
 import { StateStore } from './state.js';
+
+test('New projects may choose acceleration automatically. Legacy preferences and matrix choices survive reload', () => {
+  assert.equal(createDefaultElectrical().solver_policy, 'auto_fast');
+  for (const saved of [undefined, {}, {solver_policy:'unknown'}, {transient_backend:'gpu'}])
+    assert.equal(normalizeElectrical(saved).solver_policy, 'manual');
+  const p = createDefaultProject();
+  p.runMode = 'pulse';
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', {configurable:true, value:{__NATIVE_DESKTOP__:true}});
+    for (const solver of ['auto', 'direct', 'cg']) {
+      const el = serializeElectricalConfig({...p.electrical, current_A:20, thermal_mode:'smart', transient_backend:'cpu',
+        fast_pulse_cpu:true, adaptive_mesh:{solver}, ports:[5,25].map((x,i) =>
+          ({role:i?'out':'in',layer:1,x_mm:x,y_mm:5,w_mm:2,h_mm:2}))});
+      assert.equal(el.solver_policy, 'auto_fast');
+      const request = buildElectricalPayload({...p,electrical:el}, 'coupled');
+      assert.equal(request.adaptive_mesh.solver, solver);
+      assert.ok(!('solver_policy' in request));
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis,'window',previous);
+    else delete globalThis.window;
+  }
+});
 
 test('refinement rectangle clips in mm, keeps odd edges and reverses without changing contacts', () => {
   const store = new StateStore();
@@ -55,7 +80,7 @@ test('smart desktop large CPU route, explicit opt-out and optional fast 2 s step
   });
   const p = new StateStore().state.project;
   Object.assign(p, {runMode:'pulse', heat:2});
-  Object.assign(p.electrical, { action:'coupled', thermal_mode:'smart', transient_backend:'cpu', auto_time_step:true,
+  Object.assign(p.electrical, { current_A: 20, action:'coupled', thermal_mode:'smart', transient_backend:'cpu', auto_time_step:true,
     ports:[5, 25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
   const solve = (settings = {}, action = 'coupled') => buildElectricalPayload({
     ...p, electrical:{...p.electrical, ...settings}
@@ -115,7 +140,7 @@ test('AMGX opt-in is portable, cannot leak DLL paths, and never promotes a cuDSS
   const store = new StateStore();
   const p = store.state.project;
   p.runMode = 'pulse';
-  Object.assign(p.electrical, { action:'coupled', thermal_mode:'smart', transient_backend:'gpu',
+  Object.assign(p.electrical, { current_A: 20, action:'coupled', thermal_mode:'smart', transient_backend:'gpu',
     quadtree_gpu:true, quadtree_gpu_extended:true, amgx_root:'never persist this',
     ports:[5, 25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
   for (const flag of [undefined, false, 'true', 1]) {
@@ -157,7 +182,7 @@ test('smart coupled pulse experiments require explicit boolean flags and native 
   const store = new StateStore();
   const p = store.state.project;
   p.runMode = 'pulse';
-  Object.assign(p.electrical, { thermal_mode: 'smart', transient_backend: 'gpu',
+  Object.assign(p.electrical, { current_A: 20, thermal_mode: 'smart', transient_backend: 'gpu',
     ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
   for (const flag of [undefined, false, 'true', 'false', 1]) {
     const saved = serializeElectricalConfig({ ...p.electrical, auto_time_step: flag, quadtree_gpu: flag });
@@ -193,9 +218,10 @@ test('smart coupled pulse experiments require explicit boolean flags and native 
 test('Opt-in polynomial solver, GPU size fallback, rejection and sweep are scoped to the chosen action', () => {
   const store = new StateStore();
   const p = store.state.project;
+  p.electrical.current_A = 20;
   p.runMode = 'pulse';
   Object.assign(p.electrical, {
-    thermal_mode:'smart', transient_backend:'cpu',
+    solver_policy:'manual', thermal_mode:'smart', transient_backend:'cpu',
     auto_time_step:true, fast_pulse_cpu:true, cpu_chebyshev:true,
     reject_over_target:true, gpu_cpu_fallback:true,
     adaptive_mesh:{enabled:true, solver:'auto', max_extra_level:1},
@@ -234,12 +260,13 @@ test('Opt-in polynomial solver, GPU size fallback, rejection and sweep are scope
 test('enclosure Schur acceleration requires explicit native CPU opt-in and a supported fixed boundary', () => {
   const store = new StateStore();
   const p = store.state.project;
+  p.electrical.current_A = 20;
   assert.equal(p.electrical.bordered_amg_cpu, false);
   assert.equal(p.electrical.krylov_history, false);
   p.runMode = 'pulse';
   p.environment.mode = 'metal';
   Object.assign(p.electrical, {
-    thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true, bordered_amg_cpu: true,
+    solver_policy: 'manual', thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true, bordered_amg_cpu: true,
     cpu_chebyshev: true, krylov_history: true,
     ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })),
   });
@@ -298,7 +325,7 @@ test('only submitted native smart and regional coupled solves can pause, includi
   const store = new StateStore();
   const p = store.state.project;
   p.runMode = 'pulse';
-  Object.assign(p.electrical, { enabled: true, thermal_mode: 'smart', action: 'coupled',
+  Object.assign(p.electrical, { current_A: 20, enabled: true, thermal_mode: 'smart', action: 'coupled',
     ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
   const legacy = buildElectricalPayload(p);
   assert.equal(configureMeshReview(p, legacy, true), true);
@@ -369,7 +396,7 @@ test('stage archives require fresh explicit consent for a native coupled run, ev
   const store = new StateStore();
   const raw = JSON.parse(store.serializeProject());
   raw.runMode = 'pulse';
-  Object.assign(raw.electrical, { enabled: true, action: 'coupled', thermal_mode: 'smart', save_stage_data: true,
+  Object.assign(raw.electrical, { current_A: 20, enabled: true, action: 'coupled', thermal_mode: 'smart', save_stage_data: true,
     ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
   store.loadProject(raw);
   const p = store.state.project;
@@ -406,7 +433,7 @@ test('high copper loss protection is a separate CPU opt-in and preserves saved p
   const raw = JSON.parse(store.serializeProject());
   raw.files = [{ name:'top.gtl', text:'M02*' }];
   raw.runMode = 'pulse';
-  Object.assign(raw.electrical, { enabled:true, action:'coupled', thermal_mode:'smart', transient_backend:'cpu',
+  Object.assign(raw.electrical, { current_A: 20, enabled:true, action:'coupled', thermal_mode:'smart', transient_backend:'cpu',
     ports:[5,25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
   const flag = (p, action = 'coupled') => buildElectricalPayload(p, action).adaptive_mesh?.protect_high_loss;
   assert.equal(flag(raw), undefined);
@@ -449,12 +476,60 @@ test('high copper loss labels distinguish actual protection from budget fallback
     '已启用 · 2 路电网 · 17 个高铜耗像素 · 保护 23 个基础格');
 });
 
+test('net coarsening only opts in for standard desktop CPU Gerber coupling', () => {
+  const store = new StateStore();
+  const raw = JSON.parse(store.serializeProject());
+  raw.runMode = 'steady';
+  raw.files = [{ name:'top.gtl', text:'M02*' }];
+  Object.assign(raw.electrical, { current_A: 20, enabled:true, action:'coupled', thermal_mode:'smart', transient_backend:'cpu',
+    ports: [5, 25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
+  const flag = (p, action = 'coupled') => buildElectricalPayload(p, action).adaptive_mesh?.net_coarsen;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __NATIVE_DESKTOP__:true } });
+    assert.equal(flag(raw), undefined);
+    raw.electrical.adaptive_mesh.net_coarsen = 'true';
+    assert.equal(flag(raw), undefined);
+    Object.assign(raw.electrical.adaptive_mesh, { net_coarsen:true, source_edge_detail:true });
+    store.loadProject(raw);
+    const p = store.state.project;
+    const el = p.electrical;
+    const mesh = el.adaptive_mesh;
+    assert.equal(JSON.parse(store.serializeProject()).electrical.adaptive_mesh.net_coarsen, true);
+    assert.equal(flag(p), true);
+    assert.equal(flag({ ...p, runMode:'pulse' }), true);
+    assert.equal(buildElectricalPayload(p).adaptive_mesh.source_edge_detail, true);
+    assert.equal(flag({ ...p, files:[] }), undefined);
+    assert.equal(flag(p, 'ampacity'), undefined);
+    for (const option of [{ transient_backend:'gpu' }, { transient_backend:'auto' }, { thermal_mode:'board' }]) {
+      assert.equal(flag({ ...p, electrical:{ ...el, ...option } }), undefined);
+    }
+    for (const option of [{ max_level:1 }, { max_extra_level:1 }, { via_refine_indices:[0] },
+      { load_focus:true }, { load_focus:true, balanced_focus:true }, { source_patch_detail:true }]) {
+      assert.equal(flag({ ...p, electrical:{ ...el, adaptive_mesh:{ ...mesh, ...option } } }), undefined);
+    }
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{} });
+    assert.equal(flag(p), undefined);
+    assert.equal(JSON.parse(store.serializeProject()).electrical.adaptive_mesh.net_coarsen, true);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('net coarsening labels show actual merged groups or fallback details', () => {
+  assert.equal(netCoarsenResultLabel({active:'true'}), '');
+  assert.equal(netCoarsenResultLabel({active:false, reason:'已复核'}), '沿用原网格 · 已复核');
+  assert.equal(netCoarsenResultLabel({active:true, before_leaves:1500, after_leaves:1200, merged_groups:100}),
+    '已合并 · 平面叶格 1,500 → 1,200 · 100 组');
+});
+
 test('source patches round-trip as an opt-in for eligible desktop Gerber steady solves', () => {
   const store = new StateStore();
   const raw = JSON.parse(store.serializeProject());
   raw.runMode = 'steady';
   raw.files = [{ name:'top.gtl', text:'M02*' }];
-  Object.assign(raw.electrical, { enabled:true, action:'coupled', thermal_mode:'smart',
+  Object.assign(raw.electrical, { current_A: 20, enabled:true, action:'coupled', thermal_mode:'smart',
     ports: [5, 25].map((x, i) => ({ role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2 })) });
   const flag = (p, action = 'coupled') => buildElectricalPayload(p, action).adaptive_mesh?.source_patch_detail;
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -526,7 +601,7 @@ test('CPU opt-outs round-trip only as UI preferences, defaults and old projects 
   const store = new StateStore();
   const p = store.state.project;
   p.runMode = 'pulse';
-  Object.assign(p.electrical, { thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true,
+  Object.assign(p.electrical, { current_A: 20, thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true,
     ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
   setCpuOption(p.electrical, 'cpu_chebyshev', false);
   setCpuOption(p.electrical, 'bordered_amg_cpu', false);
@@ -550,8 +625,8 @@ test('temperature-dependent copper acceleration needs explicit native CPU opt-in
   p.nonlinear.enabled = true;
   p.nonlinear.copperK.enabled = true;
   p.nonlinear.copperK.level = 1;
-  Object.assign(p.electrical, { enabled:true, action:'coupled', thermal_mode:'smart',
-    transient_backend:'cpu', fast_pulse_cpu:true, fast_pulse_reference:true,
+  Object.assign(p.electrical, { current_A: 20, enabled:true, action:'coupled', thermal_mode:'smart',
+    solver_policy:'manual', transient_backend:'cpu', fast_pulse_cpu:true, fast_pulse_reference:true,
     ports:[5,25].map((x,i) => ({role:i ? 'out' : 'in', layer:1, x_mm:x, y_mm:5, w_mm:2, h_mm:2})) });
   const el = p.electrical;
   assert.equal(el.variable_copper_amg, false);
@@ -628,7 +703,7 @@ test('CPU initial guess reuse only applies to native CPU smart coupled pulses', 
   p.sources = [];
   p.electrical.fast_pulse_reference = true;
   p.runMode = 'pulse';
-  Object.assign(p.electrical, { thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true,
+  Object.assign(p.electrical, { current_A: 20, thermal_mode: 'smart', transient_backend: 'cpu', fast_pulse_cpu: true,
     ports: [5, 25].map((x, i) => ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
   const project = migrateProjectV061(JSON.parse(store.serializeProject()));
   const solve = (action = 'coupled') => buildElectricalPayload(project, action);
@@ -679,6 +754,7 @@ test('CPU initial guess reuse only applies to native CPU smart coupled pulses', 
 test('electrical mesh policy survives project round trips and matches both solve actions', () => {
   const store = new StateStore();
   const p = store.state.project;
+  p.electrical.current_A = 20;
   assert.equal(p.electrical.thermal_mode, 'board');
   assert.equal(p.electrical.transient_backend, 'auto');
   assert.equal(normalizeElectrical({ enabled: true }).transient_backend, 'cpu');
@@ -763,7 +839,7 @@ test('revalidateElectricalPorts prunes out-of-bounds, invalid-layer, or invalida
 
 test('buildElectricalPayload enforces physical contact areas for solve and split share sum = 1', () => {
   const proj = createDefaultProject();
-  proj.electrical.enabled = true;
+  Object.assign(proj.electrical, { enabled: true, current_A: 20 });
   proj.electrical.ports = [
     { name: 'IN', role: 'in', mode: 'point', layer: 1, x_mm: 5, y_mm: 5, w_mm: 0, h_mm: 0, via_index: null, share: null },
     { name: 'OUT', role: 'out', mode: 'rect', layer: 1, x_mm: 30, y_mm: 5, w_mm: 2, h_mm: 4, via_index: null, share: null },

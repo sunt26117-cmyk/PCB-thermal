@@ -154,6 +154,10 @@ def _channel(lines, i, row, original, ladder, compare):
     if shunt:
         tap = before if row.get('filter_cap_side') == 'source' else after
         lines.append(f'Cboard{i} {tap} 0 {shunt*1e-12:.17g}')
+    if 'filter_extra_pF' in row:
+        extra = number(row, 'filter_extra_pF', 0., 1e7)
+        tap = after if row['filter_cap_side'] == 'source' else before
+        lines.append(f'Cextra{i} {tap} 0 {extra*1e-12:.17g}')
     tap = after
     for k, part in enumerate(ladder):
         tap = _part(lines, f'x{i}_{k}', part, tap)

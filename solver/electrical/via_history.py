@@ -41,7 +41,8 @@ class Recorder:
     def sample(self, state, t, ambient, current, heating, initial=False):
         rows = self.data['samples']
         require(len(rows)<self.cap, '过孔历史超过内存限额，请减少所选孔数或采样步数')
-        currents = (self.circuit._currents(current) if hasattr(self.circuit,'members') else [current])
+        currents = (self.circuit._currents(current) if hasattr(self.circuit, 'members')
+                    else [current * getattr(self.circuit, 'factor_at_time', 1.)])
         out = []
         cold = {}
         for index,m,c,k,n,edges,nrim,mapping in self.probes:

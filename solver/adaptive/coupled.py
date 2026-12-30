@@ -407,9 +407,41 @@ def mesh_costs(problem, d, circuit, info):
     return layers, per_node, path_count, overhead
 
 
+def _choose_fast(d, net, meta, matrix, border, cg_ok):
+    from .auto_solver import choose
+    plan = choose(d, net, matrix, border, cg_ok=cg_ok, direct_ok=not net.iterative)
+    meta['auto_plan'] = plan
+    if not plan['routes']:
+        return False
+    first = plan['routes'][0]
+    net.auto_cudss = first == 'cudss'
+    net.auto_gpu_backup = 'cudss' in plan['routes'][1:]
+    net.auto_native = any(route in ('amgcl', 'schur', 'block_pcg') for route in plan['routes'])
+    net.auto_direct_retry = first == 'direct' and cg_ok
+    if net.auto_direct_retry:
+        net.auto_solver_meta = meta
+    if plan.get('cpu_skip'):
+        meta['auto_cpu_skip'] = plan['cpu_skip']
+    else:
+        meta.pop('auto_cpu_skip', None)
+    net.auto_cpu_skip = meta.get('auto_cpu_skip')
+    if first in ('direct', 'cpu_cg'):
+        return False
+    net.iterative, net.factor = True, JacobiCG
+    meta.update(solver='cg', auto_reason='auto_' + first)
+    return True
+
+
 def select_enclosure_cpu(d, context, matrix, border):
     """Finish an auto decision deferred until enclosure rows have been assembled."""
     net = context['net']
+    if getattr(net, 'auto_pending', False):
+        net.auto_pending = False
+        meta = context['info']['adaptive_mesh']
+        if not _choose_fast(d, net, meta, matrix, border, True):
+            return False
+        context['info']['estimated_bytes'] = context['estimate'] = meta['estimated_cg_bytes']
+        return True
     if (getattr(net, 'auto_cpu_skip', None) != 'macro_nodes' or net.iterative
             or not border or not (net.boundary.variable or net.boundary.law is not None)):
         return False
@@ -504,7 +536,20 @@ def prepare(problem, d, circuit, info, artwork):
         elif level == 0:
             protection.update(reason='普通细化等级为零，整板已不粗于基础格')
         protect = 'reason' not in protection
-    power = [] if cfg.get('load_focus') is True or protect else None
+    merge = cfg.get('net_coarsen') is True
+    if merge:
+        merge_status = meta['net_coarsen'] = dict(active=False)
+        if not (d.get('files') and el.get('action', 'coupled') == 'coupled'
+                and el.get('thermal_mode') == 'smart' and el.get('transient_backend', 'cpu') == 'cpu'
+                and d['runMode'] in ('steady', 'pulse') and level == max_extra == 2):
+            merge_status.update(reason='铜边合并仅支持标准双级 CPU 智能电热耦合及 Gerber')
+        elif (via_targets or cfg.get('load_focus') or cfg.get('balanced_focus')
+                or cfg.get('source_patch_detail') or cfg.get('aggregate_steady')
+                or cfg.get('region_mm') or (d.get('ecu') or {}).get('enabled')
+                or radius > 4*fine):
+            merge_status.update(reason='保留手动、局部细化或其他网格策略')
+        merge = 'reason' not in merge_status
+    power = [] if cfg.get('load_focus') is True or protect or merge else None
     patch_hot = []
     if cfg.get('source_patch_detail') is True and not hasattr(circuit, 'members'):
         seeds = _hotspots(circuit, board.ambient, fine, power, patch_hot)
@@ -592,10 +637,14 @@ def prepare(problem, d, circuit, info, artwork):
     ratio = n / ref_nodes if ref_nodes > 0 else 1.0
     factor = 1.3 if d['runMode'] == 'pulse' else 1.
     via_cells = memory.via_cells(problem, float(mesh.pitch.min()*1000))
-    direct = memory.estimate_bytes('fvm', n+path_count, cells, factor=factor,
-                                   via_footprint_cells=via_cells) + overhead + n*per_node
     dynamic_blocks = len({owner for owner, *_ in pads if owner is not None})
-    direct += 24*n*(3*enclosed + dynamic_blocks)
+
+    def direct_estimate(rows, leaves):
+        return (memory.estimate_bytes('fvm', rows+path_count, leaves, factor=factor,
+                                      via_footprint_cells=via_cells) + overhead + rows*per_node
+                + 24*rows*(3*enclosed + dynamic_blocks))
+
+    direct = direct_estimate(n, cells)
     # The regular Network stores dense node layers; only the unused laminate
     # rows are dropped at factorisation time.  Budget the dense arrays that are
     # built first, exactly as the non-adaptive engine does after Network.__init__.
@@ -628,10 +677,29 @@ def prepare(problem, d, circuit, info, artwork):
             info.setdefault('notes', []).append('大板智能网格热节点少于规则细网格，保留自动时间步')
         else:
             meta.update(reason='dense_refinement', budget_checks=budget_checks)
+            if merge:
+                merge_status.update(reason='加密区域过密，已回退至整板细网格')
             for feature in ('load_focus', 'source_edge_detail', 'source_patch_detail', 'protect_high_loss'):
                 if meta.get(feature, {}).get('active'):
                     meta[feature].update(active=False, reason='加密区域过密，已回退至整板细网格')
             return None, meta
+    # Keep the existing tree vs. regular-grid decision independent of this
+    # option. Only reprice the successfully contracted tree for factorization.
+    if merge:
+        from .net_coarsen import coarsen
+        start_merge = perf_counter()
+        try:
+            mesh = coarsen(problem, mesh, circuit, d, artwork, boxes, seeds, power, merge_status)
+        except (ValueError, MemoryError) as exc:
+            merge_status.update(active=False, reason=str(exc) or '铜边合并预算不足，保留原网格')
+        merge_status['elapsed_s'] = perf_counter()-start_merge
+        if merge_status['active']:
+            cells = len(mesh.size)
+            n = cells*layers
+            direct = direct_estimate(n, cells)
+            cg_est = memory.baseline_bytes()+overhead+(n+path_count)*per_node+1024*cells
+            meta.update(candidate_nodes=n, dof_ratio=n/ref_nodes if ref_nodes else 1., estimated_direct_bytes=int(direct))
+        stage('net_coarsen', '核对合并后的热网格与内存预算')
     # Guard 3: pre-direct-factorization memory check; auto-fallback to CG on pressure.
     ok_dir, info_dir = memory.check_desktop_budget('pre_direct_factor', direct)
     budget_checks.append(info_dir)
@@ -656,7 +724,15 @@ def prepare(problem, d, circuit, info, artwork):
         meta['aggregate_steady'] = net.aggregate_steady
         if not net.aggregate_steady:
             meta['aggregation_reason'] = 'requires_fixed_bare_steady_cg'
-    if (not iterative and solver == 'auto' and cg_est < limit and el.get('large_board_cpu') is True
+    from .auto_solver import requested as auto_requested
+    automatic = auto_requested(d)
+    if automatic:
+        # Air, wall and package rows do not exist yet. Do not select a GPU
+        # or a bordered preconditioner from the board-only dimensions.
+        net.auto_pending = (cg_est < limit and d['runMode'] == 'pulse' and enclosed and not dynamic_blocks)
+        if net.auto_pending:
+            meta['auto_cpu_skip'] = 'macro_nodes'
+    elif (not iterative and solver == 'auto' and cg_est < limit and el.get('large_board_cpu') is True
             and not enclosed and not path_count and not dynamic_blocks):
         # Restored CPU projects need not have the older fast_pulse_cpu switch
         # set. Prefer the reusable native hierarchy only after the real matrix
@@ -675,6 +751,9 @@ def prepare(problem, d, circuit, info, artwork):
         net.auto_cpu_skip = meta['auto_cpu_skip']
     stage('assembly', '映射边界与器件热源')
     net.attach_boundary(d, pads)
+    if automatic and not enclosed and not path_count and not d.get('packages') and not dynamic_blocks:
+        if _choose_fast(d, net, meta, net.K, 0, cg_est < limit):
+            estimate = cg_est
     if net.aggregate_steady:
         meta['anchors_preserved'] = net.anchors_preserved
         if net.boundary.enclosed or net.boundary.variable or net.boundary.law is not None:

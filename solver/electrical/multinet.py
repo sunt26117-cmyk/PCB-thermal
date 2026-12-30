@@ -11,15 +11,15 @@ from .topology import encoded, number, require
 def build_circuit(topo, cfg):
     extra = cfg.get('additional_networks', [])
     require(isinstance(extra, list) and len(extra) <= 7, '最多支持 8 路独立网络')
-    if not extra:
-        require(cfg.get('current_profile', []) == [], '独立电流曲线需要多个网络')
-    elif cfg.get('action') == 'ampacity':
+    if extra and cfg.get('action') == 'ampacity':
         search = cfg.get('search')
         require(isinstance(search, dict) and search.get('fixed_ratio') is True,
                 '多网络载流反推需明确按各路标称电流固定比例缩放')
         require(all(isinstance(r, dict) and type(r.get('current_A')) in (int, float)
                     for r in [cfg, *extra]), '多网络载流反推需明确各路标称电流')
-    names = ['主网络']
+    first = str(cfg.get('name') or '').strip() or '主网络'
+    require(len(first) <= 64, '网络名称最多 64 字符')
+    names = [first]
     configs = [cfg]
     for pos, row in enumerate(extra, 2):
         require(isinstance(row, dict), '附加网络格式无效')
@@ -27,7 +27,7 @@ def build_circuit(topo, cfg):
         require(name not in names and len(name) <= 64, '网络名请勿重复或超过 64 字符')
         names.append(name)
         amps = number(row.get('current_A', 0), 1e-9, 1e6, name+' 入口电流')
-        configs.append(dict(cfg, current_A=amps, ports=row.get('ports'),
+        configs.append(dict(cfg, name=name, current_A=amps, ports=row.get('ports'),
                             current_profile=row.get('current_profile', []),
                             return_mode=row.get('return_mode', 'shared')))
     seen = {}
@@ -50,8 +50,66 @@ def build_circuit(topo, cfg):
     ok, _ = memory.check_desktop_budget('pre_circuit', required)
     require(ok and required < memory.limit_bytes(), '电路网络组装超出桌面内存预算')
     if not extra:
+        if cfg.get('current_profile', []) != []:
+            return ProfiledCircuit(topo, cfg)
         return Circuit(topo, cfg)
     return NetworkGroup(topo, names, configs)
+
+
+def _schedule(data, cfg, names, raw):
+    """Validate all networks against one clock before any thermal solve."""
+    if all(p == [] for p in raw):
+        return [], []
+    require(data.get('runMode') == 'pulse' and cfg.get('action', 'coupled') in ('coupled', 'ampacity'),
+            '独立电流曲线仅适用于单脉冲电热耦合或载流反推')
+    heat = float(data['heat'])
+    changes, profiles = set(), []
+    for name, points in zip(names, raw):
+        require(isinstance(points, list) and len(points) <= 17, name+' 电流曲线最多 17 段')
+        times, factors = [], []
+        for point in points:
+            require(isinstance(point, dict) and type(point.get('time_s')) in (int, float)
+                    and type(point.get('scale')) in (int, float), name+' 电流曲线格式无效')
+            t = point['time_s']
+            require((t > times[-1] if times else t == 0) and t < heat,
+                    name+' 电流曲线需从 0 s 递增且早于加热结束')
+            times.append(t)
+            factors.append(number(point['scale'], 0., 1., name+' 电流倍率'))
+        require(not factors or any(factors), name+' 电流曲线不能始终关断')
+        changes.update(times[1:])
+        profiles.append((times or [0.], factors or [1.]))
+    switches = sorted(changes)
+    require(len(changes) <= 16, '各路电流切换时刻合计最多 16 个')
+    edges = [0., *switches, heat]
+    require(all(b-a >= max(1e-9, heat*1e-12) for a, b in zip(edges, edges[1:])),
+            '电流曲线切换时刻过密')
+    return switches, profiles
+
+
+class ProfiledCircuit(Circuit):
+    """Keep a single network's native geometry, reports and ampacity search."""
+
+    def configure_pulse(self, data):
+        self.profile_times, (self.profile,) = _schedule(
+            data, self.cfg, [self.cfg.get('name') or '网络 1'], [self.cfg['current_profile']])
+        self.set_profile_time(0.)
+
+    def set_profile_time(self, t):
+        times, factors = self.profile
+        self.factor_at_time = factors[bisect_right(times, t)-1]
+
+    def load(self, current, theta, ambient):
+        return super().load(current*self.factor_at_time, theta, ambient)
+
+    def drop_mv(self, current):
+        # Circuit.probe_drop calls load() and drop_mv() with the same nominal I.
+        return super().drop_mv(current*self.factor_at_time)
+
+    def report(self, current, temperatures, maps, thermal_ctx=None):
+        amps = current*self.factor_at_time
+        out = super().report(amps, temperatures, maps, thermal_ctx=thermal_ctx)
+        out.update(current_A=amps, rated_A=current, current_profile=self.cfg['current_profile'])
+        return out
 
 
 class NetworkGroup:
@@ -88,31 +146,7 @@ class NetworkGroup:
 
     def configure_pulse(self, data):
         raw = [c.cfg.get('current_profile', []) for c in self.members]
-        if all(p == [] for p in raw):
-            return
-        require(data.get('runMode') == 'pulse' and self.cfg.get('action', 'coupled') in ('coupled', 'ampacity'),
-                '独立电流曲线仅适用于单脉冲电热耦合或载流反推')
-        heat = float(data['heat'])
-        changes = set()
-        for name, points in zip(self.names, raw):
-            require(isinstance(points, list) and len(points) <= 17, name+' 电流曲线最多 17 段')
-            times, factors = [], []
-            for point in points:
-                require(isinstance(point, dict) and type(point.get('time_s')) in (int, float)
-                        and type(point.get('scale')) in (int, float), name+' 电流曲线格式无效')
-                t = point['time_s']
-                require((t > times[-1] if times else t == 0) and t < heat,
-                        name+' 电流曲线需从 0 s 递增且早于加热结束')
-                times.append(t)
-                factors.append(number(point['scale'], 0., 1., name+' 电流倍率'))
-            require(not factors or any(factors), name+' 电流曲线不能始终关断')
-            changes.update(times[1:])
-            self.profiles.append((times or [0.], factors or [1.]))
-        self.profile_times = sorted(changes)
-        require(len(changes) <= 16, '各路电流切换时刻合计最多 16 个')
-        edges = [0., *self.profile_times, heat]
-        require(all(b-a >= max(1e-9, heat*1e-12) for a, b in zip(edges, edges[1:])),
-                '电流曲线切换时刻过密')
+        self.profile_times, self.profiles = _schedule(data, self.cfg, self.names, raw)
         self.set_profile_time(0.)
 
     def set_profile_time(self, t):

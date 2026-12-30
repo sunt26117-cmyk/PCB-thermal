@@ -1,0 +1,265 @@
+{
+  "fixture": "verify_adaptive_memory.payload(board=False), 160 x 120 mm, four 35 um Cu layers, 2 A, 0.025 W, 25.02 C event, high precision locator. Independent fresh process per run. Selection tuned between groups.",
+  "gpu": "RTX 5060 Laptop GPU",
+  "repeats": 3,
+  "runs": [
+    {
+      "cell_mm": 1.6,
+      "pulse_s": 0.008,
+      "cpu": [
+        {
+          "elapsed_s": 4.314010600006441,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.033912510539697,
+          "first_s": 0.004666248554544525,
+          "drop_mV": 14.644796074828351,
+          "copper_W": 0.029289592149778654,
+          "gpu_calls": 0,
+          "native_calls": 18,
+          "native_main_threads": 8
+        },
+        {
+          "elapsed_s": 4.273659900005441,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.033912510539697,
+          "first_s": 0.004666248554544525,
+          "drop_mV": 14.644796074828351,
+          "copper_W": 0.029289592149778654,
+          "gpu_calls": 0,
+          "native_calls": 18,
+          "native_main_threads": 8
+        },
+        {
+          "elapsed_s": 4.919050700002117,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.033912510539697,
+          "first_s": 0.004666248554544525,
+          "drop_mV": 14.644796074828351,
+          "copper_W": 0.029289592149778654,
+          "gpu_calls": 0,
+          "native_calls": 18,
+          "native_main_threads": 8
+        }
+      ],
+      "gpu": [
+        {
+          "elapsed_s": 6.056655899999896,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.033912510539697,
+          "first_s": 0.004666248554544525,
+          "drop_mV": 14.644796074825864,
+          "copper_W": 0.0292895921497687,
+          "gpu_calls": 28,
+          "native_calls": 0,
+          "native_main_threads": null
+        },
+        {
+          "elapsed_s": 5.1080617000116035,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.033912510539697,
+          "first_s": 0.004666248554544525,
+          "drop_mV": 14.644796074828745,
+          "copper_W": 0.02928959214978023,
+          "gpu_calls": 28,
+          "native_calls": 0,
+          "native_main_threads": null
+        },
+        {
+          "elapsed_s": 5.334685800014995,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.033912510539697,
+          "first_s": 0.004666248554544525,
+          "drop_mV": 14.644796074830191,
+          "copper_W": 0.02928959214978601,
+          "gpu_calls": 28,
+          "native_calls": 0,
+          "native_main_threads": null
+        }
+      ],
+      "cpu_median_s": 4.314010600006441,
+      "gpu_median_s": 5.334685800014995,
+      "spread_peak_C": 0.0,
+      "spread_first_s": 0.0,
+      "spread_drop_mV": 4.32720526077901e-12,
+      "spread_copper_W": 1.730907084329658e-14
+    },
+    {
+      "cell_mm": 1.6,
+      "pulse_s": 2,
+      "cpu": [
+        {
+          "elapsed_s": 8.72437149999314,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.61350822606622,
+          "first_s": 0.0046644115641460105,
+          "drop_mV": 14.650278346970733,
+          "copper_W": 0.029300556694148095,
+          "gpu_calls": 0,
+          "native_calls": 178,
+          "native_main_threads": 8
+        },
+        {
+          "elapsed_s": 9.486976699990919,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.61350822606622,
+          "first_s": 0.0046644115641460105,
+          "drop_mV": 14.650278346970733,
+          "copper_W": 0.029300556694148095,
+          "gpu_calls": 0,
+          "native_calls": 178,
+          "native_main_threads": 8
+        },
+        {
+          "elapsed_s": 7.791515899996739,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.61350822606622,
+          "first_s": 0.0046644115641460105,
+          "drop_mV": 14.650278346970733,
+          "copper_W": 0.029300556694148095,
+          "gpu_calls": 0,
+          "native_calls": 178,
+          "native_main_threads": 8
+        }
+      ],
+      "gpu": [
+        {
+          "elapsed_s": 11.14803040001425,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.613508226066223,
+          "first_s": 0.004664411564146125,
+          "drop_mV": 14.650278346970035,
+          "copper_W": 0.029300556694145306,
+          "gpu_calls": 204,
+          "native_calls": 0,
+          "native_main_threads": null
+        },
+        {
+          "elapsed_s": 9.055133800022304,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.613508226066227,
+          "first_s": 0.004664411564146125,
+          "drop_mV": 14.650278346970714,
+          "copper_W": 0.02930055669414802,
+          "gpu_calls": 204,
+          "native_calls": 0,
+          "native_main_threads": null
+        },
+        {
+          "elapsed_s": 9.338635299995076,
+          "board_nodes": 109662,
+          "nnz": 748958,
+          "peak_C": 25.613508226066216,
+          "first_s": 0.004664411564146125,
+          "drop_mV": 14.650278346964177,
+          "copper_W": 0.029300556694121873,
+          "gpu_calls": 204,
+          "native_calls": 0,
+          "native_main_threads": null
+        }
+      ],
+      "cpu_median_s": 8.72437149999314,
+      "gpu_median_s": 9.338635299995076,
+      "spread_peak_C": 1.0658141036401503e-14,
+      "spread_first_s": 1.1449174941446927e-16,
+      "spread_drop_mV": 6.5565330942263245e-12,
+      "spread_copper_W": 2.6222080062865416e-14
+    },
+    {
+      "cell_mm": 0.8,
+      "pulse_s": 2,
+      "cpu": [
+        {
+          "elapsed_s": 32.849193100002594,
+          "board_nodes": 322392,
+          "nnz": 2191400,
+          "peak_C": 25.611943420748272,
+          "first_s": 0.004660917140561245,
+          "drop_mV": 14.650225939907477,
+          "copper_W": 0.029300451879619285,
+          "gpu_calls": 0,
+          "native_calls": 178,
+          "native_main_threads": 8
+        },
+        {
+          "elapsed_s": 33.15558580000652,
+          "board_nodes": 322392,
+          "nnz": 2191400,
+          "peak_C": 25.611943420748272,
+          "first_s": 0.004660917140561245,
+          "drop_mV": 14.650225939907477,
+          "copper_W": 0.029300451879619285,
+          "gpu_calls": 0,
+          "native_calls": 178,
+          "native_main_threads": 8
+        },
+        {
+          "elapsed_s": 33.383218300004955,
+          "board_nodes": 322392,
+          "nnz": 2191400,
+          "peak_C": 25.611943420748272,
+          "first_s": 0.004660917140561245,
+          "drop_mV": 14.650225939907477,
+          "copper_W": 0.029300451879619285,
+          "gpu_calls": 0,
+          "native_calls": 178,
+          "native_main_threads": 8
+        }
+      ],
+      "gpu": [
+        {
+          "elapsed_s": 31.72257620000164,
+          "board_nodes": 322392,
+          "nnz": 2191400,
+          "peak_C": 25.61194342074826,
+          "first_s": 0.004660917140561245,
+          "drop_mV": 14.650225939907402,
+          "copper_W": 0.029300451879618983,
+          "gpu_calls": 204,
+          "native_calls": 0,
+          "native_main_threads": null
+        },
+        {
+          "elapsed_s": 31.796059299987974,
+          "board_nodes": 322392,
+          "nnz": 2191400,
+          "peak_C": 25.611943420748265,
+          "first_s": 0.004660917140561245,
+          "drop_mV": 14.65022593989892,
+          "copper_W": 0.029300451879585056,
+          "gpu_calls": 204,
+          "native_calls": 0,
+          "native_main_threads": null
+        },
+        {
+          "elapsed_s": 32.09332479999284,
+          "board_nodes": 322392,
+          "nnz": 2191400,
+          "peak_C": 25.611943420748236,
+          "first_s": 0.004660917140561245,
+          "drop_mV": 14.650225939899169,
+          "copper_W": 0.029300451879586045,
+          "gpu_calls": 204,
+          "native_calls": 0,
+          "native_main_threads": null
+        }
+      ],
+      "cpu_median_s": 33.15558580000652,
+      "gpu_median_s": 31.796059299987974,
+      "spread_peak_C": 3.552713678800501e-14,
+      "spread_first_s": 0.0,
+      "spread_drop_mV": 8.556710895391006e-12,
+      "spread_copper_W": 3.422956362797436e-14
+    }
+  ]
+}

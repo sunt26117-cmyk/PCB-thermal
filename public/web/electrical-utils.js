@@ -14,10 +14,12 @@ export function createDefaultElectrical() {
   return {
     enabled: false,
     action: 'coupled', // 'pick' | 'dc' | 'coupled' | 'ampacity'
-    current_A: 20,
+    name: '网络 1',
+    current_A: null,
     temperature_C: 25,
     thermal_mode: 'board',
     pause_after_mesh: false,
+    solver_policy: 'auto_fast',
     transient_backend: 'auto',
     auto_time_step: false,
     fast_auto_step: false,
@@ -92,6 +94,7 @@ function normalizePorts(ports) {
             w_mm: mode === 'rect' ? wMm : 0,
             h_mm: mode === 'rect' ? hMm : 0,
             via_index: isVia ? Math.max(0, Math.round(Number(p.via_index))) : null,
+            ...(p.outlet_A != null && { outlet_A: readCurrent(p.outlet_A, '出口') }),
             share: p.share != null && Number.isFinite(Number(p.share)) ? Number(p.share) : null,
           };
         })
@@ -100,6 +103,29 @@ function normalizePorts(ports) {
 
 export function activeNetwork(el, index) {
   return el?.additional_networks?.[index-1] ?? el;
+}
+
+// A draft may be saved or previewed before its excitation is known.
+function readCurrent(value, name) {
+  if (value == null) return null;
+  if (typeof value === 'string') {
+    if (!value.trim()) return null;
+    if (/^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(value.trim())) value = Number(value);
+  }
+  if (!Number.isFinite(value) || value < 1e-9 || value > 1e6)
+    throw Error(`${name} 的电流必须在 1e-9 至 1e6 A 之间`);
+  return value;
+}
+
+function returnModeFor(mode) {
+  return ['split', 'amps'].includes(mode) ? mode : 'shared';
+}
+
+export function networkCurrent(net) {
+  if (net.return_mode !== 'amps') return net.current_A ?? null;
+  const outlets = net.ports.filter(p => p.role === 'out');
+  if (!outlets.length || outlets.some(p => !Number.isFinite(p.outlet_A) || p.outlet_A <= 0)) return null;
+  return outlets.reduce((amps, p) => amps + p.outlet_A, 0);
 }
 
 function profileFields(net, name) {
@@ -114,17 +140,30 @@ function profileFields(net, name) {
   }) };
 }
 
-function validateProfiles(project, el, action) {
+// Preserve the physical split when applying a total-current table after typing outlet amps.
+export function setReturnMode(net, mode) {
+  if (mode === 'amps' && net.current_profile?.length) throw Error('请先清空本路电流表');
+  const total = networkCurrent(net);
+  if (net.return_mode === 'amps' && mode === 'split') {
+    if (!total) throw Error('请填全出口电流再转换份额，或切换至自动分流');
+    for (const p of net.ports) if (p.role === 'out') p.share = p.outlet_A / total;
+  }
+  net.return_mode = mode;
+  net.current_A = networkCurrent({ ...net, current_A: total });
+}
+
+export function validateProfiles(project, el, action) {
   const nets = [el, ...el.additional_networks];
   if (!nets.some(n => n.current_profile)) return;
-  if (nets.length < 2 || project.runMode !== 'pulse' || !['coupled','ampacity'].includes(action))
-    throw Error('独立电流曲线仅适用于多网络单脉冲耦合或反推，请切换工况或清空曲线');
+  if (project.runMode !== 'pulse' || !['coupled','ampacity'].includes(action))
+    throw Error('电流表仅适用于单脉冲电热耦合或反推，请切换工况或清空曲线');
   const heat = Number(project.heat);
   const edges = new Set([0, heat]);
   for (const n of nets) {
     const points = n.current_profile;
     if (!points) continue;
-    const name = n.name || '主网络';
+    const name = n.name || '网络 1';
+    if (n.return_mode === 'amps') throw Error(`${name} 已指定出口安培数，请选等电位或固定份额后再使用电流表`);
     if (!points.some(p => p.scale > 0)) throw Error(`${name} 电流曲线不能始终关断`);
     points.forEach(({time_s:t}, i) => {
       if (!(t < heat && (i ? t > points[i-1].time_s : t === 0)))
@@ -151,12 +190,12 @@ export function setCpuOption(el, key, checked) {
 
 export function normalizeElectrical(raw) {
   const base = createDefaultElectrical();
-  if (!raw || typeof raw !== 'object') return { ...base, thermal_mode: 'legacy' };
+  if (!raw || typeof raw !== 'object') return { ...base, thermal_mode: 'legacy', solver_policy: 'manual' };
   const mode = raw.thermal_mode ?? 'legacy';
   const off = Array.isArray(raw.cpu_opt_out) ? cpuOptions.filter(name => raw.cpu_opt_out.includes(name)) : [];
   if (!['legacy', 'board', 'smart', 'region', 'full_fine'].includes(mode)) throw Error('未知电热网格模式');
   const action = ['pick', 'dc', 'coupled', 'ampacity'].includes(raw.action) ? raw.action : base.action;
-  const returnMode = raw.return_mode === 'split' ? 'split' : 'shared';
+  const returnMode = returnModeFor(raw.return_mode);
   const eventMode = ['fast', 'engineering', 'high', 'off'].includes(raw.event_mode)
     ? raw.event_mode
     : base.event_mode;
@@ -164,19 +203,25 @@ export function normalizeElectrical(raw) {
   const ports = normalizePorts(raw.ports);
   const extra = raw.additional_networks ?? [];
   if (!Array.isArray(extra) || extra.length > 7) throw Error('同算最多支持 8 个网络');
-  const used = new Set(['主网络']);
+  let first = String(raw.name ?? '').trim();
+  if (!first) {
+    const reserved = new Set(extra.map(n => String(n?.name ?? '').trim()));
+    let i = 1;
+    while (reserved.has(`网络 ${i}`)) i++;
+    first = `网络 ${i}`;
+  }
+  if (first.length > 64) throw Error('网络名称最长为 64 个字符');
+  const used = new Set([first]);
+  if (!raw.name) used.add('主网络'); // Legacy projects reserved this label for rail one.
   const additional_networks = extra.map((net,i) => {
     const name = String(net?.name ?? '').trim() || `网络 ${i+2}`;
     if (name.length > 64 || used.has(name)) throw Error('网络名称不能重复，且最长为 64 个字符');
     used.add(name);
-    const current_A = Number(net?.current_A);
-    if (!(Number.isFinite(net.current_A) && current_A >= 1e-9 && current_A <= 1e6)) throw Error(`${name} 的电流必须在 1e-9 至 1e6 A 之间`);
-    return { name, current_A, return_mode: net.return_mode === 'split' ? 'split' : 'shared',
-      ...profileFields(net, name),
-      ports: normalizePorts(net.ports) };
+    const ports = normalizePorts(net?.ports);
+    const return_mode = returnModeFor(net?.return_mode);
+    const current_A = readCurrent(networkCurrent({ports, return_mode, current_A:net?.current_A}), name);
+    return { name, current_A, return_mode, ...profileFields(net, name), ports };
   });
-  if (extra.length && !(Number.isFinite(raw.current_A) && raw.current_A >= 1e-9 && raw.current_A <= 1e6))
-    throw Error('多网络需明确主网络标称电流');
   const rects = Array.isArray(raw.rects)
     ? raw.rects
         .filter((r) => r && typeof r === 'object')
@@ -205,6 +250,8 @@ export function normalizeElectrical(raw) {
   return {
     enabled: Boolean(raw.enabled),
     thermal_mode: mode,
+    // Saved projects predate the automatic policy. Keep their hardware choices.
+    solver_policy: raw.solver_policy === 'auto_fast' ? 'auto_fast' : 'manual',
     pause_after_mesh: raw.pause_after_mesh === true,
     transient_backend: ['cpu', 'auto', 'gpu'].includes(raw.transient_backend) ? raw.transient_backend : 'cpu',
     ...(off.length && { cpu_opt_out: off }),
@@ -237,6 +284,7 @@ export function normalizeElectrical(raw) {
         && { balanced_focus: true }),
       ...(raw.adaptive_mesh?.source_edge_detail === true && { source_edge_detail: true }),
       ...(raw.adaptive_mesh?.source_patch_detail === true && { source_patch_detail: true }),
+      ...(raw.adaptive_mesh?.net_coarsen === true && { net_coarsen: true }),
       ...(['auto','cg','direct'].includes(raw.adaptive_mesh?.solver) && {solver:raw.adaptive_mesh.solver}),
       ...(Number.isInteger(raw.adaptive_mesh?.max_extra_level) &&
          {max_extra_level: Math.max(0, Math.min(2, raw.adaptive_mesh.max_extra_level))}),
@@ -247,8 +295,9 @@ export function normalizeElectrical(raw) {
         : {}),
     },
     action,
-    current_A: extra.length ? raw.current_A : Math.max(1e-6, finiteOr(raw.current_A, base.current_A)),
-    ...profileFields(raw, '主网络'),
+    name: first,
+    current_A: readCurrent(networkCurrent({ports, return_mode:returnMode, current_A:raw.current_A}), first),
+    ...profileFields(raw, first),
     temperature_C: finiteOr(raw.temperature_C, base.temperature_C),
     pixel_mm: Math.max(0.005, Math.min(0.2, finiteOr(raw.pixel_mm, base.pixel_mm))),
     cell_mm: Math.max(0.005, Math.min(2.0, finiteOr(raw.cell_mm, base.cell_mm))),
@@ -282,6 +331,7 @@ export function serializeElectricalConfig(raw) {
   return {
     enabled: norm.enabled,
     thermal_mode: norm.thermal_mode,
+    solver_policy: norm.solver_policy,
     ...(norm.pause_after_mesh && { pause_after_mesh: true }),
     transient_backend: norm.transient_backend,
     ...(norm.cpu_opt_out && { cpu_opt_out: norm.cpu_opt_out }),
@@ -306,8 +356,9 @@ export function serializeElectricalConfig(raw) {
     region_mm: norm.region_mm,
     adaptive_mesh: { ...norm.adaptive_mesh },
     action: norm.action,
+    name: norm.name,
     current_A: norm.current_A,
-    ...profileFields(norm, '主网络'),
+    ...profileFields(norm, norm.name),
     temperature_C: norm.temperature_C,
     pixel_mm: norm.pixel_mm,
     cell_mm: norm.cell_mm,
@@ -337,6 +388,7 @@ export function revalidateElectricalPorts(el, { clearAll = false, layers = 4, w 
     const had = (el.additional_networks || []).reduce((n, net) => n + net.ports.length, 0) + (el.ports?.length || 0) + (el.rects?.length || 0) + (el.via_arrays?.length || 0);
     el.ports = [];
     el.additional_networks = [];
+    if (el.current_profile?.length || el.return_mode === 'amps') el.current_A = null;
     delete el.current_profile;
     if (el.search) delete el.search.fixed_ratio;
     el.rects = [];
@@ -372,10 +424,13 @@ export function revalidateElectricalPorts(el, { clearAll = false, layers = 4, w 
 function solverNetwork(project, el, action, portsOverride) {
   try {
     const ports = solverPortsFor(project, el, action, portsOverride);
-    return { current_A: el.current_A, return_mode: el.return_mode, ports,
+    if (action !== 'pick' && el.current_A == null)
+      throw Error('请填写本路标称电流或导入时间电流表');
+    return { name: el.name, current_A: el.current_A,
+      return_mode: el.return_mode === 'amps' ? 'split' : el.return_mode, ports,
       ...(action !== 'pick' && el.current_profile && { current_profile: el.current_profile }) };
   } catch (err) {
-    throw Error(`${el.name || '主网络'} · ${err.message}`);
+    throw Error(`${el.name || '网络 1'} · ${err.message}`);
   }
 }
 
@@ -429,6 +484,11 @@ function solverPortsFor(project, el, action, portsOverride) {
         row.w_mm = wMm;
         row.h_mm = hMm;
       }
+    }
+    if (action !== 'pick' && idx > 0 && el.return_mode === 'amps') {
+      if (!(p.outlet_A > 0)) throw Error(`请填写 ${row.name} 的出口电流 (A)`);
+      if (!(el.current_A > 0)) throw Error('请填写全部出口电流 (A)');
+      row.share = p.outlet_A / el.current_A;
     }
     if (action !== 'pick' && idx > 0 && el.return_mode === 'split') {
       row.share = Number.isFinite(Number(p.share)) && Number(p.share) > 0 ? Number(p.share) : 1 / outCount;
@@ -544,6 +604,27 @@ export function highLossCandidate(project, action = project.electrical?.action, 
     && !(el.adaptive_mesh?.source_patch_detail === true && sourcePatchCandidate(project, action)));
 }
 
+export function netCoarsenCandidate(project, action = project.electrical?.action, el = project.electrical) {
+  const mesh = el?.adaptive_mesh;
+  return Boolean(globalThis.window?.__NATIVE_DESKTOP__ && el?.enabled === true
+    && action === 'coupled' && el.thermal_mode === 'smart' && (el.transient_backend ?? 'cpu') === 'cpu'
+    && ['steady', 'pulse'].includes(project.runMode) && Array.isArray(project.files) && project.files.length
+    && (mesh?.max_level ?? 2) === 2 && (mesh?.max_extra_level ?? 2) === 2
+    && !project.ecu?.enabled && !project.electrical?.adaptive_mesh?.via_refine_indices?.length
+    && mesh?.load_focus !== true && mesh?.balanced_focus !== true && mesh?.source_patch_detail !== true);
+}
+
+export function netCoarsenResultLabel(status) {
+  if (!status || typeof status.active !== 'boolean') return '';
+  const reason = typeof status.reason === 'string' ? status.reason.trim() : '';
+  if (!status.active) return ['沿用原网格', reason].filter(Boolean).join(' · ');
+  const count = n => Number.isInteger(n) && n >= 0 ? n.toLocaleString('zh-CN') : '';
+  const before = count(status.before_leaves), after = count(status.after_leaves);
+  const groups = count(status.merged_groups);
+  return ['已合并', before && after && `平面叶格 ${before} → ${after}`, groups && `${groups} 组`, reason]
+    .filter(Boolean).join(' · ');
+}
+
 export function highLossResultLabel(status) {
   if (!status || typeof status.active !== 'boolean') return '';
   const reason = typeof status.reason === 'string' ? status.reason.trim() : '';
@@ -612,8 +693,10 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
   const hasGerber = Array.isArray(project?.files) && project.files.length > 0;
   if (action === 'ampacity' && el.additional_networks.length) {
     if (!el.search.fixed_ratio) throw Error('多网络反推请先勾选固定比例联合反推');
+    if ([el, ...el.additional_networks].some(n => n.current_A == null))
+      throw Error('多网络反推需明确各路标称电流');
     if (el.additional_networks.some(n => el.search.max_A/el.current_A*n.current_A > 1e6))
-      throw Error('按固定比例换算后某路超过电流上限，请降低主网络搜索上界');
+      throw Error('按固定比例换算后某路超过电流上限，请降低首路搜索上界');
   }
   if (action !== 'pick') validateProfiles(project, el, action);
   const target = action === 'pick' ? activeNetwork(el, selectedIndex) : el;
@@ -704,9 +787,17 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
       if (!globalThis.window?.__NATIVE_DESKTOP__ || !hasGerber || mode === 'legacy')
         delete out.adaptive_mesh.source_edge_detail;
       if (!sourcePatchCandidate(project, action)) delete out.adaptive_mesh.source_patch_detail;
+      if (!netCoarsenCandidate(project, action, el)) delete out.adaptive_mesh.net_coarsen;
       // Native acceleration is available only along the iterative path.
       // Never change the ordinary auto/direct policy for other requests.
-      if (out.fast_pulse_cpu || out.quadtree_gpu) out.adaptive_mesh.solver = 'cg';
+      if ((out.fast_pulse_cpu && el.solver_policy === 'manual') || out.quadtree_gpu)
+        out.adaptive_mesh.solver = 'cg';
+      if (desktop && el.enabled && el.solver_policy === 'auto_fast' && mode === 'smart' && action === 'coupled'
+          && ['steady','pulse'].includes(project.runMode) && out.transient_backend === 'cpu'
+          && out.adaptive_mesh.solver === 'auto') {
+        out.solver_policy = 'auto_fast';
+        if (caps?.cudss === true && project.electrical.auto_cudss === true) out.auto_cudss = true;
+      }
     }
     if (mode === 'full_fine') {
       if (!Number.isFinite(el.fine_cell_mm) || el.fine_cell_mm < 0.1 || el.fine_cell_mm > 10) throw Error('整板精算步长须为 0.1–10 mm');
@@ -917,11 +1008,12 @@ export function buildElectricalCsv(electrical) {
     rows.push([]);
   }
   const amp = electrical.ampacity;
-  const rails = amp?.fixed_ratio ? amp.networks : nets;
+  const rails = amp?.fixed_ratio ? amp.networks :
+    nets.length ? nets : electrical.current_profile?.length ? [electrical] : [];
   if (rails?.some(n => n.current_profile?.length)) {
-    rows.push(['[CurrentProfiles]', 'name', 'rated_A', 'time_s', 'scale', 'sample_s']);
+    rows.push(['[CurrentProfiles]', 'name', 'rated_A', 'time_s', 'scale', 'sample_s', 'current_A']);
     for (const n of rails) for (const p of n.current_profile?.length ? n.current_profile : [{time_s:0,scale:1}])
-      rows.push(['profile', n.name, n.rated_A, p.time_s, p.scale, n.sample_s]);
+      rows.push(['profile', n.name, n.rated_A, p.time_s, p.scale, n.sample_s, n.rated_A * p.scale]);
     rows.push([]);
   }
   if (amp?.fixed_ratio) {

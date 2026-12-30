@@ -380,10 +380,19 @@ class PicardStepper:
             and getattr(net.boundary.law, 'raster_k0', None) is not None)
         large_cpu = False
         if el.get('large_board_cpu') is True and self._cache_adaptive_matrix:
-            from adaptive.native_amg import large_requested
-            large_cpu = large_requested(data, net.K)
+            from adaptive.native_amg import large_requested, large_rows_requested
+            # Once extend() owns the fixed shell matrix, the redundant board K
+            # may have been released. C still has exactly one entry per PCB row.
+            if net.K is None and getattr(net, '_fixed_faces', None) is not None:
+                large_cpu = large_rows_requested(data, net.C.size)
+            else:
+                large_cpu = large_requested(data, net.K)
+        # The engine still owns a declined GPU session for reporting. Only
+        # the validated fixed-shell handover permits CPU warm/probe state.
+        self._enclosure_cpu = bool(getattr(tree_backend, 'enclosure_cpu', False) and not tree_backend.enabled)
         self._warm_enabled = (
-            allow_warm_start and (self._cache_adaptive_matrix or self._warm_copper) and tree_backend is None
+            allow_warm_start and (self._cache_adaptive_matrix or self._warm_copper)
+            and (tree_backend is None or self._enclosure_cpu or getattr(tree_backend, 'wait_for_native', False))
             and data.get('runMode') == 'pulse' and el.get('action', 'coupled') == 'coupled'
             and el.get('thermal_mode') == 'smart'
             and (large_cpu or (el.get('fast_pulse_cpu') is True
@@ -396,7 +405,7 @@ class PicardStepper:
         # must pass their own block or Schur admission checks.
         # A changing system may keep a separate native preconditioner only.
         self._tree_probe_cache = (large_cpu and self._warm_enabled
-                                  and el.get('transient_backend', 'cpu') == 'cpu')
+                                  and (self._enclosure_cpu or el.get('transient_backend', 'cpu') == 'cpu'))
         self._probe_cpu = None
         self._history_step = None
         self._probing = False
@@ -588,7 +597,7 @@ class PicardStepper:
             else:
                 active = (main.get('schur_border') == border
                           and main.get('schur_calls', 0) > main.get('steady_calls', 0))
-            if border not in (1, 3) or not active or not self._owns_accelerator:
+            if border not in (1, 3) or not active or not (self._owns_accelerator or self._enclosure_cpu):
                 self._drop_probe()
                 return
         slot = self._probe_slot
@@ -726,6 +735,7 @@ class PicardStepper:
                     if getattr(factor, 'native', None) is not None:
                         factor.close()
                     self.factor = FrozenFactor(self.net, border)
+                    self.factor.is_probe = self._probing
                     self.factor.short_step = short
                     self.factor.mass_reference = scale
                     if (stats and (not short or stats.get('large_board'))

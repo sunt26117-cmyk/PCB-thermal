@@ -1,5 +1,51 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
+## 最新源码交接清单
+
+本轮从 `0a2c8a9` 接续。先看本节的功能、限制、验证和待办。后文 L6 及更早版本保留作历史对照。接手时先核对 `git status -sb` 和 `git log -3 --oneline`，以当时的工作区和当前提交为准。
+
+### 本地 Windows x64 完整版 · 2026-12-31 00:04 构建
+
+- 成品 `BLDC_PCB_Thermal_v1.0.exe` 共 938,979,224 字节。界面仍显示「v1.0 L6 · 完整版」，请用 SHA-256 和「信号完整性」的三个右侧页签识别新包。旧版下载链接指向此前构建。EXE 和构建目录均未纳入源码仓库。
+- 此次单文件构建的 SHA-256 为 `6ff0718d5adea952a4b3017c05dded8e12c7829393e03190dce254a1644f27fe`。可用 `Get-FileHash -Algorithm SHA256 .\BLDC_PCB_Thermal_v1.0.exe` 核对。重新打包时签名和时间戳等差异可能改变哈希。
+- 读取 PyInstaller 归档，逐字节核对 348 份求解与前端文件。构建工具核验了 x64 清单、NVIDIA 库和 CAD 文件。包内含 MKL Pardiso、AMGCL、多核栅格库、cuDSS、STEP 和 ngspice。AMGX 仍需[可选外部运行库](amgx-large-board.md)。
+- 本机用新 EXE 启动本地服务，在 Edge 测试 STEP 导入、分层查看、热求解、临时工程库重启恢复和温度场一致性。另以仓库内 BLDC Gerber 验证 W → W_AD 互感和 W → H_A 干扰。后者用 ngspice，在假设 R3 为 100 Ω、C6 为 1 nF 的工况下得到 0.016139 mV，未滤波 0.192306 mV。
+- 在 EXE 的界面另行导入同一版 BLDC，选择 GND、W 和 H_A，设置 27 kHz、0.08 A 和 C6 为 1 nF。验证选网高亮、切页时画布位置不变、波形与结果正常显示。此项测点及滤波连接与上面的 R3 算例不同，不能直接比较峰值。
+- 两个独立的合成算例检验加速。109,662 行智能网格使用 AMGCL，瞬态实际观测到 8 线程。102,400 行规则网格在 RTX 5060 Laptop 上调用 cuDSS 18 次，CPU 回退 0 次。首次测试设置 `OPENBLAS_NUM_THREADS=1` 时按线程限制跳过多核，移除该测试变量后通过。大板、变化系数、内存压力下要核对实际后端，不能由这两组小算例推断收益。
+- 构建和检查命令见 [Windows 完整版工作流](../.github/workflows/windows-full.yml) 和 [打包脚本](../scripts/package-windows.py)。使用 CPython 3.12 x64，设置 `PCB_THERMAL_NGSPICE_ROOT`，向 `full` 传入新的输出目录及可信的 `--amgcl-root`、`--cuda-root`、`--cad-root`。可用 `python -B scripts/smoke-exe.py <exe> --bldc-si --gpu available` 在兼容的 NVIDIA 机器复查。界面测试用 `python -B scripts/smoke-full-ui.py <exe> --cad-root <cad> --out <空目录>`。
+
+### 已完成
+
+- [x] **电热单路与多路**。逐网编辑名称、电流、端口和回流分配，端口可改宽高并在画布定位。Gerber 列表下方共用元件详情区。脉冲可逐路粘贴或导入[两列阶梯电流表](../public/web/current-table.js)，应用后自动取峰值作为该路电流并保存各段比例。多网络反推需勾选固定比例联合反推。
+- [x] **智能加密**。支持[自动择快与同一步回退](desktop-automatic-solver.md)，初算可查候选顺序，正式计算重新检查硬件与内存，结果中查实际后端、线程数和回退原因。另有[远处铜边合并试验](net-coarsen.md)，只合并热网格，保留电网格与焦耳热投影。
+- [x] **[当前 PCB 信号完整性](si-current-board-plan.md)**。选网与回流、工况与滤波、结果共用左侧板图。右侧选网联动高亮，橙色为施扰网、蓝色为受扰网、紫色为参考网。切页与展开结果保留图层和视野。单路和多路支持[异频 PWM 与串阻两侧各一只对地电容](si-mixed-pwm.md)，可比较滤波前后的峰值和采样值。
+
+### 默认行为与限制
+
+- **电流表**用起始秒数和绝对安培数，例如两行 `0,1.25` 和 `0.12,4.5` 表示从 0.12 s 起改为 4.5 A。时间从 0 开始，严格递增且早于加热结束，最多 17 段。电流允许 0 至 5000 A，峰值至少为 1e-9 A。
+- **选型与内存**。新建工程默认自动择快，缺少策略字段的旧工程保留手动设置。自动模式尊重仅 CPU 限制，不主动降低精度或开启合并。加速失败可用原矩阵和右端项重试。前置稳态因内存不足回退后，同一次 CG 迭代过程不会中途切换。后续合资格的线性求解开始时才复查预算。首次需要连续两次通过才重建 AMGCL，反复回退时依次增加到 4、6、8 次。
+- **远处铜边合并默认关闭**。[逐步对照](net-coarsen.md#逐步验收)中，四层 BLDC 的 97 个接受子步、双层 Chibi 的 57 个接受子步均对齐，逐格最大温差分别为 0.304143 K、0.014979 K。[Chibi](net-coarsen.md#chibi-双层板) 的板热节点由 975,450 降至 726,570，假设 4 A 电流和 0.65 W 热源持续 1 s，342 个钻孔均按金属化通孔处理。两板均用假设负载，未做实物测温校准。另两张合成板覆盖跨层导流、长脉冲和冷却。150 °C 临界例中两种网格的越限判断相反，原网格复算已拦截。保留临界复算，不能用这些结果核定载流能力。
+- **信号完整性**。保留旧工程独立试算数据，重开后重新核实当前板端口和工况。缺失耦合项时仅计算已知项不能判定总体合格。几何提取与实际阻抗仍需[实测校核](si-measurement.md)。
+
+### 测试与复现
+
+在仓库根目录启用桌面 Python 环境。原生 Pardiso 复用测试需启用原生 64 位模式。运行模拟后端策略测试前检查 CUDA_VISIBLE_DEVICES，强制屏蔽全部显卡会跳过故障注入路径。下表为本轮源码验证。
+
+| 本轮已通过 | 复测入口 |
+|---|---|
+| 24 组求解与网格回归 | 覆盖电热、多路、过孔历史、临界复算、原生 CPU 复用、外壳及后端回退。主要命令见下文及 [Windows CPU 工作流](../.github/workflows/windows-cpu.yml) |
+| 类型检查、268 项 Web 测试 | `npm run build`、`npm run test:web` |
+| 板图瞬态、激励与 ngspice | `npm run test:si-board`、`npm run test:si-spice` |
+| Edge 七种场景、桌面工程保存与重开 | 按[复现命令](si-current-board-plan.md#复现)配置 Playwright、Edge 与 `PCB_THERMAL_NGSPICE`，运行 `scripts/smoke-si-board.py` 和 `desktop/verify_project_ui.py` |
+
+电热改动可另跑 `python -B solver/verify_single_current_profile.py`、`python -B solver/verify_multinet.py` 和 `python -B desktop/verify_network_editor.py --out (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))`。后端与网格分别见[选型故障注入](desktop-automatic-solver.md#复测)和[网格对照数据](handoff/desktop/net-coarsen-validation.json)。
+
+### 下一步优先级
+
+1. [ ] **验证低内存多核稳态**。现有对角预条件要求严格行对角占优，稳态缺少瞬态热容项，可能不满足。按[网格与内存取舍](mesh-priorities.md)对照常规 CPU，记录峰值内存、实际线程、残差、能量平衡及回退恢复过程。
+2. [ ] **复核 V24 载流边界**。用 [Windows R10 工作流](../.github/workflows/windows-v24-margin.yml)复算[两档整板](v24-blocks.md)，另核对 [Q5 规则网格参考解](v24-uniform.md)。在整板收敛和实际负载确认前，150 °C 限流结论保持未定。
+3. [ ] **继续验证网格精度**。优先按实际支路负载、铜耗和散热通道做局部加密对照，检查热点、压降、铜损和越限时刻。再对斜向缩颈、孔环、曲边槽试验[局部三角形与四边形混合网格](mesh-priorities.md#混合网格的可行性判据)，同精度比较耗时和内存。整板混合热网格尚未实现或计时。
+
 ## L6 Windows x64 完整版交接
 
 从 `891b3aa` 接续，构建对应[源码 e8206e7](https://github.com/sunt26117-cmyk/PCB-thermal/commit/e8206e7fc54596366e32d80d3404d409b2cb83fa)。单文件浏览器和 `thermal.zip` 保持冻结。EXE 仅随 Actions 构建产物交付。下方 L5 章节保留历史记录。
@@ -58,7 +104,7 @@ Windows Server 2022 的两核运行机使用打包后的 EXE，从公开 BLDC Ge
 
 ### 接手复测
 
-- 按桌面环境安装依赖。源码启动前指定可信的 `PCB_THERMAL_NGSPICE` 绝对路径。切换到板图瞬态，核实端口及参考脚、激励、仿真时长、步长及滤波器连接。保存的工程不会自动确认工况。
+- 按桌面环境安装依赖。源码启动前指定可信的 `PCB_THERMAL_NGSPICE` 绝对路径。在「选网与回流」核实端口及参考脚，在「工况与滤波」核实激励、仿真时长、步长及滤波器连接。保存的工程不会自动确认工况。
 - `npm run test:si-spice -- --bldc` 和 `npm run test:si-board` 分别覆盖有限时窗和周期稳态。公开四层 BLDC 的 W → H_A，R3 为 100 Ω，C6 为 1 nF，20 kHz PWM，50 µs 窗口，最大步长 0.75 ns。Linux ngspice 44.2 与 Wine 运行的 Windows 控制台 41 均为基线 0.192306 mV、滤波后 0.016139 mV。该结果用于电路计算复核。实物信号、回流路径、板外闭合与器件参数仍需实测校准。
 - 公开 BLDC 的混合激励示例使用 0–12 V 折线、2 MHz 及 0.08 A 峰值的正弦电流，保留 R3/C6，出口附加 100 nH 串联电感、220 pF 并联电容。工程复开后 2 µs 时窗内最强频点为 2 MHz。最大步长从 0.5 ns 减到 0.25 ns，峰值从 0.014874234 mV 变为 0.014874225 mV。端口和元件设置均为示例假设。
 - 原生 Windows 验证入口为 `.github/workflows/windows-full.yml`。先验 Windows ngspice 的 SHA-256 和许可证，再核查归档成员，最后用 `scripts/smoke-exe.py --bldc-si` 经打包后的桌面接口导入真板并复核峰值。本次构建的归档及成品实测均已通过。EXE 和用户私板不纳入源码提交。

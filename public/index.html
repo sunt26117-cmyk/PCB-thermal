@@ -183,6 +183,7 @@
                 <option value="other">其他元件</option>
               </select>
               <div id="compList" class="comp-list"></div>
+              <div id="compDetail" class="comp-meta" role="status" hidden></div>
             </div>
 
             <div class="form-grid-3">
@@ -881,7 +882,6 @@
                     <button id="elNetAdd" title="添加独立铜网，最多 8 路" type="button" class="btn btn-xs">＋ 网络</button>
                     <button id="elNetRemove" type="button" class="btn btn-xs">删除本路</button>
                   </div>
-                  <input id="elNetName" type="text" maxlength="64" aria-label="当前网络名称" placeholder="网络名称" hidden>
                   <span class="unit" id="elNetInfo"></span>
                 </div>
                 <div class="el-port-tools">
@@ -890,21 +890,56 @@
                   <button type="button" class="btn btn-xs" data-el-tool="el_out" title="在 2D 框选出口接触区或点选过孔，按住 Shift 连续添加">出口 OUT</button>
                 </div>
                 <div class="mini-table-wrap">
-                  <table class="mini-table" aria-label="端口坐标和尺寸，单位为毫米">
+                  <table class="mini-table" aria-label="电热端口">
                     <thead>
                       <tr>
                         <th style="width:28px;" title="画布居中高亮定位">定位</th>
                         <th>名称</th>
                         <th>方向</th>
                         <th>层</th>
-                        <th>坐标 (mm)</th>
+                        <th>删除</th>
                         <th>尺寸 (mm) 或孔号</th>
                         <th id="thElShare" style="display:none;">份额</th>
-                        <th>删除</th>
                       </tr>
                     </thead>
                     <tbody id="tbodyElPorts"></tbody>
                   </table>
+                </div>
+                <div class="form-grid el-net-settings">
+                  <div class="field">
+                    <label for="elNetName">本路名称</label>
+                    <input id="elNetName" type="text" maxlength="64" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label for="inElCurrent"><span id="elAmpsTitle">本路电流</span><span class="unit">A</span></label>
+                    <input id="inElCurrent" type="number" min="1e-9" max="5000" step="any" placeholder="请输入">
+                  </div>
+                </div>
+                <div id="elReturnRow" class="el-return-row">
+                  <label for="selElReturnMode">多出口分流</label>
+                  <select id="selElReturnMode">
+                    <option value="shared">等电位自动分流</option>
+                    <option value="split">指定出口份额</option>
+                    <option value="amps">按出口电流 (A)</option>
+                  </select>
+                </div>
+                <div id="elProfileBox" style="display:none">
+                  <div class="el-profile-actions">
+                    <button type="button" class="btn btn-xs" id="elCurrentTable" aria-expanded="false" aria-controls="elCurrentTablePanel">时间电流表</button>
+                    <button type="button" class="btn btn-xs" id="elProfileClear" hidden>清空表和电流</button>
+                    <span class="note-hint" id="elProfileHint"></span>
+                  </div>
+                  <div id="elCurrentTablePanel" hidden>
+                    <label for="elCurrentTableText">起点时间 (s) 和电流 (A)，每行一段</label>
+                    <textarea id="elCurrentTableText" rows="5" spellcheck="false" placeholder="time_s&#9;current_A&#10;0&#9;0&#10;0.1&#9;8"></textarea>
+                    <div class="note-hint" id="elTableUnits"></div>
+                    <div id="elCurrentTableError" role="alert"></div>
+                    <div class="el-profile-actions">
+                      <input id="elCurrentTableFile" type="file" accept=".txt,.tsv,.csv,.xlsx" hidden>
+                      <button type="button" class="btn btn-xs" id="elCurrentTableImport">导入 CSV / Excel</button>
+                      <button type="button" class="btn btn-xs primary" id="elCurrentTableApply">应用电流表</button>
+                    </div>
+                  </div>
                 </div>
                 <div id="elPortHint" class="closure-bar" style="display:none;"></div>
               </section>
@@ -919,17 +954,6 @@
                     <option value="ampacity">载流反推</option>
                   </select>
                 </div>
-                <div class="field">
-                  <label for="inElCurrent">本路电流 <span class="unit">A</span></label>
-                  <input id="inElCurrent" type="number" step="1" min="0.01" max="5000" value="20">
-                </div>
-                <div class="field">
-                  <label for="selElReturnMode">多出口分流</label>
-                  <select id="selElReturnMode">
-                    <option value="shared">等电位分流</option>
-                    <option value="split">指定出口份额</option>
-                  </select>
-                </div>
                 <div class="field" id="wrapElColdTemp" style="display:none;">
                   <label for="inElColdTemp">参考温度 <span class="unit">°C</span></label>
                   <input id="inElColdTemp" type="number" step="1" min="-40" max="200" value="25">
@@ -937,11 +961,19 @@
                 <div class="field el-thermal-mesh">
                   <label for="elThermalMode">电热网格</label>
                   <select id="elThermalMode">
-                    <option value="legacy" disabled>旧工程设置</option>
                     <option value="board" selected>快速整板</option>
                     <option value="smart">智能加密</option>
                     <option value="region">加密指定区域</option>
                     <option value="full_fine">整板精算</option>
+                  </select>
+                </div>
+                <div class="field" id="wrapElEventMode">
+                  <label for="selElEventMode">越限定位精度</label>
+                  <select id="selElEventMode" title="电热耦合瞬态越限时间局部回退复算精度">
+                    <option value="engineering" selected>工程 1 ms（推荐）</option>
+                    <option value="fast">快速 10 ms</option>
+                    <option value="high">高精度 0.1 ms</option>
+                    <option value="off">关闭局部复算</option>
                   </select>
                 </div>
                 <div class="field">
@@ -954,31 +986,6 @@
                 </div>
               </div>
               <p id="elLimitInfo" class="note-hint"></p>
-              <div id="elMeshReviewPanel" hidden>
-                <label class="check-label"><input id="elAutoContinueMesh" type="checkbox" checked> 网格生成后自动继续</label>
-                <p class="note-hint">取消勾选后，正式求解会暂停，等你检查网格后再继续。自动继续时也可在 2D 勾选「显示求解网格」。</p>
-                <label class="check-label"><input id="elSaveStageData" type="checkbox" autocomplete="off" aria-describedby="elSaveStageHint"> 保留本次测试数据</label>
-                <p id="elSaveStageHint" class="note-hint" style="overflow-wrap:anywhere">仅保存在本机 %LOCALAPPDATA%\PCB-Thermal\test-runs，含板图和输入，可能占用数百 MB，不计入性能基准。每次正式求解后自动取消勾选。</p>
-              </div>
-              <div id="elHighLossPanel" hidden>
-                <label class="check-label"><input id="elHighLoss" type="checkbox" aria-describedby="elHighLossNote"> 保护高铜耗区的细网格（实验）</label>
-                <p class="note-hint" id="elHighLossNote">各网冷态铜耗密度前 10% 区域及外侧一圈，网格边长不超过基础格。内存不足时沿用原方案。</p>
-              </div>
-              <div id="elLoadFocusPanel" hidden>
-                <label class="check-label"><input id="elLoadFocus" type="checkbox"> 按电流与器件功耗分区（实验）</label>
-                <div id="elBalancedFocusPanel" hidden>
-                  <label class="check-label"><input id="elBalancedFocus" type="checkbox" aria-describedby="elLoadFocusNote"> 网格平衡后合并远处均匀格（实验）</label>
-                </div>
-                <p class="note-hint" id="elLoadFocusNote">保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。</p>
-              </div>
-              <div id="elSourceEdgePanel" hidden>
-                <label class="check-label"><input id="elSourceEdge" type="checkbox" aria-describedby="elSourceEdgeNote"> 细化热源附近的铜边（实验）</label>
-                <p class="note-hint" id="elSourceEdgeNote">基础格与原图像素的边长比为 1 至 4 之间的非整数（如 2.5）时，在热源附近补细铜和基材都占有面积的格子及邻格，原图分辨率不变。仅当基础格与 4 × 4 原图像素对齐时，才细化到原图像素并修正铜边热接触。超出网格预算时会撤销这项细化。</p>
-              </div>
-              <div id="elSourcePatchPanel" hidden>
-                <label class="check-label"><input id="elSourcePatch" type="checkbox" aria-describedby="elSourcePatchNote"> 热源局部重采样（实验）</label>
-                <p class="note-hint" id="elSourcePatchNote">在器件热源和电流热点附近提高 Gerber 热铜图分辨率。可用于稳态电热耦合和载流反推。</p>
-              </div>
               <div id="elFinePanel" class="field" style="display:none">
                 <label for="elFineMm">精算步长上限（mm）</label><input id="elFineMm" type="number" min="0.1" max="10" step="any" value="0.5">
               </div>
@@ -990,17 +997,9 @@
                 <label class="field">高（mm）<input id="elRegionH" type="number" step="any"></label>
               </div>
               <p id="elMeshHint" class="note-hint"></p>
-              <div id="elProfileBox" class="sub-box" style="display:none">
-                <div class="sub-box-title"><span>本路电流曲线 · 单脉冲</span>
-                  <button type="button" class="btn btn-xs" id="elProfileAdd">添加时段</button>
-                  <button type="button" class="btn btn-xs" id="elProfileClear" style="display:none">清空本路曲线</button>
-                </div>
-                <div class="note-hint" id="elProfileHint"></div>
-                <div id="elProfileRows"></div>
-              </div>
               <div id="elFixedRatioBox" class="sub-box" style="display:none">
                 <label><input type="checkbox" id="elFixedRatio"> 固定比例联合反推</label>
-                <div class="note-hint">按各路标称电流同比缩放，保留各路曲线。搜索上限与容差均指主网络。结果仅适用于该组合。</div>
+                <div class="note-hint">按各路标称电流同比缩放，保留各路曲线。搜索上限与容差均指首路。结果仅适用于该组合。</div>
                 <div id="elRatioNames" class="note-hint"></div>
               </div>
               <div id="elSearchBox" class="sub-box" style="display:none;">
@@ -1027,8 +1026,14 @@
               </div>
 
               <section id="elSolverRecommendation" class="sub-box" aria-labelledby="elSolverHeading">
+                <label id="elSolverPolicyRow" class="field" hidden>
+                  <span id="elSolverHeading">求解策略</span>
+                  <select id="elSolverPolicy" aria-describedby="elSolverReason">
+                    <option value="auto_fast">自动择快 · 保持精度</option>
+                    <option value="manual">手动选择求解器</option>
+                  </select>
+                </label>
                 <div class="el-solver-actions">
-                  <strong id="elSolverHeading">智能求解器推荐</strong>
                   <button id="elSolverProbe" type="button" class="btn btn-xs">初算并推荐</button>
                   <button id="elSolverAdopt" type="button" class="btn btn-xs" style="display:none">采用推荐</button>
                   <button id="elSolverRestore" type="button" class="btn btn-xs" style="display:none">恢复原配置</button>
@@ -1037,7 +1042,7 @@
                   <p id="elSolverPlan" style="margin:4px 0 0;" hidden><strong id="elSolverPlanTitle"></strong></p>
                   <p id="elSolverEstimate" class="note-hint" hidden></p>
                   <p id="elSolverReason" class="note-hint">初算按当前工况估算热矩阵规模和内存，成功后应用推荐。</p>
-                  <p id="elSolverActual" class="note-hint">实际求解路径将在正式计算完成后显示。</p>
+                  <p id="elSolverActual" class="note-hint" hidden></p>
                 </div>
               </section>
               <div class="el-action-bar" role="group" aria-label="直接运行分析">
@@ -1047,16 +1052,7 @@
               </div>
 
               <details id="elSolverAdvanced" class="sub-details">
-                <summary class="summary-sub">高级设置 · 求解器与时间步</summary>
-                <div class="field" id="wrapElEventMode">
-                  <label for="selElEventMode">越限定位精度</label>
-                  <select id="selElEventMode" title="电热耦合瞬态越限时间局部回退复算精度">
-                    <option value="engineering" selected>工程 1 ms (推荐)</option>
-                    <option value="fast">快速 10 ms</option>
-                    <option value="high">高精度 0.1 ms</option>
-                    <option value="off">关闭局部复算</option>
-                  </select>
-                </div>
+                <summary class="summary-sub">手动求解设置</summary>
                 <label id="elAdaptiveSolverPanel" class="field" style="display:none">四叉树线性求解
                   <select id="elAdaptiveSolver">
                     <option value="auto">自动选择</option>
@@ -1071,13 +1067,13 @@
                     <p class="note-hint" id="elLargeBoardHint"></p>
                   </div>
                   <label class="field">电热脉冲 · 瞬态热求解
-                  <select id="elTransientBackend">
+                  <select id="elTransientBackend" aria-describedby="elTransientBackendHint">
                     <option value="auto">自动选择</option>
                     <option value="cpu">仅 CPU</option>
                     <option value="gpu">优先 NVIDIA GPU</option>
                   </select>
                   </label>
-                  <p class="note-hint">Windows 固定矩阵可尝试 NVIDIA cuDSS。多卡按可用显存选一张，最多使用约 2 GiB 增量，按容量预留 1.5–3 GiB。驱动、显存或数值检查未通过时使用 CPU。</p>
+                  <p class="note-hint" id="elTransientBackendHint">Windows 固定矩阵可尝试 NVIDIA cuDSS。多卡按可用显存选一张，最多使用约 2 GiB 增量，按容量预留 1.5–3 GiB。驱动、显存或数值检查未通过时使用 CPU。</p>
                   <div id="elTreeGpuPanel" hidden>
                     <label><input id="elTreeGpu" type="checkbox"> 四叉树 GPU（实验）</label>
                     <label><input id="elTreeGpuExtended" type="checkbox"> 扩展到 70 万节点，支持分层温变铜（实验）</label>
@@ -1122,7 +1118,9 @@
                     <p class="note-hint">先开启 CPU 多核与初值复用。仅在固定边界、单网络、无器件热源且温升较低时尝试加速持续稳态参考计算。检测到风险自动回退，瞬态时间步不变。</p>
                   </div>
                 </div>
-                <div id="elAutoStepPanel" hidden>
+              </details>
+              <details id="elAutoStepPanel" class="sub-details" hidden>
+                <summary class="summary-sub">时间步精度</summary>
                   <label><input id="elAutoStep" type="checkbox"> 自动时间步（实验）</label>
                   <label id="elFastAutoStepPanel" hidden>时间步精度（仅 CPU）
                     <select id="elFastAutoStep" aria-describedby="elTimeStepHint">
@@ -1134,6 +1132,37 @@
                   <label><input id="elRejectStep" type="checkbox"> 曲率超标时缩步重算（实验）</label>
                   <p class="note-hint">缩步重算需要仅 CPU、固定边界和固定导热率的四叉树。网格回退时请关闭重算。</p>
                   <p class="note-hint" id="elTimeStepHint">根据已接受步的全场温度曲率调整下一步，默认目标 0.01 K。该指标不能保证温差上限。</p>
+              </details>
+              <details id="elGridAdvanced" class="sub-details">
+                <summary class="summary-sub">网格检查与实验细化</summary>
+                <div id="elMeshReviewPanel" hidden>
+                  <label class="check-label"><input id="elAutoContinueMesh" type="checkbox" checked> 网格生成后自动继续</label>
+                  <p class="note-hint">取消勾选后，正式求解会暂停，等你检查网格后再继续。自动继续时也可在 2D 勾选「显示求解网格」。</p>
+                  <label class="check-label"><input id="elSaveStageData" type="checkbox" autocomplete="off" aria-describedby="elSaveStageHint"> 保留本次测试数据</label>
+                  <p id="elSaveStageHint" class="note-hint" style="overflow-wrap:anywhere">仅保存在本机 %LOCALAPPDATA%\PCB-Thermal\test-runs，含板图和输入，可能占用数百 MB，不计入性能基准。每次正式求解后自动取消勾选。</p>
+                </div>
+                <div id="elHighLossPanel" hidden>
+                  <label class="check-label"><input id="elHighLoss" type="checkbox" aria-describedby="elHighLossNote"> 保护高铜耗区的细网格（实验）</label>
+                  <p class="note-hint" id="elHighLossNote">各网冷态铜耗密度前 10% 区域及外侧一圈，网格边长不超过基础格。内存不足时沿用原方案。</p>
+                </div>
+                <div id="elLoadFocusPanel" hidden>
+                  <label class="check-label"><input id="elLoadFocus" type="checkbox"> 按电流与器件功耗分区（实验）</label>
+                  <div id="elBalancedFocusPanel" hidden>
+                    <label class="check-label"><input id="elBalancedFocus" type="checkbox" aria-describedby="elLoadFocusNote"> 网格平衡后合并远处均匀格（实验）</label>
+                  </div>
+                  <p class="note-hint" id="elLoadFocusNote">保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。</p>
+                </div>
+                <div id="elSourceEdgePanel" hidden>
+                  <label class="check-label"><input id="elSourceEdge" type="checkbox" aria-describedby="elSourceEdgeNote"> 细化热源附近的铜边（实验）</label>
+                  <p class="note-hint" id="elSourceEdgeNote">基础格与原图像素的边长比为 1 至 4 之间的非整数（如 2.5）时，在热源附近补细铜和基材都占有面积的格子及邻格，原图分辨率不变。仅当基础格与 4 × 4 原图像素对齐时，才细化到原图像素并修正铜边热接触。超出网格预算时会撤销这项细化。</p>
+                </div>
+                <div id="elSourcePatchPanel" hidden>
+                  <label class="check-label"><input id="elSourcePatch" type="checkbox" aria-describedby="elSourcePatchNote"> 热源局部重采样（实验）</label>
+                  <p class="note-hint" id="elSourcePatchNote">在器件热源和电流热点附近提高 Gerber 热铜图分辨率。可用于稳态电热耦合和载流反推。</p>
+                </div>
+                <div id="elNetCoarsenPanel" hidden>
+                  <label class="check-label"><input id="elNetCoarsen" type="checkbox" aria-describedby="elNetCoarsenNote"> 合并远处铜边网格（实验）</label>
+                  <p class="note-hint" id="elNetCoarsenNote">保留热源、过孔和测点附近的细格。接近限值时自动用原网格复核。</p>
                 </div>
               </details>
               <details class="sub-details">

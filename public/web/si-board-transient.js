@@ -3,18 +3,25 @@ import { node, button } from './signal-integrity-screen.js';
 import { stimulusEditor } from './si-board-stimulus.js';
 import { ladderEditor } from './si-ladder.js';
 import { needsSpice, newSetup, newPath, bindSetup, missingNetMessage, reversePath, blankPort, receiverShunts, resistors, terminalNet,
-  transientConfig, SOURCE, RECEIVER, SETTINGS, FIELDS } from './si-board-setup.js';
-import { references } from './si-board-routing.js';
+  transientConfig, SOURCE, RECEIVER, CAPACITORS, SETTINGS, FIELDS } from './si-board-setup.js';
+import { references, readReferenceLink } from './si-board-routing.js';
 import { routePanel, linkPanel } from './si-board-routing-editor.js';
 import { createBoardResults } from './si-board-results.js';
 
 const roles = ['sources', 'receivers'];
 const label = { sources: '施扰', receivers: '受扰' };
 const pins = { start: '入口', end: '出口', ref_start: '入口参考脚', ref_end: '出口参考脚' };
+function clearCapacitors(row) {
+  for (const key of CAPACITORS) delete row[key];
+}
 const block = (cls, ...items) => {
   const box = node('div', null, cls);
   box.append(...items);
   return box;
+};
+const page = (tab, el) => {
+  el.dataset.trPage = tab;
+  return el;
 };
 const field = (title, input) => {
   const item = node('label', null, 'si-field');
@@ -36,75 +43,109 @@ function check(text) {
   return { el, item };
 }
 
-export function createBoardTransient({ pane, map, getProject, run, edit, redraw, locate, showNets }) {
+export function createBoardTransient({ pane, map, getProject, run, edit, redraw, locate, navigate }) {
   const form = node('form', null, 'si-board-options si-tr-setup');
+  form.noValidate = true;
   const fields = node('fieldset', null, 'si-tr-fields');
   const status = node('div', '', 'si-notice');
   status.id = 'si-transient-status';
   status.setAttribute('role', 'status');
   const confirm = check('已核实叠层、工况、回流方向及板外闭合假设');
   const partial = check('仅计算已知项，保留缺项提示');
-  const start = node('button', '提取参数并计算', 'si-button si-primary');
+  const start = node('button', '运行分析', 'si-button si-primary');
   start.type = 'submit';
   start.id = 'si-transient-run';
-  const show = button('查看波形', () => display(true));
+  const next = button('继续到工况与滤波 →', () => navigate('conditions'), 'si-button si-primary');
+  next.id = 'si-transient-next';
+  const show = button('查看结果', () => navigate('results'));
   show.hidden = true;
-  const actions = block('si-panel si-tr-submit', partial.item, confirm.item, status,
-    block('si-action', start, show));
-  form.append(fields, actions);
+  const missing = node('details', null, 'si-tr-missing');
+  const actions = block('si-panel si-tr-submit', missing,
+    page('conditions', block('si-tr-consent', partial.item, confirm.item)), status,
+    page('board', block('si-action', next)),
+    page('conditions', block('si-action', button('← 选网与回流', () => navigate('board')), start, show)));
+  const editor = block('si-tr-scroll', fields);
+  form.append(editor, actions);
 
   const output = block('si-tr-output');
-  const back = button('← 返回板图与端口', () => display(false));
-  const resultsView = block('si-tr-view', back, output);
+  const back = button('← 返回工况与滤波', () => navigate('conditions'));
+  const resultsView = block('si-tr-view', back, button('选网与回流', () => navigate('board')), output);
   resultsView.hidden = true;
   pane.append(form, resultsView);
   const hint = node('span', '', 'si-tr-target');
   const candidates = block('si-control-group si-tr-hits');
   map.querySelector('.si-map-tools').append(hint);
   map.querySelector('.si-map-foot').after(candidates);
-  const picker = map.querySelector('#si-pick').parentElement;
-  const screen = map.querySelector('#si-open-screen');
+  hint.hidden = candidates.hidden = true;
   const results = createBoardResults(output, {
+    onSelect: selectResult,
     onLocate(i, j) {
-      selected.receivers = i;
-      selected.sources = j;
-      target = 'sources.name';
-      render();
-      display(false);
+      selectResult(i, j);
       focusPair();
     },
   });
-  let setup = newSetup(), board = null, active = false, busy = false;
+  let setup = newSetup(), board = null, active = null, busy = false;
+  const scroll = { board: 0, conditions: 0 };
+  let revision = 0, visit = 0;
   let target = 'sources.name', selected = { sources: 0, receivers: 0 };
+  let filterTarget = '';
   let advanced = false;
   const current = role => setup[role][selected[role]];
   const net = name => board?.nets.find(n => n.name === name);
   const pin = (name, id) => net(name)?.pins.find(p => p.id === id);
-  const selectedNets = () => ({ aggressor: current('sources').name,
-    victim: current('receivers').name,
-    after: current('receivers').series?.other_net, ground: setup.reference,
-    ...Object.fromEntries(roles.flatMap(role => Object.entries(references(current(role), setup.reference))
+  // Keep unfinished searches in the editor, separate from verified net IDs in
+  // the project and in solver requests.
+  const searches = new WeakMap();
+  let preview = null;
+  const visibleReference = () => preview?.role === 'reference' ? preview.name : setup.reference;
+  const visibleRow = role => preview?.role === role ? { name: preview.name, port: blankPort() } : current(role);
+  const getSelection = () => ({ aggressor: visibleRow('sources').name,
+    victim: visibleRow('receivers').name, ground: visibleReference() });
+  const selectedNets = () => ({ ...getSelection(), after: visibleRow('receivers').series?.other_net,
+    ground_link: setup.reference_link?.net, ground_link_other: setup.reference_link?.other_net,
+    ...Object.fromEntries(roles.flatMap(role => Object.entries(references(visibleRow(role), visibleReference()))
       .map(([side, name]) => ['ground_' + role + '_' + side, name]))) });
 
-  function display(result) {
-    resultsView.hidden = !result;
-    form.hidden = result;
-    if (active) map.hidden = result;
-    if (!active) return;
-    if (result) {
-      resultsView.scrollTop = 0;
-      results.paint();
-    } else redraw();
+  function selectResult(i, j = selected.sources) {
+    if (selected.receivers === i && selected.sources === j) return;
+    selected.receivers = i;
+    selected.sources = j;
+    target = 'sources.name';
+    render();
+  }
+  function display() {
+    resultsView.hidden = active !== 'results';
+    form.hidden = active !== 'board' && active !== 'conditions';
+    if (!form.hidden) {
+      form.dataset.tab = active;
+      for (const el of form.querySelectorAll('[data-tr-page]')) el.hidden = el.dataset.trPage !== active;
+    }
+    updateTarget();
+  }
+  function activate(tab) {
+    if (active === tab) return;
+    if (!form.hidden && form.clientHeight) scroll[active] = editor.scrollTop;
+    active = tab;
+    visit++;
+    filterTarget = '';
+    candidates.replaceChildren();
+    display();
+    if (!form.hidden) editor.scrollTop = scroll[active];
+    if (!resultsView.hidden) results.paint();
   }
   function message(text, tone = '') {
     status.textContent = text;
     status.dataset.tone = tone;
   }
   function invalidate() {
+    revision++;
+    if (!show.hidden) results.clear();
     show.hidden = true;
-    results.clear();
     confirm.el.checked = false;
+    filterTarget = '';
     candidates.replaceChildren();
+    updateTarget();
+    updateMissing();
     message('');
     edit();
   }
@@ -115,13 +156,6 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       return pair.length ? pair : net(row.name)?.pins || [];
     });
     if (locs.length) locate(locs);
-    highlight();
-  }
-  function highlight() {
-    // A click result is delivered before the desktop solve releases its slot.
-    queueMicrotask(() => {
-      if (active && board) showNets(Object.values(selectedNets()).filter(Boolean));
-    });
   }
   function change() { invalidate(); render(); }
   function syncRefs(row, before) {
@@ -129,58 +163,98 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     if (before.start !== after.start) row.port.ref_start = '';
     if (before.end !== after.end) {
       row.port.ref_end = '';
-      delete row.component;
+      clearCapacitors(row);
     }
   }
-  function changeNet(role, name) {
-    if (name && !net(name)) return message(missingNetMessage(board, name), 'warn');
-    if (role === 'reference') {
-      if (name === setup.reference) return;
-      const previous = setup.reference;
-      setup.reference = name;
-      for (const row of [...setup.sources, ...setup.receivers]) {
-        if (name && row.series?.other_net === name) {
-          delete row.component;
-          delete row.series;
-          row.port.end = '';
-        }
-        syncRefs(row, references(row, previous));
+  function setReference(name, pairOnly = false) {
+    searches.delete(setup);
+    const previous = setup.reference;
+    if (name === previous) return;
+    setup.reference = name;
+    for (const role of roles) for (const row of setup[role]) {
+      // Importing one screening pair must not rebind another loop's ground pads.
+      if (pairOnly && row !== current(role)) {
+        if (previous && !row.reference) row.reference = previous;
+        continue;
       }
-    } else {
-      const row = current(role);
-      if (row.name === name) return;
-      delete row.series;
-      row.name = name;
-      row.port = blankPort();
-      delete row.component;
+      if (name && row.series?.other_net === name) {
+        clearCapacitors(row);
+        delete row.series;
+        row.port.end = '';
+      }
+      syncRefs(row, references(row, previous));
     }
+  }
+  function setSignal(role, name) {
+    const row = current(role);
+    searches.delete(row);
+    if (row.name === name) return;
+    delete row.series;
+    delete row.harness;
+    row.name = name;
+    row.port = blankPort();
+    clearCapacitors(row);
+  }
+  function netsChanged() {
     invalidate();
     target = !current('sources').name ? 'sources.name' : !current('receivers').name ?
       'receivers.name' : !setup.reference ? 'reference' : 'sources.start';
     render();
-    highlight();
+  }
+  function changeNet(role, name) {
+    if (name && !net(name)) return message(missingNetMessage(board, name), 'warn');
+    if (name === (role === 'reference' ? setup.reference : current(role).name)) {
+      if (searches.delete(role === 'reference' ? setup : current(role))) {
+        message('');
+        render();
+      }
+      return;
+    }
+    if (role === 'reference') setReference(name);
+    else setSignal(role, name);
+    netsChanged();
+  }
+  function selectPair({ aggressor, victim, ground }) {
+    if (!board || busy) return false;
+    const unknown = [aggressor, victim, ground].find(name => name && !net(name));
+    if (unknown) {
+      message(missingNetMessage(board, unknown), 'warn');
+      return false;
+    }
+    if (aggressor) setSignal('sources', aggressor);
+    if (victim) setSignal('receivers', victim);
+    if (ground) setReference(ground, true);
+    netsChanged();
+    return true;
   }
 
   function choosePad(role, key, id) {
     const row = current(role);
-    const isCap = key === 'pad' || key === 'ground_pad';
+    const capKey = key.startsWith('extra_') ? 'extra_component' : 'component';
+    const pad = key.replace(/^extra_/, '');
+    const isCap = pad === 'pad' || pad === 'ground_pad';
     const isR = key === 'r_pad' || key === 'other_pad';
     const expected = terminalNet(row, key, setup.reference);
     if (id && !pin(expected, id)) return message('请点选 ' + (expected || '已选网络') + ' 上的焊盘。', 'warn');
     if (isR) row.series[key === 'r_pad' ? 'pad' : 'other_pad'] = id;
-    else if (isCap) row.component[key] = id;
+    else if (isCap) row[capKey][pad] = id;
     else row.port[key] = id;
     invalidate();
-    if (id) {
+    if (id && !isCap) {
       const next = isR ? (!row.series.pad ? 'r_pad' : !row.series.other_net ? 'other_net' :
-        !row.series.other_pad ? 'other_pad' : 'end') : isCap ? ['pad', 'ground_pad'].find(k => !row.component[k]) :
+        !row.series.other_pad ? 'other_pad' : 'end') :
         Object.keys(pins).find(k => !row.port[k]);
       target = next ? role + '.' + next : role === 'sources' ? 'receivers.start' : 'receivers.name';
     }
     render();
   }
+  function pickTarget() {
+    if (active === 'board') return target;
+    if (active === 'conditions') return filterTarget;
+    return '';
+  }
   function accept(hit) {
-    const [role, key] = target.split('.');
+    const [role, key] = pickTarget().split('.');
     if (role === 'reference' || key === 'name') return changeNet(role, hit.net);
     if (key === 'series') {
       const row = current('receivers');
@@ -189,21 +263,21 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       return setSeries(row, part);
     }
     if (key === 'other_net') return setOtherNet(current('receivers'), hit.net);
-    if (key === 'component') {
+    if (CAPACITORS.includes(key)) {
       const row = current('receivers');
-      const found = receiverShunts(board, row, references(row, setup.reference).end).find(c => [c.pad, c.ground_pad].includes(hit.pin));
-      if (!found) return message('请点选连接受扰网和参考网的两端电容焊盘。也可选择虚拟电容。', 'warn');
-      row.component = found;
-      invalidate();
-      render();
-      return;
+      const found = availableCaps(row, key).find(c => [c.pad, c.ground_pad].includes(hit.pin));
+      if (!found) return message(key === 'extra_component'
+        ? '请选择接在串阻另一侧、连接出口参考网且尚未使用的电容。'
+        : '请点选连接受扰网和参考网的两端电容焊盘。也可选择虚拟电容。', 'warn');
+      return setCap(row, key, found);
     }
     if (!hit.pin) return message('已命中 ' + hit.net + ' 铜面，请点选该网的焊盘中心。', 'warn');
     choosePad(role, key, hit.pin);
   }
   function pick(layer, x, y, tolerance) {
-    if (busy || !board) return;
-    const [role, key] = target.split('.');
+    const armed = pickTarget();
+    if (busy || !board?.nets.length || !armed) return;
+    const [role, key] = armed.split('.');
     if (key?.startsWith('harness_')) {
       const side = key.slice(8), row = current(role);
       row.harness ??= {};
@@ -214,17 +288,18 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       change();
       return;
     }
-    const armed = target;
+    const pageVisit = visit, draftRevision = revision;
+    const stillArmed = () => pageVisit === visit && draftRevision === revision && armed === pickTarget();
     candidates.replaceChildren();
     run({ action: 'board_pick', layer, point_mm: [x, y], tolerance_mm: Math.min(0.8, tolerance) }, hit => {
-      if (armed !== target) return;
+      if (!stillArmed()) return;
       if (hit.net) accept(hit);
       else {
         message(hit.warnings?.join(' ') || '请选择网络或焊盘。', 'warn');
         for (const option of hit.candidates ?? []) {
           candidates.append(button(option.net + (option.pin ? ' · ' + option.pin : ''), () => {
             candidates.replaceChildren();
-            accept(option);
+            if (stillArmed()) accept(option);
           }));
         }
       }
@@ -233,7 +308,9 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
 
   function arm(key, title) {
     const el = button('点选', () => {
-      target = key;
+      if (el.closest('[data-tr-page]')?.dataset.trPage !== active) return;
+      if (active === 'conditions') filterTarget = filterTarget === key ? '' : key;
+      else target = key;
       candidates.replaceChildren();
       updateTarget();
     }, 'si-button si-tr-pick');
@@ -243,8 +320,11 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     return el;
   }
   function updateTarget() {
+    const armed = pickTarget();
+    hint.hidden = candidates.hidden = !armed || !board?.nets.length;
+    hint.textContent = '';
     for (const b of fields.querySelectorAll('[data-target]')) {
-      const on = b.dataset.target === target;
+      const on = b.dataset.target === armed;
       b.setAttribute('aria-pressed', String(on));
       if (on) hint.textContent = b.title;
     }
@@ -257,18 +337,38 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     input.autocomplete = 'off';
     input.setAttribute('list', 'si-tr-nets');
     input.dataset.netRole = role;
+    const owner = ref ? setup : current(role);
     const previous = ref ? setup.reference : current(role).name;
-    input.value = previous;
+    input.value = searches.get(owner) ?? previous;
+    if (searches.has(owner)) input.setCustomValidity(missingNetMessage(board, input.value));
     input.placeholder = '输入网名，或点击板图';
+    // A complete name may still be a prefix of the intended net. Preview it
+    // without rebuilding the editor or discarding the original port bindings.
+    const previewNet = event => {
+      if (event.isComposing) return;
+      input.setCustomValidity('');
+      const name = input.value;
+      const matched = name !== previous && net(name);
+      if (!matched && !preview) return;
+      preview = matched ? { role, name } : null;
+      redraw();
+    };
+    input.oninput = previewNet;
+    input.oncompositionend = previewNet;
     const commit = () => {
+      preview = null;
       if (input.value && !net(input.value)) {
-        message(missingNetMessage(board, input.value), 'warn');
-        input.value = previous;
+        const warning = missingNetMessage(board, input.value);
+        searches.set(owner, input.value);
+        input.setCustomValidity(warning);
+        message(warning, 'warn');
+        updateMissing();
+        redraw();
       } else changeNet(role, input.value);
     };
     input.onchange = commit;
     input.onkeydown = event => {
-      if (event.key === 'Enter') { event.preventDefault(); commit(); }
+      if (!event.isComposing && event.key === 'Enter') { event.preventDefault(); commit(); }
     };
     const focus = button('定位', () => {
       const n = net(previous);
@@ -283,6 +383,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   }
   function number(obj, key) {
     const [, title, unit, , min, max] = FIELDS.get(key);
+    const override = key === 'frequency_kHz' && obj !== setup;
     const el = key === 'closure_mm' ? select([.5, 1, 1.5].map(v => [v, String(v)]), obj[key], value => {
       obj[key] = value;
       invalidate();
@@ -290,18 +391,22 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     if (key !== 'closure_mm') {
       el.type = 'number';
       el.step = 'any';
-      el.required = true;
+      el.required = !override;
+      if (override) el.placeholder = '留空沿用公共频率';
       if (min != null) el.min = min;
       if (max != null) el.max = max;
-      el.value = obj[key];
+      el.value = obj[key] ?? '';
       el.oninput = () => {
         obj[key] = el.value;
         invalidate();
         if (key === 'value_ohm' || key === 'value_pF') redraw();
       };
     }
-    el.dataset.setting = key;
-    return field(title + (unit ? ' (' + unit + ')' : ''), el);
+    const extraCap = key === 'value_pF' && obj === current('receivers').extra_component;
+    el.dataset.setting = override ? 'source_frequency_kHz' : extraCap ? 'extra_value_pF' : key;
+    const caption = override ? '本路频率' : key === 'frequency_kHz' ? '公共 PWM 频率' :
+      key === 'current_A' ? '开关沿电流变化量' : title;
+    return field((extraCap ? '第二颗电容' : caption) + (unit ? ' (' + unit + ')' : ''), el);
   }
   function padField(role, key, title, name, value) {
     const choices = (net(name)?.pins ?? []).map(p => [p.id, p.id + ' · L' + (p.layer + 1)]);
@@ -315,11 +420,10 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     if (series) row.series = series;
     else delete row.series;
     row.port.end = '';
-    delete row.component;
+    clearCapacitors(row);
     target = series?.virtual ? 'receivers.r_pad' : 'receivers.end';
     invalidate();
     render();
-    highlight();
   }
 
   function setOtherNet(row, name) {
@@ -330,11 +434,10 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     row.series.other_net = name;
     row.series.other_pad = '';
     row.port.end = '';
-    delete row.component;
+    clearCapacitors(row);
     target = name ? 'receivers.other_pad' : 'receivers.other_net';
     invalidate();
     render();
-    highlight();
   }
 
   function seriesPanel(row) {
@@ -360,47 +463,54 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
         block('si-fields', padField('receivers', 'r_pad', r.ref + ' 前端脚', row.name, r.pad),
           padField('receivers', 'other_pad', '后端脚', r.other_net, r.other_pad)));
     }
-    group.append(number(r, 'value_ohm'), node('p', '入口在 ' + row.name + '，测量点在 ' +
-      (r.other_net || '后端网') + '。串阻两侧分别提取互容，基线按串阻短接、电容未装。', 'si-help'));
+    group.append(node('p', '入口在 ' + row.name + '，测量点在 ' +
+      (r.other_net || '后端网') + '。在「工况与滤波」填写阻值。', 'si-help'));
     return group;
   }
 
-  function componentPanel(row) {
+  function availableCaps(row, key) {
     const list = receiverShunts(board, row, references(row, setup.reference).end);
-    const c = row.component;
+    const used = new Set(setup.receivers.flatMap(rx => CAPACITORS
+      .filter(slot => rx !== row || slot !== key)
+      .map(slot => rx[slot]?.ref.toLowerCase())));
+    return list.filter(c => !used.has(c.ref.toLowerCase()) &&
+      (key === 'component' || c.side !== (row.component.side ?? 'input')));
+  }
+  function setCap(row, key, part) {
+    if (part) row[key] = part;
+    else delete row[key];
+    if (key === 'component' && (!part || row.extra_component?.side === part.side)) delete row.extra_component;
+    change();
+  }
+  function componentPanel(row, key = 'component') {
+    const extra = key === 'extra_component';
+    const list = availableCaps(row, key);
+    const c = row[key];
+    const side = extra && row.component.side !== 'source' ? 'source' : 'input';
     const menu = select([['', '不装电容'], ...list.map(item => [item.ref, item.ref + ' · ' + item.pad + ' ↔ ' + item.ground_pad]),
       ['@virtual', '虚拟电容 · 指定两焊盘']], c?.virtual ? '@virtual' : c?.ref ?? '', v => {
-      if (v === '@virtual') {
-        let i = 1;
-        while (setup.receivers.some(rx => rx.component?.ref === 'VC' + i)) i++;
-        row.component = { kind: 'C', ref: 'VC' + i, pad: '', ground_pad: '', virtual: true, value_pF: '' };
-        if (row.series) row.component.side = 'input';
-        target = 'receivers.pad';
-      } else {
-        const found = list.find(item => item.ref === v);
-        if (found) row.component = found;
-        else delete row.component;
-        target = 'receivers.component';
-      }
-      invalidate();
-      render();
+      if (v !== '@virtual') return setCap(row, key, list.find(item => item.ref === v));
+      let i = 1;
+      while (setup.receivers.some(rx => CAPACITORS.some(slot => rx[slot]?.ref.toUpperCase() === 'VC' + i))) i++;
+      setCap(row, key, { kind: 'C', ref: 'VC' + i, pad: '', ground_pad: '', virtual: true, value_pF: '',
+        ...(row.series ? { side } : {}) });
     });
-    menu.dataset.component = 'shunt';
-    const group = block('si-tr-component', block('si-tr-pad', field('受扰端并联电容', menu),
-      arm('receivers.component', '板上电容')));
-    if (c?.virtual && row.series) {
+    menu.dataset.component = extra ? 'extra_shunt' : 'shunt';
+    const title = extra ? 'π 型滤波 · 第二颗电容（串阻' + (side === 'source' ? '前' : '后') + '）' : '受扰端并联电容';
+    const group = block('si-tr-component', block('si-tr-pad', field(title, menu),
+      arm('receivers.' + key, extra ? '第二颗板上电容' : '板上电容')));
+    if (c?.virtual && row.series && !extra) {
       group.append(field('并联位置', select([['source', '串阻前 · ' + row.name],
         ['input', '串阻后 · ' + row.series.other_net]], c.side, side => {
         c.side = side;
         c.pad = '';
-        target = 'receivers.pad';
-        invalidate();
-        render();
+        setCap(row, key, c);
       })));
     }
+    const pad = extra ? 'extra_pad' : 'pad';
     if (c?.virtual) group.append(block('si-fields',
-      padField('receivers', 'pad', c.ref + ' 信号脚', terminalNet(row, 'pad', setup.reference), c.pad),
-      padField('receivers', 'ground_pad', '参考脚', references(row, setup.reference).end, c.ground_pad)));
+      padField('receivers', pad, c.ref + ' 信号脚', terminalNet(row, pad, setup.reference), c.pad),
+      padField('receivers', extra ? 'extra_ground_pad' : 'ground_pad', '参考脚', references(row, setup.reference).end, c.ground_pad)));
     if (c) group.append(number(c, 'value_pF'),
       node('p', (row.series ? (c.side === 'source' ? '串阻前' : '串阻后') : '接收端') +
         '并联，Cin 请扣除这颗电容。计算同时给出未装基线。', 'si-help'));
@@ -425,8 +535,8 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       if (row.component && refs.start !== refs.end)
         return message('反向将改变电容的出口参考网。请先移除并联电容，反向后重新选择。', 'warn');
       reversePath(row, setup.reference);
+      searches.delete(row);
       change();
-      highlight();
     });
     reverse.disabled = !!row.series && !row.series.other_net;
     reverse.title = '同时交换入口、出口和两端的参考脚';
@@ -438,16 +548,18 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       render();
     });
     remove.disabled = rows.length === 1;
-    const head = block('si-panel-head', node('h3', title + ' · ' + rows.length + ' / 6'),
-      block('si-control-group', reverse, add, remove));
+    const head = block('si-panel-head', node('h3', title + ' · ' + (selected[role] + 1) + ' / ' + rows.length),
+      page('board', block('si-control-group', reverse, add, remove)),
+      page('conditions', node('strong', row.name || '待选网', 'si-tr-path-name')));
     if (rows.length > 1) rows.forEach((r, i) => {
       const tab = button(r.name || label[role] + (i + 1), () => {
         selected[role] = i;
         target = role + '.name';
+        filterTarget = '';
         candidates.replaceChildren();
         render();
-        highlight();
       });
+      tab.dataset.pathIndex = i;
       tab.setAttribute('aria-pressed', String(row === r));
       tabs.append(tab);
     });
@@ -467,7 +579,11 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     conditions.oninput = update;
     conditions.append(summary);
     if (source) conditions.append(stimulusEditor(row, invalidate, render));
-    if (!row.stimulus) conditions.append(block('si-fields', ...(source ? SOURCE : RECEIVER).map(k => number(row, k))));
+    if (!row.stimulus) {
+      const keys = source ? ['frequency_kHz', ...SOURCE] : RECEIVER;
+      conditions.append(block('si-fields', ...keys.map(k => number(row, k))));
+      if (source) conditions.append(node('p', '本路频率留空时沿用公共 PWM 频率。请按实际开关沿填写电流变化量，不能直接沿用电热直流值。', 'si-help'));
+    }
     const routing = routePanel(board, row, setup.reference, role, {
       arm, change, edit: () => { invalidate(); redraw(); },
       onReference(key, name) {
@@ -476,19 +592,32 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
         else delete row[key];
         syncRefs(row, before);
         change();
-        highlight();
       },
     });
-    const group = block('si-panel si-tr-' + role, head, tabs, netField(role), routing, paths, conditions);
-    if (!source && row.name && setup.reference) {
-      group.insertBefore(seriesPanel(row), paths);
-      if (!row.series || row.series.other_net) group.append(componentPanel(row));
+    const ports = page('board', block('si-tr-ports', netField(role), routing, paths));
+    const inputs = page('conditions', block('si-tr-inputs', conditions));
+    if (!source) {
+      const r = row.series;
+      if (row.name && setup.reference) {
+        const series = seriesPanel(row);
+        ports.insertBefore(series, paths);
+        const editSeries = button(r ? '更改串阻焊盘' : '设置板上串阻', () => {
+          navigate('board');
+          series.querySelector('select').focus();
+        });
+        inputs.append(block('si-control-group', editSeries,
+          node('span', r ? r.ref + ' · ' + (r.pad || '前端脚') + ' → ' + (r.other_pad || '后端脚') : '未跨接串阻')));
+        if (r) inputs.append(number(r, 'value_ohm'),
+          node('p', '测量点在 ' + (r.other_net || '后端网') + '。基线短接串阻，去掉附加电容及外接电路。', 'si-help'));
+        if (!r || r.other_net) inputs.append(componentPanel(row));
+        if (r?.other_net && row.component) inputs.append(componentPanel(row, 'extra_component'));
+      } else inputs.append(node('p', '请先选择受扰网和参考网，再绑定板上电阻与电容。', 'si-help'));
+      inputs.append(ladderEditor(row, (rebuild = true) => {
+        invalidate();
+        if (rebuild) render();
+      }));
     }
-    if (!source) group.append(ladderEditor(row, (rebuild = true) => {
-      invalidate();
-      if (rebuild) render();
-    }));
-    return group;
+    return block('si-panel si-tr-' + role, head, tabs, ports, inputs);
   }
   function simulation() {
     const forced = needsSpice(setup);
@@ -507,6 +636,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     return box;
   }
   function render() {
+    preview = null;
     const linkOpen = fields.querySelector('.si-tr-link')?.open;
     const routeOpen = [...fields.querySelectorAll('.si-tr-route')].map(el => el.open);
     const ladderOpen = fields.querySelector('.si-ladder')?.open ?? false;
@@ -519,22 +649,26 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     settings.ontoggle = () => { if (fields.contains(settings)) advanced = settings.open; };
     const project = getProject?.();
     const unit = a => Array.isArray(a) && a.length ? a.join(' / ') : '待核实';
+    const dielectric = board?.layers?.length === 1 ? '' : ' · 介质 ' + unit(project?.gaps) + ' mm';
     settings.append(node('summary', '叠层、网格与板外闭合'),
-      node('p', '铜厚 ' + unit(project?.cu) + ' µm · 介质 ' + unit(project?.gaps) +
-        ' mm · 孔铜 ' + (project?.viaWall ?? '待核实') + ' µm', 'si-help'),
+      node('p', '铜厚 ' + unit(project?.cu) + ' µm' + dielectric + ' · 板厚 ' +
+        (project?.thick ?? '待核实') + ' mm · 孔铜 ' + (project?.viaWall ?? '待核实') + ' µm', 'si-help'),
       block('si-fields', ...SETTINGS.slice(2).map(key => number(setup, key))),
       node('p', '板外线束按所选高度闭合。回流从出口参考脚流向入口参考脚。', 'si-help'));
-    fields.replaceChildren(nets, block('si-panel', netField('reference'),
-      block('si-fields', ...(!setup.sources.every(row => row.stimulus) ? [number(setup, 'frequency_kHz')] : []),
-        number(setup, 'er')), settings, linkPanel(board, setup, change, number), simulation(),
-      node('p', '展开施扰端激励可切换波形或导入 CSV。请核对初值与实际负载。', 'si-help')),
-      ...roles.map(pathPanel));
+    const common = block('si-fields');
+    if (!setup.sources.every(row => row.stimulus)) common.append(number(setup, 'frequency_kHz'));
+    common.append(number(setup, 'er'));
+    fields.replaceChildren(nets,
+      page('board', block('si-panel', netField('reference'), linkPanel(board, setup, change, number))),
+      page('conditions', block('si-panel', common, settings)),
+      ...roles.map(pathPanel), page('conditions', block('si-panel', simulation())));
     fields.querySelector('.si-tr-link').open = !!linkOpen;
     fields.querySelectorAll('.si-tr-route').forEach((d, i) => { d.open = routeOpen[i] ?? false; });
     fields.querySelector('.si-ladder').open = ladderOpen;
-    fields.querySelectorAll('.si-tr-conditions').forEach((d, i) => { d.open = open[i] ?? false; });
+    fields.querySelectorAll('.si-tr-conditions').forEach((d, i) => { d.open = open[i] ?? true; });
     if (![...fields.querySelectorAll('[data-target]')].some(b => b.dataset.target === target)) target = 'sources.name';
-    updateTarget();
+    display();
+    updateMissing();
     setBusy(busy);
     if (active) redraw();
   }
@@ -544,29 +678,114 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       value || !board?.nets?.length;
     show.disabled = value;
   }
-  // Invalid numeric controls inside collapsed editors must be reachable.
-  form.addEventListener('invalid', event => {
-    for (let el = event.target; el && el !== form; el = el.parentElement) {
-      if (el.tagName === 'DETAILS') el.open = true;
+  function updateMissing() {
+    const issues = [];
+    const empty = value => !String(value ?? '').trim();
+    if (!board?.nets.length) {
+      missing.hidden = true;
+      return;
     }
-  }, true);
+    const paths = [...setup.sources, ...setup.receivers];
+    const refs = paths.map(row => references(row, setup.reference));
+    const used = new Set([setup.reference, ...refs.flatMap(ref => [ref.start, ref.end])]);
+    if (searches.has(setup)) issues.push('默认参考网尚未匹配');
+    else if (!setup.reference) issues.push('选择默认参考网');
+    const layers = board.layers?.length;
+    const stack = getProject?.();
+    if (layers > 6) issues.push('板上瞬态支持 1 至 6 个铜层');
+    if (!stack?.thick || !stack?.viaWall) issues.push('核实板厚和孔铜厚度');
+    if (layers && stack?.cu?.length !== layers) issues.push('核实各层铜厚与层序');
+    if (layers > 1 && stack?.gaps?.length !== layers - 1) issues.push('核实层间介质厚度');
+    for (const role of roles) setup[role].forEach((row, i) => {
+      const { name, port, series } = row;
+      const title = label[role] + (i + 1) + (name ? ' ' + name : '');
+      const items = [];
+      if (searches.has(row)) items.push('网名尚未匹配');
+      else if (!name) items.push('网络');
+      else {
+        if (used.has(name)) items.push('网络重复');
+        used.add(name);
+        for (const [key, caption] of Object.entries(pins)) if (!port[key]) items.push(caption);
+        if ((port.start && port.start === port.end) || (port.ref_start && port.ref_start === port.ref_end))
+          items.push('入口与出口不能是同一脚');
+      }
+      if (series) {
+        if (!series.other_net || !series.pad || !series.other_pad) items.push('串阻两端焊盘');
+        if (series.other_net && used.has(series.other_net)) items.push('串阻后端网重复');
+        used.add(series.other_net);
+        if (empty(series.value_ohm)) items.push('串阻阻值');
+      }
+      for (const key of CAPACITORS) {
+        const c = row[key];
+        if (!c) continue;
+        if (!c.pad || !c.ground_pad) items.push(c.ref + ' 两端焊盘');
+        if (empty(c.value_pF)) items.push(c.ref + ' 电容值');
+      }
+      if (!row.stimulus) for (const key of role === 'sources' ? SOURCE : RECEIVER)
+        if (empty(row[key])) items.push(FIELDS.get(key)[1]);
+      if (items.length) issues.push(title + ' · ' + items.join('、'));
+    });
+    if (setup.reference) {
+      try { readReferenceLink(setup, refs); } catch (error) { issues.push(error.message); }
+    }
+    for (const key of SETTINGS) {
+      if (key === 'frequency_kHz' && setup.sources.every(row => row.stimulus)) continue;
+      if (empty(setup[key])) issues.push('填写' + FIELDS.get(key)[1]);
+    }
+    missing.hidden = !issues.length;
+    missing.replaceChildren(node('summary', '待核实 · ' + issues.length + ' 项'),
+      block('si-help', ...issues.map(text => node('div', text))));
+  }
+  function commitSearch() {
+    // Ctrl+S invokes the save button while the search field is still focused.
+    const focused = fields.querySelector('[data-net-role]:focus');
+    if (focused) focused.dispatchEvent(new Event('change'));
+    for (const role of roles) {
+      const pending = setup[role].findIndex(row => searches.has(row));
+      if (pending < 0 || pending === selected[role]) continue;
+      selected[role] = pending;
+      render();
+    }
+    const unmatched = fields.querySelector('[data-net-role]:invalid');
+    if (!unmatched) return true;
+    navigate('board');
+    message(unmatched.validationMessage, 'warn');
+    unmatched.reportValidity();
+    return false;
+  }
   partial.el.onchange = invalidate;
   form.onsubmit = event => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || active !== 'conditions' || !commitSearch()) return;
+    // Reveal the right tab and any collapsed editor before asking the browser
+    // to focus an invalid control. All unselected paths are checked below.
+    const invalid = fields.querySelector('input:invalid, select:invalid, textarea:invalid');
+    if (invalid) {
+      if (invalid.closest('[data-tr-page="board"]')) navigate('board');
+      for (let el = invalid; el && el !== form; el = el.parentElement) {
+        if (el.tagName === 'DETAILS') el.open = true;
+      }
+      invalid.reportValidity();
+      return;
+    }
     try {
       const config = transientConfig(setup, board, confirm.el.checked, partial.el.checked);
+      const pageVisit = visit, draftRevision = revision;
       run(config, data => {
+        if (draftRevision !== revision) return;
         const project = getProject?.();
         results.show(data, { ...config, stack: { copper_um: project?.cu, gaps_mm: project?.gaps,
-          board_mm: project?.thick, via_um: project?.viaWall } });
+          board_mm: project?.thick, via_um: project?.viaWall } }, selected.receivers);
         show.hidden = false;
-        display(true);
+        if (pageVisit === visit) navigate('results');
+        else if (active === 'results') results.paint();
       });
     } catch (e) { message(e.message, 'error'); }
   };
 
   function reset(data, saved) {
+    revision++;
+    filterTarget = '';
     board = data;
     selected = { sources: 0, receivers: 0 };
     const bound = bindSetup(saved, board);
@@ -577,26 +796,26 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     results.clear();
     confirm.el.checked = partial.el.checked = false;
     candidates.replaceChildren();
-    message('');
-    display(false);
+    message(data ? '' : '请先导入 PCB，再读取当前板的网络和焊盘。');
+    scroll.board = scroll.conditions = editor.scrollTop = resultsView.scrollTop = 0;
     render();
     if (data && !data.nets.length)
       message('当前板没有可定位的可信铜网。请用同版带网名、位号和脚号的 Gerber X2，或将 FlyingProbeTesting.json 与铜层、板框和镀孔文件放在同一 ZIP 中重新导入。', 'warn');
-    if (data && saved) highlight();
     return bound.lost;
   }
 
   // The arrows are endpoint directions, never a trace guessed from a straight line.
   function drawing() {
     const contacts = [], links = [];
+    const reference = visibleReference();
     for (const role of roles) {
-      const row = current(role), p = row.port;
+      const row = visibleRow(role), p = row.port;
       const color = role === 'sources' ? 'aggressor' : 'victim';
       const add = (a, b, type, name = '') => {
         if (a && b) links.push({ a, b, type, role: color, name });
       };
       for (const [key, text] of Object.entries(pins)) {
-        const point = pin(terminalNet(row, key, setup.reference), p[key]);
+        const point = pin(terminalNet(row, key, reference), p[key]);
         if (point) contacts.push({ role: color, label: label[role] + text, point });
       }
       if (row.series) {
@@ -606,7 +825,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
         add(a, b, 'resistor', r.ref + (r.value_ohm ? ' ' + r.value_ohm + ' Ω' : ''));
         add(b, pin(r.other_net, p.end), 'signal');
       } else add(pin(row.name, p.start), pin(row.name, p.end), 'signal');
-      const refs = references(row, setup.reference);
+      const refs = references(row, reference);
       const entry = pin(refs.start, p.ref_start), exit = pin(refs.end, p.ref_end);
       const link = setup.reference_link;
       if (refs.start === refs.end) add(exit, entry, 'return');
@@ -617,14 +836,18 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       }
       for (const side of ['start', 'end']) {
         const points = row.harness?.[side] || [];
-        const signal = pin(terminalNet(row, side, setup.reference), p[side]);
+        const signal = pin(terminalNet(row, side, reference), p[side]);
         if (!points.length || !signal || points.some(pair => pair.some(v => String(v).trim() === '' || !Number.isFinite(+v)))) continue;
         const route = [signal, ...points.map(([x, y]) => ({ x: +x, y: +y, layer: signal.layer })), side === 'start' ? entry : exit];
         for (let i = 1; i < route.length; i++) add(route[i - 1], route[i], 'harness');
       }
-      const c = row.component;
-      if (c) add(pin(terminalNet(row, 'pad', setup.reference), c.pad), pin(refs.end, c.ground_pad), 'capacitor',
-        c.ref + (c.value_pF ? ' ' + c.value_pF + ' pF' : ''));
+      for (const key of CAPACITORS) {
+        const c = row[key];
+        if (!c) continue;
+        const pad = key === 'component' ? 'pad' : 'extra_pad';
+        add(pin(terminalNet(row, pad, reference), c.pad), pin(refs.end, c.ground_pad), 'capacitor',
+          c.ref + (c.value_pF ? ' ' + c.value_pF + ' pF' : ''));
+      }
     }
     if (setup.reference_link) {
       const l = setup.reference_link;
@@ -634,23 +857,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     return { selection: selectedNets(), contacts, links, closest: null, overlay: null };
   }
   return {
-    pick, reset, setBusy, drawing, getDraft: () => structuredClone(setup),
+    activate, selectPair, getSelection, commitSearch, pick, reset, setBusy, drawing, getDraft: () => structuredClone(setup),
     paint() { if (!resultsView.hidden) results.paint(); },
-    activate(on, selection) {
-      active = on;
-      screen.hidden = picker.hidden = on;
-      hint.hidden = candidates.hidden = !on;
-      map.querySelector('.si-map-foot span').textContent = on ?
-        '箭头只标端口方向，虚线为回流。滚轮缩放，拖动平移。' : '滚轮缩放，拖动平移。';
-      if (!on) return;
-      if (!setup.reference && !setup.sources[0].name && !setup.receivers[0].name && board) {
-        setup.reference = selection.ground;
-        setup.sources[0].name = selection.aggressor;
-        setup.receivers[0].name = selection.victim;
-        render();
-      }
-      display(!resultsView.hidden);
-      if (resultsView.hidden) highlight();
-    },
   };
 }

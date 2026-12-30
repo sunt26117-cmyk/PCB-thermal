@@ -33,13 +33,13 @@ export function boardPairTerms(pair, series) {
 }
 
 export function boardFilterNotes(receiver, baseline) {
-  const { series, component } = receiver;
+  const { series } = receiver;
   const notes = [];
   if (series) {
     notes.push('串联电阻 ' + series.ref + ' ' + fmt(series.value_ohm, 'Ω') + ' · ' +
       receiver.name + ' 源侧 ' + series.pad + ' → ' + series.other_net + ' 接收侧 ' + series.other_pad);
   }
-  if (component) {
+  for (const component of [receiver.component, receiver.extra_component].filter(Boolean)) {
     const side = series ? (component.side === 'source' ? '源侧' : '接收侧') : '受扰网';
     notes.push(side + '并联电容' + (component.ref ? ' ' + component.ref : '') + ' ' +
       (component.value_pF > 0 ? fmt(component.value_pF, 'pF') : '未装') +
@@ -181,7 +181,7 @@ function addPort(heading, row, fallback) {
     node('small', '回流 ' + route(ref.end + ' / ' + port.ref_end, ref.start + ' / ' + port.ref_start)));
 }
 
-export function createBoardResults(root, { onLocate }) {
+export function createBoardResults(root, { onLocate, onSelect }) {
   const section = node('section', null, 'si-panel si-multi-results si-board-results');
   section.setAttribute('aria-label', '当前板瞬态结果');
   const heading = node('div', null, 'si-panel-head');
@@ -227,7 +227,10 @@ export function createBoardResults(root, { onLocate }) {
   const readout = node('div', null, 'si-wave-cursor');
   const detail = node('div');
   detail.dataset.detail = '';
-  body.append(reference, omitted, matrix, notes, summary, receiverLabel, tools, spiceHelp, spiceError, stage, legend, readout, detail);
+  const margins = node('div', null, 'si-margin');
+  const gridTitle = node('h4', '回路耦合与定位');
+  body.append(omitted, summary, receiverLabel, margins, tools, stage, legend, readout, detail,
+    gridTitle, reference, matrix, notes, spiceHelp, spiceError);
   section.append(heading, empty, body);
   root.replaceChildren(section);
 
@@ -343,6 +346,7 @@ export function createBoardResults(root, { onLocate }) {
     receiverButtons = result.waveform.receivers.map((rx, index) => {
       const tr = rows.insertRow();
       const select = button(receiverName(cfg.receivers[index]), () => {
+        onSelect?.(index);
         if (index === selected) return;
         selectedCell?.setAttribute('aria-pressed', 'false');
         selectedCell = null;
@@ -396,9 +400,16 @@ export function createBoardResults(root, { onLocate }) {
       item.append(control, dot, document.createTextNode(label));
       legend.append(item);
     }
+    const partial = result.known_terms_only || result.omitted?.length;
+    const margin = receiver.limit_mV - row.peak_abs_mV;
+    // A partial trace cannot establish the sign or magnitude of total noise.
+    margins.dataset.tone = partial ? 'partial' : margin < 0 ? 'exceeded' : 'normal';
+    margins.textContent = (partial ? '耦合项不全，无法判定总余量' :
+      (margin < 0 ? '峰值超出 ' : '峰值余量 ') + fmt(Math.abs(margin), 'mV')) +
+      ' · 首次超限 ' + (finite(row.first_exceeded_ns) ? fmt(row.first_exceeded_ns, 'ns') :
+        partial ? '已知项未超限' : '未超限');
     const limits = '绝对峰值时刻 ' + fmt(row.peak_ns, 'ns') + ' · 采样时刻 ' + fmt(row.sample_ns, 'ns') +
-      ' · 电压阈值 ±' + fmt(receiver.limit_mV, 'mV') +
-      ' · 首次超限 ' + (finite(row.first_exceeded_ns) ? fmt(row.first_exceeded_ns, 'ns') : '未超限');
+      ' · 电压阈值 ±' + fmt(receiver.limit_mV, 'mV');
     detail.replaceChildren(node('p', limits, 'si-help'),
       ...boardFilterNotes(receiver, baseline).map(message => node('p', message, 'si-help')));
     if (baseline) {
@@ -414,7 +425,10 @@ export function createBoardResults(root, { onLocate }) {
     const { grid, body: rows } = table(['施扰源', '频率', '贡献绝对峰值', '采样贡献']);
     for (const source of row.contributions) {
       const tr = rows.insertRow();
-      rowHeader(tr, source.name);
+      const sourceIndex = cfg.sources.findIndex(entry => entry.name === source.name);
+      const link = sourceIndex < 0 ? source.name : button(source.name, () => onSelect?.(index, sourceIndex));
+      if (sourceIndex >= 0) link.title = '在当前视图高亮该施扰网和受扰网';
+      rowHeader(tr, link);
       rowValues(tr, [fmt(source.frequency_kHz, 'kHz', 8), fmt(source.peak_abs_mV, 'mV'), fmt(source.sample_mV, 'mV')]);
     }
     if (row.contributions.length) detail.append(grid);
@@ -437,7 +451,7 @@ export function createBoardResults(root, { onLocate }) {
     body.hidden = true;
   }
 
-  function show(data, config) {
+  function show(data, config, receiverIndex = 0) {
     clear();
     const matches = waveform => waveform?.multi && waveform.receivers?.length === config.receivers.length &&
       waveform.receivers.every((entry, index) => entry.name === config.receivers[index].name);
@@ -491,7 +505,7 @@ export function createBoardResults(root, { onLocate }) {
     windowButtons.get('cycle').textContent = advanced ? '全时窗' : data.waveform.mixed_frequency ? '全联合周期' : '全周期';
     empty.hidden = true;
     body.hidden = false;
-    showReceiver(0);
+    showReceiver(cfg.receivers[receiverIndex] ? receiverIndex : 0);
   }
 
   clear();

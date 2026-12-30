@@ -14,6 +14,7 @@ def reveal_options(page):
     page.locator('#elSolverAdvanced').evaluate("""el => {
         document.getElementById('secElectrical').open = true;
         el.open = true;
+        document.getElementById('elAutoStepPanel').open = true;
     }""")
 
 
@@ -121,6 +122,10 @@ def exercise(page, out):
     page.locator('[data-solve-mode=coupled]').click()
     change('elThermalMode', 'smart')
     reveal_options(page)
+    assert control('elSolverPolicy').input_value() == 'auto_fast'
+    assert not control('elSolverAdvanced').is_visible()
+    assert not control('elTransientBackend').is_visible()
+    control('elSolverPolicy').select_option('manual')
     control('elTransientBackend').select_option('cpu')
     assert control('elLargeBoardCpu').is_checked() and control('elFastPulseCpu').is_checked()
     control('elAutoStep').check()
@@ -137,6 +142,10 @@ def exercise(page, out):
     control('elLargeBoardCpu').check()
     control('elLargeBoardPanel').scroll_into_view_if_needed()
     control('elNativeBackend').screenshot(path=out / 'cpu-options.png')
+    control('elSolverPolicy').select_option('auto_fast')
+    assert not control('elFastPulseCpu').is_visible()
+    control('elSolverPolicy').select_option('manual')
+    assert control('elTransientBackend').input_value() == 'cpu' and control('elFastPulseCpu').is_checked()
     control('elTransientBackend').select_option('gpu')
     assert not control('elFastAutoStep').is_visible()
     control('elTreeGpu').check()

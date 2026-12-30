@@ -23,7 +23,7 @@ def supported_size(matrix, *, large=False):
     return 100_000 <= rows <= 700_000 and 0 < matrix.nnz <= 6_000_000
 
 
-def _large_rows_requested(data, rows):
+def large_rows_requested(data, rows):
     cfg = data.get('electrical') or {}
     return (cfg.get('large_board_cpu') is True and cfg.get('thermal_mode') == 'smart'
             and cfg.get('action', 'coupled') == 'coupled'
@@ -32,7 +32,7 @@ def _large_rows_requested(data, rows):
 
 
 def large_requested(data, matrix):
-    return matrix is not None and _large_rows_requested(data, matrix.shape[0])
+    return matrix is not None and large_rows_requested(data, matrix.shape[0])
 
 
 def keep_pulse_grid(data, solver, rows, reference_rows):
@@ -45,7 +45,7 @@ def keep_pulse_grid(data, solver, rows, reference_rows):
     return (data.get('runMode') == 'pulse' and solver in ('cg', 'auto')
             and cfg.get('transient_backend', 'cpu') == 'cpu'
             and cfg.get('auto_time_step') is True and not cfg.get('quadtree_gpu')
-            and _large_rows_requested(data, rows)
+            and large_rows_requested(data, rows)
             and rows <= LARGE_MAX_ROWS and rows < reference_rows)
 
 
@@ -218,7 +218,7 @@ def check_thermal_operator(matrix):
             raise InvalidThermalOperator('asymmetric thermal conductance')
 
 
-def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, stats=None):
+def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, stats=None, enclosure=False):
     """Multicore PCG without a hierarchy. Only a borrowed transient CSR is admitted."""
     n = matrix.shape[0]
     if (matrix.format != 'csr' or matrix.shape != (n, n) or matrix.dtype != np.float64
@@ -250,13 +250,22 @@ def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, s
         # Standalone Jacobi additionally requires *strict* row dominance.
         # A valid, anchored graph may have only weakly dominant rows. If
         # the operator itself is valid, retry this step with the full solver.
+        if enclosure:
+            # On a rejected full shell the symmetry diagnostic may materialize
+            # both a transpose and a zero-pruned copy. Refuse an unsafe check.
+            check_bytes = memory.process_rss_bytes() + 40*matrix.nnz + 48*n + (64 << 20)
+            if not memory.check_desktop_budget('diagonal_validation', check_bytes)[0]:
+                raise memory.MemoryGuardError('外壳矩阵对称性复核超出内存预算')
         check_thermal_operator(matrix)
         raise RuntimeError('diagonal CG trial rejected (-5)')
     if not 0 <= it < (40 if short else 5000):
         raise RuntimeError(f'diagonal CG rejected ({it})')
-    residual = float(np.linalg.norm(b - matrix @ x))
+    error = b - matrix @ x
+    residual = float(np.linalg.norm(error))
     if not np.isfinite(residual) or residual > 1e-10*(1+np.linalg.norm(b)):
         raise RuntimeError('diagonal CG solution rejected')
+    if enclosure and abs(error.sum()) > 1e-10*(1+np.linalg.norm(b, 1)):
+        raise RuntimeError('enclosure diagonal balance rejected')
     _observe_team(lib, stats, 'short' if short else 'diagonal', it)
     return x.reshape(rhs.shape), it, residual
 

@@ -67,6 +67,41 @@ def exercise(page, out, restart):
     def close_power():
         page.locator('#dlgPowerModel .modal-foot .modal-close').click()
 
+    transient = control('si-view-transient')
+    nets = {'reference': 'GND', 'sources': 'W', 'receivers': 'H_A'}
+    terminals = {'sources': ('P7_1', 'Q6_4', 'P4_2', 'R2_1'),
+                 'receivers': ('P1_1', 'R3_1', 'C11_1', 'C6_1')}
+
+    def board_paths(restore=False):
+        click('si-tab-board')
+        transient.locator('[data-net-role="reference"]:enabled').wait_for()
+        for role, name in nets.items():
+            field = transient.locator(f'[data-net-role="{role}"]')
+            if not restore:
+                field.fill(name)
+                field.press('Enter')
+            assert field.input_value() == name
+        for role, pads in terminals.items():
+            for key, pad in zip(('start', 'end', 'ref_start', 'ref_end'), pads):
+                field = transient.locator(f'[data-pad="{role}.{key}"]')
+                if not restore:
+                    field.select_option(pad)
+                assert field.input_value() == pad
+        click('si-tab-conditions')
+        shunt = transient.locator('[data-component="shunt"]')
+        if not restore:
+            shunt.select_option('C6')
+        assert shunt.input_value() == 'C6'
+        for key, value in [('frequency_kHz', '27'), ('er', '4.2'), ('current_A', '0.08'), ('value_pF', '1000')]:
+            field = transient.locator(f'[data-setting="{key}"]').first
+            if not restore:
+                field.fill(value)
+            assert field.input_value() == value
+        consent = transient.locator('.si-tr-submit input[type=checkbox]').last
+        assert not consent.is_checked()
+        if not restore:
+            consent.check()
+
     if not restart:
         change('selRunMode', 'steady')
         change('inAmbient', 32)
@@ -118,14 +153,17 @@ def exercise(page, out, restart):
         named('PWM 干扰')
         saved('PWM 干扰')
         control('dlgProjectLibrary').wait_for(state='hidden')
+        board = Path(__file__).resolve().parents[1] / 'fixtures' / 'gerber' / 'Gerber_无刷驱动_2026-12-25.zip'
+        control('fileGerber').set_input_files(str(board))
+        page.wait_for_function("name => document.querySelector('#gerberStatus').textContent.includes(name)", arg=board.name)
         click('btnSignalIntegrity')
-        click('si-tab-wave')
-        page.locator('#si-wave-form [name=frequency_kHz]').fill('27')
-        page.locator('#si-wave-form [name=filter_enabled]').check()
-        solve('si-wave-run')
-        page.wait_for_function("document.querySelector('#si-wave-output').textContent.includes('mV')")
-        print('PWM', control('si-wave-output').text_content()[:100])
-        page.keyboard.press('Control+s')
+        board_paths()
+        solve('si-transient-run')
+        click('si-tab-results')
+        output = transient.locator('.si-tr-output').filter(has_text='mV')
+        output.wait_for()
+        print('PWM', output.inner_text()[:100])
+        click('si-save-project')
         saved('PWM 干扰')
         click('si-close')
         library()
@@ -137,17 +175,17 @@ def exercise(page, out, restart):
     library()
     assert page.locator('#plRows tr').count() == 3
     load('PWM 干扰')
-    page.wait_for_function("document.querySelector('#si-wave-form').closest('dialog').open")
-    assert page.locator('#si-wave-form [name=frequency_kHz]').input_value() == '27'
-    assert page.locator('#si-wave-form [name=filter_enabled]').is_checked()
+    control('si-close').wait_for()
+    board_paths(restore=True)
     click('si-close')
     library()
     load('载流工况')
     assert control('inElCurrent').input_value() == '17.5'
     assert page.locator('[data-solve-mode=ampacity]').get_attribute('aria-selected') == 'true'
     click('btnSignalIntegrity')
-    click('si-tab-wave')
-    assert page.locator('#si-wave-form [name=frequency_kHz]').input_value() != '27'
+    control('si-close').wait_for()
+    assert '导入' in control('si-close').locator('xpath=ancestor::dialog').inner_text()
+    assert not transient.locator('[data-net-role="sources"]:enabled').count()
     click('si-close')
     change('inAmbient', 42)
     library()

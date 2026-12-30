@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { StateStore } from './state.js';
 import { createDefaultElectrical, normalizeElectrical, buildElectricalPayload, buildElectricalCsv,
-  revalidateElectricalPorts } from './electrical-utils.js';
+  revalidateElectricalPorts, networkCurrent, setReturnMode } from './electrical-utils.js';
+import { parseCurrentTable } from './current-table.js';
 
 function project() {
   const port = (role, via_index) => ({ role, via_index, layer: 1 });
@@ -118,4 +119,118 @@ test('project round trip, undo, saved coupled snapshot, stale flag, and network 
   assert.match(csv,/\[Networks\]/);
   assert.match(csv,/'=OUT/);
   assert.match(csv,/电源 B.*32\.5678.*0\.125/);
+});
+
+test('blank current survives saving and allows copper selection but no electrical solve', () => {
+  const store = new StateStore();
+  const el = createDefaultElectrical();
+  assert.equal(el.current_A, null);
+  store.state.project.electrical = { ...el, enabled: true, ports: project().electrical.ports };
+  store.loadProject(JSON.parse(store.serializeProject()));
+  const p = store.state.project;
+  assert.equal(p.electrical.current_A, null);
+  const pick = buildElectricalPayload(p, 'pick');
+  assert.equal(pick.current_A, null);
+  assert.deepEqual(pick.ports.map(port => port.via_index), [0, 1]);
+  for (const action of ['dc', 'coupled', 'ampacity'])
+    assert.throws(() => buildElectricalPayload(p, action), /标称电流/);
+});
+
+test('legacy decimal current and occupied network names migrate without overwriting user names', () => {
+  const store = new StateStore();
+  const p = JSON.parse(store.serializeProject());
+  const { electrical } = project();
+  p.electrical = { ports: electrical.ports, enabled: true, current_A: '20',
+    additional_networks: [{ ...electrical.additional_networks[0], name: ' 网络 1 ' }] };
+  store.loadProject(p);
+  const el = store.state.project.electrical;
+  assert.equal(el.current_A, 20);
+  assert.equal(el.name, '网络 2');
+  assert.equal(el.additional_networks[0].name, '网络 1');
+  assert.throws(() => normalizeElectrical({ ...el, name: ' 网络 1 ' }), /重复/);
+  el.name = '电机母线';
+  store.loadProject(JSON.parse(store.serializeProject()));
+  const request = buildElectricalPayload(store.state.project, 'dc');
+  assert.equal(request.name, '电机母线');
+  assert.equal(request.current_A, 20);
+  assert.equal(request.additional_networks[0].name, '网络 1');
+});
+
+function commonInlet() {
+  const store = new StateStore();
+  const { electrical } = project();
+  Object.assign(store.state.project, { runMode: 'pulse', heat: 1 });
+  store.state.project.electrical = { ...electrical, name: '母线', return_mode: 'amps',
+    current_A: 99, additional_networks: [], ports: [
+      { role: 'out', layer: 1, via_index: 1, outlet_A: 3, share: .5 },
+      { role: 'in', layer: 1, via_index: 0 },
+      { role: 'out', layer: 1, via_index: 2, outlet_A: 7, share: .5 },
+    ] };
+  return store;
+}
+
+test('outlet amps override stale totals and shares, preserving 3:7 through mode changes and history', () => {
+  const store = commonInlet();
+  const p = store.state.project, el = p.electrical;
+  assert.equal(networkCurrent(el), 10);
+  for (const action of ['dc', 'coupled', 'ampacity']) {
+    const req = buildElectricalPayload(p, action);
+    assert.equal(req.current_A, 10);
+    assert.equal(req.return_mode, 'split');
+    assert.deepEqual(req.ports.map(port => port.via_index), [0, 1, 2]);
+    assert.deepEqual(req.ports.slice(1).map(port => port.share), [.3, .7]);
+    assert.equal(req.additional_networks, undefined);
+  }
+  store.pushUndo();
+  setReturnMode(el, 'split');
+  el.name = '脉冲母线';
+  Object.assign(el, parseCurrentTable('0,0\n0.1,12\n0.4,3\n0.8,0', p.heat));
+  store.undo();
+  assert.equal(p.electrical.name, '母线');
+  assert.equal(p.electrical.return_mode, 'amps');
+  assert.equal(networkCurrent(p.electrical), 10);
+  assert.equal(p.electrical.current_profile, undefined);
+  store.redo();
+  assert.equal(p.electrical.name, '脉冲母线');
+  assert.equal(p.electrical.return_mode, 'split');
+  assert.equal(networkCurrent(p.electrical), 12);
+  store.loadProject(JSON.parse(store.serializeProject()));
+  const req = buildElectricalPayload(store.state.project, 'coupled');
+  assert.deepEqual(req.ports.slice(1).map(port => port.share), [.3, .7]);
+  assert.deepEqual(req.current_profile.map(row => row.scale), [0, 1, .25, 0]);
+});
+
+test('a missing outlet current permits preview only and cannot silently become an equal split', () => {
+  const p = commonInlet().state.project, el = p.electrical;
+  delete el.ports[2].outlet_A;
+  assert.equal(networkCurrent(el), null);
+  assert.equal(buildElectricalPayload(p, 'pick').current_A, null);
+  for (const action of ['dc', 'coupled', 'ampacity'])
+    assert.throws(() => buildElectricalPayload(p, action), /出口电流/);
+  const before = structuredClone(el);
+  assert.throws(() => setReturnMode(el, 'split'), /出口电流/);
+  assert.deepEqual(el, before);
+});
+
+test('one network supports a pulse table and CSV recovers absolute amps even after final shutoff', () => {
+  const p = commonInlet().state.project, el = p.electrical;
+  setReturnMode(el, 'split');
+  assert.equal(el.current_A, 10);
+  Object.assign(el, parseCurrentTable('time_s,current_A\n0,0\n0.1,8\n0.25,2\n0.5,0', p.heat));
+  assert.throws(() => setReturnMode(el, 'amps'), /电流表/);
+  assert.throws(() => buildElectricalPayload(p, 'dc'), /单脉冲/);
+  assert.throws(() => buildElectricalPayload({ ...p, runMode: 'steady' }, 'coupled'), /单脉冲/);
+  assert.equal(buildElectricalPayload(p, 'pick').current_profile, undefined);
+  const req = buildElectricalPayload(p, 'coupled');
+  assert.equal(req.current_A, 8);
+  assert.deepEqual(buildElectricalPayload(p, 'ampacity').current_profile, req.current_profile);
+  const csv = buildElectricalCsv({ name: req.name, rated_A: req.current_A, current_A: 0,
+    sample_s: 1, current_profile: req.current_profile });
+  assert.match(csv, /\[CurrentProfiles\]/);
+  assert.deepEqual(csv.split('\r\n').filter(row => row.startsWith('"profile"')), [
+    '"profile","母线",8,0,0,1,0',
+    '"profile","母线",8,0.1,1,1,8',
+    '"profile","母线",8,0.25,0.25,1,2',
+    '"profile","母线",8,0.5,0,1,0',
+  ]);
 });

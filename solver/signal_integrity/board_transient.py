@@ -68,7 +68,9 @@ def _circuit(board, row, reference, occupied, mounted):
         mounted.add(ref)
 
     name = row['name']
-    series, part = row.get('series'), row.get('component')
+    series, primary, extra = row.get('series'), row.get('component'), row.get('extra_component')
+    if extra is not None and (series is None or primary is None):
+        raise ValueError('第二颗并联电容须同时绑定串阻和第一颗并联电容')
     bridge = None
     load = dict(input_pF=waveform._number(row, 'input_pF', 1e-5, 1e7))
     if series is not None:
@@ -82,14 +84,20 @@ def _circuit(board, row, reference, occupied, mounted):
         load['filter_ohm'] = ground._number(resistance, 0., 1e7, '串联电阻 Ω')
         register(series)
         bridge = {k: series[k] for k in ('pad', 'other_pad', 'other_net')}
-    if part is not None:
-        side = part.get('side', 'input') if isinstance(part, dict) else None
+    for second, part in enumerate((primary, extra)):
+        if part is None:
+            continue
+        side = part.get('side', None if second else 'input') if isinstance(part, dict) else None
         if side not in ('source', 'input'):
             raise ValueError('并联电容须选择串阻源侧或接收侧')
+        if second and side == load['filter_cap_side']:
+            raise ValueError('两颗并联电容须分别绑定在串阻两侧')
         net = bridge['other_net'] if bridge and side == 'input' else name
         value = validate_shunt(board, net, reference, part)
         register(part)
-        if bridge:
+        if second:
+            load['filter_extra_pF'] = ground._number(value, 0., 1e7, '第二颗并联电容 pF')
+        elif bridge:
             # Cin remains the physical input load. Cf enters exactly once,
             # on the declared side of the two-node waveform model.
             load.update(filter_pF=ground._number(value, 0., 1e7, '并联电容 pF'), filter_cap_side=side)
@@ -117,7 +125,7 @@ def _validate(d, board, cfg):
             raise ValueError('板上提取不接受手填耦合参数，请移除旧矩阵')
         if any(item.get(k, 0) != 0 for k in ('filter_ohm', 'filter_pF', 'filter_extra_pF', 'filter_enabled')):
             raise ValueError('板上瞬态仅支持绑定焊盘的器件，不能叠加手填滤波参数')
-    if any(s.get('component') is not None or s.get('series') is not None for s in [cfg, *sources]):
+    if any(s.get(k) is not None for s in [cfg, *sources] for k in ('component', 'extra_component', 'series')):
         raise ValueError('仅可在受扰路径绑定串联电阻和并联电容')
     if 'harness' in cfg or 'end_reference' in cfg or any('reference_link' in r for r in sources+receivers):
         raise ValueError('线束和出口参考须按路径指定，参考跨接须全板统一指定')
@@ -407,7 +415,8 @@ def solve(d, board, cfg, memo=None):
     if any(p['loop'].get('harness') for p in settings['sources'] + settings['receivers']):
         warnings.append('线束按板图坐标的折线投影，仅改变互感积分，未计线束电容、电阻、传输延时或屏蔽。'
                         '直连对照保持相同端口和闭合高度。')
-    input_caps = [load['input_pF'] + (load['filter_pF'] if load.get('filter_cap_side') == 'input' else 0.)
+    input_caps = [load['input_pF'] + (load['filter_pF'] if load.get('filter_cap_side') == 'input'
+                                      else load.get('filter_extra_pF', 0.))
                   for load in loads]
     evidence = dict(board_sha256=_board_id(d), layers=list(board['layers']),
                     origin_mm=list(board['origin_mm']), copper_um=list(d['cu']),

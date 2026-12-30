@@ -16,6 +16,38 @@ import { activeNetwork, refinementRegion, sampleElectricalAtMM } from './electri
 
 import { cursors, gridValue, handles, hitMarker, labelBox, markerRect, moveRect, resizeRect } from './canvas-geometry.js';
 
+function networkOutline({ nx, ny, mask }, layer) {
+  const path = new Path2D();
+  const offset = layer * nx * ny;
+  const selected = (x, y) => x >= 0 && x < nx && y >= 0 && y < ny && Boolean(mask[offset + y * nx + x]);
+  // Merge each run of exposed cell edges. The mask's first row is at PCB Y=0.
+  for (let y = 0; y <= ny; y++) {
+    let start = -1;
+    for (let x = 0; x <= nx; x++) {
+      if (selected(x, y - 1) !== selected(x, y)) {
+        if (start < 0) start = x;
+      } else if (start >= 0) {
+        path.moveTo(start, ny - y);
+        path.lineTo(x, ny - y);
+        start = -1;
+      }
+    }
+  }
+  for (let x = 0; x <= nx; x++) {
+    let start = -1;
+    for (let y = 0; y <= ny; y++) {
+      if (selected(x - 1, y) !== selected(x, y)) {
+        if (start < 0) start = y;
+      } else if (start >= 0) {
+        path.moveTo(x, ny - start);
+        path.lineTo(x, ny - y);
+        start = -1;
+      }
+    }
+  }
+  return path;
+}
+
 export class PCBEditor2D {
   constructor(
     canvas,
@@ -46,6 +78,7 @@ export class PCBEditor2D {
     this.copperOffscreen = document.createElement('canvas');
     this.elFieldOffscreen = document.createElement('canvas');
     this.elMaskOffscreen = document.createElement('canvas');
+    this.elNetOutline = null;
     this.lastTransform = { scale: 1, ox: 0, oy: 0, w: 100, h: 72, cssW: 640, cssH: 420 };
 
     this._bindEvents();
@@ -897,6 +930,7 @@ export class PCBEditor2D {
     const overlayMode = st.view.fieldOverlayMode || 'temperature';
     const elMaps = st.electricalRuntime?.decodedMaps;
     const elNetHighlight = st.electricalRuntime?.networkHighlight;
+    let drewTemperature = false;
 
     if (
       st.view.showThermalOverlay &&
@@ -1008,6 +1042,7 @@ export class PCBEditor2D {
         hctx.putImageData(img, 0, 0);
         ctx.imageSmoothingEnabled = true;
         ctx.drawImage(this.heatOffscreen, ox, oy, w * scale, h * scale);
+        drewTemperature = true;
 
         // 2b. High-resolution Adaptive Submodel thermal patch (seamlessly drawn with same LUT/scale)
         for (const subMeta of localFields) {
@@ -1050,41 +1085,57 @@ export class PCBEditor2D {
       }
     }
 
-    // 2c. Electrical Connected Network Mask Highlight (cyan conductor tint; non-conductor transparent)
+    // Draw only the network boundary over temperature so the conductor retains its field colors.
+    if (this.elNetOutline?.highlight !== elNetHighlight) this.elNetOutline = null;
     if (
       elNetHighlight &&
       layerIdx < elNetHighlight.layers &&
       (overlayMode === 'temperature' || !elMaps?.[overlayMode])
     ) {
       const { nx: mnx, ny: mny, pitch_mm: mpitch, origin_mm: morig, mask: mmask } = elNetHighlight;
-      const mOff = layerIdx * mny * mnx;
-      this.elMaskOffscreen.width = mnx;
-      this.elMaskOffscreen.height = mny;
-      const mctx = this.elMaskOffscreen.getContext('2d');
-      const mimg = mctx.createImageData(mnx, mny);
-      const md = mimg.data;
-      let anySet = false;
-      for (let y = 0; y < mny; y++) {
-        const sy = mny - 1 - y;
-        const rowOff = mOff + sy * mnx;
-        for (let x = 0; x < mnx; x++) {
-          const o = (y * mnx + x) * 4;
-          if (mmask[rowOff + x]) {
-            md[o] = 34;
-            md[o + 1] = 211;
-            md[o + 2] = 238;
-            md[o + 3] = 88;
-            anySet = true;
-          } else {
-            md[o + 3] = 0;
+      const [mx0, my0] = this.pcbToScreen(morig[0], morig[1] + mny * mpitch);
+      if (drewTemperature) {
+        if (this.elNetOutline?.layer !== layerIdx) {
+          this.elNetOutline = { highlight: elNetHighlight, layer: layerIdx, path: networkOutline(elNetHighlight, layerIdx) };
+        }
+        const cellSize = mpitch * scale;
+        ctx.save();
+        ctx.translate(mx0, my0);
+        ctx.scale(cellSize, cellSize);
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+        ctx.lineWidth = 1.25 / cellSize;
+        ctx.lineCap = 'square';
+        ctx.stroke(this.elNetOutline.path);
+        ctx.restore();
+      } else {
+        const mOff = layerIdx * mny * mnx;
+        this.elMaskOffscreen.width = mnx;
+        this.elMaskOffscreen.height = mny;
+        const mctx = this.elMaskOffscreen.getContext('2d');
+        const mimg = mctx.createImageData(mnx, mny);
+        const md = mimg.data;
+        let anySet = false;
+        for (let y = 0; y < mny; y++) {
+          const sy = mny - 1 - y;
+          const rowOff = mOff + sy * mnx;
+          for (let x = 0; x < mnx; x++) {
+            const o = (y * mnx + x) * 4;
+            if (mmask[rowOff + x]) {
+              md[o] = 34;
+              md[o + 1] = 211;
+              md[o + 2] = 238;
+              md[o + 3] = 88;
+              anySet = true;
+            } else {
+              md[o + 3] = 0;
+            }
           }
         }
-      }
-      if (anySet) {
-        mctx.putImageData(mimg, 0, 0);
-        const [mx0, my0] = this.pcbToScreen(morig[0], morig[1] + mny * mpitch);
-        ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(this.elMaskOffscreen, mx0, my0, mnx * mpitch * scale, mny * mpitch * scale);
+        if (anySet) {
+          mctx.putImageData(mimg, 0, 0);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(this.elMaskOffscreen, mx0, my0, mnx * mpitch * scale, mny * mpitch * scale);
+        }
       }
     }
 

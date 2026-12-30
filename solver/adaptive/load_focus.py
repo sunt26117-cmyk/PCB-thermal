@@ -116,7 +116,7 @@ def high_loss_targets(rt, board, shape, power, status):
     return protected
 
 
-def _blocked(rt, net, fine, power, status=None):
+def _blocked(rt, net, fine, power, status=None, *, network_pad=0., power_pad=0.):
     blocked = (rt.cut_pixels | rt.unresolved_mask).any(axis=0)
     bx, by = rt.blocked_x.any(axis=0), rt.blocked_y.any(axis=0)
     blocked[:, :-1] |= bx
@@ -127,7 +127,7 @@ def _blocked(rt, net, fine, power, status=None):
     # This also covers both sides of every electrical contact.
     # Circular physical buffers, enlarged by both pixel half-diagonals.
     selected = net.any(axis=0)
-    _include_disk_halo(blocked, selected, 2*fine/rt.pitch + np.sqrt(2.))
+    _include_disk_halo(blocked, selected, max(network_pad, 2*fine)/rt.pitch + np.sqrt(2.))
     if status is not None:
         status['network_pixels'] = int(selected.sum())
     del selected
@@ -137,7 +137,7 @@ def _blocked(rt, net, fine, power, status=None):
         # Within each net ranking is independent of its absolute drive.
         _hot_fraction(member, density, high)
     if high.any():
-        _include_disk_halo(blocked, high, 8*fine/rt.pitch + np.sqrt(2.))
+        _include_disk_halo(blocked, high, max(power_pad, 8*fine)/rt.pitch + np.sqrt(2.))
     if status is not None:
         status.update(power_pixels=int(high.sum()), protected_pixels=int(blocked.sum()))
     return blocked
@@ -343,8 +343,6 @@ def merge_balanced(mesh, eligible, status):
     must be open, so duplicate half-faces become one full face. The cut-cell
     and slot-wall records outside these groups keep their original values.
     """
-    from dataclasses import replace
-
     side = mesh.base_size
     n = len(mesh.size)
     h, w = eligible.shape
@@ -372,6 +370,22 @@ def merge_balanced(mesh, eligible, status):
     leaders = groups[:, 0]
     if not (mesh.copper[:, groups] == mesh.copper[:, leaders, None]).all():
         raise ValueError('候选格材料不一致')
+    result, _ = contract_siblings(mesh, groups)
+    status.update(after_leaves=len(result.size), relaxed_level_0=len(groups), relaxed_level_1=0, relaxed_level_2=0)
+    return result
+
+
+def contract_siblings(mesh, groups):
+    """Contract disjoint, pre-checked groups with the SW child first.
+
+    All changed faces must be fully open. The caller supplies the material
+    rule for each resulting parent and validates the final topology.
+    """
+    from dataclasses import replace
+
+    n = len(mesh.size)
+    i, j, _ = mesh.faces.T
+    leaders = groups[:, 0]
     size = mesh.size.copy()
     size[leaders] *= 2
     keep = np.ones(n, bool)
@@ -402,5 +416,4 @@ def merge_balanced(mesh, eligible, status):
                      faces=np.vstack((other, local)), **cut)
     if not np.isclose(result.area.sum(), mesh.area.sum(), rtol=1.e-12, atol=0.):
         raise ValueError('合并后板材面积不守恒')
-    status.update(after_leaves=len(size), relaxed_level_0=len(groups), relaxed_level_1=0, relaxed_level_2=0)
-    return result
+    return result, index[leaders]

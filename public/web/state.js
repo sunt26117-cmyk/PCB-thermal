@@ -142,6 +142,7 @@ export class StateStore {
       powerModels: p.nonlinear?.powerModels,
       submodelTarget: p.submodel?.target_source,
       elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
+      elName: p.electrical?.name, elCurrent: p.electrical?.current_A, elReturn: p.electrical?.return_mode,
       elProfile: p.electrical?.current_profile,
       elRects: p.electrical?.rects,
       elViaArrays: p.electrical?.via_arrays,
@@ -177,6 +178,7 @@ export class StateStore {
         powerModels: p.nonlinear?.powerModels,
         submodelTarget: p.submodel?.target_source,
         elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
+        elName: p.electrical?.name, elCurrent: p.electrical?.current_A, elReturn: p.electrical?.return_mode,
         elProfile: p.electrical?.current_profile,
         elRects: p.electrical?.rects,
         elViaArrays: p.electrical?.via_arrays,
@@ -195,6 +197,9 @@ export class StateStore {
     if (p.submodel && parsed.submodelTarget != null) p.submodel.target_source = parsed.submodelTarget;
     if (p.electrical) {
       if (Array.isArray(parsed.elNetworks)) p.electrical.additional_networks = parsed.elNetworks;
+      if (parsed.elName != null) p.electrical.name = parsed.elName;
+      if ('elCurrent' in parsed) p.electrical.current_A = parsed.elCurrent;
+      if (parsed.elReturn != null) p.electrical.return_mode = parsed.elReturn;
       p.electrical.current_profile = parsed.elProfile;
       if (p.electrical.search) delete p.electrical.search.fixed_ratio;
       if (Array.isArray(parsed.elPorts)) p.electrical.ports = parsed.elPorts;
@@ -224,6 +229,7 @@ export class StateStore {
         powerModels: p.nonlinear?.powerModels,
         submodelTarget: p.submodel?.target_source,
         elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
+        elName: p.electrical?.name, elCurrent: p.electrical?.current_A, elReturn: p.electrical?.return_mode,
         elProfile: p.electrical?.current_profile,
         elRects: p.electrical?.rects,
         elViaArrays: p.electrical?.via_arrays,
@@ -242,6 +248,9 @@ export class StateStore {
     if (p.submodel && parsed.submodelTarget != null) p.submodel.target_source = parsed.submodelTarget;
     if (p.electrical) {
       if (Array.isArray(parsed.elNetworks)) p.electrical.additional_networks = parsed.elNetworks;
+      if (parsed.elName != null) p.electrical.name = parsed.elName;
+      if ('elCurrent' in parsed) p.electrical.current_A = parsed.elCurrent;
+      if (parsed.elReturn != null) p.electrical.return_mode = parsed.elReturn;
       p.electrical.current_profile = parsed.elProfile;
       if (p.electrical.search) delete p.electrical.search.fixed_ratio;
       if (Array.isArray(parsed.elPorts)) p.electrical.ports = parsed.elPorts;

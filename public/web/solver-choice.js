@@ -1,4 +1,4 @@
-import { fixedTreeCoefficients, schurBorderForProject, variableCopperCandidate } from './electrical-utils.js';
+import { fixedTreeCoefficients, netCoarsenResultLabel, schurBorderForProject, variableCopperCandidate } from './electrical-utils.js';
 
 const adaptiveLabels = {
   cg: 'CG 迭代法',
@@ -182,6 +182,66 @@ export function selectTransientBackend(project, backend, caps = {}) {
   if (backend === 'cpu') Object.assign(el, cpuOptionsForProject(project, caps));
 }
 
+export function supportsSolverPolicy(project) {
+  return project.electrical?.action === 'coupled' && (project.runMode === 'pulse'
+    || (project.runMode === 'steady' && project.electrical.thermal_mode === 'smart'));
+}
+
+export function solverRouteLabel(plan) {
+  if (!Array.isArray(plan?.routes)) return '';
+  const team = [2, 4, 8].includes(plan.threads) ? ` ${plan.threads} 线程` : '';
+  const labels = { cudss:'GPU · cuDSS', amgcl:'多核 CPU' + team, schur:'外壳 Schur' + team,
+    block_pcg:'外壳分块 PCG' + team, direct:'CPU 直接法', cpu_cg:'常规 CPU 迭代' };
+  return plan.routes.filter(k => typeof k === 'string' && Object.hasOwn(labels, k))
+    .map(k => labels[k]).join(' → ');
+}
+
+export function effectiveSolverProject(project, caps = {}) {
+  const el = project.electrical;
+  if (el?.solver_policy !== 'auto_fast' || !supportsSolverPolicy(project)) return project;
+  const effective = { ...project, electrical: { ...el } };
+  Object.assign(effective.electrical, {
+    fast_pulse_cpu: false, cpu_chebyshev: false, bordered_amg_cpu: false, gpu_cpu_fallback: false,
+    variable_copper_amg: false, reuse_thermal_pattern: false, krylov_history: false, fast_pulse_reference: false,
+  });
+  if (el.transient_backend !== 'cpu') {
+    // Switching the effective backend must not activate precision options
+    // that were disabled under the project's saved backend.
+    Object.assign(effective.electrical, { reject_over_target: false, fast_auto_step: false, quick_estimate: false });
+    const adaptive = effective.electrical.adaptive_mesh = { ...el.adaptive_mesh };
+    delete adaptive.balanced_focus;
+    delete adaptive.protect_high_loss;
+    if (project.runMode === 'pulse' && el.transient_backend === 'gpu'
+        && !(el.quadtree_gpu && el.quadtree_gpu_extended)) delete adaptive.load_focus;
+  }
+  selectTransientBackend(effective, el.thermal_mode === 'smart' ? 'cpu' : 'auto', caps);
+  if (el.thermal_mode === 'smart') {
+    // The manual solver stays in the saved project. Both the probe and the
+    // real solve must let the same assembled-matrix policy make the choice.
+    const runtime = effective.electrical;
+    runtime.adaptive_mesh = { ...runtime.adaptive_mesh, solver: 'auto' };
+    runtime.auto_cudss = caps?.cudss === true && el.transient_backend !== 'cpu'
+      && project.runMode === 'pulse' && !el.auto_time_step && fixedTreeCoefficients(project)
+      && (project.environment?.mode ?? 'bare') === 'bare' && !project.ecu?.enabled;
+    if (caps?.amgcl && nativeThreads(caps) && !el.cpu_opt_out?.includes('fast_pulse_cpu')
+        && variableCopperCandidate({ ...effective, electrical: { ...runtime, fast_pulse_cpu:true } })) {
+      runtime.fast_pulse_cpu = runtime.variable_copper_amg = true;
+    }
+  }
+  return effective;
+}
+
+export function gpuEnclosureHint(project, caps) {
+  const el = project.electrical;
+  const enclosure = project.ecu?.enabled === true || ['metal', 'plastic'].includes(project.environment?.mode);
+  if (project.runMode !== 'pulse' || el?.action !== 'coupled' || el.thermal_mode !== 'smart'
+      || el.transient_backend !== 'gpu' || !enclosure) return '';
+  const reason = '当前 GPU 求解器不支持外壳热矩阵，瞬态使用 CPU。';
+  if (!largeBoardThreads(caps) || !schurBorderForProject(project)
+      || project.heatsinkBlocks?.some(block => block.dynamic && block.pads?.length)) return reason;
+  return reason + '固定系数下，启用大板多核并允许外壳加速时，PCB 本体达到 65 万行的四叉树 CG 可尝试 Schur 补，需通过内存及残差检查。';
+}
+
 export function recommendSolver(project, probe, caps = {}) {
   const el = project.electrical;
   const mode = el.thermal_mode ?? 'legacy';
@@ -189,9 +249,16 @@ export function recommendSolver(project, probe, caps = {}) {
   const tree = probe.mesh === 'quadtree';
   const steady = !pulse;
   const smartPulse = mode === 'smart' && el.action === 'coupled' && pulse;
+  const routes = solverRouteLabel(probe.auto_plan);
+  if (tree && routes && el.solver_policy === 'auto_fast') {
+    const skip = largeCpuSkip({auto_cpu_skip:probe.auto_plan.cpu_skip});
+    return { title:routes, settings:{}, blocked:false, warning:'',
+      reason:(skip ? skip + '。' : '') + '按顺序尝试可用路径，求解时复核内存和数值结果。' };
+  }
   if (smartPulse && el.transient_backend === 'gpu') {
-    return { title: '保留优先 NVIDIA GPU', reason: '已保留手动选择的 GPU 后端和回退设置。若要使用多核 CPU 求解，请选择「仅 CPU」。',
-      settings: {}, blocked: false, warning: '' };
+    const reason = gpuEnclosureHint(project, caps)
+      || '已保留手动选择的 GPU 后端和回退设置。若要使用多核 CPU 求解，请选择「仅 CPU」。';
+    return { title: '保留优先 NVIDIA GPU', reason, settings: {}, blocked: false, warning: '' };
   }
   const enclosure = project.ecu?.enabled ? 'ECU 外壳' :
     project.environment?.mode && project.environment.mode !== 'bare' ? '外壳' : '';
@@ -421,6 +488,8 @@ export function formatSolverProbe(probe) {
   if (Number.isFinite(probe.free_bytes)) details.push(`初算时可用 ${formatBytes(probe.free_bytes)}`);
   if (Number.isFinite(probe.cold_loss_W)) details.push(`冷态铜损 ${probe.cold_loss_W.toPrecision(4)} W`);
   if (Number.isFinite(probe.probe_s)) details.push(`初算用时 ${probe.probe_s.toFixed(2)} 秒`);
+  const coarsen = netCoarsenResultLabel(probe.net_coarsen);
+  if (coarsen) details.push(`远处铜边网格 ${coarsen}`);
   return details.join(' · ');
 }
 
@@ -455,6 +524,7 @@ const ADAPTIVE_FALLBACK_LABELS = {
 export function adaptiveFallbackLabel(prog) {
   const code = prog?.adaptive_fallback;
   if (prog?.adaptive_solver === 'cg+diagonal_omp' && code === 'budget') return 'AMGCL 内存不足';
+  if (code === 'hierarchy') return 'AMGCL 建层失败';
   return code ? ADAPTIVE_FALLBACK_LABELS[code] || `回退：${code}` : '';
 }
 
@@ -472,7 +542,9 @@ export function adaptiveSolverLabel(prog) {
   if (solver === 'cg+amgcl') return `CG + AMGCL（${prog.variable_copper ? '温变铜，' : ''}${threads}）`;
   if (solver === 'cg+amgcl+schur') return `CG + AMGCL + Schur 补（${threads}）`;
   if (solver === 'cg+amgcl+block') return `AMGCL 分块预条件 PCG（${threads}）`;
-  if (solver === 'cg+diagonal_omp') return `低内存 Jacobi PCG（${threads}）`;
+  if (solver === 'cg+diagonal_omp') {
+    return `${prog.adaptive_fallback === 'hierarchy' ? '' : '低内存 '}Jacobi PCG（${threads}）`;
+  }
   if (solver === 'cg+short_omp') return `短步 Jacobi PCG（${threads}）`;
   if (solver === 'cg+jacobi') return 'CG + Jacobi（单线程）';
   return 'CG（预条件器准备中）';
@@ -628,7 +700,7 @@ function nativeFallbackReason(run) {
 function describeNativeRuns(runs) {
   const accelerated = runs.find(run => run.calls > 0);
   const diagonal = runs.find(run => run.diagonal_calls > 0);
-  // During a successful low-memory solve, fallback still describes AMGCL.
+  // During a successful diagonal solve, fallback still describes AMGCL.
   const failed = runs.find(run => run.fallback && !(run.diagonal_active === true && run.diagonal_calls > 0));
   const parts = [];
   if (accelerated) {
@@ -646,7 +718,10 @@ function describeNativeRuns(runs) {
   }
   if (diagonal) {
     const calls = runs.reduce((sum, run) => sum + (run.diagonal_calls || 0), 0);
-    parts.push(`低内存 Jacobi PCG（${reportedThreads(diagonal.diagonal_threads)}） ${calls} 次`);
+    const hierarchy = runs.some(run => run.diagonal_calls > 0 && (run.fallback_code === 'hierarchy'
+      || run.fallback === 'AMGCL hierarchy rejected' || run.hierarchy_retries > 0));
+    parts.push(`${hierarchy ? '' : '低内存 '}Jacobi PCG（${reportedThreads(diagonal.diagonal_threads)}） ${calls} 次`);
+    if (hierarchy) parts.push('AMGCL 建层失败');
   }
   const short = runs.find(run => run.short_calls > 0);
   if (short) {
@@ -666,7 +741,8 @@ function describeNativeRuns(runs) {
     const method = [1, 3].includes(failed.block_border) ? '分块预条件 PCG '
       : failed.variable_copper === true ? '温变铜多核' : failed.schur_border > 0 ? 'Schur 补' : 'AMGCL ';
     const why = nativeFallbackReason(failed);
-    parts.push(`${accelerated || diagonal ? '部分计算' : method}回退常规 CPU${why ? '（' + why + '）' : ''}`);
+    const next = failed.gpu_recovery ? '切换到 GPU' : '回退常规 CPU';
+    parts.push(`${accelerated || diagonal ? '部分计算' : method}${next}${why ? '（' + why + '）' : ''}`);
   }
   return parts.filter(Boolean).join(' · ');
 }

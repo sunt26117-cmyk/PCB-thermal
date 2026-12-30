@@ -44,7 +44,7 @@ def required_bytes(matrix, border):
                + 40*matrix.nnz + (96 + 16*border)*n)
 
 
-def begin_fixed_pulse(data, matrix, border, stats):
+def begin_fixed_pulse(data, matrix, border, stats, *, enclosure_cpu=False):
     """Keep the steady Schur solve, then precondition the complete transient SPD system."""
     from . import native_amg
     cfg = data.get('electrical') or {}
@@ -52,7 +52,7 @@ def begin_fixed_pulse(data, matrix, border, stats):
             or stats.get('fallback') or stats.get('memory_pauses') or stats.get('fixed_block')
             or stats.get('variable_copper') or stats.get('changing_boundary')
             or not supported_size(matrix, border, large=True)
-            or cfg.get('transient_backend', 'cpu') != 'cpu' or cfg.get('quadtree_gpu')
+            or (not enclosure_cpu and (cfg.get('transient_backend', 'cpu') != 'cpu' or cfg.get('quadtree_gpu')))
             or cfg.get('auto_time_step') is not True or cfg.get('reject_over_target')
             or cfg.get('bordered_amg_cpu') is False or cfg.get('fast_pulse_reference')
             or 'bordered_amg_cpu' in (cfg.get('cpu_opt_out') or ())):

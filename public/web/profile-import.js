@@ -29,7 +29,7 @@ function decodeUtf8(bytes) {
   return new TextDecoder('utf-8').decode(bytes);
 }
 
-function decodeTextWithFallback(bytes) {
+export function decodeTextWithFallback(bytes) {
   const utf8 = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
   // If UTF-8 produced replacement characters, try GBK (common on Chinese Windows instruments/Excel CSV exports)
   if (utf8.includes('\uFFFD')) {
@@ -150,7 +150,25 @@ function parseSharedStringsXml(xml) {
   return strings;
 }
 
-function parseWorksheetXml(xml, sharedStrings) {
+function dateTimeStyles(xml) {
+  // Built-in Excel date/time formats include the international variants.
+  const isBuiltIn = id => (id >= 14 && id <= 22) || (id >= 27 && id <= 36)
+    || (id >= 45 && id <= 47) || (id >= 50 && id <= 58);
+  const custom = new Set();
+  for (const [, attrs] of xml.matchAll(/<(?:\w+:)?numFmt\b([^>]*)>/gi)) {
+    const code = (getAttr(attrs, 'formatCode') ?? '')
+      .replace(/"(?:[^"]|"")*"|[\\_*]./g, '')
+      .replace(/\[(?![hms]+\])[^\]]*\]/gi, '');
+    if (/[ymdhs]/i.test(code)) custom.add(Number(getAttr(attrs, 'numFmtId')));
+  }
+  const cellXfs = /<(?:\w+:)?cellXfs\b[^>]*>([\s\S]*?)<\/(?:\w+:)?cellXfs>/i.exec(xml)?.[1] ?? '';
+  return new Set([...cellXfs.matchAll(/<(?:\w+:)?xf\b([^>]*)>/gi)].flatMap(([, attrs], i) => {
+    const id = Number(getAttr(attrs, 'numFmtId'));
+    return isBuiltIn(id) || custom.has(id) ? [i] : [];
+  }));
+}
+
+function parseWorksheetXml(xml, sharedStrings, strictDateTimeStyles) {
   const rows = [];
   const rowRe = /<(?:\w+:)?row(?:\s[^>]*)?>([\s\S]*?)<\/(?:\w+:)?row>/gi;
   let rm;
@@ -177,6 +195,11 @@ function parseWorksheetXml(xml, sharedStrings) {
         const vMatch = /<(?:\w+:)?v(?:\s[^>]*)?>([\s\S]*?)<\/(?:\w+:)?v>/i.exec(body);
         if (vMatch) {
           const rawV = decodeXmlEntities(vMatch[1].trim());
+          if (strictDateTimeStyles && rawV && (cellType === 'b' || cellType === 'd'
+              || ((!cellType || cellType === 'n') && strictDateTimeStyles.has(Number(getAttr(attrs, 's')))))) {
+            const cell = getAttr(attrs, 'r') ?? String(rows.length + 1);
+            throw new Error(`Excel 单元格 ${cell} 使用了布尔值或日期/时间，请填写以秒和安培为单位的数字`);
+          }
           if (cellType === 's') {
             const sIdx = Number(rawV);
             val = Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length ? sharedStrings[sIdx] : '';
@@ -218,7 +241,7 @@ function normalizeZipPath(baseDir, target) {
 /**
  * Pure-JS `.xlsx` reader returning string[][] rows of the first worksheet.
  */
-export async function parseXlsxBuffer(arrayBuffer) {
+export async function parseXlsxBuffer(arrayBuffer, { strictSpreadsheetCells = false } = {}) {
   const bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer);
   if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
     throw new Error('文件不是有效的 .xlsx（ZIP）格式');
@@ -280,14 +303,19 @@ export async function parseXlsxBuffer(arrayBuffer) {
   }
 
   const sheetXml = await readZipEntryText(bytes, sheetEntry);
-  const rows = parseWorksheetXml(sheetXml, sharedStrings);
+  let strictDateTimeStyles;
+  if (strictSpreadsheetCells) {
+    const stylesEntry = entries.get('xl/styles.xml');
+    strictDateTimeStyles = dateTimeStyles(stylesEntry ? await readZipEntryText(bytes, stylesEntry) : '');
+  }
+  const rows = parseWorksheetXml(sheetXml, sharedStrings, strictDateTimeStyles);
   if (!rows.length) {
     throw new Error(`.xlsx 工作表「${sheetName}」没有有效数据`);
   }
   return rows;
 }
 
-function splitCsvLine(line, delimiter) {
+export function splitCsvLine(line, delimiter) {
   const out = [];
   let cur = '';
   let inQuotes = false;
@@ -370,7 +398,7 @@ export function parseDelimitedRows(text) {
 /**
  * Unified dispatcher accepting Browser File or (ArrayBuffer | Uint8Array, fileName).
  */
-export async function parseProfileFile(fileOrBuffer, fileName = '') {
+export async function parseProfileFile(fileOrBuffer, fileName = '', options) {
   let bytes;
   let name = fileName;
   if (fileOrBuffer && typeof fileOrBuffer.arrayBuffer === 'function') {
@@ -395,7 +423,7 @@ export async function parseProfileFile(fileOrBuffer, fileName = '') {
 
   // Detect ZIP magic (PK\x03\x04) -> .xlsx
   if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
-    const rows = await parseXlsxBuffer(bytes);
+    const rows = await parseXlsxBuffer(bytes, options);
     return { rows, fileName: name || 'profile.xlsx', format: 'Excel (.xlsx)' };
   }
 

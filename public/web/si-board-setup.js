@@ -7,6 +7,7 @@ import { WAVE_FIELDS } from './signal-integrity-core.js';
 export const SOURCE = ['swing_V', 'current_A', 'rise_ns', 'fall_ns', 'current_rise_ns',
   'current_fall_ns', 'duty_pct', 'delay_ns', 'phase_deg'];
 export const RECEIVER = ['receiver_ohm', 'input_pF', 'limit_mV', 'sample_ns'];
+export const CAPACITORS = ['component', 'extra_component'];
 export const SETTINGS = ['frequency_kHz', 'er', 'pitch_mm', 'mesh_mm', 'temperature_C', 'contact_mm', 'closure_mm'];
 export const FIELDS = new Map([...WAVE_FIELDS,
   ['duration_ns', '仿真时长', 'ns', 50000, .01, 1e9],
@@ -51,7 +52,10 @@ export function reversePath(row, fallback) {
     const r = row.series;
     [row.name, r.other_net] = [r.other_net, row.name];
     [r.pad, r.other_pad] = [r.other_pad, r.pad];
-    if (row.component) row.component.side = row.component.side === 'source' ? 'input' : 'source';
+    for (const key of CAPACITORS) {
+      const c = row[key];
+      if (c) c.side = c.side === 'source' ? 'input' : 'source';
+    }
   }
 }
 
@@ -95,9 +99,10 @@ export function receiverShunts(board, row, reference) {
 
 export function terminalNet(row, key, reference) {
   if (key === 'ref_start') return references(row, reference).start;
-  if (key === 'ref_end' || key === 'ground_pad') return references(row, reference).end;
+  if (key === 'ref_end' || key === 'ground_pad' || key === 'extra_ground_pad') return references(row, reference).end;
   if (row.series && (key === 'end' || key === 'other_pad' ||
-      (key === 'pad' && row.component?.side !== 'source'))) return row.series.other_net;
+      (key === 'pad' && row.component?.side !== 'source') ||
+      (key === 'extra_pad' && row.extra_component?.side === 'input'))) return row.series.other_net;
   return row.name;
 }
 
@@ -110,15 +115,19 @@ export function validateSetup(s) {
   const paths = (rows, keys) => Array.isArray(rows) && rows.length >= 1 && rows.length <= 6 &&
     rows.every(row => record(row) && text(row.name) && record(row.port) &&
       Object.keys(blankPort()).every(k => text(row.port[k])) && editable(row, keys) &&
+      (row.frequency_kHz === undefined || (keys === SOURCE && editable(row, ['frequency_kHz']))) &&
       (row.series == null || (keys === RECEIVER && record(row.series) && row.series.kind === 'R' &&
         [row.series.ref, row.series.pad, row.series.other_pad, row.series.other_net].every(text) &&
         (row.series.virtual === undefined || typeof row.series.virtual === 'boolean') &&
         editable(row.series, ['value_ohm']))) &&
-      (row.component == null || (keys === RECEIVER && record(row.component) && row.component.kind === 'C' &&
-        [row.component.ref, row.component.pad, row.component.ground_pad].every(text) &&
-        (row.component.virtual === undefined || typeof row.component.virtual === 'boolean') &&
-        (row.component.side === undefined || (row.series && ['input', 'source'].includes(row.component.side))) &&
-        editable(row.component, ['value_pF']))));
+      CAPACITORS.every(key => {
+        const c = row[key];
+        return c == null || (keys === RECEIVER && record(c) && c.kind === 'C' &&
+          [c.ref, c.pad, c.ground_pad].every(text) &&
+          (c.virtual === undefined || typeof c.virtual === 'boolean') &&
+          (c.side === undefined || (row.series && ['input', 'source'].includes(c.side))) &&
+          editable(c, ['value_pF']));
+      }));
   assert(record(s) && text(s.reference) && editable(s, SETTINGS) &&
     paths(s.sources, SOURCE) && paths(s.receivers, RECEIVER), '板图瞬态的网络、端口或器件配置不完整');
   for (const row of [...s.sources, ...s.receivers]) checkRouteDraft(row);
@@ -132,6 +141,10 @@ export function validateSetup(s) {
     assert(row.ladder === undefined, '外接电路仅适用于受扰端');
   }
   for (const row of s.receivers) {
+    if (row.extra_component) {
+      assert(row.series && row.component && row.extra_component.side &&
+        row.extra_component.side !== (row.component.side ?? 'input'), '第二颗电容须与第一颗分别并联在串阻两侧');
+    }
     if (row.ladder !== undefined) readLadder(row.ladder, true);
     assert(row.stimulus === undefined, '请在施扰端设置激励');
   }
@@ -164,6 +177,7 @@ export function bindSetup(saved, board) {
   const restore = (row, keys) => {
     const name = keep(row.name, nets.has(row.name));
     const out = { name, port: blankPort(), ...copy(row, keys) };
+    if (keys === SOURCE && row.frequency_kHz !== undefined) out.frequency_kHz = row.frequency_kHz;
     for (const key of ['reference', 'end_reference'])
       if (row[key]) out[key] = keep(row[key], nets.has(row[key]));
     if (row.harness) out.harness = structuredClone(row.harness);
@@ -184,15 +198,17 @@ export function bindSetup(saved, board) {
       const originalNet = terminalNet(row, key, saved.reference);
       out.port[key] = keep(row.port[key], net === originalNet && nets.get(net)?.has(row.port[key]));
     }
-    const c = row.component;
-    if (c) {
-      const where = terminalNet(row, 'pad', s.reference);
-      if (name && (!r || out.series) && ref.end && ref.end === references(row, saved.reference).end && (!c.pad || nets.get(where)?.has(c.pad)) &&
+    for (const key of CAPACITORS) {
+      const c = row[key];
+      if (!c) continue;
+      const where = terminalNet(row, key === 'component' ? 'pad' : 'extra_pad', s.reference);
+      if (name && (!r || out.series) && (key === 'component' || out.component) &&
+          ref.end && ref.end === references(row, saved.reference).end && (!c.pad || nets.get(where)?.has(c.pad)) &&
           (!c.ground_pad || nets.get(ref.end)?.has(c.ground_pad)) &&
           (c.virtual || shunts(board, where, ref.end).some(item =>
             item.ref === c.ref && item.pad === c.pad && item.ground_pad === c.ground_pad))) {
-        out.component = { ...copy(c, ['kind', 'ref', 'pad', 'ground_pad', 'value_pF']), virtual: !!c.virtual };
-        if (r) out.component.side = c.side ?? 'input';
+        out[key] = { ...copy(c, ['kind', 'ref', 'pad', 'ground_pad', 'value_pF']), virtual: !!c.virtual };
+        if (r) out[key].side = c.side ?? 'input';
       } else lost = true;
     }
     return out;
@@ -219,8 +235,14 @@ export function transientConfig(s, board, confirmed, partial) {
   const refs = [...rowSet.sources, ...rowSet.receivers].map(r => references(r, reference));
   const link = readReferenceLink(rowSet, refs);
   const nets = new Set([reference, ...refs.flatMap(r => [r.start, r.end])]);
+  const mounted = new Set();
+  const register = part => {
+    const ref = part.ref.toLowerCase();
+    assert(ref && !mounted.has(ref), part.ref + ' · 请核实位号，同一器件不能重复装配');
+    mounted.add(ref);
+  };
   const path = (row, keys) => {
-    const { name, port, component } = row;
+    const { name, port } = row;
     assert(name && !nets.has(name), '请为各施扰、受扰回路和参考网选择不同的网络');
     nets.add(name);
     assert(Object.values(port).every(Boolean), name + ' · 请选齐入口、出口及两端对应的参考脚');
@@ -228,6 +250,10 @@ export function transientConfig(s, board, confirmed, partial) {
     const route = readRoute(row);
     if (row.stimulus) return { name, port, ...route, stimulus: readStimulus(row.stimulus) };
     const data = { name, port, ...route, ...read(row, keys) };
+    // The periodic solver and ngspice both inherit the common PWM frequency
+    // only when the per-source key is absent.
+    if (keys === SOURCE && String(row.frequency_kHz ?? '').trim())
+      data.frequency_kHz = number('frequency_kHz', row.frequency_kHz);
     if (row.ladder?.length) data.ladder = readLadder(row.ladder);
     if (row.series) {
       const r = row.series;
@@ -235,11 +261,15 @@ export function transientConfig(s, board, confirmed, partial) {
       assert(r.pad && r.other_pad && r.pad !== port.start && r.other_pad !== port.end,
         name + ' · 请指定串阻两端焊盘，并在两侧另选入口与测量点');
       nets.add(r.other_net);
+      register(r);
       data.series = { ...r, value_ohm: number('value_ohm', r.value_ohm) };
     }
-    if (component) {
-      assert(component.pad && component.ground_pad, name + ' · 请指定电容两端焊盘');
-      data.component = { ...component, value_pF: number('value_pF', component.value_pF) };
+    for (const key of CAPACITORS) {
+      const c = row[key];
+      if (!c) continue;
+      assert(c.pad && c.ground_pad, name + ' · 请指定电容两端焊盘 ' + c.ref);
+      register(c);
+      data[key] = { ...c, value_pF: number('value_pF', c.value_pF) };
     }
     return data;
   };

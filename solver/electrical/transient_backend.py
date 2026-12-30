@@ -51,6 +51,8 @@ class TransientBackend:
                           probe=dict(factors=0, reuse=0, max_l1_W=0.))
         self.session = None
         self.cpu_fallback = None
+        self.wait_for_native = False
+        self.enclosure_cpu = False
         self.extended = self.quadtree and extended_quadtree_requested(data)
         self.max_nodes = 700000 if self.extended else 500000
         self.max_nnz = 6000000
@@ -110,6 +112,25 @@ class TransientBackend:
         self.cpu_fallback['gpu_fallback'] = self.stats.get('fallback')
         return self.cpu_fallback
 
+    def prepare_enclosure_cpu(self, matrix, border):
+        """Hand a fixed enclosure to its native CPU solver before the first RHS."""
+        if not self.quadtree or not border:
+            return None
+        if self.enabled:
+            self.disable('bordered_matrix')
+        # Only the large-pulse policy can nominate a known shell. Recheck the
+        # extended operator, not just the unbordered PCB used for admission.
+        stats = self.cpu_fallback
+        if (not stats or not stats.get('large_board') or stats.get('fallback')
+                or stats.get('schur_border') != border
+                or stats.get('variable_copper') or stats.get('changing_boundary')):
+            return None
+        from adaptive.bordered_amg import supported_size
+        if not supported_size(matrix, border, large=True):
+            return None
+        self.enclosure_cpu = True
+        return self.fallback_stats()
+
     def can_keep_probe(self, matrix):
         if sys.platform == 'emscripten' or os.getenv('PCB_THERMAL_DISABLE_PROBE_CACHE') == '1':
             return False
@@ -142,18 +163,29 @@ class TransientBackend:
             except Exception:
                 pass
 
+    def retry_after_native(self, matrix, rhs, code):
+        """Promote the reserve GPU once, after discarding a rejected CPU factor."""
+        if not self.enabled or not self.wait_for_native:
+            return None
+        self.wait_for_native = False
+        self.stats['native_rejected'] = code
+        # try_gpu already counted the pending main solve as CPU. Reclassify
+        # this same RHS on acceptance, without double-counting a GPU refusal.
+        self.stats['cpu_calls'] -= 1
+        return self.try_gpu(matrix, rhs, 0, False)
+
     def try_gpu(self, matrix, rhs, border, probe, *, stage=None):
         s = self.stats
         if self.quadtree:
             # An adaptive probe must stay on the authoritative CPU factor and
             # must not disable a healthy main session.
-            if probe:
+            if probe or self.wait_for_native:
                 s['cpu_calls'] += 1
                 if s['gpu_calls']:
                     s['actual'] = 'mixed'
                 return None
             n = matrix.shape[0]
-            if border:
+            if self.enabled and border:
                 self.disable('bordered_matrix')
             if self.enabled and not (100000 <= n <= self.max_nodes and 0 < matrix.nnz <= self.max_nnz):
                 if s.get('large_board_amgx'):

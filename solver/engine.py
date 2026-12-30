@@ -863,12 +863,18 @@ def solve_prepared(d, context, observer=None):
                     and hasattr(net, 'mesh'))
     tree_pulse = coupled_tree and not net.boundary.variable
     eligible = tree_pulse and net.boundary.law is None
+    if eligible and getattr(net, 'auto_cudss', False):
+        # The request and saved project retain their original settings. Failure
+        # of the standard GPU path reuses the existing same-RHS CPU fallback.
+        cfg = dict(cfg, transient_backend='gpu', quadtree_gpu=True)
+        d = dict(d, electrical=cfg)
     if context.get('joule') is not None and cfg.get('reject_over_target') is True:
         check(eligible and cfg.get('auto_time_step') is True
               and cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu'),
               '曲率超标拒步需开启自动时间步，仅支持固定热边界及热导率的 CPU 四叉树单脉冲电热耦合')
     backend = None
-    native_stats = _large_steady_cpu_stats(d, context, observer)
+    allow_native = getattr(net, 'auto_native', True)
+    native_stats = _large_steady_cpu_stats(d, context, observer) if allow_native else None
     # Optional CPU fallback for oversized GPU requests. The GPU backend still
     # owns its admission checks and reports the actual reason for declining.
     cpu_only = cfg.get('transient_backend', 'cpu') == 'cpu' and not cfg.get('quadtree_gpu')
@@ -891,7 +897,7 @@ def solve_prepared(d, context, observer=None):
                        and (d.get('environment') or {}).get('mode', 'bare') == 'bare'
                        and not d.get('ecu') and not d.get('heatsinkBlocks') and not d.get('sources')
                        and not cfg.get('additional_networks') and not cfg.get('auto_time_step'))
-    if ((eligible or variable_copper) and net.iterative and cfg.get('thermal_mode') == 'smart'
+    if (allow_native and (eligible or variable_copper) and net.iterative and cfg.get('thermal_mode') == 'smart'
             and cfg.get('fast_pulse_cpu') is True and (cpu_only or large_gpu)):
         native_stats = _native_cpu_stats(cfg)
         if variable_copper:
@@ -911,10 +917,10 @@ def solve_prepared(d, context, observer=None):
         backend = TransientBackend(d, True, quadtree=True)
         # Do not build a second hierarchy during a successful GPU run. Only
         # arm the explicitly requested CPU fallback for eligible main steps.
-        if (not large_gpu and not gpu_copper and cfg.get('fast_pulse_cpu') is True
+        if (allow_native and not large_gpu and not gpu_copper and cfg.get('fast_pulse_cpu') is True
                 and cfg.get('thermal_mode') == 'smart' and net.K.shape[0] >= 100000):
             backend.cpu_fallback = _native_cpu_stats(cfg)
-    large = _large_pulse_stats(d, context, observer)
+    large = _large_pulse_stats(d, context, observer) if allow_native else None
     if large is not None:
         if backend is None:
             native_stats = large
@@ -923,13 +929,23 @@ def solve_prepared(d, context, observer=None):
             # it, including when the request exceeds the legacy 500k limit.
             native_stats = None
             backend.cpu_fallback = large
+    if eligible and native_stats is not None and getattr(net, 'auto_gpu_backup', False):
+        from electrical.transient_backend import TransientBackend
+        # No CUDA allocation until the native CPU path actually fails. The
+        # project remains a CPU solve, including initial guesses and probes.
+        gpu_data = dict(d, electrical=dict(cfg, transient_backend='gpu', quadtree_gpu=True))
+        backend = TransientBackend(gpu_data, True, quadtree=True)
+        backend.stats['requested'] = 'auto'
+        if backend.enabled:
+            backend.wait_for_native = not native_stats.get('fallback')
+            net.gpu_retry = backend
     # The next-step controller uses accepted temperatures only. CPU Picard
     # already rebuilds K(T) and film terms at every iteration. These variable
     # operators must not use fixed-matrix shortcuts or the reject/retry path.
     cpu_clock = coupled_tree and cpu_only and cfg.get('thermal_mode') == 'smart'
     auto_time = (eligible or cpu_clock) and cfg.get('auto_time_step') is True
-    if (cpu_clock and native_stats is None and getattr(net, 'auto_cpu_skip', None) == 'macro_nodes'
-            and (net.boundary.variable or net.boundary.law is not None)):
+    if (cpu_clock and not net.iterative and native_stats is None and getattr(net, 'auto_cpu_skip', None) == 'macro_nodes'
+            and (getattr(net, 'auto_pending', False) or net.boundary.variable or net.boundary.law is not None)):
         # Keep the same stats owner through the finally clause. The full
         # operator (including shell and package rows) is available only later.
         native_stats = dict(pending_enclosure=True)
@@ -944,6 +960,8 @@ def solve_prepared(d, context, observer=None):
                 context.pop('thermal_factor').close()
         if backend is not None:
             backend.close()
+            if getattr(net, 'gpu_retry', None) is backend:
+                net.gpu_retry = None
 
 
 def _amgcl_reason(d, net, joule, observer, stats, border):
@@ -1072,10 +1090,25 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         return K_sys, C_sys, Q_col, amb_g, aux_idx, bdr, W_sys, Q_sys
 
     K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board)
+    if getattr(net, 'auto_pending', False) and net.iterative:
+        # The direct-factor budget already forced CG. Check the complete
+        # enclosure before reporting which native preconditioner can run.
+        from adaptive.coupled import select_enclosure_cpu
+        select_enclosure_cpu(d, context, K, border)
+        if not getattr(net, 'auto_native', True):
+            native_stats = None
+    if tree_backend is not None and border and native_stats is None:
+        # CUDA cannot solve an enclosure. Route before creating the steady
+        # factor so the same checked CPU policy reaches the transient stepper.
+        native_stats = tree_backend.prepare_enclosure_cpu(K, border)
     if native_stats and native_stats.pop('pending_enclosure', False):
         from adaptive.coupled import select_enclosure_cpu
         if select_enclosure_cpu(d, context, K, border):
-            native_stats.update(_large_pulse_stats(d, context, observer))
+            selected = _large_pulse_stats(d, context, observer)
+            if selected is None:
+                selected = _native_cpu_stats(d['electrical'])
+                selected['schur_border'] = border
+            native_stats.update(selected)
             estimate = info['estimated_bytes'] = context['estimate']
         else:
             native_stats = None
@@ -1187,7 +1220,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             thermal_mesh='quadtree' if adaptive else 'regular',
             requested_backend=_req_backend,
             actual_backend='cpu',
-            fallback_reason=None,
+            fallback_reason=tree_backend.stats.get('fallback') if tree_backend else None,
         )
         if adaptive:
             factor_obj = context.get('thermal_factor')
@@ -1632,7 +1665,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             frames_done=0 if snap_targets else None,
             frames_total=(len(snap_targets) if snap_targets else None),
             actual_backend='cpu',
-            fallback_reason=None,
+            fallback_reason=tree_backend.stats.get('fallback') if tree_backend else None,
         )
     accepted_hook = getattr(observer, 'accepted', None)
     tj_rows = [idx for label,idx in zip(info['aux_names'],aux) if label.startswith('Tj_')]
@@ -1675,7 +1708,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 stepper.system = base_matrix, C, Q_ext_unit, base_ground, border, None
                 if auto_time and stepper._tree_probe_cache:
                     from adaptive.bordered_amg import begin_fixed_pulse
-                    begin_fixed_pulse(d, base_matrix, border, native_stats)
+                    begin_fixed_pulse(d, base_matrix, border, native_stats,
+                                      enclosure_cpu=stepper._enclosure_cpu)
         nl_log['transient'] = stepper.log
         if (joule is not None and run_mode == 'pulse' and not auto_time
                 and (d.get('electrical') or {}).get('auto_time_step') is True):

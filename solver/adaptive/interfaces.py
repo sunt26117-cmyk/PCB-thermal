@@ -723,10 +723,19 @@ def interfaces(problem, mesh, metal_area=None):
     via_records = {}
     vias = _via_links(problem, mesh, sheet, via_records)
     pairs = [(a, a+1) for a in range(len(gap))]
+    merged = getattr(mesh, 'merge_fills', None)
+    if merged is not None:
+        # Child paths are in parallel. Averaging their thickness first
+        # biases the through-plane conductance at partial copper edges.
+        parents, child_fill = merged
+        child_area = mesh.area[parents]*.25
+        child_bare = (1-child_fill)*thickness[:board.layers, None, None]*.5
     if metal_area is not None and lam is not None:
         capacity[0] += ((metal_area[0]-cu[0]*mesh.area)*thickness[0]
                         * (mat.rho_copper*mat.cp_copper-rho_cp[0]))
         vertical[0] = kz[0]*mesh.area/(gap[0]+(1-metal_area[0]/mesh.area)*thickness[0]/2)
+        if merged is not None:
+            vertical[0, parents] = kz[0]*child_area*np.sum(1./(gap[0]+child_bare[0]), axis=1)
     elif metal_area is not None:
         # Split each thick gap on the shared XY forest. Keep board layers first
         # so electrical, heater and Cauer indices stay independent of the stack.
@@ -738,7 +747,8 @@ def interfaces(problem, mesh, metal_area=None):
         _, kxy, specific = board.gap_properties()
         for a, d in enumerate(gap):
             count = laminate.n_for_gap(d, *laminate.parameters())
-            if not board.h_side and np.all(fill[a:a+2] >= laminate.BARE):
+            if (not board.h_side and np.all(fill[a:a+2] >= laminate.BARE)
+                    and (merged is None or np.all(child_fill[a:a+2] >= laminate.BARE))):
                 count = 1
             step = d/count
             move = (d-step)/2
@@ -755,6 +765,9 @@ def interfaces(problem, mesh, metal_area=None):
                 distance = step + (bare[a] if sub == 0 else 0.) + (bare[a+1] if last else 0.)
                 pairs.append((prev, nxt))
                 conductances.append(kz[a]*mesh.area/distance)
+                if merged is not None and (sub == 0 or last):
+                    dz = step + (child_bare[a] if sub == 0 else 0.) + (child_bare[a+1] if last else 0.)
+                    conductances[-1][parents] = kz[a]*child_area*np.sum(1./dz, axis=1)
                 prev = nxt
         vertical = np.stack(conductances)
         if interiors:

@@ -12,6 +12,12 @@ on:
     branches: [main]
     paths:
       - .github/workflows/windows-cpu.yml
+      - solver/engine.py
+      - solver/nonlinear_step.py
+      - solver/adaptive/auto_solver.py
+      - solver/adaptive/bordered_amg.py
+      - solver/adaptive/boundaries.py
+      - solver/electrical/transient_backend.py
       - solver/pcbthermal/cpu_policy.py
       - solver/adaptive/native_amg.py
       - solver/adaptive/window_*.py
@@ -24,6 +30,8 @@ on:
       - solver/pcbthermal/copper.py
       - solver/verify_large_pulse_cpu.py
       - solver/verify_border_block.py
+      - solver/verify_enclosure_diagonal.py
+      - solver/verify_gpu_enclosure_fallback.py
       - desktop/amgcl/**
       - desktop/benchmark_cpu.py
 
@@ -96,6 +104,8 @@ jobs:
       - run: python -B solver/verify_large_steady_cpu.py --dll desktop/amgcl/amg_cpu.dll --threads 2
       - run: python -B solver/verify_large_pulse_cpu.py --dll desktop/amgcl/amg_cpu.dll
       - run: python -B solver/verify_border_block.py --dll desktop/amgcl/amg_cpu.dll --coupled --large
+      - run: python -B solver/verify_enclosure_diagonal.py --dll desktop/amgcl/amg_cpu.dll
+      - run: python -B solver/verify_gpu_enclosure_fallback.py --dll desktop/amgcl/amg_cpu.dll
       - run: python -B solver/verify_memory_recovery.py --dll desktop/amgcl/amg_cpu.dll --probe-only
       - run: python -B solver/verify_amg_kernel.py --dll desktop/amgcl/amg_cpu.dll
       - name: Verify submodel caching, mesh and CPU fallback

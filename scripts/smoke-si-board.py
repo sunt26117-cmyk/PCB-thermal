@@ -9,6 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'solver'))
@@ -23,11 +24,123 @@ HTML = """<!doctype html><meta charset="UTF-8">
 <script type="module">
 import {initSignalIntegrity} from './web/signal-integrity.js';
 window.panel = initSignalIntegrity({
-  button: document.getElementById('launch'), request: cfg => window.solve(cfg),
-  getProject: () => window.stack, hasBoard: () => true,
+  button: document.getElementById('launch'),
+  async request(cfg) {
+    const result = await window.solve(cfg);
+    if (cfg.action === 'board_transient' && window.deferSiResult) {
+      await new Promise(resolve => { window.releaseSiSolve = resolve; });
+    }
+    return result;
+  },
+  async onSave() {
+    window.savedSiDrafts ??= [];
+    window.savedSiDrafts.push(window.panel.getDraft());
+    return {name: 'SI smoke fixture'};
+  },
+  getProject: () => window.stack, hasBoard: () => window.boardImported,
   getBoard: () => window.preview
 });
 </script>"""
+
+
+def tab(page, name):
+    control = page.locator('#si-tab-' + name)
+    control.click()
+    assert control.get_attribute('aria-selected') == 'true'
+
+
+def wait_ready(page, timeout=10000):
+    page.locator('#si-transient-run:enabled').wait_for(state='attached', timeout=timeout)
+
+
+def board_view(page):
+    canvas = page.locator('#si-board-canvas')
+    box = canvas.bounding_box()
+    assert box and box['width'] > 200 and box['height'] > 200, box
+    probes = []
+    for x, y in ((.32, .39), (.66, .58)):
+        # Read the board coordinates at fixed screen positions. Two positions
+        # detect both camera translation and scale through the public readout.
+        canvas.dispatch_event('pointermove', {
+            'clientX': box['x'] + x * box['width'], 'clientY': box['y'] + y * box['height'],
+        })
+        probes.append(page.locator('#si-board-coordinate').inner_text())
+    assert all('mm' in value for value in probes) and probes[0] != probes[1], probes
+    assert canvas.evaluate('el => window.originalSiCanvas === el')
+    return box, page.input_value('#si-layer'), probes
+
+
+def canvas_image(page):
+    return page.locator('#si-board-canvas').evaluate('el => el.toDataURL()')
+
+
+def check_form_footer(page):
+    scroll = page.locator('.si-tr-scroll').bounding_box()
+    footer = page.locator('.si-tr-submit').bounding_box()
+    assert scroll and footer and scroll['y'] + scroll['height'] <= footer['y'] + 1, (scroll, footer)
+
+
+def check_workspace(page, screenshots):
+    canvas = page.locator('#si-board-canvas')
+    canvas.evaluate('el => window.originalSiCanvas = el')
+    assert page.get_by_role('tab').all_text_contents() == ['选网与回流', '工况与滤波', '结果']
+    assert page.locator('#si-tab-board').get_attribute('aria-selected') == 'true'
+    initial = board_view(page)
+    page.click('#si-board-in')
+    page.click('#si-board-in')
+    zoomed = board_view(page)
+    assert zoomed[0] == initial[0] and zoomed[2] != initial[2]
+    box = zoomed[0]
+    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 40, y - 32, steps=5)
+    page.mouse.up()
+    assert board_view(page)[2] != zoomed[2]
+    layer = page.locator('#si-layer')
+    layer.select_option(index=1)
+    before = board_view(page)
+    assert before[1] != initial[1]
+    draft = page.evaluate('panel.getDraft().board.transient')
+    image = canvas_image(page)
+    right = page.locator('.si-tr-scroll')
+    check_form_footer(page)
+    board_scroll = right.evaluate('el => { el.scrollTop = 96; return el.scrollTop; }')
+    assert board_scroll > 0
+    conditions_scroll = 0
+    for name in ('conditions', 'results', 'board'):
+        tab(page, name)
+        assert board_view(page) == before, name
+        assert canvas_image(page) == image, name
+        assert page.evaluate('panel.getDraft().board.transient') == draft, name
+        if name == 'conditions':
+            check_form_footer(page)
+            conditions_scroll = right.evaluate('el => { el.scrollTop = 120; return el.scrollTop; }')
+            assert conditions_scroll > 0
+        if screenshots:
+            page.screenshot(path=screenshots / f'bldc-workspace-{name}.png')
+    assert right.evaluate('el => el.scrollTop') == board_scroll
+    tab(page, 'conditions')
+    assert right.evaluate('el => el.scrollTop') == conditions_scroll
+    tab(page, 'board')
+    page.click('#si-open-screen')
+    page.locator('#si-back-map').wait_for()
+    assert board_view(page) == before
+    assert canvas_image(page) == image
+    assert page.evaluate('panel.getDraft().board.transient') == draft
+    if screenshots:
+        page.screenshot(path=screenshots / 'bldc-workspace-screen.png')
+    page.click('#si-expand')
+    assert page.locator('#si-expand').get_attribute('aria-pressed') == 'true'
+    page.click('#si-expand')
+    assert page.locator('#si-expand').get_attribute('aria-pressed') == 'false'
+    assert board_view(page) == before
+    page.click('#si-back-map')
+    assert board_view(page) == before
+    assert canvas_image(page) == image
+    assert page.evaluate('panel.getDraft().board.transient') == draft
+    print('PASS BLDC zoom, pan, layer, canvas placement, painted selection and draft across tabs and screening')
+    return before
 
 
 def check_spice_download(page, spice_dir, filename, result, ngspice):
@@ -65,7 +178,8 @@ def check_advanced(page, run, screenshots, spice_dir):
     # precisely the effect of the ordered R and C added in the editor.
     page.select_option('[data-component="shunt"]', '')
     source = page.locator('.si-tr-sources .si-tr-conditions')
-    source.locator('summary').click()
+    if source.get_attribute('open') is None:
+        source.locator('summary').click()
     source.locator('[data-stimulus-mode]').select_option('custom')
     source.locator('[data-stimulus-channel="voltage"]').select_option('pwl')
     csv = 'Time(ns),Probe(mV)\n0,0\n12,0\n32,5000\n312,5000\n332,0\n980,0'
@@ -89,6 +203,15 @@ def check_advanced(page, run, screenshots, spice_dir):
     if screenshots:
         page.screenshot(path=screenshots / 'advanced-ports.png')
 
+    with patch.dict('os.environ', {'PCB_THERMAL_NGSPICE': str(Path(__file__).with_suffix('.no-ngspice'))}):
+        page.locator('.si-tr-submit input[type=checkbox]').last.check()
+        page.click('#si-transient-run')
+        page.get_by_text('未找到 ngspice', exact=False).wait_for(timeout=30000)
+        wait_ready(page)
+        assert page.locator('#si-tab-conditions').get_attribute('aria-selected') == 'true'
+        assert not page.locator('.si-board-results .si-grid-cell').count()
+        if screenshots:
+            page.screenshot(path=screenshots / 'advanced-missing-ngspice.png')
     cfg, result = run()
     assert cfg['engine'] == 'ngspice' and not cfg['periodic']
     stimulus = cfg['sources'][0]['stimulus']
@@ -148,7 +271,8 @@ def check_advanced(page, run, screenshots, spice_dir):
     view.locator('.si-grid-cell').first.click()
     draft = page.evaluate('panel.getDraft()')
     page.evaluate('saved => panel.restoreDraft(saved)', draft)
-    page.wait_for_selector('#si-transient-run:enabled')
+    wait_ready(page)
+    tab(page, 'conditions')
     saved = page.evaluate('panel.getDraft().board.transient')
     assert saved == draft['board']['transient']
     assert saved['sources'][0]['stimulus']['voltage']['text'] == csv
@@ -164,20 +288,21 @@ def check_advanced(page, run, screenshots, spice_dir):
     restored_cfg, restored = run()
     assert restored_cfg == cfg
     assert math.isclose(restored['waveform']['receivers'][0]['peak_abs_mV'], active['peak_abs_mV'], rel_tol=1e-9)
-    print('PASS board UI, measured voltage CSV, sinusoidal current, virtual RC, ngspice, baseline and draft re-run;',
+    print('PASS board UI, measured voltage CSV, sinusoidal current, virtual RC, missing ngspice,',
+          'ngspice recovery, baseline and draft re-run;',
           'peak mV', active['peak_abs_mV'], 'baseline mV', baseline['peak_abs_mV'])
 
 
 def check_routes(page, run, screenshots):
     # All four rails and contact IDs come from the synthetic X2 artwork.
     # Give both loops the same single physical return jumper R ↔ D.
+    tab(page, 'board')
     for role in ('sources', 'receivers'):
         group = page.locator('.si-tr-' + role)
         group.locator('.si-tr-route summary').click()
         group.locator('[data-route-field="end_reference"]').select_option('D')
         assert page.input_value(f'[data-pad="{role}.ref_end"]') == ''
         page.select_option(f'[data-pad="{role}.ref_end"]', 'JD_2')
-    assert page.input_value('[data-component="shunt"]') == ''
     source = page.locator('.si-tr-sources .si-tr-route')
     point = page.locator('[data-target="sources.harness_start"]')
     point.click()
@@ -190,12 +315,15 @@ def check_routes(page, run, screenshots):
             source.get_by_role('button', name='添加坐标').first.click()
         for axis, value in enumerate(xy):
             source.locator(f'[data-waypoint="start.{i}.{axis}"]').fill(str(value))
+    tab(page, 'conditions')
+    assert page.input_value('[data-component="shunt"]') == ''
     page.locator('.si-tr-physics summary').click()
     page.fill('[data-setting="mesh_mm"]', '.5')
     page.fill('[data-setting="contact_mm"]', '.3')
     page.locator('.si-tr-submit input').last.check()
     page.click('#si-transient-run')
     assert '单点跨接' in page.locator('#si-transient-status').inner_text()
+    tab(page, 'board')
     link = page.locator('.si-tr-link')
     link.locator('summary').click()
     link.get_by_role('button', name='指定跨接').click()
@@ -209,8 +337,7 @@ def check_routes(page, run, screenshots):
         assert source.locator('label,button').evaluate_all(
             'items => items.every(el => el.scrollWidth <= el.clientWidth + 1)')
         page.screenshot(path=screenshots / 'linked-ports.png')
-        page.locator('.si-tr-physics summary').click()
-        page.locator('.si-tr-setup').evaluate('el => el.scrollTop = 0')
+        link.scroll_into_view_if_needed()
         assert link.evaluate('el => el.scrollWidth <= el.clientWidth + 1')
         page.screenshot(path=screenshots / 'linked-jumper.png')
     cfg, res = run()
@@ -236,7 +363,8 @@ def check_routes(page, run, screenshots):
     view.locator('.si-grid-cell').first.click()
     saved = page.evaluate('panel.getDraft()')
     page.evaluate('saved => panel.restoreDraft(saved)', saved)
-    page.wait_for_selector('#si-transient-run:enabled')
+    wait_ready(page)
+    tab(page, 'conditions')
     assert page.evaluate('panel.getDraft().board.transient') == saved['board']['transient']
     assert not page.locator('.si-tr-submit input').last.is_checked()
     again_cfg, again = run()
@@ -245,8 +373,54 @@ def check_routes(page, run, screenshots):
           'M nH', cell['mutual_nH'], 'direct nH', sensitivity['direct_mutual_nH'], 'Rt mOhm', cell['transfer_mOhm'])
 
 
-def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False):
-    if bldc:
+def check_save_controls(page, net, screenshots):
+    net('reference', 'R')
+    net('sources', 'B')
+    source = page.locator('[data-net-role="sources"]')
+    for index, (previous, name) in enumerate((('B', 'A'), ('A', 'AD')), start=1):
+        source.fill(name)
+        assert source.evaluate('el => el === document.activeElement')
+        assert page.evaluate('panel.getDraft().board.transient.sources[0].name') == previous
+        source.press('Control+s')
+        page.wait_for_function('count => window.savedSiDrafts?.length === count', arg=index)
+        assert page.evaluate('window.savedSiDrafts.at(-1).board.transient.sources[0].name') == name
+
+    pair_ports = {'source': 'JD_1', 'sink': 'JD_2', 'positive': 'JD_1', 'negative': 'JD_2'}
+    page.click('#si-pair-mode')
+    page.select_option('#si-net-ground', 'AD')
+    for role, pad in pair_ports.items():
+        page.select_option('#si-port-' + role, pad)
+
+    page.click('#si-path-mode')
+    assert page.input_value('[data-net-role="reference"]') == 'R'
+    net('reference', 'E')
+    page.click('#si-matrix-returns')
+    page.select_option('#si-returns-net', 'R')
+    matrix_ports = {'D1 入口': 'JR_1', 'D1 出口': 'JR_2', 'P1 正探针': 'JR_1', 'P1 负探针': 'JR_2'}
+    for label, pad in matrix_ports.items():
+        page.get_by_label(label, exact=True).select_option(pad)
+    page.click('#si-pair-mode')
+    assert page.input_value('#si-net-ground') == 'AD'
+    assert all(page.input_value('#si-port-' + role) == pad for role, pad in pair_ports.items())
+    page.select_option('#si-net-ground', 'B')
+    page.click('#si-matrix-returns')
+    assert page.input_value('#si-returns-net') == 'R'
+    assert all(page.get_by_label(label, exact=True).input_value() == pad for label, pad in matrix_ports.items())
+    page.click('#si-path-mode')
+    assert page.input_value('[data-net-role="reference"]') == 'E'
+    page.click('#si-save-project')
+    page.wait_for_function('window.savedSiDrafts.length === 3')
+    state = page.evaluate('window.savedSiDrafts.at(-1).board')
+    assert (state['transient']['reference'], state['selection']['ground'], state['returns']['net']) == ('E', 'B', 'R')
+    assert state['returns']['drives'][0]['source'] == 'JR_1' and state['returns']['probes'][0]['negative'] == 'JR_2'
+    if screenshots:
+        page.screenshot(path=screenshots / 'saved-exact-net-and-references.png')
+    print('PASS focused exact net names A and AD through Ctrl+S and independent reference, common ground and return matrix')
+
+
+def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False,
+          bldc_pwm=False, save_controls=False):
+    if bldc or bldc_pwm:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
         payload = bldc_input()
@@ -255,6 +429,8 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         payload = artwork(with_series=True)
         if metadata:
             payload['files'][0]['text'] = re.sub(r'%TO\.[NP],[^%]+%', '', payload['files'][0]['text'])
+        if save_controls:
+            payload['files'][0]['text'] = payload['files'][0]['text'].replace('%TO.N,D*%', '%TO.N,AD*%')
         preview = None
     calls = []
     failures = []
@@ -280,11 +456,12 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
     page.goto('http://si.local/')
     page.evaluate('data => Object.assign(window, data)', dict(
         stack=dict(cu=payload['cu'], gaps=payload.get('gaps'), thick=1.6, viaWall=payload['plate']),
-        preview=preview))
+        preview=preview, boardImported=not metadata))
     page.click('#launch')
-    page.click('#si-tab-wave')
-    page.locator('#si-view-wave').get_by_text('从当前板计算').click()
     if metadata:
+        page.locator('#si-board-empty').get_by_text('尚未导入 PCB', exact=False).wait_for()
+        assert page.locator('#si-inspect').is_disabled() and not calls
+        page.evaluate('window.boardImported = true; panel.reset()')
         page.locator('#si-transient-status').get_by_text('当前板没有可定位的可信铜网', exact=False).wait_for()
         assert page.locator('#si-transient-run').is_disabled()
         assert 'FlyingProbeTesting.json' in page.locator('#si-transient-status').inner_text()
@@ -295,7 +472,7 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         original = full['files'][0]['text']
         payload['files'][0]['text'] = original.replace('%TO.P,JA,2*%', '%TD.P*%')
         page.click('#si-inspect')
-        page.wait_for_selector('#si-transient-run:enabled')
+        wait_ready(page)
         field = page.locator('[data-net-role="sources"]')
         field.fill('A')
         field.press('Enter')
@@ -303,14 +480,15 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         assert page.locator('[data-pad="sources.end"] option[value="JA_2"]').count() == 0
         payload['files'][0]['text'] = original
         page.click('#si-inspect')
-        page.wait_for_selector('#si-transient-run:enabled')
+        wait_ready(page)
         assert field.input_value() == 'A'
         assert page.locator('[data-pad="sources.end"] option[value="JA_2"]').count() == 1
         assert not page.locator('.si-tr-pin-note').count()
         assert not page.locator('.si-tr-submit input').last.is_checked()
-        print('PASS unnamed artwork disables extraction, incomplete pins show guidance, and rereading repaired X2 restores the verified pad')
+        print('PASS import prompt, unnamed artwork disables extraction, incomplete pins show guidance,',
+              'and rereading repaired X2 restores the verified pad')
         return
-    page.wait_for_selector('#si-transient-run:enabled', timeout=60000)
+    wait_ready(page, 60000)
     canvas = page.locator('#si-board-canvas')
 
     def pick(role, x, y):
@@ -318,35 +496,92 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         box = canvas.bounding_box()
         scale = (min(box['width'], box['height']) - 44) / 10
         canvas.click(position=dict(x=box['width']/2 + (x-5)*scale, y=box['height']/2 + (5-y)*scale))
-        page.wait_for_selector('#si-transient-run:enabled')
+        wait_ready(page)
         assert calls[-1][0]['action'] == 'board_pick' and calls[-1][1]['net'], calls[-1][0]
 
     def net(role, name):
         field = page.locator(f'[data-net-role="{role}"]')
         field.fill(name)
         field.press('Enter')
-        page.wait_for_selector('#si-transient-run:enabled')
+        wait_ready(page)
 
     def pair(role, first, last):
         for key, pad in [('start', first), ('end', last), ('ref_start', 'JR_1'), ('ref_end', 'JR_2')]:
             page.select_option(f'[data-pad="{role}.{key}"]', pad)
 
+    if save_controls:
+        check_save_controls(page, net, screenshots)
+        assert not failures, failures
+        return
+
+    if bldc_pwm:
+        net('reference', 'GND')
+        net('sources', 'PWMUH')
+        net('receivers', 'H_A')
+        for role, terminals in [('sources', ('H4_1', 'U10_1', 'H4_7', 'U10_4')),
+                                ('receivers', ('P1_1', 'R3_1', 'C11_1', 'C6_1'))]:
+            for key, value in zip(('start', 'end', 'ref_start', 'ref_end'), terminals):
+                page.select_option(f'[data-pad="{role}.{key}"]', value)
+        tab(page, 'conditions')
+        page.select_option('[data-component="shunt"]', 'C6')
+        page.fill('[data-setting="value_pF"]', '1000')
+        page.fill('[data-setting="frequency_kHz"]', '20')
+        page.fill('[data-setting="er"]', '4.2')
+        page.locator('.si-tr-physics summary').click()
+        page.fill('[data-setting="mesh_mm"]', '1')
+        page.fill('[data-setting="contact_mm"]', '.35')
+        page.get_by_label('仅计算已知项，保留缺项提示').check()
+        page.locator('.si-tr-submit input[type=checkbox]').last.check()
+        page.click('#si-transient-run')
+        page.wait_for_selector('.si-board-results .si-grid-cell', timeout=180000)
+        req, res = calls[-1]
+        assert req['known_terms_only'] and res['known_terms_only']
+        assert [item['term'] for item in res['omitted']] == ['cm_pF'], res['omitted']
+        assert res['matrix'][0][0]['cm_pF'] is None
+        assert page.locator('.si-board-results .si-board-result-missing').first.is_visible()
+        assert not failures, failures
+        if screenshots:
+            page.screenshot(path=screenshots / 'bldc-pwm-partial.png')
+        print('PASS BLDC PWMUH → H_A, verified return pins, missing capacitance and explicit known-terms-only result')
+        return
+
     if bldc:
         from verify_si_board_transient import settings
         cfg = settings()
         net('reference', 'GND')
+        before_selection = canvas_image(page)
         net('sources', 'W')
+        page.wait_for_function("image => document.querySelector('#si-board-canvas').toDataURL() !== image",
+                               arg=before_selection)
+        legend = page.locator('#si-net-legend')
+        chip = legend.get_by_role('button', name='施扰 · W', exact=True)
+        chip.wait_for()
+        assert chip.evaluate('''el => {
+            const color = getComputedStyle(el).getPropertyValue('--dot').trim();
+            const [r, g, b] = color.slice(1).match(/../g).map(hex => parseInt(hex, 16));
+            const canvas = document.querySelector('#si-board-canvas');
+            const {data} = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+            for (let i = 0; i < data.length; i += 4) {
+                if (data[i] === r && data[i + 1] === g && data[i + 2] === b && data[i + 3] === 255) return true;
+            }
+            return false;
+        }''')
+        if screenshots:
+            page.screenshot(path=screenshots / 'bldc-source-highlight.png')
         net('receivers', 'H_A')
         page.select_option('[data-component="series"]', 'R3')
-        page.fill('[data-setting="value_ohm"]', '100')
-        page.select_option('[data-component="shunt"]', 'C6')
-        page.fill('[data-setting="value_pF"]', '1000')
         for role, terminals in [('sources', ('P7_1', 'Q6_4', 'P4_2', 'R2_1')),
                                 ('receivers', ('P1_1', 'P5_1', 'C11_1', 'C6_1'))]:
             for key, value in zip(('start', 'end', 'ref_start', 'ref_end'), terminals):
                 page.select_option(f'[data-pad="{role}.{key}"]', value)
+        tab(page, 'conditions')
+        page.fill('[data-setting="value_ohm"]', '100')
+        page.select_option('[data-component="shunt"]', 'C6')
+        page.fill('[data-setting="value_pF"]', '1000')
+        for role in ('sources', 'receivers'):
             box = page.locator(f'.si-tr-{role} .si-tr-conditions')
-            box.locator('summary').click()
+            if box.get_attribute('open') is None:
+                box.locator('summary').click()
             for key, value in cfg[role][0].items():
                 if key not in ('name', 'port'):
                     box.locator(f'[data-setting="{key}"]').fill(str(value))
@@ -355,8 +590,17 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         page.locator('.si-tr-physics summary').click()
         page.fill('[data-setting="temperature_C"]', '55')
         page.locator('.si-tr-physics summary').click()
+        tab(page, 'board')
+        page.select_option('#si-layer', index=0)
+        page.click('#si-board-fit')
+        page.locator('.si-tr-scroll').evaluate('el => el.scrollTop = 0')
+        for label in ('施扰 · W', '受扰 · H_A', '参考 · GND'):
+            assert legend.get_by_role('button', name=label, exact=True).is_visible(), label
+        if screenshots:
+            page.locator('dialog.si-modal').screenshot(path=screenshots / 'bldc-fit-l1.png')
+        before = check_workspace(page, screenshots)
+        tab(page, 'conditions')
         page.locator('.si-tr-submit input[type=checkbox]').last.check()
-        page.locator('.si-tr-setup').evaluate('el => el.scrollTop = el.scrollHeight')
         if screenshots:
             page.screenshot(path=screenshots / 'bldc-ports.png')
         page.click('#si-transient-run')
@@ -367,11 +611,29 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         assert not res['omitted'] and not failures, failures
         peak = res['waveform']['receivers'][0]['peak_abs_mV']
         assert 0 < peak < res['baseline']['receivers'][0]['peak_abs_mV']
+        assert page.locator('#si-tab-results').get_attribute('aria-selected') == 'true'
+        assert board_view(page) == before
+        page.locator('.si-board-results').get_by_role('button', name=re.compile(r'^H_A.*\$1N3189$')).click()
+        assert page.locator('#si-tab-results').get_attribute('aria-selected') == 'true'
+        assert board_view(page) == before
         check_spice_download(page, spice_dir, 'bldc.cir', res, ngspice)
         if screenshots:
+            page.locator('.si-tr-view').evaluate('el => el.scrollTop = 0')
             page.screenshot(path=screenshots / 'bldc-result.png')
-            page.locator('.si-tr-view').evaluate('el => el.scrollTop = el.scrollHeight')
+            page.locator('.si-board-results canvas').evaluate('el => el.scrollIntoView({block: "center"})')
             page.screenshot(path=screenshots / 'bldc-wave.png')
+        page.click('#si-expand')
+        assert page.locator('#si-expand').get_attribute('aria-pressed') == 'true'
+        page.get_by_role('button', name='← 返回工况与滤波', exact=True).click()
+        assert page.locator('#si-tab-conditions').get_attribute('aria-selected') == 'true'
+        assert page.input_value('[data-setting="value_pF"]') == '1000'
+        assert board_view(page) == before
+        tab(page, 'results')
+        page.locator('.si-grid-cell:visible').first.click()
+        located = board_view(page)
+        assert located[0] == before[0] and located[1:] != before[1:]
+        if screenshots:
+            page.screenshot(path=screenshots / 'bldc-result-located.png')
         print('PASS BLDC W → H_A → R3, C6 on source side, peak mV', peak)
         return
 
@@ -382,6 +644,7 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
     pair('sources', 'JA_1', 'JA_2')
     pair('receivers', 'JB_1', 'JB_2')
     pick('sources.start', 1.5, 1.)
+    tab(page, 'conditions')
     pick('receivers.component', 5., 2.8)
     assert page.input_value('[data-component="shunt"]') == 'C7'
     page.fill('[data-setting="value_pF"]', '470')
@@ -390,9 +653,11 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         page.screenshot(path=screenshots / 'ports.png')
 
     def run():
+        tab(page, 'conditions')
         page.locator('.si-tr-submit input[type=checkbox]').last.check()
         page.click('#si-transient-run')
         page.wait_for_selector('.si-board-results .si-grid-cell', timeout=30000)
+        assert page.locator('#si-tab-results').get_attribute('aria-selected') == 'true'
         assert calls[-1][0]['action'] == 'board_transient'
         return calls[-1]
 
@@ -412,7 +677,7 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
     if screenshots:
         page.screenshot(path=screenshots / 'results.png')
     page.locator('.si-grid-cell:visible').first.click()
-    page.wait_for_selector('#si-board-canvas:visible')
+    tab(page, 'conditions')
     page.fill('[data-setting="value_pF"]', '220')
     assert not page.locator('.si-tr-submit input').last.is_checked()
     _, changed = run()
@@ -420,28 +685,50 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
     assert result['waveform'] != changed['waveform']
     page.locator('.si-grid-cell:visible').first.click()
     # Select resistor R7 on the actual board, then put C8 on the input side.
+    tab(page, 'board')
     page.click('#si-board-fit')
     pick('receivers.series', 4.1, 2.8)
     assert page.input_value('[data-component="series"]') == 'R7'
-    page.fill('[data-setting="value_ohm"]', '330')
     page.select_option('[data-pad="receivers.end"]', 'JE_2')
+    tab(page, 'conditions')
+    page.fill('[data-setting="value_ohm"]', '330')
     page.select_option('[data-component="shunt"]', 'C8')
     page.fill('[data-setting="value_pF"]', '220')
     cfg, rc = run()
     receiver = cfg['receivers'][0]
     assert receiver['component']['side'] == 'input' and receiver['series']['other_net'] == 'E'
     assert rc['matrix'][0][0]['cm_input_pF'] > 0 and rc['matrix'][0][0]['cm_source_pF'] > 0
+    tab(page, 'conditions')
+    second = page.locator('[data-component="extra_shunt"]')
+    assert not second.locator('option[value="C8"]').count()
+    second.select_option('C7')
+    page.fill('[data-setting="extra_value_pF"]', '100')
+    cfg, pi = run()
+    first, second = (cfg['receivers'][0][key] for key in ('component', 'extra_component'))
+    assert (first['ref'], first['side'], first['pad'], first['ground_pad']) == ('C8', 'input', 'C8_1', 'C8_2')
+    assert (second['ref'], second['side'], second['pad'], second['ground_pad']) == ('C7', 'source', 'C7_1', 'C7_2')
+    assert second['value_pF'] == 100
+    assert not pi['omitted'] and pi['waveform'] != rc['waveform']
+    assert math.isclose(pi['baseline']['receivers'][0]['peak_abs_mV'],
+                        rc['baseline']['receivers'][0]['peak_abs_mV'], rel_tol=1e-9)
+    check_spice_download(page, spice_dir, 'pi.cir', pi, ngspice)
+    if screenshots:
+        page.screenshot(path=screenshots / 'pi-result.png')
+    print('PASS physical π filter with R7, C8 input and C7 source side, including SPICE export')
     page.locator('.si-grid-cell:visible').first.click()
+    tab(page, 'board')
     page.locator('.si-tr-receivers').get_by_text('反向').click()
     assert page.input_value('[data-net-role="receivers"]') == 'E'
     assert page.input_value('[data-pad="receivers.end"]') == 'JB_1'
     page.locator('.si-tr-receivers').get_by_text('反向').click()
     page.select_option('[data-component="series"]', '')
     page.select_option('[data-pad="receivers.end"]', 'JB_2')
+    tab(page, 'conditions')
     page.select_option('[data-component="shunt"]', '@virtual')
     page.select_option('[data-pad="receivers.pad"]', 'C7_1')
     page.select_option('[data-pad="receivers.ground_pad"]', 'C7_2')
     page.fill('[data-setting="value_pF"]', '220')
+    tab(page, 'board')
     page.locator('.si-tr-sources').get_by_text('＋ 施扰').click()
     net('sources', 'D')
     pair('sources', 'JD_1', 'JD_2')
@@ -451,21 +738,60 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
     _, multi = run()
     assert len(multi['matrix']) == len(multi['matrix'][0]) == 2
     assert not multi['omitted'], multi['omitted']
+    page.locator('.si-board-results').get_by_role('button', name='B', exact=True).click()
     check_spice_download(page, spice_dir, 'demo.cir', multi, ngspice)
     page.locator('.si-grid-cell:visible').first.click()
     draft = page.evaluate('panel.getDraft()')
+    draft.update(tab='wave', summary='单路 PWM · 峰值 1 mV',
+                 wave={'frequency_kHz': '33', 'filter_enabled': True, 'filter_pF': '220'},
+                 multi={'frequency': 33, 'sources': [{'name': 'PWM'}],
+                        'receivers': [{'name': 'ADC', 'couplings': [{}]}]})
     page.evaluate('draft => panel.restoreDraft(draft)', draft)
-    page.wait_for_selector('#si-transient-run:enabled')
+    wait_ready(page)
+    assert page.locator('#si-tab-board').get_attribute('aria-selected') == 'true'
+    legacy = page.evaluate('panel.getDraft()')
+    assert legacy['stale'] and '旧独立试算' in legacy['summary']
+    assert all(legacy[key] == draft[key] for key in ('wave', 'multi'))
+    tab(page, 'conditions')
     assert page.input_value('[data-setting="value_pF"]') == '220'
     assert not page.locator('.si-tr-submit input').last.is_checked()
     assert not page.locator('.si-board-results canvas').is_visible()
-    page.click('#si-tab-board')
+    tab(page, 'board')
+    page.locator('.si-tr-sources [data-path-index="1"]').click()
+    tab(page, 'conditions')
+    source = page.locator('.si-tr-sources .si-tr-conditions')
+    if source.get_attribute('open') is None:
+        source.locator('summary').click()
+    frequency = float(page.input_value('[data-setting="frequency_kHz"]'))
+    source.locator('[data-setting="source_frequency_kHz"]').fill(str(frequency * 2))
+    page.evaluate('window.deferSiResult = true')
+    page.locator('.si-tr-submit input[type=checkbox]').last.check()
+    page.click('#si-transient-run')
+    page.wait_for_function('typeof window.releaseSiSolve === "function"', timeout=30000)
+    tab(page, 'board')
+    page.evaluate('window.releaseSiSolve()')
+    wait_ready(page)
+    assert page.locator('#si-tab-board').get_attribute('aria-selected') == 'true'
+    mixed_cfg, mixed = calls[-1]
+    assert mixed_cfg['sources'][1]['frequency_kHz'] == frequency * 2
+    assert mixed['waveform']['mixed_frequency'] and not mixed['omitted']
+    for receiver in mixed['waveform']['receivers']:
+        assert [row['frequency_kHz'] for row in receiver['contributions']] == [frequency, frequency * 2]
+    tab(page, 'board')
     page.click('#si-open-screen')
-    page.click('#si-tab-multi')
-    page.locator('#si-view-multi').get_by_text('从当前板计算').click()
+    page.locator('#si-back-map').wait_for()
     assert canvas.is_visible()
+    page.click('#si-back-map')
+    assert canvas.is_visible()
+    payload['files'][0]['text'] = re.sub(r'%TO\.[NP],[^%]+%', '', payload['files'][0]['text'])
+    page.evaluate('panel.reset()')
+    page.locator('#si-transient-status').get_by_text('当前板没有可定位的可信铜网', exact=False).wait_for()
+    assert page.locator('#si-transient-run').is_disabled()
+    tab(page, 'results')
+    assert not page.locator('.si-board-results .si-grid-cell').count()
     assert not failures, failures
-    print('PASS Gerber SI pick, board capacitor, recalculation, 2x2, draft restore and tab navigation')
+    print('PASS Gerber SI pick, board capacitor, recalculation, 2x2, mixed frequencies, draft restore and tab navigation',
+          'including a delayed result and board replacement')
 
 
 if __name__ == '__main__':
@@ -480,6 +806,8 @@ if __name__ == '__main__':
     scenario.add_argument('--routes', action='store_true', help='Use split reference nets, a single jumper and a routed harness')
     scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
     scenario.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
+    scenario.add_argument('--bldc-pwm', action='store_true', help='Check the real BLDC PWMUH partial extraction')
+    scenario.add_argument('--save-controls', action='store_true', help='Check saving focused net names and ground independence')
     args = parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
@@ -489,7 +817,8 @@ if __name__ == '__main__':
         browser = pw.chromium.launch(**(dict(executable_path=args.browser) if args.browser else dict(channel='msedge')))
         page = browser.new_page(viewport=dict(width=1366, height=768 if args.routes else 850))
         try:
-            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice, args.advanced, args.routes, args.metadata)
+            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice,
+                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

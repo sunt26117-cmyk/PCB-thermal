@@ -1458,7 +1458,7 @@ input[type="number"]::-webkit-inner-spin-button { appearance: none; }
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 7px;
+  padding: 2px 7px;
   border-bottom: 1px solid var(--border-subtle);
   cursor: pointer;
   font-size: 11.5px;
@@ -1480,25 +1480,31 @@ input[type="number"]::-webkit-inner-spin-button { appearance: none; }
 }
 
 .comp-info {
+  flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.comp-ref-row {
+  align-self: stretch;
   display: flex;
   align-items: center;
   gap: 5px;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  text-align: left;
 }
 
 .comp-ref {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-weight: 700;
   color: var(--text-primary);
 }
 
 .comp-side {
+  flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 10px;
   padding: 0 4px;
@@ -1510,21 +1516,21 @@ input[type="number"]::-webkit-inner-spin-button { appearance: none; }
 
 .comp-meta {
   font-size: 10.5px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .comp-actions {
   display: inline-flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  max-width: 55%;
+  max-width: calc(100% - 75px);
   align-items: center;
   gap: 3px;
   flex-shrink: 0;
 }
+
+.comp-actions .btn-xs { line-height: 1.35; }
 
 /* ============================================================
    Right Main CAE Stage (Always dark canvas for thermal contrast)
@@ -3200,16 +3206,18 @@ dialog.cae-modal::backdrop {
 #electricalFields .sub-details { padding: 6px 8px; }
 #electricalFields .summary-sub { font-size: 12px; }
 #elSolverAdvanced label, #elManualGeomBox .sub-box-title { margin-block: 5px; }
-#elSolverAdvanced label { display: block; }
+#elSolverAdvanced label, #elAutoStepPanel label:not([hidden]) { display: block; }
 #elSolverAdvanced .field { display: flex; }
-#elSolverAdvanced .note-hint { margin: 3px 0 8px; }
+#elSolverAdvanced .note-hint, #elAutoStepPanel .note-hint { margin: 3px 0 8px; }
 #elSolverAdvanced .note-hint + div:not([hidden]) { border-top: 1px solid var(--border-subtle); }
+#electricalFields :is(#elSolverAdvanced, #elAutoStepPanel, #elSolverPolicyRow, #elSolverActual)[hidden],
+#elGridAdvanced:not(:has(> div:not([hidden]))),
 #electricalFields .el-via-history:has(#viaHistoryConfig[hidden]),
 #elNetRemove:disabled,
 #electricalFields:has(#elNetwork option:only-child) #elNetInfo,
 #electricalFields:has(#elThermalMode option[value="board"]:checked) #elMeshHint,
 #electricalFields:not(:has(#selElAction option[value="ampacity"]:checked)) #elFixedRatioBox,
-#electricalFields:has(#selElAction option[value="dc"]:checked) :is(.el-thermal-mesh, #elFinePanel, #elRegionPanel, #elMeshHint, #elSolverRecommendation, #elSolverAdvanced),
+#electricalFields:has(#selElAction option[value="dc"]:checked) :is(.el-thermal-mesh, #wrapElEventMode, #elFinePanel, #elRegionPanel, #elMeshHint, #elSolverRecommendation, #elSolverAdvanced),
 .el-ports:not(:has(.el-pt-in)) #btnRunElPick,
 .el-ports:not(:has(.el-pt-in, #elPortHint:not(:empty))) #btnElClearPorts {
   display: none !important; /* App also sets visibility inline when restoring a project. */
@@ -3228,39 +3236,30 @@ dialog.cae-modal::backdrop {
   background: var(--info-bg);
   border-color: var(--info-border);
 }
-.el-ports .mini-table-wrap { max-height: 205px; }
+.el-ports .mini-table-wrap { max-height: 205px; container-type: inline-size; }
 .el-ports :is(table, tbody) { display: block; }
 .el-ports thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 #tbodyElPorts tr {
-  display: flex;
+  display: grid;
+  grid-template-columns: 22px minmax(38px, 1fr) 39px 33px 20px minmax(86px, 1.3fr);
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 5px;
+  gap: 4px 2px;
+  padding: 4px 2px;
 }
 #tbodyElPorts tr + tr { border-top: 1px solid var(--border-mid); }
 #tbodyElPorts td { padding: 0; border: 0; min-width: 0; }
 #tbodyElPorts td[colspan], #elManualGeomBox td[colspan] { white-space: normal; line-height: 1.45; }
-#tbodyElPorts td[colspan] { flex: 1; padding: 2px 4px !important; }
-#tbodyElPorts td:nth-child(2) { flex: 1; }
-#tbodyElPorts td:nth-child(3) { width: 53px; }
-#tbodyElPorts td:nth-child(4) { width: 46px; }
-#tbodyElPorts td:nth-child(5), #tbodyElPorts td:nth-child(6) {
-  order: 1;
-  flex: 1 0 calc(50% - 2px);
-}
-#tbodyElPorts td:has([data-field="share"]) {
-  order: 2;
+#tbodyElPorts :is(td[colspan], .el-port-share) { grid-column: 1 / -1; }
+#tbodyElPorts td[colspan] { padding: 2px 4px; }
+#tbodyElPorts .el-port-share label {
   display: flex;
   align-items: center;
-  justify-content: end;
-  flex: 1 0 100%;
+  justify-content: flex-end;
   gap: 5px;
+  color: var(--text-secondary);
 }
-#tbodyElPorts td:has([data-field="share"])::before { content: "出口份额"; color: var(--text-secondary); }
-#tbodyElPorts td:nth-child(7):has(.mono) { display: none; }
 #tbodyElPorts .el-pt-in {
-  width: 100% !important; /* Replace fixed widths from the table renderer. */
+  width: 100%;
   min-width: 0;
   height: 24px;
   color: var(--text-primary);
@@ -3271,21 +3270,56 @@ dialog.cae-modal::backdrop {
   font-size: 12px;
 }
 #tbodyElPorts .el-pt-in:focus { border-color: var(--accent-elec); }
-#tbodyElPorts .el-pt-in[data-field="name"] { text-align: left; }
-#tbodyElPorts .el-pt-in[data-field="share"] { width: 70px !important; }
+#tbodyElPorts .el-pt-in[data-field="name"] {
+  padding-inline: 2px;
+  font: 11.5px var(--font-sans);
+  text-align: left;
+}
+#tbodyElPorts .locate-el-port-btn { width: 22px; }
+#tbodyElPorts .el-pt-del { width: 20px; padding-inline: 0; }
+#tbodyElPorts td:has(> select) { position: relative; }
+#tbodyElPorts td:has(> select)::after {
+  content: "";
+  position: absolute;
+  inset: 8px 3px auto auto;
+  width: 5px;
+  height: 5px;
+  border: solid var(--text-secondary);
+  border-width: 0 1px 1px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+#tbodyElPorts select.el-pt-in { appearance: none; padding-inline: 1px 8px; }
+#tbodyElPorts .el-port-dimension input { padding-inline: 1px; font-size: 11.5px; }
+#tbodyElPorts .el-pt-in[data-field="share"] { width: 70px; }
 #tbodyElPorts input[type="number"]::-webkit-inner-spin-button { appearance: none; }
-#tbodyElPorts .region-size { align-items: center; gap: 3px; color: var(--text-secondary); font: 11px var(--font-mono); }
-#tbodyElPorts .region-size input { flex: 1; }
-#tbodyElPorts .region-size input:last-child { order: 1; }
-#tbodyElPorts td:nth-child(5) .region-size::before { content: "X"; }
-#tbodyElPorts td:nth-child(5) .region-size::after { content: "Y"; }
-#tbodyElPorts td:nth-child(6) .region-size::before { content: "W"; }
-#tbodyElPorts td:nth-child(6) .region-size::after { content: "H"; }
+#tbodyElPorts .el-port-dimensions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+}
+#tbodyElPorts .el-port-dimension {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--text-secondary);
+  font: 11px var(--font-mono);
+}
+@container (max-width: 251px) {
+  #tbodyElPorts tr {
+    grid-template-columns: 22px minmax(38px, 1fr) 39px 33px 20px;
+  }
+  #tbodyElPorts .el-port-size {
+    grid-column: 1 / -1;
+  }
+}
 #elSolverRecommendation { border-color: var(--info-border); }
 #elSolverRecommendation .note-hint { color: var(--text-secondary); }
 #elSolverRecommendation #elSolverActual { margin-top: 3px; color: var(--info-text); }
 .el-solver-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
-#elSolverHeading { margin-right: auto; }
+#elSolverPolicyRow { flex-direction: row; align-items: center; gap: 8px; margin-bottom: 6px; }
+#elSolverHeading { font-weight: 600; }
+#elSolverPolicy { flex: 1; }
 #electricalFields .el-action-bar .btn { display: none; width: 100%; min-height: 31px; font-size: 13px; }
 #electricalFields:has(#selElAction option[value="dc"]:checked) #btnRunElDc,
 #electricalFields:has(#selElAction option[value="ampacity"]:checked) #btnRunElAmpacity,
@@ -3683,7 +3717,15 @@ kbd {
 .el-net-controls { display: flex; gap: 4px; }
 #elNetwork { flex: 1; min-width: 0; }
 #elNetInfo { white-space: normal; line-height: 1.6; }
-#elNetName[hidden] { display: none; }
+#elNetName { text-align: left; }
+#inElCurrent:read-only { color: var(--accent); }
+.el-return-row, .el-profile-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.el-return-row select { flex: 1; min-width: 126px; }
+#elCurrentTablePanel { display: grid; gap: 6px; margin-top: 6px; }
+#elCurrentTableText { box-sizing: border-box; width: 100%; min-width: 0; resize: vertical; font-family: var(--mono, monospace); tab-size: 12; }
+#elCurrentTableError { color: var(--danger, #d55b4f); }
+#elProfileBox [hidden], #elReturnRow[hidden], #elCurrentTableError:empty { display: none; }
+#elProfileHint { margin: 0; flex: 1; min-width: 100px; }
 [data-net-index][aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 
 dialog#sourcePadDialog { width: min(700px, 95vw); font-size: 12px; }

@@ -66,3 +66,19 @@ test('ngspice rejects missing terms, invalid data, unsupported PWM and excessive
   other.provenance.conditions.sources[0].rise_ns = .001;
   assert.throws(() => boardSpiceDeck(other, 0), /150 万/);
 });
+
+test('PCB π filter exports both shunts once, on the proper sides, with a clean baseline', () => {
+  const d = extraction();
+  const rx = d.provenance.conditions.receivers[0];
+  const extra = { side: 'input', value_pF: 220 };
+  Object.assign(rx, { extra_component: extra });
+  for (const reversed of [false, true]) {
+    if (reversed) [rx.component.side, extra.side] = [extra.side, rx.component.side];
+    const deck = boardSpiceDeck(d, 0);
+    const caps = Array.from(deck.matchAll(/^Cfilter2? (\S+) 0 (\S+)/gm), m => [m[1], Number(m[2])]);
+    assert.deepEqual(caps, [[reversed ? 'out' : 'pre', 1e-10], [reversed ? 'pre' : 'out', 2.2e-10]]);
+    assert.doesNotMatch(deck, /Cfilter2? raw/);
+  }
+  extra.side = rx.component.side;
+  assert.throws(() => boardSpiceDeck(d, 0), /另一侧/);
+});

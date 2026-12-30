@@ -3,8 +3,10 @@ import test from 'node:test';
 import { migrateProjectV061 } from './physics-utils.js';
 import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption, sourceEdgeResultLabel } from './electrical-utils.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother, autoTimeStepLabel,
-  actualTransientBackend, amgxHint, desktopHardwareLabel, largeCpuHint, formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
+  actualTransientBackend, amgxHint, desktopHardwareLabel, effectiveSolverProject, gpuEnclosureHint, largeCpuHint,
+  formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings,
+  solverRouteLabel, supportsSolverPolicy,
   enclosureUpgradeHint, largeSchurBorder, variableEnclosureBorder } from './solver-choice.js';
 
 test('actual AMGCL smoothing uses hierarchy results, not the requested option', () => {
@@ -31,9 +33,148 @@ const board = { ...quadtree, mesh: 'board', solver: 'auto', nodes: 300_000 };
 function project(thermal_mode = 'smart') {
   return {
     runMode: 'pulse', layers: 4, sources: [],
-    electrical: { ...createDefaultElectrical(), thermal_mode, enabled: true },
+    electrical: { ...createDefaultElectrical(), thermal_mode, enabled: true, current_A: 20 },
   };
 }
+
+test('automatic acceleration builds a separate smart-pulse strategy and keeps manual and precision settings', () => {
+  const p = { ...project(), environment: { mode: 'metal' } };
+  Object.assign(p.electrical, { solver_policy: 'auto_fast', transient_backend: 'gpu', quadtree_gpu: true,
+    quadtree_gpu_extended: true, quadtree_amgx: true, large_board_amgx: true,
+    auto_time_step: true, fast_auto_step: true, quick_estimate: true, reject_over_target: true, event_mode: 'high',
+    fast_pulse_reference: true, krylov_history: true,
+    adaptive_mesh: { enabled: true, solver: 'direct', load_focus: true, balanced_focus: true } });
+  const original = structuredClone(p);
+  const automatic = effectiveSolverProject(p, caps);
+  assert.deepEqual(p, original);
+  assert.equal(automatic.electrical.transient_backend, 'cpu');
+  assert.equal(automatic.electrical.fast_pulse_cpu, true);
+  assert.equal(automatic.electrical.bordered_amg_cpu, true);
+  for (const flag of ['quadtree_gpu', 'quadtree_gpu_extended', 'quadtree_amgx', 'large_board_amgx',
+    'fast_pulse_reference', 'krylov_history', 'fast_auto_step', 'quick_estimate', 'reject_over_target']) {
+    assert.equal(automatic.electrical[flag], false);
+  }
+  for (const key of ['auto_time_step', 'event_mode', 'thermal_mode']) {
+    assert.deepEqual(automatic.electrical[key], original.electrical[key]);
+  }
+  assert.deepEqual(automatic.electrical.adaptive_mesh, { enabled: true, solver: 'auto', load_focus: true });
+  const cpu = { ...p, electrical: { ...p.electrical, transient_backend: 'cpu' } };
+  assert.equal(effectiveSolverProject(cpu, caps).electrical.reject_over_target, true);
+  assert.equal(effectiveSolverProject(cpu, caps).electrical.adaptive_mesh.balanced_focus, true);
+  assert.equal(effectiveSolverProject(p, {}).electrical.fast_pulse_cpu, false);
+  setCpuOption(p.electrical, 'fast_pulse_cpu', false);
+  assert.equal(effectiveSolverProject(p, caps).electrical.fast_pulse_cpu, false);
+  assert.equal(effectiveSolverProject(p, caps).electrical.bordered_amg_cpu, false);
+
+  p.electrical.solver_policy = 'manual';
+  assert.equal(effectiveSolverProject(p, caps), p);
+  assert.equal(p.electrical.quadtree_gpu, true);
+  assert.equal(p.electrical.transient_backend, 'gpu');
+  const fullBoard = { ...p, electrical: { ...p.electrical, solver_policy:'auto_fast', thermal_mode:'board' } };
+  assert.equal(effectiveSolverProject(fullBoard, caps).electrical.transient_backend, 'auto');
+});
+
+test('automatic pulse uses the same solver as the probe without activating a saved fast clock', () => {
+  const p = { ...project(), files: [{}] };
+  Object.assign(p.electrical, { solver_policy: 'auto_fast', transient_backend: 'gpu', quadtree_gpu: true,
+    auto_time_step: true, fast_auto_step: true, quick_estimate: true, event_mode: 'high',
+    adaptive_mesh: { enabled: true, solver: 'direct', load_focus: true, balanced_focus: true, protect_high_loss: true },
+    ports: [{ name: 'A', role: 'in', layer: 1, x_mm: 1, y_mm: 1, w_mm: .2, h_mm: .2 },
+      { name: 'B', role: 'out', layer: 1, x_mm: 2, y_mm: 2, w_mm: .2, h_mm: .2 }] });
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __NATIVE_DESKTOP__: true, __SOLVER_CAPS__: caps } });
+  try {
+    const payload = buildElectricalPayload(effectiveSolverProject(p, caps), 'coupled');
+    assert.equal(payload.transient_backend, 'cpu');
+    assert.equal(payload.fast_pulse_cpu, true);
+    assert.equal(payload.adaptive_mesh.solver, 'auto');
+    assert.equal(payload.solver_policy, 'auto_fast');
+    assert.equal(p.electrical.adaptive_mesh.solver, 'direct');
+    assert.equal(payload.auto_cudss, undefined);
+    assert.equal(payload.event_locator, 'high');
+    assert.equal(payload.auto_time_step, true);
+    for (const flag of ['quadtree_gpu', 'fast_auto_step', 'quick_estimate', 'reject_over_target']) {
+      assert.equal(payload[flag], undefined);
+    }
+    assert.equal(payload.adaptive_mesh.load_focus, undefined);
+    assert.equal(payload.adaptive_mesh.balanced_focus, undefined);
+    assert.equal(payload.adaptive_mesh.protect_high_loss, undefined);
+    assert.equal(p.electrical.adaptive_mesh.protect_high_loss, true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('smart auto plan is checked at runtime, keeps CPU-only modes and never requests GPU extensions', () => {
+  const p:any = project();
+  p.electrical.ports = [1, 2].map((x_mm, i) => ({ name:String(i), layer:1, role:i?'out':'in',
+    x_mm, y_mm:2, w_mm:.2, h_mm:.2 }));
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true,
+      value:{ __NATIVE_DESKTOP__:true, __SOLVER_CAPS__:caps } });
+    const solve = () => buildElectricalPayload(effectiveSolverProject(p, caps));
+    const payload = solve();
+    assert.equal(payload.auto_cudss, true);
+    assert.equal(payload.fast_pulse_cpu, true);
+    for (const key of ['quadtree_gpu', 'quadtree_gpu_extended', 'quadtree_amgx', 'large_board_amgx',
+      'quick_estimate','fast_auto_step','auto_time_step']) assert.equal(payload[key], undefined);
+    p.environment = { mode:'metal' };
+    assert.equal(solve().auto_cudss, undefined);
+    assert.equal(solve().bordered_amg_cpu, true);
+    p.environment = { mode:'bare' };
+    p.electrical.transient_backend = 'cpu';
+    assert.equal(solve().auto_cudss, undefined);
+    p.electrical.transient_backend = 'auto';
+    p.nonlinear = { enabled:true, copperK:{ enabled:true, level:1 } };
+    assert.equal(solve().auto_cudss, undefined);
+    assert.equal(solve().variable_copper_amg, true);
+    p.nonlinear.copperK.level = 2;
+    assert.equal(solve().variable_copper_amg, undefined);
+    p.runMode = 'steady';
+    assert.equal(supportsSolverPolicy(p), true);
+    assert.equal(solve().solver_policy, 'auto_fast');
+    assert.equal(solve().auto_cudss, undefined);
+    p.files = [{}];
+    p.electrical.transient_backend = 'gpu';
+    p.electrical.adaptive_mesh.load_focus = true;
+    assert.equal(solve().adaptive_mesh.load_focus, true);
+    p.electrical.action = 'ampacity';
+    assert.equal(supportsSolverPolicy(p), false);
+    assert.equal(effectiveSolverProject(p, caps), p);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+  const probe = { ...quadtree, auto_plan:{ routes:['amgcl','cudss','cpu_cg'], threads:8 } };
+  assert.equal(recommendSolver(project(), probe, caps).title, '多核 CPU 8 线程 → GPU · cuDSS → 常规 CPU 迭代');
+  assert.equal(solverRouteLabel({ routes:['toString', '<br>', 'schur'], threads:99 }), '外壳 Schur');
+});
+
+test('automatic smart pulse enables opted-in net coarsening on CPU without activating unavailable options', () => {
+  const p = { ...project(), files: [{}] };
+  Object.assign(p.electrical, { solver_policy:'auto_fast', transient_backend:'gpu', quadtree_gpu:true,
+    adaptive_mesh:{ net_coarsen:true, load_focus:true, balanced_focus:true, protect_high_loss:true },
+    ports:[{ name:'A', role:'in', layer:1, x_mm:1, y_mm:1, w_mm:.2, h_mm:.2 },
+      { name:'B', role:'out', layer:1, x_mm:2, y_mm:2, w_mm:.2, h_mm:.2 }] });
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable:true, value:{ __NATIVE_DESKTOP__:true } });
+    const payload = buildElectricalPayload(effectiveSolverProject(p, caps));
+    assert.equal(payload.transient_backend, 'cpu');
+    assert.equal(payload.adaptive_mesh.net_coarsen, true);
+    assert.equal(payload.adaptive_mesh.load_focus, undefined);
+    assert.equal(payload.adaptive_mesh.balanced_focus, undefined);
+    assert.equal(payload.adaptive_mesh.protect_high_loss, undefined);
+    assert.equal(p.electrical.adaptive_mesh.load_focus, true);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+  assert.match(formatSolverProbe({ ...quadtree, net_coarsen:{ active:true, before_leaves:800, after_leaves:500, merged_groups:100 } }),
+    /远处铜边网格 已合并 · 平面叶格 800 → 500 · 100 组/);
+});
 
 test('load focus is opt-in and steady runs require a desktop Gerber smart coupled solve', () => {
   const p = project();
@@ -298,6 +439,19 @@ test('live and archived diagonal PCG labels distinguish the low-memory route fro
   assert.match(adaptiveSolverLabel({ adaptive_solver: 'cg+amgcl', variable_copper: true }), /温变铜，未报告线程数/);
 });
 
+test('live and archived diagonal PCG reports AMGCL hierarchy rejection independently of memory pressure', () => {
+  const progress = { adaptive_solver: 'cg+diagonal_omp', adaptive_fallback: 'hierarchy', native_threads: 4 };
+  assert.equal(adaptiveSolverLabel(progress), 'Jacobi PCG（4 线程）');
+  assert.equal(adaptiveFallbackLabel(progress), 'AMGCL 建层失败');
+  assert.equal(adaptiveResultSolver({ cg_preconditioner: { method: 'diagonal_omp', fallback: 'hierarchy', threads: 4 } }),
+    'Jacobi PCG（4 线程） · AMGCL 建层失败');
+  const run = { calls: 0, diagonal_calls: 2, diagonal_threads: 4, diagonal_active: true };
+  assert.equal(actualAmgRoute([{ ...run, fallback_code: 'hierarchy', fallback: 'AMGCL hierarchy rejected' }]),
+    'Jacobi PCG（4 线程） 2 次 · AMGCL 建层失败');
+  assert.match(actualAmgRoute([{ ...run, calls: 1, amg_threads: 4, hierarchy_retries: 1 }]),
+    /AMGCL 4 线程.*Jacobi PCG（4 线程） 2 次.*AMGCL 建层失败/);
+});
+
 test('a successful diagonal solve retains its own count and does not imply a CPU fallback', () => {
   const run = { variable_copper: true, calls: 0, threads: 8, diagonal_calls: 5, diagonal_threads: 8,
     diagonal_active: true, fallback: 'AMGCL host budget', memory_pauses: 1 };
@@ -437,6 +591,27 @@ test('fixed large enclosures advertise the transient block option only with an e
   }
   for (const change of [{solver:'direct'}, {schur_budget_ok:false}, {board_nodes:649999}, {schur_border:1}]) {
     assert.doesNotMatch(recommendSolver(p, {...probe,...change}, hw).reason, hint);
+  }
+});
+
+test('smart GPU pulse explains CPU enclosure fallback without changing the requested backend', () => {
+  const hw = { ...caps, large_board_cpu: true };
+  const bare = project();
+  selectTransientBackend(bare, 'gpu', hw);
+  assert.equal(gpuEnclosureHint(bare, hw), '');
+  const probe = { ...quadtree, bordered: true };
+  for (const enclosure of [{ ecu: { enabled: true } }, { environment: { mode: 'metal' } },
+    { environment: { mode: 'plastic' } }]) {
+    const p = { ...bare, ...enclosure };
+    const hint = gpuEnclosureHint(p, hw);
+    assert.match(hint, /GPU 求解器不支持外壳热矩阵，瞬态使用 CPU/);
+    assert.match(hint, /启用大板多核.*PCB 本体达到 65 万行.*可尝试 Schur 补.*内存及残差检查/);
+    const plan = recommendSolver(p, probe, hw);
+    assert.equal(plan.reason, hint);
+    assert.deepEqual(plan.settings, {});
+    assert.doesNotMatch(gpuEnclosureHint(p, caps), /Schur/);
+    const variable = { ...p, nonlinear: { enabled: true, copperK: { enabled: true } } };
+    assert.doesNotMatch(gpuEnclosureHint(variable, hw), /Schur/);
   }
 });
 
@@ -724,7 +899,7 @@ test('event CPU team samples are distinct from main and steady calls, including 
 test('old smart CPU pulse projects use large-board defaults on the first solve and retain opt-outs', () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const dual = { ...caps, cpus:2, large_board_cpu:true, cpu:{native_threads:0, threads:2, raster_threads:2} };
-  const old = { enabled:true, action:'coupled', thermal_mode:'smart', auto_time_step:true,
+  const old = { enabled:true, current_A:20, action:'coupled', thermal_mode:'smart', auto_time_step:true,
     adaptive_mesh:{enabled:true, solver:'auto'}, ports:[
       { name:'IN', role:'in', layer:1, x_mm:1, y_mm:1, w_mm:.2, h_mm:.2 },
       { name:'OUT', role:'out', layer:1, x_mm:2, y_mm:2, w_mm:.2, h_mm:.2 },

@@ -95,6 +95,13 @@ export function boardSpiceDeck(result, receiverIndex) {
   if (rf) lines.push('Rseries pre out ' + rf);
   cap('in', 'out', '0', rx.input_pF);
   if (rx.component) cap('filter', rx.component.side === 'source' ? a : 'out', '0', rx.component.value_pF);
+  const extra = rx.extra_component;
+  if (extra) {
+    if (!rx.series || !rx.component || !['source', 'input'].includes(extra.side)
+        || extra.side === rx.component.side)
+      throw Error('第二颗滤波电容必须连接在串联电阻的另一侧');
+    cap('filter2', extra.side === 'source' ? a : 'out', '0', extra.value_pF);
+  }
   if (base) {
     lines.push('Rbase ' + emf + ' raw ' + rx.receiver_ohm);
     cap('base', 'raw', '0', rx.input_pF);

@@ -105,8 +105,11 @@ export function createBoardPainter(canvas) {
     const layers = highlights.filter(item => item.layer === layer);
     const netRole = name => {
       const role = Object.keys(selection).find(key => selection[key] === name);
-      return role?.startsWith('ground_') ? 'ground' : role || 'other';
+      return role?.split('_')[0] || 'other';
     };
+    // Draw the selected traces above reference pours and unselected copper.
+    const order = item => ({ other: 0, ground: 1 })[netRole(item.net)] ?? 2;
+    layers.sort((a, b) => order(a) - order(b));
     for (const item of layers) {
       if (!paths.has(item)) {
         const path = new Path2D();
@@ -124,10 +127,10 @@ export function createBoardPainter(canvas) {
       ctx.scale(scale, -scale);
       ctx.fillStyle = boardColors[role];
       ctx.strokeStyle = boardColors[role];
-      ctx.globalAlpha = role === 'other' ? 0.19 : 0.5;
+      ctx.globalAlpha = role === 'other' ? 0.16 : role === 'ground' ? 0.42 : 0.78;
       ctx.fill(paths.get(item), 'evenodd');
       if (role !== 'other') {
-        ctx.lineWidth = 1.1 / scale;
+        ctx.lineWidth = (role === 'ground' ? 1.1 : 1.8) / scale;
         ctx.globalAlpha = 0.85;
         ctx.stroke(paths.get(item));
       }

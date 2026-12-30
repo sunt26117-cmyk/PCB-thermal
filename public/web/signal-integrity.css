@@ -319,7 +319,7 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
   .si-wave-panel .si-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-/* The live board canvas moves with the selected analysis. */
+/* Port and condition pages share one editor beside the PCB canvas. */
 .si-tr-fields {
   display: grid;
   gap: 8px;
@@ -328,7 +328,13 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
   padding: 0;
   border: 0;
 }
-.si-tr-setup { position: relative; }
+#si-view-transient .si-tr-setup {
+  position: relative;
+  grid-template-rows: minmax(0, 1fr) fit-content(50%);
+  align-content: stretch;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
 .si-tr-setup .si-fields, .si-tr-conditions, .si-tr-component, .si-tr-physics { margin-top: 8px; }
 .si-tr-setup summary { cursor: pointer; color: var(--text-secondary); }
 .si-tr-setup details[open] summary { color: var(--text-primary); }
@@ -342,16 +348,14 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 .si-tr-sources { border-left: 3px solid #ec9c45; }
 .si-tr-receivers { border-left: 3px solid #479fe5; }
 .si-tr-target { color: var(--accent); }
-.si-tr-submit { position: sticky; bottom: 0; border-color: var(--border-dark); }
+.si-tr-submit { min-height: 0; overflow: auto; border-color: var(--border-dark); }
 .si-tr-submit .si-check + .si-check { margin-top: 4px; }
+.si-tr-submit .si-button.si-primary { font-weight: 400; }
 .si-tr-view { grid-column: 1 / -1; min-width: 0; overflow: auto; }
 .si-tr-view > button { margin-bottom: 6px; }
 .si-board-results { overflow: visible; }
 .si-board-results .si-grid-cell[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-border); }
 .si-board-results .si-grid-cell .si-board-result-missing { color: var(--warn-text); }
-@media (max-height: 660px), (max-width: 820px) {
-  .si-tr-submit { position: static; }
-}
 .si-ladder, .si-ladder > .si-control-group { margin-top: 10px; }
 .si-ladder-item, .si-ladder-flow {
   padding: 8px;
@@ -373,3 +377,101 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 .si-tr-route, .si-tr-link, .si-tr-route .si-control-group { margin-top: 8px; }
 .si-tr-waypoint { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 5px; align-items: end; }
 .si-tr-pin-note { grid-column: 1 / -1; color: var(--warn-text); }
+
+/* One fixed PCB stage. Only the right pane scrolls or changes pages. */
+dialog.si-modal {
+  width: min(1680px, calc(100vw - 30px));
+  height: min(1060px, calc(100dvh - 28px));
+  max-height: calc(100dvh - 28px);
+}
+dialog.si-modal[open] { grid-template-rows: auto minmax(0, 1fr); }
+.si-header > div:first-child { min-width: 0; }
+.si-header > .si-control-group { flex: none; }
+.si-header p { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.si-workspace {
+  position: relative;
+  grid-template-columns: minmax(0, 3fr) minmax(405px, 2fr);
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
+  overflow: hidden;
+}
+.si-workspace .si-board-panel {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 34px 36px 33px minmax(0, 1fr) 23px 24px 20px;
+  min-height: 0;
+  scrollbar-gutter: auto;
+  overflow: hidden;
+}
+.si-board-panel .si-map-stage { height: 100%; min-height: 0; }
+.si-board-panel :is(.si-map-tools, .si-panel-head, .si-map-foot) { flex-wrap: nowrap; }
+.si-board-panel .si-map-foot span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.si-board-panel .si-map-tools .si-control-group, #si-board-coordinate { flex-shrink: 0; }
+.si-board-panel .si-map-tools select { max-width: 136px; }
+.si-board-panel .si-map-tools .si-tr-target { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.si-board-panel .si-tr-hits:not(:empty) {
+  position: absolute;
+  inset: auto 18px 90px 18px;
+  padding: 8px;
+  max-height: 135px;
+  overflow: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-dark);
+}
+.si-board-panel .si-tr-hits:empty { display: none; }
+.si-board-panel :is(#si-inspect-status, #si-inspect-warnings) { margin: 0; overflow: auto; min-height: 0; align-self: stretch; }
+#si-inspect-warnings ul { margin: 0; }
+#si-net-legend { display: flex; align-items: flex-start; gap: 5px; overflow-x: auto; scrollbar-width: thin; white-space: nowrap; color: var(--text-muted); }
+.si-modal .si-net-chip { flex: none; max-width: 200px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-height: 23px; font-size: 11px; }
+.si-net-chip::before { content: ""; display: inline-block; background: var(--dot); width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+.si-workbench { min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.si-workbench.si-expanded { position: absolute; z-index: 2; inset: 8px 12px 12px; background: var(--bg-main, var(--bg-panel)); }
+.si-workbench .si-tabs { flex: none; padding: 0; border: 1px solid var(--border-subtle); border-radius: 5px; overflow: hidden; gap: 0; }
+.si-workbench .si-tabs button { flex: 1 1 0; padding: 8px 2px; font-size: 13px; }
+.si-board-tools { display: grid; grid-template-columns: auto auto auto auto; gap: 4px; }
+.si-modal .si-board-tools .si-button { padding: 0 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#si-right-page, #si-view-board, #si-view-transient {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+#si-right-page { flex: 1; }
+#si-view-board .si-board-options, .si-tr-scroll, #si-view-transient .si-tr-view {
+  overflow: auto;
+  min-height: 0;
+  scrollbar-gutter: stable;
+}
+.si-tr-missing > .si-help { max-height: 120px; overflow: auto; }
+.si-tr-path-name, .si-tr-inputs .si-control-group { overflow-wrap: anywhere; }
+.si-tr-inputs .si-control-group { margin-top: 8px; }
+.si-tr-inputs .si-control-group:empty { display: none; }
+.si-tr-view > button + button { margin-left: 6px; }
+.si-board-results :is(.si-grid-wrap, .si-result-scroll) { overflow-x: auto; }
+.si-board-results .si-wave-stage { min-height: 205px; height: clamp(215px, 32vh, 350px); }
+.si-expanded .si-board-results .si-wave-stage { height: clamp(270px, 40vh, 480px); }
+.si-workbench:not(.si-expanded) .si-screen-layout {
+  grid-template-columns: minmax(0, 1fr); overflow: auto; align-content: start;
+}
+.si-workbench:not(.si-expanded) :is(.si-screen-editor, .si-screen-results) { overflow: visible; }
+@media (max-width: 920px) {
+  .si-workspace { grid-template-columns: minmax(0, 1fr) minmax(355px, 46%); padding: 7px; gap: 6px; }
+  .si-workspace .si-panel { padding: 7px; }
+  .si-board-panel .si-map-tools select { max-width: 95px; }
+  .si-board-panel .si-map-tools { overflow-x: auto; }
+}
+@media (max-width: 700px) {
+  .si-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(190px, 42%) minmax(0, 1fr); }
+  .si-workspace .si-board-panel { grid-template-rows: 32px 32px 27px minmax(0, 1fr) 20px 20px 0; }
+  .si-header { padding: 6px; gap: 4px; }
+  .si-workbench .si-tabs button { padding: 5px 0; }
+}
+
+.si-modal .si-margin { margin-top: 6px; padding: 6px 8px; color: var(--text-primary); background: var(--bg-card); border-left: 3px solid var(--accent); overflow-wrap: anywhere; }
+.si-modal .si-margin[data-tone="exceeded"] { color: var(--error-text, #e36a63); border-color: currentColor; }
+.si-modal .si-margin[data-tone="partial"] { color: var(--warn-text); border-color: currentColor; }
+.si-board-results h4 { margin: 14px 0 5px; }
+.si-board-results .si-grid-scroll { max-height: min(420px, 45vh); }
+.si-board-results .si-results-table td { font-variant-numeric: tabular-nums; }
+.si-net-chip { font-variant-numeric: tabular-nums; }

@@ -233,7 +233,7 @@ def _amgcl_failure(exc):
         'schur_size': '外壳矩阵规模超出 Schur 补范围',
         'schur_residual': '全矩阵残差或热平衡未通过校验',
     }.get(code)
-    if code in ('memory_budget', 'allocation'):
+    if code in ('memory_budget', 'allocation', 'hierarchy'):
         # The guarded multicore diagonal retry may still succeed.
         return f'AMGCL 回退，{reason}'
     if reason:
@@ -290,6 +290,7 @@ class FrozenFactor:
         self.cg_iterations = 0
         self.cg_residual = 0.
         self.budget_fallback = None
+        self.is_probe = False
         self.short_step = False
         self.preconditioner = None
         self.cg_info = {}
@@ -549,6 +550,22 @@ class FrozenFactor:
         if candidate:
             from .native_amg import supported_size as native_size
             candidate = native_size(matrix, large=bool(stats.get('large_board')))
+        # Positive C/dt is available only on the transient operator. A
+        # previous failed steady setup or an event probe cannot opt us in.
+        scale = getattr(self, 'mass_reference', 0.)
+        fixed_shell = (candidate and self.border in (1, 3) and stats.get('large_board')
+                       and (bordered or (block and stats.get('fixed_block')))
+                       and not stats.get('variable_copper') and not stats.get('changing_boundary')
+                       and 'steady_calls' in stats and 0 < scale < np.inf and matrix.format == 'csr')
+        if (fixed_shell and stats.get('fallback_code') == 'hierarchy'
+                and scale >= 2 * stats.get('hierarchy_failed_scale', np.inf)):
+            # A larger dt can restore a usable AMG hierarchy. Do not rebuild
+            # on every Picard RHS, or on a rejected step that halves dt.
+            self.close()
+            self._progress_signature = None
+            stats['hierarchy_retries'] = stats.get('hierarchy_retries', 0) + 1
+            for field in ('fallback', 'fallback_code', 'diagonal_active', 'hierarchy_failed_scale'):
+                stats.pop(field, None)
         if candidate and stats.get('memory_paused'):
             self._resume_after_pressure(matrix, bordered)
         if candidate and 'fallback' not in stats:
@@ -606,6 +623,8 @@ class FrozenFactor:
                     np.linalg.LinAlgError, FloatingPointError) as exc:
                 # Rebuild on CPU, including the ordinary PyAMG memory check.
                 stats.update(fallback=_native_reason(exc), fallback_code=_amgcl_code(exc))
+                if fixed_shell and stats['fallback_code'] == 'hierarchy':
+                    stats['hierarchy_failed_scale'] = float(scale)
                 if isinstance(exc, ThreadLimitChanged):
                     stats['thread_limit'] = dict(requested=exc.requested, available=exc.available,
                                                  reason=exc.reason)
@@ -624,6 +643,12 @@ class FrozenFactor:
                 if progress.is_active():
                     progress.emit_now(adaptive_solver='cg', adaptive_fallback=None,
                                       native_threads=None, amgcl_reason=_amgcl_failure(exc))
+                backup = getattr(self.net, 'gpu_retry', None)
+                if backup is not None and not self.is_probe and not self.border:
+                    recovered = backup.retry_after_native(matrix, rhs, stats['fallback_code'])
+                    if recovered is not None:
+                        stats['gpu_recovery'] = True
+                        return recovered.reshape(rhs.shape)
             else:
                 if stats.pop('memory_retry', False):
                     stats['memory_resumes'] = stats.get('memory_resumes', 0) + 1
@@ -648,19 +673,24 @@ class FrozenFactor:
                 # Only retry once per (dt, weight). Leave cg_info empty so the
                 # normal AMG budget and complexity checks run on the retry.
                 self.short_step = False
-        if (candidate and self.transient_copper and not self.border
-                and (stats.get('variable_copper') or stats.get('large_board')) and stats.get('memory_paused')
-                and not stats.get('diagonal_disabled') and self.preconditioner is None):
+        shell_retry = fixed_shell and (stats.get('memory_paused') or
+                       (stats.get('fallback_code') == 'hierarchy' and 'hierarchy_failed_scale' in stats))
+        bare_retry = (candidate and self.transient_copper and not self.border
+                      and (stats.get('variable_copper') or stats.get('large_board')) and stats.get('memory_paused'))
+        if ((shell_retry or bare_retry) and not stats.get('diagonal_disabled') and self.preconditioner is None):
             # Keep the hierarchy suspended. This bounded, no-hierarchy path has
             # a separate budget and sees only the current positive-mass CSR.
             from .native_amg import solve_diagonal
+            reason = 'hierarchy' if stats.get('fallback_code') == 'hierarchy' else 'budget'
             if progress.is_active():
-                progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=None, adaptive_fallback='budget')
+                progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=None, adaptive_fallback=reason)
             try:
                 with fvm.mkl_threads(1):
                     options = dict(large=bool(stats.get('large_board')), stats=stats)
+                    if shell_retry:
+                        options['enclosure'] = True
                     x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'], **options)
-            except InvalidThermalOperator:
+            except (InvalidThermalOperator, memory.MemoryGuardError):
                 raise
             except (OSError, AttributeError, RuntimeError, ValueError, MemoryError,
                     FloatingPointError) as exc:
@@ -676,11 +706,11 @@ class FrozenFactor:
                 stats['diagonal_calls'] = stats.get('diagonal_calls', 0) + 1
                 used = stats.get('actual_threads')
                 stats['diagonal_active'] = True
-                self.cg_info.update(method='diagonal_omp', threads=used, fallback='budget')
+                self.cg_info.update(method='diagonal_omp', threads=used, fallback=reason)
                 self.cg_iterations += it
                 self.cg_residual = max(self.cg_residual, residual)
                 if progress.is_active():
-                    progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=used, adaptive_fallback='budget',
+                    progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=used, adaptive_fallback=reason,
                                       cg_iterations=self.cg_iterations, cg_residual_W=residual)
                 return x
         try:
@@ -719,7 +749,7 @@ class FrozenFactor:
             signature = (method, fallback)
             if active and signature != self._progress_signature:
                 self._progress_signature = signature
-                progress.emit_now(adaptive_solver=method, adaptive_fallback=fallback)
+                progress.emit_now(adaptive_solver=method, adaptive_fallback=fallback, native_threads=None)
 
             # Engine Q is (n, 1); avoid broadcasting a 1-D CG vector against
             # a 2-D RHS into a dense (n, n) temporary while sampling residuals.
@@ -804,6 +834,29 @@ class FrozenFactor:
     def solve(self, matrix, rhs, signature, initial=None):
         if self.net.iterative or self.budget_fallback == 'cg':
             return self._cg(matrix, rhs, initial)
+        if not getattr(self.net, 'auto_direct_retry', False):
+            return self._direct(matrix, rhs, signature, initial)
+        try:
+            return self._direct(matrix, rhs, signature, initial)
+        except (MemoryError, OSError, ImportError):
+            # Only retry resource/library failures. Invalid or singular
+            # physics and user cancellation must still reach the caller.
+            if self.budget_fallback == 'cg':
+                raise
+        # Drop the exception traceback and any temporary factor before CG.
+        return self._retry_cg(matrix, rhs, initial)
+
+    def _retry_cg(self, matrix, rhs, initial):
+        self.close()
+        self.budget_fallback = 'cg'
+        if not self.is_probe and getattr(self.net, 'auto_direct_retry', False):
+            # All later main-step factors should skip the rejected route.
+            from .coupled import JacobiCG
+            self.net.iterative, self.net.factor = True, JacobiCG
+            self.net.auto_solver_meta.update(solver='cg', budget_fallback='cg', auto_reason='direct_unavailable')
+        return self._cg(matrix, rhs, initial)
+
+    def _direct(self, matrix, rhs, signature, initial):
         if self.factor is not None:
             change = abs(signature-self.reference)
             if np.all(change <= .25*np.maximum(self.reference, 1e-18)):
@@ -830,9 +883,7 @@ class FrozenFactor:
         can_reuse = (not self.border and isinstance(prev, fvm._PardisoFactor)
                      and prev.same_structure(matrix))
         if not ok_cache:
-            self.close()
-            self.budget_fallback = 'cg'
-            return self._cg(matrix, rhs, initial)
+            return self._retry_cg(matrix, rhs, initial)
         if can_reuse:
             self.factor = fvm.lu_factor(matrix, reuse=prev)
             self.reference = signature.copy()

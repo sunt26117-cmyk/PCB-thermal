@@ -45,6 +45,11 @@ jobs:
       - run: npm run test:board-metrics
       - run: npm run test:stage4:v24
       - run: npm run test:adaptive
+      - run: python -B -X utf8 solver/verify_merge_topology.py
+      - run: python -B -X utf8 solver/verify_net_coarsen.py
+      - run: python -B -X utf8 scripts/verify_mesh_history.py
+      - run: python -B -X utf8 solver/verify_single_current_profile.py
+      - run: python -B -X utf8 solver/verify_auto_solver.py
       - run: npm run test:v15:quadtree
       - run: npm run test:v15:full_fine
       - run: npm run test:electrical

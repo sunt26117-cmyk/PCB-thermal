@@ -1582,6 +1582,9 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
             if source_edge_detail:
                 mesh.source_edge_detail = detail
                 mesh.source_edge_mask = detail_mask if registered_detail else None
+                # Unregistered grids also have a protected window. Keep it
+                # distinct from the registered-only contact correction.
+                mesh.merge_protected = detail_mask
             if raster_kernels is not None:
                 mesh.raster_kernels = raster_kernels
             if source is not None and raster_topology is not None and allow_coarse_raster:

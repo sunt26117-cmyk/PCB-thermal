@@ -12,6 +12,10 @@ from .via_history import Recorder, requested_indices
 from .topology import Topology, number, require
 
 
+class _RecheckMesh(Exception):
+    """Exit a non-convergent experimental solve before starting the reference."""
+
+
 class JouleLoad:
     """One excitation trial. Only accepted time steps enter thermal limits."""
 
@@ -65,7 +69,16 @@ class JouleLoad:
         if not self.event_refine:
             # Search can skip root polishing, never the midpoint safety check.
             self.tracker.cfg['max_evals'] = 0
+        if hasattr(getattr(self.net, 'mesh', None), 'merge_watch'):
+            return self._watch_accepted
         return self.tracker.on_accept
+
+    def _watch_accepted(self, stepper, before, after, *args, **kwargs):
+        # The tracker can also evaluate rejected midpoints for event location.
+        # Only committed substeps should affect the mesh indicator.
+        from adaptive.net_coarsen import observe
+        observe(self.net, after)
+        return self.tracker.on_accept(stepper, before, after, *args, **kwargs)
 
     def _record_substep_thermal(self, state, time, margin, info):
         n = self.net
@@ -84,6 +97,9 @@ class JouleLoad:
 
     def capture(self, state, time, aux, powered):
         n = self.net
+        if time is None and hasattr(getattr(n, 'mesh', None), 'merge_watch'):
+            from adaptive.net_coarsen import observe
+            observe(n, state)
         size = getattr(n, 'board_size', n.problem.board.layers*n.ny*n.nx)
         idx = int(np.argmax(state[:size]))
 
@@ -184,6 +200,8 @@ def _publish_prepared_mesh(ctx, mode, spacing, pause):
                    source_edge_detail=meta.get('source_edge_detail'),
                    protect_high_loss=meta.get('protect_high_loss'))
     payload.update(_mesh_overlay(net))
+    if 'net_coarsen' in meta:
+        payload['net_coarsen'] = meta['net_coarsen'].copy()
     if 'grid_shape' in payload and meta.get('reason'):
         payload['reason'] = '网格守卫已选用整板细网格'
     elif 'grid_shape' not in payload and 'overlay' not in payload:
@@ -199,12 +217,17 @@ def _publish_prepared_mesh(ctx, mode, spacing, pause):
 
 def _recheck_limits(e, cfg, ambient):
     """Avoid making a marginal design decision on the experimental mesh."""
-    if not (e.get('adaptive_mesh') or {}).get('load_focus', {}).get('active'):
+    mesh = e.get('adaptive_mesh') or {}
+    merged = mesh.get('net_coarsen') or {}
+    if merged.get('active') and (merged.get('needs_review') or not merged.get('samples')):
+        return True
+    if not (merged.get('active') or mesh.get('load_focus', {}).get('active')):
         return False
     margin = e.get('margin_K')
     drop = float(cfg.get('drop_limit_mV', 1.e12))
+    minimum = 1. if merged.get('active') else .25
     return (not e['resolved'] or e['exceeded'] or margin is None
-            or margin <= max(.25, .01*abs(e['peak_C']-float(ambient)))
+            or margin <= max(minimum, .01*abs(e['peak_C']-float(ambient)))
             or e['max_drop_mV'] >= .99*drop)
 
 
@@ -221,29 +244,50 @@ def run_electrical(project, fine=False):
     else:
         task_type = 'et_steady' if run_mode == 'steady' else 'et_transient'
     with progress.task_scope(task_type):
-        result = _run_electrical_impl(project, fine=fine)
-        if action == 'coupled' and _recheck_limits(result['electrical'], cfg, project.get('ambient', 25.)):
+        try:
+            result = _run_electrical_impl(project, fine=fine)
+        except _RecheckMesh as exc:
+            elapsed, prior_wait = exc.args
+            key, indicator = 'net_coarsen', None
+            reason = '铜边合并求解未收敛，已按原网格重新计算'
+        else:
+            if action != 'coupled' or not _recheck_limits(result['electrical'], cfg, project.get('ambient', 25.)):
+                return result
             elapsed = result['electrical']['performance']['total_s']
             prior_wait = result['electrical']['performance'].get('mesh_wait_s', 0.)
-            del result
-            request = dict(cfg.get('adaptive_mesh', project.get('adaptive_mesh')) or {})
-            cfg['adaptive_mesh'] = dict(request, load_focus=False)
-            reason = '工况网格接近或超过限值，或未收敛，已按原网格重新计算'
-            if progress.is_active():
-                progress.emit_now(message=reason)
-            retry = dict(project, electrical=cfg)
-            if cfg.get('save_stage_data') is True:
-                from stage_archive import current as active_archive
-                archive = active_archive()
-                if archive is not None:
-                    archive.recheck(retry)
-            result = _run_electrical_impl(retry, fine=fine)
-            final = result['electrical']
-            final['performance']['total_s'] += elapsed
-            final['performance']['mesh_wait_s'] += prior_wait
-            final.setdefault('adaptive_mesh', {})['load_focus'] = dict(active=False, reason=reason,
-                                                                        review_s=elapsed)
-            result.setdefault('notes', []).append(reason)
+            previous = result['electrical']['adaptive_mesh']
+            key = 'net_coarsen' if previous.get('net_coarsen', {}).get('active') else 'load_focus'
+            indicator = previous[key].get('max_indicator_K')
+            thermal_review = previous[key].get('needs_review')
+            del result, previous
+            reason = ('合并区域温度变化较大，已按原网格重新计算' if thermal_review
+                      else '工况网格接近或超过限值，或未收敛，已按原网格重新计算')
+        request = dict(cfg.get('adaptive_mesh', project.get('adaptive_mesh')) or {})
+        request.update(load_focus=False, balanced_focus=False, net_coarsen=False)
+        cfg['adaptive_mesh'] = request
+        # LAST_FIELD_BYTES and the tracker <-> load cycle otherwise keep
+        # the previous fields and thermal matrix alive during mesh rebuild.
+        import gc
+        import engine
+        engine.LAST_FIELD_BYTES = None
+        gc.collect()
+        if progress.is_active():
+            progress.emit_now(message=reason)
+        retry = dict(project, electrical=cfg)
+        if cfg.get('save_stage_data') is True:
+            from stage_archive import current as active_archive
+            archive = active_archive()
+            if archive is not None:
+                archive.recheck(retry)
+        result = _run_electrical_impl(retry, fine=fine)
+        final = result['electrical']
+        final['performance']['total_s'] += elapsed
+        final['performance']['mesh_wait_s'] += prior_wait
+        review = dict(active=False, reason=reason, review_s=elapsed)
+        if indicator is not None:
+            review['max_indicator_K'] = indicator
+        final.setdefault('adaptive_mesh', {})[key] = review
+        result.setdefault('notes', []).append(reason)
         return result
 
 
@@ -327,7 +371,10 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
     if action == 'dc':
         progress.enter_phase('report')
         temperature = number(cfg.get('temperature_C', d['ambient']), -100, 2000, '铜温')
-        return dict(electrical=circuit.report(rated, temperature, maps), notes=notes)
+        report = circuit.report(rated, temperature, maps)
+        if cfg.get('name') and not cfg.get('additional_networks'):
+            report['name'] = cfg['name']
+        return dict(electrical=report, notes=notes)
     require(d['mode'] == 'load' and d['runMode'] in ('steady', 'pulse'),
             '电热耦合支持同时发热下的持续稳态或单脉冲')
     require(not d.get('auditOnly'), '电热模式请执行完整求解')
@@ -429,6 +476,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                     block_border=block_border, block_required_bytes=block_bytes,
                     block_budget_ok=bool(block_border and block_bytes <= budget),
                     estimated_cg_bytes=(meta or {}).get('estimated_cg_bytes'),
+                    **({'auto_plan': meta['auto_plan']} if meta and 'auto_plan' in meta else {}),
                     auto_reason=(meta or {}).get('auto_reason'),
                     retained_auto_time_step=bool((meta or {}).get('retained_auto_time_step')),
                     auto_cpu_skip=(meta or {}).get('auto_cpu_skip'),
@@ -439,7 +487,9 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
                     budget_fallback=(meta or {}).get('budget_fallback'),
                     load_focus=(meta or {}).get('load_focus'),
                     source_edge_detail=(meta or {}).get('source_edge_detail'),
-                    protect_high_loss=(meta or {}).get('protect_high_loss'), **_mesh_overlay(net),
+                    protect_high_loss=(meta or {}).get('protect_high_loss'),
+                    **({'net_coarsen': meta['net_coarsen']} if meta and 'net_coarsen' in meta else {}),
+                    **_mesh_overlay(net),
                     probe_s=perf_counter()-start)
     mesh_wait_s = 0.
     if action == 'coupled' and mode in ('smart', 'region'):
@@ -499,6 +549,9 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         try:
             result = engine.solve_prepared(data, ctx)
         except ValueError as exc:
+            if (report and action == 'coupled' and (meta or {}).get('net_coarsen', {}).get('active')
+                    and '未收敛' in str(exc) and '熔断' not in str(exc)):
+                raise _RecheckMesh(perf_counter()-start-mesh_wait_s, mesh_wait_s) from exc
             if report or not any(word in str(exc) for word in ('熔断', '未收敛')):
                 raise
             return dict(resolved=False, exceeded=None, status=str(exc))
@@ -546,6 +599,8 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         report_start = perf_counter()
         electrical = circuit.report(current, None, maps, thermal_ctx=thermal_ctx)
         trial['report_s'] = perf_counter()-report_start
+        if cfg.get('name') and not cfg.get('additional_networks'):
+            electrical['name'] = cfg['name']
         electrical['performance'] = diagnostics()
         if load.via_recorder is not None:
             electrical['via_history'] = load.via_recorder.data

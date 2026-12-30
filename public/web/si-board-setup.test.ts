@@ -59,6 +59,27 @@ test('board setup builds a numeric periodic request in selected source and recei
   assert.equal(transientConfig(draft, board, true, 'true').known_terms_only, false);
 });
 
+test('per-source PWM frequency survives draft rebinding and overrides only that source', () => {
+  const { board, setup } = fixture();
+  const saved = { ...setup, sources: [
+    { ...setup.sources[0], frequency_kHz: '' },
+    { ...setup.sources[1], frequency_kHz: '48' },
+  ] };
+  const restored = bindSetup(saved, board);
+  assert.deepEqual(restored.setup, saved);
+  for (const engine of ['auto', 'ngspice']) {
+    const cfg = transientConfig({ ...restored.setup, engine }, board, true);
+    assert.equal(cfg.frequency_kHz, 24);
+    assert.ok(!('frequency_kHz' in cfg.sources[0]));
+    assert.equal(cfg.sources[1].frequency_kHz, 48);
+    assert.equal(cfg.periodic, engine === 'auto');
+  }
+  for (const frequency_kHz of [0, '100001', 'NaN', Infinity, false]) {
+    const sources = [{ ...saved.sources[0], frequency_kHz }];
+    assert.throws(() => transientConfig({ ...saved, sources }, board, true), /频率|配置不完整/);
+  }
+});
+
 test('board setup validates malformed drafts and rejects incomplete operating conditions', () => {
   const { board, setup } = fixture();
   const source = setup.sources[0];
@@ -203,6 +224,53 @@ test('an actual series bridge connects opposite pad nets, reverses both sides an
   row.port.end = 'C6_2';
   assert.throws(make, /独立铜网/);
   assert.throws(() => transientConfig({ ...setup, closure_mm: 7 }, board, true), /闭合高度/);
+});
+
+test('a board π filter keeps each capacitor on its own copper through save, reversal and rebinding', () => {
+  const { board, setup } = fixture();
+  board.nets.push(net('OUT', 'R3_2', 'ADC_1', 'C9_1'));
+  board.nets.find(n => n.name === 'GND')!.pins.push({ id: 'C9_2', layer: 0 });
+  const series = { ...resistors(board, 'H_A', 'GND')[0], value_ohm: '100' };
+  const receiver = { ...setup.receivers[0], port: { ...setup.receivers[0].port, end: 'ADC_1' }, series };
+  const [sourceCap, inputCap] = receiverShunts(board, receiver, 'GND');
+  const row = { ...receiver, component: { ...inputCap, value_pF: '470' }, extra_component: { ...sourceCap, value_pF: '220' } };
+  const draft = { ...setup, receivers: [row] };
+  const run = (rx: object) => transientConfig({ ...setup, receivers: [rx] }, board, true).receivers[0];
+  const before = run(row);
+  assert.equal(before.component.value_pF, 470);
+  assert.equal(before.extra_component.value_pF, 220);
+  assert.equal(before.extra_component.pad, 'C6_2');
+  const saved = bindSetup(JSON.parse(JSON.stringify(draft)), board);
+  assert.equal(saved.lost, false);
+  assert.deepEqual(run(saved.setup.receivers[0]), before);
+  reversePath(row);
+  const reversed = run(row);
+  assert.deepEqual(reversed.component, { ...before.component, side: 'source' });
+  assert.deepEqual(reversed.extra_component, { ...before.extra_component, side: 'input' });
+  reversePath(row);
+  assert.deepEqual(run(row), before);
+  const missing = (id: string) => bindSetup(draft, { nets: board.nets.map(n => ({
+    ...n, pins: n.pins.filter(p => p.id !== id),
+  })) });
+  const lostSecond = missing('C6_1');
+  assert.equal(lostSecond.lost, true);
+  assert.equal(lostSecond.setup.receivers[0].component.ref, 'C9');
+  assert.equal(lostSecond.setup.receivers[0].extra_component, undefined);
+  const lostFirst = missing('C9_1');
+  assert.equal(lostFirst.lost, true);
+  assert.equal(lostFirst.setup.receivers[0].component, undefined);
+  assert.equal(lostFirst.setup.receivers[0].extra_component, undefined);
+  assert.throws(() => run({ ...row, component: undefined }), /两侧/);
+  const virtual = { ...row.extra_component, virtual: true, ref: 'VC1' };
+  const withSecond = (part: object) => run({ ...row, extra_component: { ...virtual, ...part } });
+  assert.equal(withSecond({}).extra_component.virtual, true);
+  assert.throws(() => withSecond({ side: 'input' }), /两侧/);
+  assert.throws(() => withSecond({ side: undefined }), /两侧/);
+  assert.throws(() => withSecond({ ref: 'c9' }), /重复装配/);
+  assert.throws(() => withSecond({ value_pF: '' }), /并联电容/);
+  assert.throws(() => withSecond({ ground_pad: '' }), /两端焊盘/);
+  assert.throws(() => withSecond({ pad: 'C9_1' }), /已失效/);
+  assert.throws(() => withSecond({ ground_pad: 'J4_1' }), /已失效/);
 });
 
 test('board custom drive and external circuit survive draft restore and switch to a finite transient', () => {

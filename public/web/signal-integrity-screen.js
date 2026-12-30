@@ -249,12 +249,12 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed, sav
     }
   }
   scroll.append(table);
-  const load = button('将板上网对带入多路瞬态', () => transfer(data), 'si-button si-primary');
+  const load = button('将这些网络带到回路端口', () => transfer(cfg), 'si-button si-primary');
   load.id = 'si-caps-apply';
   output.replaceChildren(head, node('p', '已估算 ' + count + '/' + cfg.aggressors.length*cfg.victims.length +
     ' 个主网对 · Dk ' + cfg.er + ' · 参考 ' + cfg.reference, 'si-help'), scroll,
     node('p', data.warnings.join(' '), 'si-help'), load,
-    node('p','先带入网对，再逐对添加互感或映射共地。待复核项保持空白。','si-help'));
+    node('p','带入网络后核对端口。瞬态按实际回路重新提取参数。','si-help'));
   const loop = node('details', null, 'si-chain');
   loop.id = 'si-loop';
   loop.append(node('summary', '闭合回路互感 · 选择真实电流方向'),
@@ -329,8 +329,7 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed, sav
       if (res.closure_sensitivity) renderClosure(result, config, res);
       result.append(node('p', [...res.warnings, ...(res.limitations ?? [])].join(' '),'si-help'),
         createSignalDownloads(config, res));
-      if (ok) result.append(button(res.closure_sensitivity?.sign_change ?
-        '仅按 1 mm 假设带入该网对（其他高度变号）' : '将有向互感带入该网对', () => transfer(res)));
+      if (ok) result.append(button('将两个回路及端口带入当前板', () => transfer(config)));
     });
   });
   loop.append(fields, node('p','粗网格间距为细网格的两倍。两回路分别按 0.5、1、1.5 mm 高度对照，仅带入 1 mm 基准。','si-help'),
@@ -363,7 +362,7 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
       '<h4>全板互容与回路互感</h4>' +
       '<div class="si-fields"><label class="si-field"><span>相对介电常数 Dk</span><input id="si-screen-er" type="number" min="1" max="15" step="any" placeholder="材料值" required></label>' +
       '<label class="si-field"><span>最小网格 mm</span><input id="si-screen-pitch" type="number" min=".1" max=".5" step="any" value=".16" required></label></div>' +
-      '<p class="si-help">需指定参考网。其余未激励铜网按交流地处理。两档网格核对后可带入多路瞬态。</p>' +
+      '<p class="si-help">需指定参考网。其余未激励铜网按交流地处理。核对两档网格后可将网络带到回路端口。</p>' +
       '<button type="button" class="si-button" id="si-screen-caps">提取全板互容</button>' +
       '<div id="si-screen-status" role="status" class="si-notice"></div></section>' +
     '<section id="si-screen-output" class="si-panel si-screen-results"></section>';

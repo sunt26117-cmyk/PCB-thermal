@@ -1,0 +1,271 @@
+{
+  "short": [
+    {
+      "route": "auto",
+      "fixture": "verify_adaptive_memory.synthetic",
+      "cell_mm": 1.6,
+      "pulse_s": 0.008,
+      "steps": 4,
+      "current_A": 2.0,
+      "elapsed_s": 4.148110900016036,
+      "auto_plan": {
+        "routes": [
+          "amgcl",
+          "cudss",
+          "cpu_cg"
+        ],
+        "rows": 109662,
+        "nnz": 748958,
+        "border": 0,
+        "native_bytes": 326500720,
+        "threads": 8,
+        "nominal_heating_steps": 8
+      },
+      "resolved": true,
+      "accepted_steps": 9,
+      "first_exceeded": {
+        "constraint": "temperature",
+        "time_s": 0.004666248554544525,
+        "bracket_s": [
+          0.004616248554544526,
+          0.004666248554544525
+        ],
+        "linear_estimate_s": 0.004666248554544525,
+        "method": "brentq_rollback",
+        "mode": "high",
+        "evaluations": 2,
+        "time_tol_s": 0.0001,
+        "kind": "board",
+        "layer": 1,
+        "x_mm": 79.80000000000001,
+        "y_mm": 59.79999999999999,
+        "via_indices_in_cell": [],
+        "temperature_C": 25.020007346617216,
+        "limit_C": 25.02
+      },
+      "peak_C": 25.033912510539697,
+      "drop_mV": 14.644796074828351,
+      "copper_W": 0.029289592149778654,
+      "max_balance_W": 5.52960455202367e-14,
+      "cpu_calls": 18,
+      "cpu_threads": 8,
+      "gpu_calls": 0,
+      "native_rejected": null,
+      "gpu_rejected": null
+    },
+    {
+      "route": "reject-native",
+      "fixture": "verify_adaptive_memory.synthetic",
+      "cell_mm": 1.6,
+      "pulse_s": 0.008,
+      "steps": 4,
+      "current_A": 2.0,
+      "elapsed_s": 5.284776100015733,
+      "auto_plan": {
+        "routes": [
+          "amgcl",
+          "cudss",
+          "cpu_cg"
+        ],
+        "rows": 109662,
+        "nnz": 748958,
+        "border": 0,
+        "native_bytes": 326332784,
+        "threads": 8,
+        "nominal_heating_steps": 8
+      },
+      "resolved": true,
+      "accepted_steps": 9,
+      "first_exceeded": {
+        "constraint": "temperature",
+        "time_s": 0.004666248554544525,
+        "bracket_s": [
+          0.004616248554544526,
+          0.004666248554544525
+        ],
+        "linear_estimate_s": 0.004666248554544525,
+        "method": "brentq_rollback",
+        "mode": "high",
+        "evaluations": 2,
+        "time_tol_s": 0.0001,
+        "kind": "board",
+        "layer": 1,
+        "x_mm": 79.80000000000001,
+        "y_mm": 59.79999999999999,
+        "via_indices_in_cell": [],
+        "temperature_C": 25.020007346617216,
+        "limit_C": 25.02
+      },
+      "peak_C": 25.033912510539697,
+      "drop_mV": 14.644796074826843,
+      "copper_W": 0.02928959214977262,
+      "max_balance_W": 7.632783294297951e-17,
+      "cpu_calls": 0,
+      "cpu_threads": null,
+      "gpu_calls": 28,
+      "native_rejected": "native_error",
+      "gpu_rejected": null
+    },
+    {
+      "route": "reject-both",
+      "fixture": "verify_adaptive_memory.synthetic",
+      "cell_mm": 1.6,
+      "pulse_s": 0.008,
+      "steps": 4,
+      "current_A": 2.0,
+      "elapsed_s": 7.630051600019215,
+      "auto_plan": {
+        "routes": [
+          "amgcl",
+          "cudss",
+          "cpu_cg"
+        ],
+        "rows": 109662,
+        "nnz": 748958,
+        "border": 0,
+        "native_bytes": 325878128,
+        "threads": 8,
+        "nominal_heating_steps": 8
+      },
+      "resolved": true,
+      "accepted_steps": 9,
+      "first_exceeded": {
+        "constraint": "temperature",
+        "time_s": 0.004666248554544525,
+        "bracket_s": [
+          0.004616248554544526,
+          0.004666248554544525
+        ],
+        "linear_estimate_s": 0.004666248554544525,
+        "method": "brentq_rollback",
+        "mode": "high",
+        "evaluations": 2,
+        "time_tol_s": 0.0001,
+        "kind": "board",
+        "layer": 1,
+        "x_mm": 79.80000000000001,
+        "y_mm": 59.79999999999999,
+        "via_indices_in_cell": [],
+        "temperature_C": 25.020007346617216,
+        "limit_C": 25.02
+      },
+      "peak_C": 25.033912510539697,
+      "drop_mV": 14.644796074855881,
+      "copper_W": 0.029289592149888775,
+      "max_balance_W": 5.52960455202367e-14,
+      "cpu_calls": 0,
+      "cpu_threads": null,
+      "gpu_calls": 0,
+      "native_rejected": "native_error",
+      "gpu_rejected": "RuntimeError: injected GPU rejection"
+    }
+  ],
+  "large": [
+    {
+      "route": "auto",
+      "fixture": "verify_adaptive_memory.synthetic",
+      "cell_mm": 0.8,
+      "pulse_s": 2.0,
+      "steps": 12,
+      "current_A": 2.0,
+      "elapsed_s": 33.36203849999583,
+      "auto_plan": {
+        "routes": [
+          "cudss",
+          "amgcl",
+          "cpu_cg"
+        ],
+        "rows": 322392,
+        "nnz": 2191400,
+        "border": 0,
+        "native_bytes": 740423488,
+        "threads": 8,
+        "nominal_heating_steps": 96
+      },
+      "resolved": true,
+      "accepted_steps": 97,
+      "first_exceeded": {
+        "constraint": "temperature",
+        "time_s": 0.004660917140561245,
+        "bracket_s": [
+          0.004575163398692811,
+          0.004660917140561245
+        ],
+        "linear_estimate_s": 0.004660917140561245,
+        "method": "brentq_rollback",
+        "mode": "high",
+        "evaluations": 1,
+        "time_tol_s": 0.0001,
+        "kind": "board",
+        "layer": 1,
+        "x_mm": 79.9,
+        "y_mm": 59.89999999999999,
+        "via_indices_in_cell": [],
+        "temperature_C": 25.02000066118413,
+        "limit_C": 25.02
+      },
+      "peak_C": 25.61194342074827,
+      "drop_mV": 14.650225939895474,
+      "copper_W": 0.029300451879571265,
+      "max_balance_W": 1.8388068845354155e-15,
+      "cpu_calls": 0,
+      "cpu_threads": null,
+      "gpu_calls": 204,
+      "native_rejected": null,
+      "gpu_rejected": null
+    },
+    {
+      "route": "reject-gpu",
+      "fixture": "verify_adaptive_memory.synthetic",
+      "cell_mm": 0.8,
+      "pulse_s": 2.0,
+      "steps": 12,
+      "current_A": 2.0,
+      "elapsed_s": 33.312286800006405,
+      "auto_plan": {
+        "routes": [
+          "cudss",
+          "amgcl",
+          "cpu_cg"
+        ],
+        "rows": 322392,
+        "nnz": 2191400,
+        "border": 0,
+        "native_bytes": 741709632,
+        "threads": 8,
+        "nominal_heating_steps": 96
+      },
+      "resolved": true,
+      "accepted_steps": 97,
+      "first_exceeded": {
+        "constraint": "temperature",
+        "time_s": 0.004660917140561245,
+        "bracket_s": [
+          0.004575163398692811,
+          0.004660917140561245
+        ],
+        "linear_estimate_s": 0.004660917140561245,
+        "method": "brentq_rollback",
+        "mode": "high",
+        "evaluations": 1,
+        "time_tol_s": 0.0001,
+        "kind": "board",
+        "layer": 1,
+        "x_mm": 79.9,
+        "y_mm": 59.89999999999999,
+        "via_indices_in_cell": [],
+        "temperature_C": 25.02000066118413,
+        "limit_C": 25.02
+      },
+      "peak_C": 25.61194342074825,
+      "drop_mV": 14.650225939907545,
+      "copper_W": 0.02930045187961956,
+      "max_balance_W": 1.496580637194711e-13,
+      "cpu_calls": 178,
+      "cpu_threads": 8,
+      "gpu_calls": 0,
+      "native_rejected": null,
+      "gpu_rejected": "RuntimeError: injected GPU rejection"
+    }
+  ]
+}

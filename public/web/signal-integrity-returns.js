@@ -63,7 +63,7 @@ function renderResults(output, cfg, data) {
     '存在未填写电流，仅报告每对端口的单位响应。', 'si-review'), notes);
 }
 
-export function initReturns({ pane, run, changed, transfer }) {
+export function initReturns({ pane, run, changed }) {
   pane.innerHTML =
     '<form id="si-returns-form" class="si-panel si-screen-editor">' +
       '<div class="si-panel-head"><h3>共地回流与探针</h3></div>' +
@@ -154,9 +154,6 @@ export function initReturns({ pane, run, changed, transfer }) {
     output.replaceChildren();
     run('returns', cfg, data => {
       renderResults(output, cfg, data);
-      if (matchingReturns(cfg, data) && transfer) {
-        output.append(button('映射到多路瞬态', () => transfer(data)));
-      }
     });
   };
   function reset(data) {

@@ -440,7 +440,7 @@ export function initUiShell(ctx) {
       el('elNetwork').dispatchEvent(new Event('change'));
       setActiveRail('electrical');
       flashTarget(el('tbodyElPorts')?.closest('.sub-box') || el('tbodyElPorts'));
-      showToast(`${networks[invalid].name || '主网络'} 需要 1 个入口 (IN) 与至少 1 个出口 (OUT)`, 4200);
+      showToast(`${networks[invalid].name || '网络 1'} 需要 1 个入口 (IN) 与至少 1 个出口 (OUT)`, 4200);
       return;
     }
     syncFormFromState();
