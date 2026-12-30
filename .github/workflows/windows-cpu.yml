@@ -14,6 +14,9 @@ on:
       - .github/workflows/windows-cpu.yml
       - solver/pcbthermal/cpu_policy.py
       - solver/adaptive/native_amg.py
+      - solver/adaptive/window_*.py
+      - solver/verify_window*.py
+      - solver/verify_native_window.py
       - solver/submodel*.py
       - solver/verify_submodel*.py
       - solver/verify_raster_workers.py

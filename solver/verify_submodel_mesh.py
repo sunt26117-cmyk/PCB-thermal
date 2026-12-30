@@ -41,7 +41,7 @@ def solve(smart, nonlinear=False, small=False):
     if nonlinear:
         d['nonlinear'] = dict(enabled=True, tolT=.005, tolP=.001, maxIter=50, relax=.6,
                               powerModels={'A': dict(enabled=True, kind='alpha', alpha=.005, tRef=25.)})
-    d['submodel'] = dict(smart_mesh=smart, window_strategy='fixed', cpu_solver='direct')
+    d['submodel'] = dict(mesh_backend="l4", smart_mesh=smart, window_strategy='fixed', cpu_solver='direct')
     return run_submodel(d, margin_mm=3. if small else 15., fine_cell_mm=1. if small else .5,
                         bidirectional_power=False)
 

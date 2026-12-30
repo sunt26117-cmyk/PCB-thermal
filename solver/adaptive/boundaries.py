@@ -61,7 +61,7 @@ class Boundary:
             cell, normal, _ = net.links.sides.T
             length = np.bincount(cell, net.mesh.size[cell]*net.mesh.pitch[1-normal],
                                  minlength=len(self.area))
-        self.side = net.links.slab[:, None]*length
+        self.side = getattr(net, 'window_slab', net.links.slab[:, None])*length
         self.variable = bool(self.config.get('autoNaturalConv') or (
             self.config.get('convectionInputMode') == 'conv_only' and
             (self.config.get('radiation') or {}).get('enabled')))
@@ -97,7 +97,7 @@ class Boundary:
             air, wall = rise[-1], self.ecu.mean_inside(rise)
         ambient = self.board.ambient
         return np.asarray(film_coefficients(self.board, self.config, top, bottom,
-                                            ambient+air, ambient+wall))
+                                            ambient+air, ambient+wall, getattr(self, "master", None)))
 
     def conductance(self, coeff):
         top, bottom, side = coeff

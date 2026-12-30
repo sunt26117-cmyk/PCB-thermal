@@ -94,13 +94,13 @@ def _native_pulse():
     print('PASS native PCG', info)
 
 
-def _thermal_window():
+def _thermal_window(smart=False):
     from submodel import run_submodel
     from verify_submodel import _base_payload
 
     def solve(mode):
         data = _base_payload(cell=2.5, heat=2., steps=4)
-        data['submodel'] = dict(cpu_solver=mode)
+        data['submodel'] = dict(cpu_solver=mode, smart_mesh=smart)
         data['sources'] = [['A', 1, 46, 40, 5, 4, 1.], ['B', 1, 54, 40, 5, 4, 1.]]
         data['probes'] = [['top', 1, 46, 40, 3, 2], ['bottom', 4, 54, 40, 3, 2]]
         return run_submodel(data, margin_mm=10., fine_cell_mm=.5, bidirectional_power=False)
@@ -115,8 +115,13 @@ def _thermal_window():
                                [v['local_W'] for v in ref['cut_history']], atol=1e-9, rtol=0)
     assert result['max_transient_balance_W'] < 1e-8
     assert result['steady_energy_balance_W'] < 1e-8
-    assert info['calls'] == len(actual['t']) + 1 and not info['fallbacks'], info
-    print('PASS linear window vs direct', info)
+    assert not info['fallbacks'], info
+    if smart:
+        assert result['perf']['mesh']['mode'] == 'native'
+        assert info['calls'] > len(actual['t']) + 1 and info['actual_threads'] >= 2, info
+    else:
+        assert info['calls'] == len(actual['t']) + 1, info
+    print('PASS', result['perf']['mesh']['mode'], 'linear window vs direct', info)
 
 
 def main():
@@ -139,6 +144,8 @@ def main():
         return
     _native_pulse()
     _thermal_window()
+    if os.environ.get('PCB_THERMAL_NATIVE_64BIT') == '1':
+        _thermal_window(smart=True)
 
 
 if __name__ == '__main__':

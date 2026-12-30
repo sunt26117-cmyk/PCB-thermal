@@ -1809,11 +1809,15 @@ export function buildSourceAuditRows(sources, ports) {
 
 export function formatSubmodelMesh(perf) {
   const mesh = perf?.mesh;
-  if (!['smart', 'uniform'].includes(mesh?.mode)) return '';
-  const items = [mesh.mode === 'smart' ? '窗内智能加密' : '均匀细网格'];
+  const labels = { native: '原生四叉树网格', smart: '窗内智能加密（细网格投影）', uniform: '均匀细网格' };
+  if (!Object.hasOwn(labels, mesh?.mode)) return '';
+  const items = [labels[mesh.mode]];
   if (Number.isInteger(mesh.leaves) && Number.isInteger(mesh.reference) && mesh.reference > 0) {
-    items.push(`求解自由度 / 原自由度 ${mesh.leaves} / ${mesh.reference}`);
+    items.push(`求解自由度 / 均匀参考自由度 ${mesh.leaves} / ${mesh.reference}`);
     if (mesh.leaves < mesh.reference) items.push(`减少 ${(100 * (1 - mesh.leaves / mesh.reference)).toFixed(1)}%`);
+  }
+  if (mesh.mode !== 'native' && typeof mesh.native_reason === 'string' && mesh.native_reason) {
+    items.push(`原生四叉树回退原因：${mesh.native_reason}`);
   }
   if (typeof mesh.reason === 'string' && mesh.reason) items.push(mesh.reason);
   return items.join(' · ');

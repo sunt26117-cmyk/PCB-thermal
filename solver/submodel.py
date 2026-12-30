@@ -456,14 +456,18 @@ def _face_workers(raster_shape, estimate):
     return 1
 
 
-def _window_budget(sub_p, d, dense_layers, nx_f, ny_f, retained):
+def _window_budget(sub_p, d, dense_layers, nx_f, ny_f, retained, leaves=None):
     steps = int(d.get('steps', 12))
     mode = d.get('runMode', 'pulse')
     count = steps if mode == 'pulse' else min(steps, 12)
     total = sum(len(_stage_dts_for_segment(seg['duration'], count, seg['is_first'], mode)) * count
                 for seg in _build_segment_schedule(d, []))
     strip = 2 * (nx_f + ny_f) * dense_layers
-    return check_budget(sub_p, d, dense_layers, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
+    extra = retained + 8 * (total + 1) * strip
+    if leaves is not None:
+        # Budget for the actual leaf system; retain the fine pitch for via footprints.
+        extra += 8 * nx_f * ny_f * (2 + 3 * sub_p.board.layers) + 1024 * leaves
+    return check_budget(sub_p, d, dense_layers, nx_f, ny_f, extra=extra, cells_override=leaves) - retained
 
 
 def _build_submodel_network(
@@ -578,55 +582,6 @@ def _build_submodel_network(
             sub_static_pads.append([int(l), cx, cy, ca, cc, float(extra)])
             sub_p.add_heatsink(int(l), float(extra), rect=(cx - ca / 2.0, cy - cc / 2.0, cx + ca / 2.0, cy + cc / 2.0))
 
-    # Build local Network on exact (nx_f, ny_f)
-    check_budget(sub_p, d, sub_p.board.layers, nx_f, ny_f, extra=retained)
-    _, dense_layers, _, _ = fvm.unknowns(sub_p, min(dx_f, dy_f), grid=(nx_f, ny_f))
-    estimate = _window_budget(sub_p, d, dense_layers, nx_f, ny_f, retained)
-    mark_envelopes(sub_p, d, local=True)
-    workers = _face_workers(sub_raster_shape, estimate + retained)
-    with copper.face_workers(workers):
-        net_f = fvm.Network(sub_p, nx_f, ny_f)
-    if net_f.nl > dense_layers:
-        estimate = _window_budget(sub_p, d, net_f.nl, nx_f, ny_f, retained)
-    if net_f.nl * nx_f * ny_f > MAX_SUBMODEL_CELLS:
-        raise ValueError('包含介质节点后局部矩阵超限，请调粗细网格或缩小窗口')
-
-    is_real_edge_cell = net_f._edge_lengths() > 0
-
-    # Build unit Q_board and probe weight matrix W_board for local fine grid
-    Q_unit_sub = net_f.Qw_matrix.toarray()
-    if mb.has_outline() or mb.mesh_rings:
-        act_mask_flat = np.broadcast_to(net_f.active[None, :, :], (net_f.nl, ny_f, nx_f)).ravel()
-        for col_i in range(Q_unit_sub.shape[1]):
-            Q_unit_sub[:, col_i] *= act_mask_flat
-            s_col = float(Q_unit_sub[:, col_i].sum())
-            if s_col > 1e-15:
-                Q_unit_sub[:, col_i] /= s_col
-    copper_only = bool(d.get('copperOnly', False))
-    if copper_only and gerber_layers and net_f.copper is not None:
-        for i, row in enumerate(sub_sources):
-            _, l, lx, ly, a, c, _ = row
-            key = int(l) - 1
-            if key in net_f.copper.layers:
-                rmask = net_f.copper.raster(key)
-                ov = contact(rmask, net_f.copper.pix * 1000.0, sub_w, sub_h, nx_f, ny_f, lx, ly, a, c) * net_f.active * (net_f.fill[key] > 0)
-                if ov.sum() > 0 and (ov.sum() / max(a * c, 1e-9)) > 0.01:
-                    Q_unit_sub[:, i] = 0.0
-                    j0 = key * nx_f * ny_f
-                    Q_unit_sub[j0 : j0 + nx_f * ny_f, i] = ov.ravel() / ov.sum()
-
-    apply_pads(net_f, sub_sources, d, Q_unit_sub)
-    W_sub_board = sp.lil_matrix((len(sub_probes), net_f.K.shape[0]))
-    for i, row in enumerate(sub_probes):
-        _, l, lx, ly, a, c = row
-        poly = np.array([[lx - a / 2, ly - c / 2], [lx + a / 2, ly - c / 2], [lx + a / 2, ly + c / 2], [lx - a / 2, ly + c / 2]]) * 1e-3
-        mat = part_weights(poly, net_f.mesh_polygon, nx_f, ny_f, dx_f * 1e-3, dy_f * 1e-3,
-                           cover=net_f.cover) * net_f.active
-        if mat.sum() > 0:
-            j0 = (int(l) - 1) * nx_f * ny_f
-            W_sub_board[i, j0 : j0 + nx_f * ny_f] = mat.ravel() / mat.sum()
-    W_sub_board = W_sub_board.tocsr()
-
     # Classify dynamic heatsink blocks (fully contained vs cross-boundary)
     sub_dyn_blocks = []
     cross_hs_names = set()
@@ -676,6 +631,71 @@ def _build_submodel_network(
         sub_d['packagePaths'] = {k:v for k,v in d['packagePaths'].items() if k in sub_src_names}
     sub_d['files'] = []  # Already built on net_f
 
+    mark_envelopes(sub_p, d, local=True)
+    cfg = d.get('submodel') or {}
+    native_reason = ''
+    if _NATIVE_64 and cfg.get('smart_mesh') is True and cfg.get('mesh_backend') != 'l4':
+        from adaptive.window_solve import prepare as prepare_window
+
+        def budget(layers, leaves):
+            return _window_budget(sub_p, d, layers, nx_f, ny_f, retained, leaves)
+
+        native, native_reason = prepare_window(
+            sub_p, sub_d, win_info, mb, budget, MAX_SUBMODEL_CELLS,
+            lambda estimate: _face_workers(sub_raster_shape, estimate + retained))
+        if native is not None:
+            return dict(native, prob=sub_p, d=sub_d, cross_hs_names=cross_hs_names, env_mode=env_mode,
+                        n_vias=n_vias_sub, pixel_mm=sub_pix_mm, raster_shape=sub_raster_shape)
+        notes.append('原生四叉树未启用，转用原细窗流程：' + native_reason)
+
+    # Build local Network on exact (nx_f, ny_f)
+    check_budget(sub_p, d, sub_p.board.layers, nx_f, ny_f, extra=retained)
+    _, dense_layers, _, _ = fvm.unknowns(sub_p, min(dx_f, dy_f), grid=(nx_f, ny_f))
+    estimate = _window_budget(sub_p, d, dense_layers, nx_f, ny_f, retained)
+    workers = _face_workers(sub_raster_shape, estimate + retained)
+    with copper.face_workers(workers):
+        net_f = fvm.Network(sub_p, nx_f, ny_f)
+    if net_f.nl > dense_layers:
+        estimate = _window_budget(sub_p, d, net_f.nl, nx_f, ny_f, retained)
+    if net_f.nl * nx_f * ny_f > MAX_SUBMODEL_CELLS:
+        raise ValueError('包含介质节点后局部矩阵超限，请调粗细网格或缩小窗口')
+
+    is_real_edge_cell = net_f._edge_lengths() > 0
+
+    # Build unit Q_board and probe weight matrix W_board for local fine grid
+    Q_unit_sub = net_f.Qw_matrix.toarray()
+    if mb.has_outline() or mb.mesh_rings:
+        act_mask_flat = np.broadcast_to(net_f.active[None, :, :], (net_f.nl, ny_f, nx_f)).ravel()
+        for col_i in range(Q_unit_sub.shape[1]):
+            Q_unit_sub[:, col_i] *= act_mask_flat
+            s_col = float(Q_unit_sub[:, col_i].sum())
+            if s_col > 1e-15:
+                Q_unit_sub[:, col_i] /= s_col
+    copper_only = bool(d.get('copperOnly', False))
+    if copper_only and gerber_layers and net_f.copper is not None:
+        for i, row in enumerate(sub_sources):
+            _, l, lx, ly, a, c, _ = row
+            key = int(l) - 1
+            if key in net_f.copper.layers:
+                rmask = net_f.copper.raster(key)
+                ov = contact(rmask, net_f.copper.pix * 1000.0, sub_w, sub_h, nx_f, ny_f, lx, ly, a, c) * net_f.active * (net_f.fill[key] > 0)
+                if ov.sum() > 0 and (ov.sum() / max(a * c, 1e-9)) > 0.01:
+                    Q_unit_sub[:, i] = 0.0
+                    j0 = key * nx_f * ny_f
+                    Q_unit_sub[j0 : j0 + nx_f * ny_f, i] = ov.ravel() / ov.sum()
+
+    apply_pads(net_f, sub_sources, d, Q_unit_sub)
+    W_sub_board = sp.lil_matrix((len(sub_probes), net_f.K.shape[0]))
+    for i, row in enumerate(sub_probes):
+        _, l, lx, ly, a, c = row
+        poly = np.array([[lx - a / 2, ly - c / 2], [lx + a / 2, ly - c / 2], [lx + a / 2, ly + c / 2], [lx - a / 2, ly + c / 2]]) * 1e-3
+        mat = part_weights(poly, net_f.mesh_polygon, nx_f, ny_f, dx_f * 1e-3, dy_f * 1e-3,
+                           cover=net_f.cover) * net_f.active
+        if mat.sum() > 0:
+            j0 = (int(l) - 1) * nx_f * ny_f
+            W_sub_board[i, j0 : j0 + nx_f * ny_f] = mat.ravel() / mat.sum()
+    W_sub_board = W_sub_board.tocsr()
+
     return dict(
         estimated_bytes=estimate,
         prob=sub_p,
@@ -683,7 +703,7 @@ def _build_submodel_network(
         d=sub_d,
         Q_unit_board=Q_unit_sub,
         W_board=W_sub_board,
-        is_real_edge_cell=is_real_edge_cell,
+        is_real_edge_cell=is_real_edge_cell, native_reason=native_reason,
         cross_hs_names=cross_hs_names,
         env_mode=env_mode,
         n_vias=n_vias_sub,
@@ -721,16 +741,24 @@ def _partition_submodel_indices(net_f, win_info, aux_map, cross_hs_names, n_tota
     if ce['top']:
         cut_B_2d[-1, :] = True
 
-    active_3d = np.broadcast_to(net_f.active[None, :, :], (nl, ny_f, nx_f)).copy()
-    if net_f.drop is not None:
-        active_3d &= ~net_f.drop
+    if hasattr(net_f, 'mesh'):
+        from adaptive.window_cut import cut_indices
+        n_board_nodes = net_f.C.size
+        idx_B_cut = cut_indices(net_f, win_info)
+        interior = ~net_f.window_drop.ravel()
+        interior[idx_B_cut] = False
+        idx_I_board = np.flatnonzero(interior)
+    else:
+        active_3d = np.broadcast_to(net_f.active[None, :, :], (nl, ny_f, nx_f)).copy()
+        if net_f.drop is not None:
+            active_3d &= ~net_f.drop
 
-    n_board_nodes = nl * ny_f * nx_f
-    cut_B_3d = np.broadcast_to(cut_B_2d[None, :, :], (nl, ny_f, nx_f)) & active_3d
-    interior_board_3d = (~cut_B_3d) & active_3d
+        n_board_nodes = nl * ny_f * nx_f
+        cut_B_3d = np.broadcast_to(cut_B_2d[None, :, :], (nl, ny_f, nx_f)) & active_3d
+        interior_board_3d = (~cut_B_3d) & active_3d
 
-    idx_B_cut = np.flatnonzero(cut_B_3d.ravel())
-    idx_I_board = np.flatnonzero(interior_board_3d.ravel())
+        idx_B_cut = np.flatnonzero(cut_B_3d.ravel())
+        idx_I_board = np.flatnonzero(interior_board_3d.ravel())
 
     # Global shared nodes -> Dirichlet B (zero thermal capacitance double-counting!)
     shared_names_set = {'Air', 'Shell_in', 'Shell_out'} | set(cross_hs_names)
@@ -1373,6 +1401,9 @@ class _DomainPeak:
     """Reduce accepted states without retaining fields or rounding before the limit check."""
 
     def __init__(self, net, active, ambient, aux, replaced=()):
+        if hasattr(net, 'mesh'):
+            x, y = net.mesh.origin.T
+            active = active[y, x]
         self.active = active
         self.ambient = float(ambient)
         self.layers = net.problem.board.layers
@@ -1471,7 +1502,11 @@ def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
     net = g_ctx['net']
     children = []
     for w in windows:
-        w.recorder = SlimBoundaryStripRecorder(net, w.info, w.cut, w.sub['net'], w.aux, w.shared)
+        factory = SlimBoundaryStripRecorder
+        if 'native_mesh' in w.sub:
+            from adaptive.window_cut import window_recorder
+            factory = window_recorder
+        w.recorder = factory(net, w.info, w.cut, w.sub['net'], w.aux, w.shared)
         children.append(CoarseObserver(net, w.info, w.recorder, None, None, theta_init_global, snap_targets))
     observer = _JointObserver(children, d, forced_steady_powers, forced_seg_waveforms, theta_init_global)
     with _linear_factors() as observer.linear_factor:
@@ -1516,7 +1551,8 @@ def _run_local_submodel_pass(
     run_mode = d.get('runMode', 'pulse')
     b_f = net_f.problem.board
 
-    if nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion'):
+    native = 'native_mesh' in sub_ctx
+    if not native and (nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion')):
         T0_layers = np.full((b_f.layers, net_f.ny, net_f.nx), amb, dtype=float)
         apply_nonlinear_state(net_f, base_state_f, T0_layers, sub_d, master_board=master_board)
 
@@ -1537,8 +1573,19 @@ def _run_local_submodel_pass(
     K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
     n_tot = K_sys.shape[0]
 
-    mesh_stats = {}
-    P = submodel_mesh.projection(sub_ctx, idx_I, mesh_stats)
+    mesh_stats = dict(sub_ctx.get('native_mesh', {}))
+    op = P = None
+    if native:
+        from adaptive.window_solve import WindowOperator
+        from adaptive.window_cut import compute_q_cut
+        n = len(idx_I)
+        reference = net_f.window_reference + int(np.count_nonzero(idx_I >= size_f))
+        mesh_stats.update(leaves=n, reference=reference)
+        op = WindowOperator(net_f, idx_I, idx_B, K_sys, amb_g, K_II, K_IB, linear_factor, mesh_stats)
+    else:
+        P = submodel_mesh.projection(sub_ctx, idx_I, mesh_stats)
+        if sub_ctx.get('native_reason'):
+            mesh_stats['native_reason'] = sub_ctx['native_reason']
     if P is not None:
         # A projected consistent mass matrix may have positive off-diagonals.
         # Use SPD direct solves, not the native graph-Laplacian-only PCG path.
@@ -1578,17 +1625,24 @@ def _run_local_submodel_pass(
             cur_full[idx_I] = cur_theta_I
             cur_full[idx_B] = theta_B_steady
             T_vec_C = cur_full + amb
-            T_layers_C = T_vec_C[:size_f].reshape(net_f.nl, net_f.ny, net_f.nx)[:b_f.layers]
-            local_film = apply_nonlinear_state(
-                net_f, base_state_f, T_layers_C, sub_d, master_board=master_board,
-                shell_in_C=shell_in_steady_C, air_C=amb + global_res['steady_aux'].get('Air', 0.0)
-            )
+            if native:
+                K_II, K_IB, amb_g, local_film = op.blocks(cur_full)
+            else:
+                T_layers_C = T_vec_C[:size_f].reshape(net_f.nl, net_f.ny, net_f.nx)[:b_f.layers]
+                local_film = apply_nonlinear_state(
+                    net_f, base_state_f, T_layers_C, sub_d, master_board=master_board,
+                    shell_in_C=shell_in_steady_C, air_C=amb + global_res['steady_aux'].get('Air', 0.0)
+                )
             powers_sub, temps, warnings = eval_component_powers(sub_d['sources'], p_models, T_vec_C, Q_unit_f, aux_map, amb)
             # Reassemble the live operator. Reuse only an identical matrix.
-            K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
+            if not native:
+                K_sys, K_II, K_IB, C_I, Q_sys, amb_g, aux_map, idx_I, idx_B, shared_names, W_sys = assemble_blocks()
             Q_I = (Q_sys @ powers_sub)[idx_I]
             rhs = Q_I - K_IB @ theta_B_steady
-            theta_I_new = solve_interior(K_II, rhs)
+            if native:
+                theta_I_new, _ = op.solve(K_II, rhs, theta_B_steady, initial=cur_theta_I)
+            else:
+                theta_I_new = solve_interior(K_II, rhs)
             return dict(theta_new=theta_I_new, powers=powers_sub, Q_I=Q_I, fb_temps=temps, power_warnings=warnings)
 
         def _local_picard_conv(relaxed_theta_I, _powers, dT, dP, step_info):
@@ -1632,7 +1686,10 @@ def _run_local_submodel_pass(
     else:
         Q_I = (Q_sys @ base_p_sub)[idx_I]
         rhs = Q_I - K_IB @ theta_B_steady
-        theta_I = linear_factor(K_II).solve(rhs)
+        if native:
+            theta_I, _ = op.solve(K_II, rhs, theta_B_steady)
+        else:
+            theta_I = linear_factor(K_II).solve(rhs)
         steady_full = np.zeros(n_tot, dtype=float)
         steady_full[idx_I] = theta_I
         steady_full[idx_B] = theta_B_steady
@@ -1641,13 +1698,22 @@ def _run_local_submodel_pass(
     # Exact steady interior residual & Q_cut
     Q_I_final = (Q_sys @ steady_powers_sub)[idx_I]
     residual = K_II @ steady_full[idx_I] + K_IB @ steady_full[idx_B] - Q_I_final
+    if native:
+        residual[:len(op.board)] -= op.correction(steady_full[idx_I], theta_B_steady)
     if P is not None:
         mesh_stats['steady_fine_defect_W'] = float(np.max(abs(residual)))
         residual = P.T @ residual
     steady_residual_W = float(np.max(np.abs(residual)))
-    gx_f, gy_f = net_f._lateral_links()
-    cu_shares_f = _copper_sheet_shares(net_f)
-    q_cut_steady_local = compute_q_cut_local(net_f, steady_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
+    if not native:
+        gx_f, gy_f = net_f._lateral_links()
+        cu_shares_f = _copper_sheet_shares(net_f)
+
+    def flux(state):
+        if native:
+            return compute_q_cut(net_f, state[:size_f], win_info)
+        return compute_q_cut_local(net_f, state[:size_f], win_info, gx_f, gy_f, cu_shares_f)
+
+    q_cut_steady_local = flux(steady_full)
     measure = _energy_meter(amb_g, idx_I, idx_B, K_IB, size_f)
     steady_budget = measure(Q_I_final, steady_full[idx_I], steady_full[idx_B])
     steady_energy_balance_W = abs(steady_budget['error_W'])
@@ -1733,8 +1799,8 @@ def _run_local_submodel_pass(
     stepper = None
     if is_nl:
         stepper = PicardStepper(net_f, base_state_f, sub_d, Q_unit_f, aux_map, idx_I, idx_B, master_board,
-                                on_accept=accepted)
-        if P is not None or stepper.fixed_matrix:
+                                on_accept=accepted, window_operator=op)
+        if not native and (P is not None or stepper.fixed_matrix):
             stepper.interior_solve = solve_interior
             stepper.interior_projection = P
         out['transient'] = stepper.log
@@ -1761,8 +1827,9 @@ def _run_local_submodel_pass(
                     Q_I_step = (Q_sys @ powers_sub)[idx_I]
                     D_I = sp.diags(C_I / dt)
                     A_II = (D_I + 0.5 * K_II).tocsc()
-                    B_II = (D_I - 0.5 * K_II).tocsr()
-                    lu_II = linear_factor(A_II)
+                    if not native:
+                        B_II = (D_I - 0.5 * K_II).tocsr()
+                        lu_II = linear_factor(A_II)
 
                 try:
                     for i in range(n_sub):
@@ -1776,7 +1843,7 @@ def _run_local_submodel_pass(
                                 boundary_at=lambda t: recorder.sample_theta_B(seg_i, t))
                             if len(wf_P) == 1:
                                 wf_P[0] = powers_sub.copy()
-                            if variable_copper:
+                            if variable_copper and not native:
                                 gx_f, gy_f = net_f._lateral_links()
                             bal_err = stepper.log['max_residual_W']
                         else:
@@ -1784,11 +1851,15 @@ def _run_local_submodel_pass(
                             theta_B_next = recorder.sample_theta_B(seg_i, t_next)
                             theta_B_mid = recorder.sample_theta_B(seg_i, 0.5 * (t_prev + t_next)) if startup else None
                             theta_I_prev = x_full[idx_I].copy()
-                            theta_I_next, audit_I, bal_err = advance_linear_cn_step(
-                                lu_II, C_I, theta_I_prev, Q_I_step, dt, startup=startup,
-                                B_mat=B_II, K_IB=K_IB, b_prev=theta_B_prev,
-                                b_mid=theta_B_mid, b_next=theta_B_next, A_mat=A_II,
-                            )
+                            if native:
+                                theta_I_next, audit_I, bal_err = op.linear_step(
+                                    A_II, theta_I_prev, Q_I_step, startup, theta_B_prev, theta_B_mid, theta_B_next)
+                            else:
+                                theta_I_next, audit_I, bal_err = advance_linear_cn_step(
+                                    lu_II, C_I, theta_I_prev, Q_I_step, dt, startup=startup,
+                                    B_mat=B_II, K_IB=K_IB, b_prev=theta_B_prev,
+                                    b_mid=theta_B_mid, b_next=theta_B_next, A_mat=A_II,
+                                )
                             if P is not None:
                                 mesh_stats['max_transient_fine_defect_W'] = max(
                                     mesh_stats.get('max_transient_fine_defect_W', 0.), bal_err)
@@ -1821,7 +1892,7 @@ def _run_local_submodel_pass(
                                 snap_frames.append((t_cap, cap_vec))
                                 snap_cursor += 1
 
-                        q_local = compute_q_cut_local(net_f, x_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
+                        q_local = flux(x_full)
                         q_global = recorder.segments[seg_i]['q_cut'][len(wf_t)]
                         out['cut_history'].append(dict(t_s=t_now, local_W=q_local['total_W'],
                                                        global_W=q_global['total_W'],
@@ -1856,7 +1927,7 @@ def _run_local_submodel_pass(
     finally:
         if stepper is not None:
             stepper.close()
-    q_cut_end_local = compute_q_cut_local(net_f, x_full[:size_f], win_info, gx_f, gy_f, cu_shares_f)
+    q_cut_end_local = flux(x_full)
     out.update(
         transient_peak=transient_peak.peak,
         transient_board_peak_C=transient_peak.board,
@@ -1948,6 +2019,9 @@ def _setup_window(d, g_ctx, win_info, notes, retained, cache):
 
     window_key = tuple(win_info[k] for k in ('sub_x0', 'sub_y0', 'sub_w', 'sub_h', 'nx_f', 'ny_f')) + (
         tuple(win_info['in_source_indices']), tuple(win_info['in_probe_indices']))
+    if (d.get('submodel') or {}).get('smart_mesh'):
+        # The reference film and k(T) law both depend on ambient temperature.
+        window_key += (float(d['ambient']),)
     sub_ctx = cache.window(window_key, win_info, d, notes)
     if sub_ctx is None:
         start_notes = len(notes)
@@ -1977,10 +2051,11 @@ def _setup_window(d, g_ctx, win_info, notes, retained, cache):
     else:
         # A different pulse duration can require a larger boundary history.
         net = sub_ctx['net']
-        sub_ctx['estimated_bytes'] = _window_budget(net.problem, d, net.nl, net.nx, net.ny, retained)
+        leaves = len(net.mesh.size) if hasattr(net, 'mesh') else None
+        sub_ctx['estimated_bytes'] = _window_budget(net.problem, d, net.nl, net.nx, net.ny, retained, leaves)
     net_f = sub_ctx['net']
 
-    base_state_f = _build_base_state(net_f, sub_ctx['d'])
+    base_state_f = None if 'native_mesh' in sub_ctx else _build_base_state(net_f, sub_ctx['d'])
 
     # Pre-probe aux_map & partition to initialize slim boundary recorder
     _, C_f_init, _, _, aux_map_f_init = _extend_submodel_system(
@@ -2394,9 +2469,13 @@ def _seam_quality(info, active_I, steady_I, end_I, recorder, global_res):
     if not rows.size:
         return result
     for key, fine in [('steady_full', steady_I), ('end_full', end_I)]:
-        coarse = recorder.extract_init_fine(global_res[key])[:fine.shape[0], i0:i0+h, j0:j0+w]
+        if hasattr(recorder, 'seam_values'):
+            coarse = recorder.seam_values(global_res[key], rows+i0, cols+j0, fine.shape[0])
+        else:
+            field = recorder.extract_init_fine(global_res[key])[:fine.shape[0], i0:i0+h, j0:j0+w]
+            coarse = field[:, seam]
         with np.errstate(invalid='ignore', over='ignore'):
-            diff = fine[:, seam] - coarse[:, seam]
+            diff = fine[:, seam] - coarse
         if not np.isfinite(diff).all():
             raise ValueError(f'Non-finite seam temperature difference in {key}')
         layer, k = divmod(int(np.abs(diff).argmax()), int(rows.size))
@@ -2408,7 +2487,7 @@ def _seam_quality(info, active_I, steady_I, end_I, recorder, global_res):
         result['seam_location'] = dict(
             phase=key, layer=layer+1, x_mm=float(x0 + (j0+j+.5)*dx), y_mm=float(y0 + (i0+i+.5)*dy),
             sides=[s for s, mask in sides.items() if mask[k]], local_rise_K=float(fine[layer, i, j]),
-            coarse_rise_K=float(coarse[layer, i, j]), delta_K=delta)
+            coarse_rise_K=float(coarse[layer, k]), delta_K=delta)
     return result
 
 
@@ -2431,8 +2510,15 @@ def _describe_window(d, g_ctx, w, notes, peak_local_bytes, peak_os_bytes, do_out
     j0, j1 = win_info['pad_l'], nx_f - win_info['pad_r']
     L = b_g.layers
 
-    steady_board_f = local_res['steady_full'][: nl_f * ny_f * nx_f].reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1]
-    end_board_f = local_res['end_full'][: nl_f * ny_f * nx_f].reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1]
+    def interior(vec):
+        if hasattr(net_f, 'mesh'):
+            # Peaks use physical leaf temperatures. All seam samples are
+            # unit leaves. Reconstruct slopes only for requested plot frames.
+            return vec[:net_f.board_size].reshape(L, -1)[:, net_f.owner[i0:i1, j0:j1]]
+        return vec[:nl_f*ny_f*nx_f].reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1]
+
+    steady_board_f = interior(local_res['steady_full'])
+    end_board_f = interior(local_res['end_full']) if local_res['t'] else steady_board_f
     act_I = net_f.active[i0:i1, j0:j1]
     max_steady_board_rise = float(steady_board_f[:, act_I].max()) if act_I.any() else 0.0
     max_end_board_rise = float(end_board_f[:, act_I].max()) if act_I.any() else 0.0
@@ -2683,6 +2769,10 @@ def _pack_window(d, raw, include_global=True):
         return np.asarray(vec[:size_g], dtype=np.float32).reshape(nl_g, ny_g, nx_g)[:L][None, ...]
 
     def _f_field(vec):
+        if hasattr(net_f, 'mesh'):
+            # Peaks use physical leaf temperatures. All seam samples are
+            # unit leaves. Reconstruct slopes only for requested plot frames.
+            return vec[:net_f.board_size].reshape(L, -1)[:, net_f.owner[i0:i1, j0:j1]][None, ...].astype(np.float32)
         return np.asarray(vec[:size_f], dtype=np.float32).reshape(nl_f, ny_f, nx_f)[:L, i0:i1, j0:j1][None, ...]
 
     send_fields = d.get('fields') is not False and not d.get('checkOnly')

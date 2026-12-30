@@ -76,17 +76,16 @@ class CopperLaw:
         hanging[:layers] += delta[:, h]
         return delta, hanging
 
-    def update(self, rise):
-        """Return a symmetric signed Laplacian and full hanging-face conductances."""
-        if self.raster_k0 is not None:
-            delta, hanging = self.raster_delta(rise)
-            return self._laplacian(delta), hanging
+    def foil_conductance(self, rise, *, subset=None, direct=None):
+        """Evaluate the foil links, optionally on a cut with compact leaf and face IDs."""
         net = self.net
-        mesh, links = net.mesh, net.links
-        layers = len(self.thickness)
-        temp = np.asarray(rise).reshape(-1)[:net.board_size].reshape(mesh.copper.shape)
+        mesh = net.mesh if subset is None else subset
+        tables = self if subset is None else subset
+        temp = np.asarray(rise).reshape(-1)[:net.board_size].reshape(net.mesh.copper.shape)
         if not self.local:
             temp = (temp @ self.area_weights)[:, None]
+        elif subset is not None:
+            temp = temp[:, subset.leaves]
         copper = np.broadcast_to(copper_k_at_temp(net.ambient + temp, *self.params),
                                  mesh.copper.shape)
         k = np.where(mesh.copper, copper, self.resin[:, None])
@@ -95,12 +94,27 @@ class CopperLaw:
         width = mesh.pitch[1-axis] * mesh.size[j]
         foil = self.thickness[:, None] * width / (
             half*mesh.size[i]/k[:, i] + half*mesh.size[j]/k[:, j])
-        apply_cut_rays(mesh, self.rays, foil, self.thickness, self.resin, copper)
-        apply_exact_width(mesh, self.exact_width, foil, None, self.thickness, self.resin, copper)
-        add_contact_conductance(foil, self.contacts, self.thickness, self.resin, copper)
-        add_corner_conductance(foil, self.corners, self.thickness, self.resin, copper)
+        if direct is not None:
+            direct[:] = np.where(mesh.copper[:, i] & mesh.copper[:, j], foil, 0.)
+        apply_cut_rays(mesh, tables.rays, foil, self.thickness, self.resin, copper, direct)
+        apply_exact_width(mesh, tables.exact_width, foil, direct, self.thickness, self.resin, copper)
+        add_contact_conductance(foil, tables.contacts, self.thickness, self.resin, copper)
+        add_corner_conductance(foil, tables.corners, self.thickness, self.resin, copper)
         if mesh.face_aperture is not None:
             foil = foil * mesh.face_aperture[None, :]
+            if direct is not None:
+                direct *= mesh.face_aperture[None, :]
+        return foil
+
+    def update(self, rise):
+        """Return a symmetric signed Laplacian and full hanging-face conductances."""
+        if self.raster_k0 is not None:
+            delta, hanging = self.raster_delta(rise)
+            return self._laplacian(delta), hanging
+        net = self.net
+        links = net.links
+        layers = len(self.thickness)
+        foil = self.foil_conductance(rise)
         h = net.hanging
         hanging = links.foil[:, h] + links.substrate[:, h]
         hanging[:layers] = foil[:, h] + links.substrate[:layers, h]

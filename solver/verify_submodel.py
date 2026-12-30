@@ -1075,7 +1075,7 @@ def test_audit_and_nonconvergence():
     return dict(name='Energy deficit, Picard iteration limit and cooling', passed=passed, budget=budget, log=log)
 
 
-def case_6_fine_gerber():
+def neck_payload():
     """60 x 45 mm board, half-millimetre neck and a 0.375 mm whole-board reference."""
     d = _base_payload(width=60, height=45, cu=(70, 70), cell=1.5, heat=0.25, steps=4)
     top = _wrap_gerber([_gerber_rect(15, 20, 21, 25), _gerber_rect(21, 22.25, 29, 22.75),
@@ -1085,6 +1085,11 @@ def case_6_fine_gerber():
              edge=dict(name='edge.gko', text=_make_outline_gerber([(0, 0), (60, 0), (60, 45), (0, 45)])),
              sources=[['Q', 1, 18, 22.5, 4, 4, 2]],
              probes=[['pad', 1, 18, 22.5, 1, 1], ['neck', 1, 25, 22.5, 1, 0.5]])
+    return d
+
+
+def case_6_fine_gerber():
+    d = neck_payload()
     reference = _solve_reference_full(d, 0.375)
     coarse = _solve_reference_full(d, 1.5)
     local = submodel.run_submodel(d, margin_mm=14, fine_cell_mm=0.375, bidirectional_power=False)

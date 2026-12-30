@@ -724,6 +724,12 @@ test('submodel reports separate coarse and local backends, CPU use and configure
 
 test('window diagnostics distinguish accepted PCG solves, direct fallback, mesh savings and cache hits', () => {
   assert.equal(formatSubmodelMesh({}), '');
+  assert.match(formatSubmodelMesh({ mesh: { mode: 'native', leaves: 80, reference: 200 } }),
+    /原生四叉树网格.*求解自由度 \/ 均匀参考自由度 80 \/ 200.*60\.0%/);
+  for (const mode of ['smart', 'uniform']) {
+    const summary = formatSubmodelMesh({ mesh: { mode, native_reason: '不支持此边界', reason: '投影状态' } });
+    assert.match(summary, /原生四叉树回退原因：不支持此边界.*投影状态/);
+  }
   assert.match(formatSubmodelMesh({ mesh: { mode: 'smart', leaves: 150, reference: 200 } }),
     /窗内智能加密.*150 \/ 200.*25\.0%/);
   assert.match(formatSubmodelMesh({ mesh: { mode: 'uniform', leaves: 200, reference: 200, reason: '节省不足' } }),

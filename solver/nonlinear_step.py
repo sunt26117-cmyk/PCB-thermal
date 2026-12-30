@@ -320,7 +320,7 @@ class PicardStepper:
     """One instance per transient pass. Internal retries preserve requested output times."""
 
     def __init__(self, net, base, data, unit, aux, interior=None, boundary=None, master=None, joule=None,
-                 on_accept=None, tree_backend=None, allow_warm_start=False):
+                 on_accept=None, tree_backend=None, allow_warm_start=False, window_operator=None):
         self.joule = joule
         self.on_accept = on_accept
         self.net = net
@@ -331,6 +331,7 @@ class PicardStepper:
         self.unit = unit
         self.aux = aux
         self.interior = interior
+        self.window_operator = window_operator
         self.interior_solve = self.interior_projection = None
         self.boundary = boundary
         self.master = master
@@ -346,6 +347,8 @@ class PicardStepper:
         # even when the interior matrix and old-state flux can be reused.
         self._cache_local = (interior is not None and joule is None
                              and self.fixed_matrix and not hasattr(net, 'mesh'))
+        if window_operator is not None:
+            self._cache_local = window_operator.fixed
         # Separate from GPU eligibility and probe-factor caching. Adaptive
         # boundary.system returns the original K only under these conditions.
         self._cache_adaptive_matrix = (
@@ -465,7 +468,7 @@ class PicardStepper:
             info = dict(w=net.problem.board.width * 1000, h=net.problem.board.height * 1000, notes=[])
             K, C, Q, ground, _, border = extend(net, self.data, self.unit.copy(), info)
             cross = None
-            if self.interior is not None:
+            if self.interior is not None and self.window_operator is None:
                 rows = K.tocsr()[self.interior]
                 K = rows[:, self.interior]
                 cross = rows[:, self.boundary]
@@ -487,6 +490,11 @@ class PicardStepper:
         hanging = signature = None
         K, C, Q, ground, border, cross = self.system
         rhs = Q @ power
+        if self.window_operator is not None:
+            # A temperature-dependent boundary can change both II and IB.
+            K, cross, ground, _ = self.window_operator.blocks(state)
+            return (K, C[self.interior], rhs[self.interior], ground, 0, power,
+                    cross, None, None, feedback)
         if hasattr(net, 'mesh'):
             assembled = (self._pattern_system(K, state, border)
                          if self._try_pattern and not self._probing else None)
@@ -1063,7 +1071,11 @@ class PicardStepper:
                     history = ()
             elif iteration == 2 and history:
                 seed = self._copper_seed(matrix, rhs, history, iteration, guess[idx]-before[idx])
-            if seed is not None and (not border or getattr(self.factor, 'native', None) is not None
+            if self.window_operator is not None:
+                increment, rhs = self.window_operator.solve(
+                    matrix, rhs, film_state[self.boundary], before=before[idx],
+                    weight=weight, initial=guess[idx]-before[idx])
+            elif seed is not None and (not border or getattr(self.factor, 'native', None) is not None
                                      or (self._probe_cpu or {}).get('fixed_block')):
                 from adaptive.coupled import CGNotConverged
                 if iteration == 1:
@@ -1133,7 +1145,7 @@ class PicardStepper:
                 if self.interior_projection is not None:
                     log['max_fine_defect_W'] = max(log.get('max_fine_defect_W', 0.), float(np.max(abs(residual))))
                     residual = self.interior_projection.T @ residual
-                if hasattr(self.net, 'mesh'):
+                if hasattr(self.net, 'mesh') and self.window_operator is None:
                     change = self.net.correction_rhs(average - film_state, hanging)
                     residual[:len(change)] -= change
                     log['max_deferred_change_W'] = max(log.get('max_deferred_change_W', 0.),

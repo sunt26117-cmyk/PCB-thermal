@@ -812,11 +812,14 @@ def _raster_faces(shape, root, cells, copper_at):
 def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, max_leaves,
                     refine_radius, contact_boxes, source, masks, rings, edge_boxes, ring_tree,
                     zones, boxes_l1, boxes_l2, local_targets=None, raster_seed=None, via_targets=(),
-                    quadrant_targets=None, protected_base=None):
+                    quadrant_targets=None, protected_base=None, base_shape=None):
     board = problem.board
     extent = np.array([board.width, board.height], dtype=float)
-    nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
-    ny_base = max(1, int(math.ceil(board.height / step_base - 1e-10)))
+    if base_shape is None:
+        nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
+        ny_base = max(1, int(math.ceil(board.height / step_base - 1e-10)))
+    else:
+        ny_base, nx_base = base_shape
     if not np.isfinite(nx_base) or not np.isfinite(ny_base):
         raise ValueError('Mesh exceeds index range')
     sub = 1 << extra_level
@@ -1419,7 +1422,7 @@ def source_quadrants(problem, rt, base, original, mask, halo, detail, refine=(),
 def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
           refine_radius=0., contact_boxes=(), max_extra_level=2,
           artwork=None, raster_topology=None, allow_coarse_raster=False, via_targets=(), load_focus=None,
-          raster_kernels=None, source_edge_detail=False, protect_high_loss=None):
+          raster_kernels=None, source_edge_detail=False, protect_high_loss=None, fine_seed=None, fine_required=None):
     """cell_mm is the maximum root pitch. refine contains extra (x,y) seeds in metres.
 
     Resolve imported copper at least at native pixel resolution. An input coverage
@@ -1430,6 +1433,11 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
     Narrow air slots/notches and copper gaps strictly narrower than the base
     finest pitch automatically trigger up to ``max_extra_level`` (0..2) local
     refinement levels while maintaining global 2:1 balance.
+
+    A window may supply a boolean fine_seed on its exact (ny, nx) grid,
+    including any imported topology cuts. The pitches then follow the board
+    extent independently and no further subdivision is allowed. fine_required
+    fixes the layer-stencil transition cells after growing the feature halo.
     """
     if not isinstance(max_level, int) or not 0 <= max_level <= 10 or halo not in (1, 2):
         raise ValueError('Expected levels 0..10 and one or two halo rings')
@@ -1460,8 +1468,12 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
         rings, zones, step_base, max_extra_level=allowed_extra
     )
     local_targets = None
-    raster_seed = None
-    if source is not None and raster_topology is not None:
+    raster_seed = fine_seed
+    if fine_seed is not None:
+        if (fine_seed.ndim != 2 or fine_seed.dtype != bool or not fine_seed.size
+                or max_extra_level or via_targets or protect_high_loss is not None):
+            raise ValueError('细窗保护掩码须匹配固定的最细网格')
+    elif source is not None and raster_topology is not None:
         nx_base = max(1, int(math.ceil(board.width / step_base - 1e-10)))
         ny_base = max(1, int(math.ceil(board.height / step_base - 1e-10)))
         raster_seed = raster_topology.topology_seed(
@@ -1532,7 +1544,10 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 status.update(active=False, reason=str(exc) or '工况分区不可用')
         else:
             status.update(active=False, reason='仅支持原始铜图双级细化')
-    protected_base = None
+    protected_base = fine_required
+    if fine_required is not None and (fine_seed is None or fine_required.shape != fine_seed.shape
+                                      or fine_required.dtype != bool):
+        raise ValueError('细窗分层掩码与最细网格不匹配')
     if protect_high_loss is not None:
         from .load_focus import high_loss_targets
         densities, protection = protect_high_loss
@@ -1562,6 +1577,7 @@ def build(problem, cell_mm, max_level=3, halo=2, refine=(), *, max_leaves=None,
                 rings, edge_boxes, ring_tree, zones, use_l1, use_l2,
                 local_targets=local_targets, raster_seed=raster_seed, via_targets=via_targets,
                 quadrant_targets=selected, protected_base=protected_base,
+                base_shape=None if fine_seed is None else fine_seed.shape,
             )
             if source_edge_detail:
                 mesh.source_edge_detail = detail

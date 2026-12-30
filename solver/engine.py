@@ -429,8 +429,9 @@ def _scheduled_loads(d, notes):
     return _build_periodic_schedule(d, notes)[0]
 
 
-def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False, isolated_fvm=False):
-    cells = nx * ny
+def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False, isolated_fvm=False,
+                 cells_override=None):
+    cells = nx * ny if cells_override is None else cells_override
     ports = len(d.get('sources', []))
     auxiliary = sum(len(branch) for branch in (d.get('packages') or {}).values())
     auxiliary += path_nodes(d)

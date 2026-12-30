@@ -4401,7 +4401,7 @@ function renderResultTabs() {
             ${energyRows}
             <strong>耦合口径</strong>：${escapeHtml(sub.coupling_mode || '')} · <strong>外壳边界</strong>：${escapeHtml(sub.shell_boundary_note || '')}<br>
             <strong>子模型窗口</strong>：X [${Number(win.x_I_min ?? 0).toFixed(1)}, ${Number(win.x_I_max ?? 0).toFixed(1)}] × Y [${Number(win.y_I_min ?? 0).toFixed(1)}, ${Number(win.y_I_max ?? 0).toFixed(1)}] mm（面积占比 ${(areaRatio * 100).toFixed(1)}% · 截断边 ${nCut}/4）<br>
-            <strong>细网格与性能</strong>：${perf.mesh?.mode === 'smart' ? '局部参考网格' : '局部'} ${escapeHtml(msh.local_nx)}×${escapeHtml(msh.local_ny)} (${escapeHtml(msh.local_cells)} 单元 · ${escapeHtml(msh.dx_f_mm)}×${escapeHtml(msh.dy_f_mm)} mm · 过孔 ${escapeHtml(msh.vias_in_submodel ?? 0)}) · 耗时 ${escapeHtml(perf.elapsed_ms ?? '—')} ms · ${escapeHtml(memInfo.summary)} · 边界历史 ${escapeHtml(perf.boundary_history_kb ?? '—')} KB<br>
+            <strong>细网格与性能</strong>：${['native', 'smart'].includes(perf.mesh?.mode) ? '局部均匀参考网格' : '局部网格'} ${escapeHtml(msh.local_nx)}×${escapeHtml(msh.local_ny)} (${escapeHtml(msh.local_cells)} 单元 · ${escapeHtml(msh.dx_f_mm)}×${escapeHtml(msh.dy_f_mm)} mm · 过孔 ${escapeHtml(msh.vias_in_submodel ?? 0)}) · 耗时 ${escapeHtml(perf.elapsed_ms ?? '—')} ms · ${escapeHtml(memInfo.summary)} · 边界历史 ${escapeHtml(perf.boundary_history_kb ?? '—')} KB<br>
             ${solverSummary ? `<strong>本次计算</strong>　${escapeHtml(solverSummary)}<br>` : ''}
             <strong>窗口策略与终止</strong>：${escapeHtml(stratLabel)} · 试算 ${trials.length || 1} 轮 · 终止原因：${escapeHtml(subStopTxt)}<br>
             ${outerTxt}
