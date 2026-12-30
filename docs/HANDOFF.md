@@ -1,5 +1,7 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
+**本地开发进度**　[局部原生四叉树实现与验证](native-thermal-window.md) · [Gerber 信号耦合设计方案](si-gerber-workflow.md)。两项均未随下列已发布 EXE 交付。
+
 **接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L 系列基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
 
 ## L 版交接
