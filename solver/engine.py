@@ -446,6 +446,7 @@ def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False, isolat
     spacing = 1000 * min(problem.board.width / nx, problem.board.height / ny)
     # Both time steppers release the previous factor before refactoring.
     factor = 1.0 if d.get('runMode') == 'steady' else 1.3
+    serial_grid = None
     if steady_cg:
         # The offline uniform reference has no sparse LU. Allow for thermal
         # operators, CG workspace, a bounded AMG hierarchy and recycled starts.
@@ -455,12 +456,15 @@ def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False, isolat
         estimate = memory.baseline_bytes() + 2048*nodes + 1024*cells
     else:
         footprint = memory.via_cells(problem, spacing)
+        isolated = isolated_fvm and not (auxiliary or extra or footprint)
+        if isolated and factor == 1.0 and fvm.USE_PARDISO and 15000 <= nodes and np.dtype(np.intp).itemsize == 8:
+            serial_grid = (nx, ny)
         estimate = memory.estimate_bytes('fvm', nodes, cells, factor=factor,
                                          via_footprint_cells=footprint,
-                                         isolated_fvm=isolated_fvm and not (auxiliary or extra or footprint))
+                                         isolated_fvm=isolated)
     frames = 0 if d.get('checkOnly') or d.get('fields') is False else (1 if d.get('runMode') == 'steady' else 3)
     cases = ports if d.get('mode') == 'unit' else 1
-    estimate += memory.copper_run_bytes(problem) + extra + nodes * (24 * ports + 12 * frames * cases)
+    estimate += memory.copper_run_bytes(problem, serial_grid=serial_grid) + extra + nodes * (24 * ports + 12 * frames * cases)
     available = memory.available_bytes(include_commit=True)
     limit = min(memory.limit_bytes(), (available if available is not None else 8e9) * 0.8)
     if np.dtype(np.intp).itemsize == 4:

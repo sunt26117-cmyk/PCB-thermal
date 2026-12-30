@@ -70,6 +70,28 @@ def verify_law(fvm, memory):
             assert predicted >= static + 1.15 * max(0., historical * mib - static)
 
 
+def verify_serial_copper(memory):
+    """Align budgets with the actual rows of one serial face construction."""
+    from pcbthermal import copper, fvm
+    import verify_gerber
+    _, problem, _, _ = verify_gerber.fixture(FIXTURE.read_bytes(), .1)
+    ordinary = memory.copper_run_bytes(problem)
+    assert ordinary == 94_000_000
+    # Each 50x50 batch includes two rows of at most 50 windows of 20² pixels.
+    # 100x100 includes five rows of 100 windows of 10² pixels. The 200x200
+    # case resamples to 1200x1200 and retains the previous allowance.
+    expected = (56_000_000, 66_000_000, ordinary)
+    with patch.object(fvm, 'USE_PARDISO', True), patch.object(sys, 'maxsize', 2**63 - 1):
+        for (_, _, n, cells, _), actual, old_peak in zip(CASES, expected, (155.7, 242.1, 724.8)):
+            nx = math.isqrt(cells)
+            budget = memory.copper_run_bytes(problem, serial_grid=(nx, nx))
+            assert budget == actual, (nx, budget)
+            total = budget + memory.estimate_bytes('fvm', n, cells, base=108_000_000, isolated_fvm=True)
+            assert 1 <= total / (old_peak * 1024**2) <= 1.5
+    with copper.face_workers(2):
+        assert memory.copper_run_bytes(problem, serial_grid=(50, 50)) == ordinary
+
+
 def verify_production_budget(memory):
     """Stop at the real engine's first budget request, before building a mesh."""
     import engine
@@ -109,7 +131,7 @@ def measure(cell):
     dense = int(layers) * nx * ny
     cells = nx * ny
     network_estimate = memory.estimate_bytes('fvm', dense, cells, isolated_fvm=True)
-    copper = memory.copper_run_bytes(problem)
+    copper = memory.copper_run_bytes(problem, serial_grid=(nx, ny))
     estimate = network_estimate + copper
     process = psutil.Process()
     before_network = process.memory_info()
@@ -169,6 +191,7 @@ def main():
 
     verify_law(fvm, memory)
     verify_production_budget(memory)
+    verify_serial_copper(memory)
     print('PASS MEMORY_PARDISO_LAW')
     if not fvm.USE_PARDISO:
         print('SKIP MEMORY_PARDISO (Intel MKL Pardiso is not active)')

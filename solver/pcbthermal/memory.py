@@ -819,7 +819,7 @@ def drawn_run_bytes(problem, cell_mm: float) -> float:
     return float(DRAWN_RASTER_BYTES_PER_PIXEL * px * len(layers) + DRAWN_FACES_BYTES_PER_PIXEL * px + DRAWN_FIXED_BYTES)
 
 
-def copper_run_bytes(problem) -> float:
+def copper_run_bytes(problem, *, serial_grid=None) -> float:
     """!
     @brief Memory that the imported copper of a problem adds to a run, besides the unknowns of the network: the unpacked masks held and the working set of the face construction.
     @details The masks are 1 byte per pixel and layer (kept unpacked by `copper.py`, at most its cache); the faces are built one layer at a time, 4 bytes per pixel of the
@@ -837,6 +837,25 @@ def copper_run_bytes(problem) -> float:
     pixels = [r * q for r, q in shapes]
     held = IMPORT_HELD_BYTES_PER_PIXEL * sum(pixels)
     work = FACES_BYTES_PER_PIXEL * max(pixels) + (FACES_FIXED_BYTES if c.mapping != "fill" else 0.0)
+    if serial_grid is not None and c.mapping == "faces":
+        # In a single serial FVM build, exact outline integration finishes
+        # before face solves start. The sparse solve retains only the sheet,
+        # cover and masked sheet (three float32 grids). Keep the conservative
+        # sum for resampled grids, parallel faces and all other callers.
+        from . import copper
+        nx, ny = serial_grid
+        b = problem.board
+        if min(nx, ny) >= 2 and copper._FACE_POOL.get() is None:
+            src = copper.CopperSource.of(problem)
+            n = src.pixels_per_cell(b.width / nx, b.height / ny)
+            shape = (ny * n, nx * n)
+            if all(pair == shape for pair in shapes):
+                batch = max(cols * min(rows, copper.face_batch_rows(n, cols))
+                            for cols, rows in ((nx - 1, ny), (nx, ny - 1))) * n * n
+                # A single very wide row can exceed the nominal batch.
+                outline = (FACES_BYTES_PER_PIXEL + 8.) * max(pixels)
+                faces = 12. * max(pixels) + FACES_FIXED_BYTES * batch / copper.WINDOW_BATCH_PIXELS
+                work = max(outline, faces)
     return float(held + work)
 
 

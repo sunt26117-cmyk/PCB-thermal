@@ -296,6 +296,11 @@ def _harmonic(a, b):
     return np.divide(2.0 * a * b, s, out=np.zeros_like(s), where=s > 0)
 
 
+def face_batch_rows(n, columns):
+    """Whole rows per sparse face batch, shared with the serial workspace budget."""
+    return max(WINDOW_BATCH_PIXELS // (n * n * columns), 1)
+
+
 def face_conductances(sheet, n, mapping="faces", *, required=None):
     """!
     @brief Face conductances between neighbouring cells from the pixel sheet conductance (the cell grid is n x n pixels per cell).
@@ -321,7 +326,7 @@ def face_conductances(sheet, n, mapping="faces", *, required=None):
     h = n // 2
 
     def fill(windows, values, axis):
-        step = max(WINDOW_BATCH_PIXELS // (n * n * values.shape[1]), 1)
+        step = face_batch_rows(n, values.shape[1])
         mask = required[axis] if required is not None else None
 
         def batch(i):
