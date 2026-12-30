@@ -3,6 +3,8 @@ import { graphFraction, paintWave } from './signal-integrity-canvas.js';
 import { multiWindow } from './signal-integrity-multi.js';
 import { button, node } from './signal-integrity-screen.js';
 import { createSignalDownloads } from './si-export.js';
+import { downloadResult } from './result-export.js';
+import { boardSpiceDeck } from './si-board-spice.js';
 
 const SOURCE_COLORS = ['#64b3ff', '#f6c976', '#c99fff', '#84d887', '#ff979a', '#9db6c7'];
 const CAP_TERMS = [['cm_pF', 'Cm', 'pF']];
@@ -134,6 +136,13 @@ export function createBoardResults(root, { onLocate }) {
     ['sample', button('采样局部', () => setWindow('sample'))],
   ]);
   tools.append(...windowButtons.values(), button('放大', () => zoom(1.4, 0.5)), button('缩小', () => zoom(1 / 1.4, 0.5)));
+  const spice = button('导出当前通道 ngspice 网表', downloadSpice);
+  spice.dataset.siSpice = '';
+  tools.append(spice);
+  const spiceHelp = node('p', null, 'si-help');
+  const spiceError = node('div', null, 'si-notice');
+  spiceError.dataset.tone = 'error';
+  spiceError.setAttribute('role', 'status');
   const canvas = node('canvas');
   canvas.setAttribute('role', 'img');
   const stage = node('div', null, 'si-wave-stage');
@@ -142,12 +151,24 @@ export function createBoardResults(root, { onLocate }) {
   const readout = node('div', null, 'si-wave-cursor');
   const detail = node('div');
   detail.dataset.detail = '';
-  body.append(reference, omitted, matrix, notes, summary, receiverLabel, tools, stage, legend, readout, detail);
+  body.append(reference, omitted, matrix, notes, summary, receiverLabel, tools, spiceHelp, spiceError, stage, legend, readout, detail);
   section.append(heading, empty, body);
   root.replaceChildren(section);
 
   let result, cfg, selected, selectedCell, receiverButtons, graph, row, range, cursor;
   const active = new Set();
+
+  function downloadSpice() {
+    if (spice.disabled || !result) return;
+    spiceError.hidden = true;
+    try {
+      const filename = 'SI-RX-' + String(selected + 1).padStart(2, '0') + '.cir';
+      downloadResult(boardSpiceDeck(result, selected), 'text/plain;charset=utf-8', filename);
+    } catch (error) {
+      spiceError.textContent = '无法导出 ngspice 网表。' + (error instanceof Error ? error.message : String(error));
+      spiceError.hidden = false;
+    }
+  }
 
   function paint() {
     if (!graph || !range) return;
@@ -253,6 +274,7 @@ export function createBoardResults(root, { onLocate }) {
 
   function showReceiver(index) {
     selected = index;
+    spiceError.hidden = true;
     row = result.waveform.receivers[index];
     const baseline = baselineRow(index);
     const receiver = cfg.receivers[index];
@@ -313,6 +335,9 @@ export function createBoardResults(root, { onLocate }) {
     active.clear();
     for (const element of [downloads, omitted, matrix, summary, notes, legend, detail]) element.replaceChildren();
     readout.textContent = '';
+    spice.disabled = true;
+    spiceHelp.textContent = '';
+    spiceError.hidden = true;
     paintWave(canvas, null);
     empty.hidden = false;
     body.hidden = true;
@@ -355,6 +380,9 @@ export function createBoardResults(root, { onLocate }) {
     const assumptions = warnings.filter(message => !critical.has(message));
     if (assumptions.length) notes.append(warningDetails('板上提取假设与限制', assumptions));
     downloads.replaceChildren(createSignalDownloads(config, { ...data, action: 'board_transient' }));
+    spice.disabled = Boolean(data.known_terms_only || data.omitted?.length);
+    spiceHelp.textContent = (spice.disabled ? '当前结果存在耦合缺项，补齐后可导出。' : '') +
+      '网表用于独立电路复核，需使用外部 ngspice。';
     windowButtons.get('cycle').textContent = data.waveform.mixed_frequency ? '全联合周期' : '全周期';
     empty.hidden = true;
     body.hidden = false;

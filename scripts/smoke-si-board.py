@@ -4,6 +4,9 @@ Uses the same optional Playwright installation as smoke-full-ui.py. The browser
 runs project sources in memory and calls the real Python engine for every solve.
 """
 import argparse
+import math
+import re
+import subprocess
 from pathlib import Path
 import sys
 
@@ -27,7 +30,37 @@ window.panel = initSignalIntegrity({
 </script>"""
 
 
-def smoke(page, screenshots, bldc):
+def check_spice_download(page, spice_dir, filename, result, ngspice):
+    with page.expect_download() as pending:
+        page.locator('[data-si-spice]:visible').click()
+    download = pending.value
+    assert Path(download.suggested_filename).suffix.lower() == '.cir', download.suggested_filename
+    lines = download.path().read_bytes().decode('ascii').splitlines()
+    assert lines and lines[0].startswith('PCB Thermal'), lines[:1]
+    cards = [line.lower().split() for line in lines[1:] if line.strip()]
+    assert any(card[0] == '.tran' and len(card) >= 3 for card in cards), 'Missing .tran analysis'
+    assert cards and cards[-1] == ['.end'], 'Missing final .end'
+    if spice_dir:
+        download.save_as(spice_dir / filename)
+    if ngspice:
+        # Only these two fixed, locally generated test circuits are run.
+        completed = subprocess.run([ngspice, '-n', '-b', str(download.path())], timeout=90,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, errors='replace', check=True)
+        for node, key in [('out', 'waveform'), ('raw', 'baseline')]:
+            expected = result[key]['receivers'][0]
+            for suffix, target in [('peak_mv', expected['peak_abs_mV']),
+                                   ('sample_v', expected['sample_mV'] * .001)]:
+                name = node + '_' + suffix
+                match = re.search(rf'(?m)^{name}\s*=\s*(\S+)', completed.stdout)
+                assert match, completed.stdout[-1500:]
+                value = float(match[1])
+                print(filename, name, 'ngspice', value, 'solver', target)
+                assert math.isclose(value, target, rel_tol=.002, abs_tol=1e-10), (name, value, target)
+
+
+
+def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None):
     if bldc:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -121,6 +154,7 @@ def smoke(page, screenshots, bldc):
         assert not res['omitted'] and not failures, failures
         peak = res['waveform']['receivers'][0]['peak_abs_mV']
         assert 0 < peak < res['baseline']['receivers'][0]['peak_abs_mV']
+        check_spice_download(page, spice_dir, 'bldc.cir', res, ngspice)
         if screenshots:
             page.screenshot(path=screenshots / 'bldc-result.png')
             page.locator('.si-tr-view').evaluate('el => el.scrollTop = el.scrollHeight')
@@ -193,6 +227,8 @@ def smoke(page, screenshots, bldc):
     pair('receivers', 'JE_1', 'JE_2')
     _, multi = run()
     assert len(multi['matrix']) == len(multi['matrix'][0]) == 2
+    assert not multi['omitted'], multi['omitted']
+    check_spice_download(page, spice_dir, 'demo.cir', multi, ngspice)
     page.locator('.si-grid-cell:visible').first.click()
     draft = page.evaluate('panel.getDraft()')
     page.evaluate('draft => panel.restoreDraft(draft)', draft)
@@ -214,15 +250,19 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--browser', help='Local Chromium executable, defaults to Microsoft Edge')
     parser.add_argument('--screenshots', type=Path)
+    parser.add_argument('--ngspice', help='Optional external ngspice executable to compare peak and sample')
+    parser.add_argument('--spice-dir', type=Path, help='Save the checked ngspice download to this directory')
     parser.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
     args = parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
+    if args.spice_dir:
+        args.spice_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(**(dict(executable_path=args.browser) if args.browser else dict(channel='msedge')))
         page = browser.new_page(viewport=dict(width=1366, height=850))
         try:
-            smoke(page, args.screenshots, args.bldc)
+            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

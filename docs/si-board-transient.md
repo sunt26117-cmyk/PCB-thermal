@@ -34,9 +34,24 @@
 
 只比较相同出口。到 P5_1 的路径经 R3_1、R3_2 进入 $1N3189 网，两侧互容约 7.68×10⁻⁵ 和 1.03×10⁻⁵ pF，互感 −0.04577 nH，转移电阻 0.000826 mΩ。该例板外闭合对互感贡献很大，不能据此直接选定量产阻值，还需核对有效信号带宽及采样建立时间。
 
+## 用 ngspice 独立复核电路
+
+在结果页选择受扰通道，点「导出当前通道 ngspice 网表」。用已安装的开源 [ngspice](https://ngspice.sourceforge.io/) 执行 `ngspice -b SI-RX-01.cir`。主程序不会执行网表，也无需捆绑外部二进制。每个文件包含该通道的所有施扰源。查看 `out_peak_mv`、`out_sample_v` 和对照组的 `raw_peak_mv`、`raw_sample_v`，注意峰值单位为 mV，采样值单位为 V。通道和源序号对应同次分析 JSON。
+
+网表用独立电流源驱动 1 Ω、1 nH 测量支路，两个电压分别表示电流和以 A/ns 计的变化率。受控电压源按带符号的转移电阻与互感合成扰动，互容和 RC 直接接在各自的节点上。仿真预热一个完整联合周期并额外等待至少 20 个最慢时间常数，测量最后一个周期。步长上限为最短边沿的 1/20 与联合周期的 1/2000 中较小者。缺项、没有正平顶时间或预计最低步数超 150 万时停止导出。
+
+ngspice 44.2 与内置解的绝对峰值对照使用同一套提取参数，独立验证电路计算。几何提取误差、端口和线束假设仍需另行验证。
+
+| 测试 | 内置 (mV) | ngspice (mV) | 相对差 |
+|---|---:|---:|---:|
+| BLDC P5_1，短接 R3、移除 C6 | 0.192238 | 0.192305 | 0.035% |
+| BLDC P5_1，100 Ω、1 nF | 0.0161354 | 0.0161387 | 0.021% |
+| BLDC P5_1，1 kΩ、1 nF | 0.0142689 | 0.0142715 | 0.019% |
+| 双源双接收合成板，第一通道 | 471.439 | 471.445 | 0.0013% |
+
 ## 复现与后续
 
 - npm run test:si-board 验证铜面拾取、焊盘归属、端口与方向、两侧互容、缓存、缺项处理、阻容对照和双源双接收。
 - python -B -X utf8 solver/verify_si_board_transient.py --bldc 重跑上表。第二块板可用 python -B -X utf8 solver/verify_si_board_contacts.py --pcb2 <ZIP路径> 检查 C39 与 AGND。
-- npm run test:web 运行前端测试。具备 Playwright 的开发环境可用 python scripts/smoke-si-board.py --browser /usr/bin/chromium 验证交互，再加 --bldc 检查实板流程。
-- 几何和数值计算复用既有 Shapely/GEOS、NumPy、SciPy。下一步优先验证不同参考网间的实际回路、没有完整引脚标识的板、板外线束敏感性及实测波形对照。
+- npm run test:web 运行前端测试。具备 Playwright 的开发环境可用 python scripts/smoke-si-board.py --browser /usr/bin/chromium 验证交互，再加 --bldc 检查实板流程。两种模式都可指定 --spice-dir 目录保存网表，指定 --ngspice 可执行文件路径复核已知夹具的峰值与采样电压。
+- 几何和数值计算复用既有 Shapely/GEOS、NumPy、SciPy、PyAMG。下一步优先验证不同参考网间的实际回路、没有完整引脚标识的板、板外线束敏感性及实测波形对照。
