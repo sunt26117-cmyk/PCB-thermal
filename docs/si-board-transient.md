@@ -1,4 +1,6 @@
-# 从 Gerber 板图计算 PWM 串扰
+# 从 Gerber 板图计算串扰
+
+L5 提供两种计算方式。下面的周期稳态操作适用于 PWM 和板上 RC。选择独立电压、电流波形或添加外接电路时，自动使用 ngspice 计算指定时窗。操作见[示波器 CSV、噪声与频谱](si-stimulus.md)和[外接电路、基线及计算边界](si-spice-engine.md)。
 
 桌面源码中的「信号完整性 → 板图瞬态」支持单路与多路计算。「耦合瞬态」和「多路瞬态」也可以通过「从当前板计算」进入。原有手填试算仍可单独使用。
 
@@ -36,7 +38,7 @@
 
 ## 用 ngspice 独立复核电路
 
-在结果页选择受扰通道，点「导出当前通道 ngspice 网表」。用已安装的开源 [ngspice](https://ngspice.sourceforge.io/) 执行 `ngspice -b SI-RX-01.cir`。主程序不会执行网表，也无需捆绑外部二进制。每个文件包含该通道的所有施扰源。查看 `out_peak_mv`、`out_sample_v` 和对照组的 `raw_peak_mv`、`raw_sample_v`，注意峰值单位为 mV，采样值单位为 V。通道和源序号对应同次分析 JSON。
+在结果页选择受扰通道，点「导出当前通道 ngspice 网表」。用已安装的开源 [ngspice](https://ngspice.sourceforge.io/) 执行 `ngspice -b SI-RX-01.cir`。此处指 PWM 周期稳态模式导出的单通道复核网表。该模式可独立运行。每个文件包含该通道的所有施扰源。查看 `out_peak_mv`、`out_sample_v` 和对照组的 `raw_peak_mv`、`raw_sample_v`，注意峰值单位为 mV，采样值单位为 V。通道和源序号对应同次分析 JSON。
 
 网表用独立电流源驱动 1 Ω、1 nH 测量支路，两个电压分别表示电流和以 A/ns 计的变化率。受控电压源按带符号的转移电阻与互感合成扰动，互容和 RC 直接接在各自的节点上。仿真预热一个完整联合周期并额外等待至少 20 个最慢时间常数，测量最后一个周期。步长上限为最短边沿的 1/20 与联合周期的 1/2000 中较小者。缺项、没有正平顶时间或预计最低步数超 150 万时停止导出。
 
@@ -51,6 +53,7 @@ ngspice 44.2 与内置解的绝对峰值对照使用同一套提取参数，独�
 
 ## 复现与后续
 
+- `npm run test:si-spice -- --bldc` 核对有限时窗求解器、频谱与实板对照。`python scripts/smoke-si-board.py --browser /usr/bin/chromium --advanced` 可复现 CSV 导入、独立正弦电流、外接 RC、时域和频谱 CSV 下载及工程复开。
 - npm run test:si-board 验证铜面拾取、焊盘归属、端口与方向、两侧互容、缓存、缺项处理、阻容对照和双源双接收。
 - python -B -X utf8 solver/verify_si_board_transient.py --bldc 重跑上表。第二块板可用 python -B -X utf8 solver/verify_si_board_contacts.py --pcb2 <ZIP路径> 检查 C39 与 AGND。
 - npm run test:web 运行前端测试。具备 Playwright 的开发环境可用 python scripts/smoke-si-board.py --browser /usr/bin/chromium 验证交互，再加 --bldc 检查实板流程。两种模式都可指定 --spice-dir 目录保存网表，指定 --ngspice 可执行文件路径复核已知夹具的峰值与采样电压。

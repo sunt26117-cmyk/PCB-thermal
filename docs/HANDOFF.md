@@ -1,12 +1,28 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-**本地开发进度**　[局部原生四叉树实现与验证](native-thermal-window.md) · [Gerber 板图瞬态操作与实板验证](si-board-transient.md)。当前源码支持按网络或板图选择端口、多路施扰、串阻和并联电容对照，以及导出 ngspice 网表。两项均未随下列 L3 EXE 交付。
+## L5 本地集成验收
+
+基线为 [L4 源码 95a6f5f](https://github.com/sunt26117-cmyk/PCB-thermal/commit/95a6f5f)。[上一版 L4 完整包](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52709531320/artifacts/18222949725)有保留期，需登录 GitHub。以下新功能在 L5 源码中。构建结果请按提交号查看 [Windows 完整版工作流](https://github.com/sunt26117-cmyk/PCB-thermal/actions/workflows/windows-full.yml)。浏览器单文件与历史 EXE 均未替换。
+
+| 工作项 | 使用入口与实现 | 验证重点 |
+|---|---|---|
+| 1 · 板图激励 | [独立电压和电流](si-stimulus.md)，支持 PWM、正弦、三角、锯齿、直流、固定种子噪声、折线与示波器 CSV | 时间和幅值单位、触发点、草稿恢复、原始点频谱和两种 CSV 导出 |
+| 2 · 接收端电路 | [ngspice](si-spice-engine.md) 可接板上 R、C 以及出口至芯片输入的 R、L、C、磁珠、端接、单向 TVS | 沿用 [Gerber 端口与提取](si-board-transient.md)。快速 PWM 保留周期稳态。有限时窗按初始工作点启动，基线与当前工况同次计算 |
+| 4 · 大板 CPU | [内存与短步复用](amg-reuse.md)，固定裸板、智能加密、仅 CPU、自动时间步、大板多核 | 当前矩阵与残差逐次重算，预条件器复用。保留回退、重试与事件探测保护 |
+
+### 接手复测
+
+- 按桌面环境安装依赖。源码启动前指定可信的 `PCB_THERMAL_NGSPICE` 绝对路径。切换到板图瞬态，核实端口及参考脚、激励、仿真时长、步长及滤波器连接。保存的工程不会自动确认工况。
+- `npm run test:si-spice -- --bldc` 和 `npm run test:si-board` 分别覆盖有限时窗和周期稳态。公开四层 BLDC 的 W → H_A，R3 为 100 Ω，C6 为 1 nF，20 kHz PWM，50 µs 窗口，最大步长 0.75 ns。Linux ngspice 44.2 与 Wine 运行的 Windows 控制台 41 均为基线 0.192306 mV、滤波后 0.016139 mV。该结果用于电路计算复核。实物信号、回流路径、板外闭合与器件参数仍需实测校准。
+- 公开 BLDC 的混合激励示例使用 0–12 V 折线、2 MHz 及 0.08 A 峰值的正弦电流，保留 R3/C6，出口附加 100 nH 串联电感、220 pF 并联电容。工程复开后 2 µs 时窗内最强频点为 2 MHz。最大步长从 0.5 ns 减到 0.25 ns，峰值从 0.014874234 mV 变为 0.014874225 mV。端口和元件设置均为示例假设。
+- 原生 Windows 验证入口为 `.github/workflows/windows-full.yml`。先验 Windows ngspice 的 SHA-256 和许可证，再核查归档成员，最后用 `scripts/smoke-exe.py --bldc-si` 经打包后的桌面接口导入真板并复核峰值。发布前需取得该任务的实际通过记录。EXE 和用户私板不纳入源码提交。
+- 早期的[局部原生四叉树](native-thermal-window.md)和[板图 PWM 操作](si-board-transient.md)仍适用。下方 L3 及更早的交付信息保留作历史对照。
 
 **接手位置**　GitHub [main](https://github.com/sunt26117-cmyk/PCB-thermal/tree/main)。Windows L 系列基于 K 版交接提交 `44902d1`。请先读[本轮状态](#l-版交接)和[大板复测](win64l-large-board.md)，再按需追溯[Windows K 版](win64k-pulse.md)。
 
 ## L 版交接
 
-**当前交付为 Windows x64 L3 完整版。** [源码 fe943a8](https://github.com/sunt26117-cmyk/PCB-thermal/commit/fe943a8d8fb512f34752d37e8bcf30f2a9fb7276) · [下载完整 ZIP](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680887/artifacts/18191159732) · [构建与验证](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680887) · [成品数据与校验值](handoff/desktop/win64l3-exe.json)。GitHub Actions 下载需要登录且有保留期。解压后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，核对标题 `v1.0 L3 · 完整版`。完整包内置 MKL、AMGCL、STEP 和 cuDSS，AMGX 使用单独的可信运行库。发布物与源码分开保存。
+**历史交付为 Windows x64 L3 完整版。** [源码 fe943a8](https://github.com/sunt26117-cmyk/PCB-thermal/commit/fe943a8d8fb512f34752d37e8bcf30f2a9fb7276) · [下载完整 ZIP](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680887/artifacts/18191159732) · [构建与验证](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52632680887) · [成品数据与校验值](handoff/desktop/win64l3-exe.json)。GitHub Actions 下载需要登录且有保留期。解压后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，核对标题 `v1.0 L3 · 完整版`。完整包内置 MKL、AMGCL、STEP 和 cuDSS，AMGX 使用单独的可信运行库。发布物与源码分开保存。
 
 EXE 为 937,073,889 字节，SHA-256 为 `09bfbb9ef7b8a66cfbaab1f44acd5d3aff6fe0ec6cd339f93bf0bfc4ed2017fd`。在 PowerShell 中使用 `Get-FileHash -Algorithm SHA256 .\BLDC_PCB_Thermal_v1.0.exe`。整包与合并分卷的 ZIP 压缩方式不同，请优先核对 EXE。
 

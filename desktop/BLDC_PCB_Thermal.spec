@@ -18,6 +18,15 @@ datas = [
     (str(ROOT / "LICENSE"), "licenses"),
 ]
 
+# An isolated console executable. Never add ngspice or its dependencies
+# to the Python process DLL search path.
+spice_dir = os.environ.get("PCB_THERMAL_NGSPICE_ROOT")
+if spice_dir:
+    import runpy
+    verified = runpy.run_path(str(LAUNCHER / 'fetch_ngspice.py'))['checked_files']
+    for source, destination in verified(spice_dir):
+        datas.append((str(source), destination))
+
 # Optional CAD runtime. Preserve the wheel's hashed DLLs and sibling layout
 # without making the thermal solver import or link OCCT at startup.
 cad_value = os.environ.get('PCB_THERMAL_CAD_ROOT')
@@ -48,6 +57,7 @@ if three_addons.is_dir():
 
 hiddenimports = [
     "numpy",
+    "scipy.fft",
     "scipy.sparse",
     "scipy.sparse.linalg",
     "scipy.sparse.csgraph",

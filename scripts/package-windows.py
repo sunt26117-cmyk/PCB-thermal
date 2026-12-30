@@ -125,6 +125,13 @@ def verify_exe(exe, amgcl_root, nvidia, cad=None):
         unexpected = sorted(archived_cad - set(expected_cad))
         raise RuntimeError(f'CAD archive contents differ. Missing {missing}. Unexpected {unexpected}.')
 
+    if os.environ.get('PCB_THERMAL_NGSPICE_ROOT'):
+        import runpy
+        verified = runpy.run_path(str(LAUNCHER / 'fetch_ngspice.py'))['checked_files']
+        for source, destination in verified(os.environ['PCB_THERMAL_NGSPICE_ROOT']):
+            if archive.extract(entries[destination + '/' + source.name]) != source.read_bytes():
+                raise RuntimeError(f'Unexpected ngspice archive content: {source.name}')
+
     amgcl = {'amgcl/amg_cpu.dll': amgcl_root / 'amg_cpu.dll'}
     if (amgcl_root / 'raster_cpu.dll').is_file():
         amgcl['amgcl/raster_cpu.dll'] = amgcl_root / 'raster_cpu.dll'

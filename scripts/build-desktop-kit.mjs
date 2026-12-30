@@ -41,7 +41,7 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
     desktop_dir = root / 'desktop'
     # Reports can contain machine identifiers and local paths. Ship only sources.
     for name in ('BLDC_PCB_Thermal.spec', 'CAD-NOTICES.md', 'README_WINDOWS_EXE.txt',
-                 'app_desktop.py', 'amgx_runtime.py', 'runtime_status.py', 'project_library.py', 'build_exe.bat', 'run_native.bat',
+                 'app_desktop.py', 'fetch_ngspice.py', 'amgx_runtime.py', 'runtime_status.py', 'project_library.py', 'build_exe.bat', 'run_native.bat',
                  'requirements.txt', 'requirements-cad.txt', 'requirements-gpu.txt',
                  'check_multicore.cmd', 'benchmark_cpu.bat', 'benchmark_cpu.py', 'verify_cpu_benchmark.py',
                  'check_hardware.bat', 'verify_hardware.py', 'verify_manifest.py',
@@ -49,6 +49,7 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
                  'verify_acceleration_ui.py', 'verify_layer_ui.py', 'verify_project_library.py'):
         zf.write(desktop_dir / name, prefix + name)
     for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'amgx-build.md', 'si-loop-sensitivity.md', 'si-board-transient.md',
+                 'si-stimulus.md', 'si-spice-engine.md', 'amg-reuse.md',
                  'electrothermal-acceleration.md', 'desktop-pulse-v24.md', 'win64l-large-board.md',
                  'amgx-large-board.md', 'amgx-benchmark.md', 'si-plated-slots.md',
                  'v24-q3.md', 'v24-source-edges.md', 'v24-mesh-cost.md', 'mesh-performance.md', 'si-mixed-pwm.md'):

@@ -1,4 +1,4 @@
-"""One verified artwork, directed loop pairs and periodic receiver responses.
+"""One verified artwork, directed loop pairs and transient receiver responses.
 
 A port's ref_start is adjacent to start. The returning current consequently
 runs ref_end -> ref_start. The passive receiver senses ref_start - ref_end.
@@ -96,7 +96,10 @@ def _circuit(board, row, reference, occupied, mounted):
 def _validate(d, board, cfg):
     if cfg.get('confirmed') is not True:
         raise ValueError('请先确认叠层、板外闭合、端口方向、回流电流及接收工况')
-    if cfg.get('periodic') is not True:
+    engine = cfg.get('engine', 'analytic')
+    if engine not in ('analytic', 'ngspice'):
+        raise ValueError('未知的板图瞬态求解器')
+    if engine == 'analytic' and cfg.get('periodic') is not True:
         raise ValueError('板上瞬态要求 PWM 周期稳态')
     if type(cfg.get('known_terms_only', False)) is not bool:
         raise ValueError('仅计算已知项的确认值无效')
@@ -132,13 +135,28 @@ def _validate(d, board, cfg):
                     sources=[_port(board, s, '施扰源', reference, contact) for s in sources],
                     receivers=[])
 
-    # Reject invalid operating conditions without incurring a field solve.
-    _, _, breaks, _, _ = waveform._schedule(cfg, sources, receivers, True, True)
+    # The two engines share only the board extraction. Reject unsupported
+    # loads before any expensive field solve, including on a cache hit.
+    if any('ladder' in s for s in sources) or any('stimulus' in r for r in receivers):
+        raise ValueError('激励只可用于施扰网，外接电路只可用于受扰端')
+    if engine == 'ngspice':
+        from . import spice, spice_runtime
+        if cfg.get('periodic') is not False:
+            raise ValueError('ngspice 需要指定有限仿真时长')
+        spice.validate(cfg)
+        stop = cfg['duration_ns']
+        spice_runtime.executable()
+    else:
+        if (any('stimulus' in s for s in sources) or any('ladder' in r for r in receivers)
+                or 'duration_ns' in cfg or 'step_ns' in cfg):
+            raise ValueError('自定义激励、外接电路与指定时长需使用 ngspice')
+        _, _, breaks, _, _ = waveform._schedule(cfg, sources, receivers, True, True)
+        stop = float(breaks[-1])
     loads, mounted = [], set()
     for row in receivers:
         waveform._number(row, 'receiver_ohm', 1e-4, 1e9)
         waveform._number(row, 'limit_mV', 1e-9, 1e9)
-        waveform._number(row, 'sample_ns', 0., float(breaks[-1]))
+        waveform._number(row, 'sample_ns', 0., stop)
         bridge, load = _circuit(board, row, reference, occupied, mounted)
         settings['receivers'].append(_port(board, row, '受扰端', reference, contact, bridge))
         loads.append(load)
@@ -292,7 +310,8 @@ def solve(d, board, cfg, memo=None):
         raise ValueError(f"{first['source']} → {first['receiver']} 的 {first['term']} 未解析，"
                          f"{first['reason']}。请先补齐或明确选择仅计算已知项。")
 
-    progress.emit_now(message='按已核实的端口方向和激励计算接收端周期波形')
+    use_spice = cfg.get('engine') == 'ngspice'
+    progress.emit_now(message='ngspice 正在求解接收端瞬态电路' if use_spice else '按已核实的端口方向和激励计算接收端周期波形')
     exclusions = {(v['source'], v['receiver'], v['term'], v.get('side')) for v in omitted}
 
     def coupling(cell, key, side=None):
@@ -318,15 +337,21 @@ def solve(d, board, cfg, memo=None):
         receivers.append(dict(name=receiver['name'], receiver_ohm=receiver['receiver_ohm'],
                               input_pF=receiver['input_pF'], sample_ns=receiver['sample_ns'],
                               limit_mV=receiver['limit_mV'], couplings=links))
-    conditions = dict(frequency_kHz=cfg['frequency_kHz'], periodic=True, sources=cfg['sources'])
     loaded = [dict(r, **load) for r, load in zip(receivers, loads)]
-    result = waveform.solve_waveform(dict(conditions, receivers=loaded), board=True)
-    baseline = None
     has_series = any('filter_ohm' in load for load in loads)
-    if has_series or any(r.get('component') is not None for r in cfg['receivers']):
-        # Preserve the two geometric couplings and loop direction. Omitting
-        # filter_ohm shorts the series link in the circuit, never opens it.
-        baseline = waveform.solve_waveform(dict(conditions, receivers=receivers), board=True)
+    if use_spice:
+        from . import spice
+        result, baseline = spice.solve(cfg, loaded, receivers)
+        if omitted:
+            # A standalone deck would lose the warning about missing terms.
+            result.pop('deck', None)
+    else:
+        conditions = dict(frequency_kHz=cfg['frequency_kHz'], periodic=True, sources=cfg['sources'])
+        result = waveform.solve_waveform(dict(conditions, receivers=loaded), board=True)
+        baseline = None
+        if has_series or any(r.get('component') is not None for r in cfg['receivers']):
+            # Keep both geometric couplings. Omitting filter_ohm shorts the series link.
+            baseline = waveform.solve_waveform(dict(conditions, receivers=receivers), board=True)
 
     warnings = list(data['warnings'])
     if omitted:

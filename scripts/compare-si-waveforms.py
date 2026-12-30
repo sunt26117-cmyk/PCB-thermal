@@ -30,7 +30,7 @@ def read_trace(stream, options=None):
     if options is None:
         names = header[:-1] if header[-1] == "baseline_mV" else header
         drive = names[1:-4]
-        if (not names or names[0] != "time_ns"
+        if names != ["time_ns", "total_mV"] and (not names or names[0] != "time_ns"
                 or names[-4:] != ["capacitive_mV", "inductive_mV", "common_mV", "total_mV"]
                 or not drive or (drive != ["drive_V", "drive_A"]
                                  and drive != [f"source_{i+1}_mV" for i in range(len(drive))])):
@@ -166,6 +166,7 @@ def self_test():
         return compare(io.StringIO(data), io.StringIO(scope), args)
 
     result = run(single, more=pair)
+    assert run("time_ns,total_mV,baseline_mV\n0,0,0\n1,3,10\n2,1,2\n", more=pair) == result
     delta = result["scope_minus_simulation"]["total_mV"]
     assert not delta["same_polarity"] and delta["peak_ns"] == 0.5
     assert math.isclose(delta["peak_abs_mV"], 1) and math.isclose(delta["sample_mV"], -5.5)
@@ -175,6 +176,7 @@ def self_test():
     assert "filter" not in run(single)["scope"]
     for data, text, extra, reason in [
         ("baseline_mV\n", capture, [], "需要从单路"),
+        ("time_ns,partial_total_mV\n", capture, [], "需要从单路"),
         (single, capture, ["--window-ns", "0", "3"], "未覆盖"),
         (single, capture.replace("1.002,1,1\n", ""), [], "示波器未覆盖"),
         (single, capture, ["--max-gap-ns", "0.4"], "采样间距"),

@@ -1,4 +1,6 @@
 // Saved drafts contain only editable inputs. Never reuse extracted data or consent.
+import { readLadder } from './si-ladder.js';
+import { validateStimulus, readStimulus } from './si-board-stimulus.js';
 import { WAVE_FIELDS } from './signal-integrity-core.js';
 
 export const SOURCE = ['swing_V', 'current_A', 'rise_ns', 'fall_ns', 'current_rise_ns',
@@ -6,6 +8,8 @@ export const SOURCE = ['swing_V', 'current_A', 'rise_ns', 'fall_ns', 'current_ri
 export const RECEIVER = ['receiver_ohm', 'input_pF', 'limit_mV', 'sample_ns'];
 export const SETTINGS = ['frequency_kHz', 'er', 'pitch_mm', 'mesh_mm', 'temperature_C', 'contact_mm', 'closure_mm'];
 export const FIELDS = new Map([...WAVE_FIELDS,
+  ['duration_ns', '仿真时长', 'ns', 50000, .01, 1e9],
+  ['step_ns', '最大步长', 'ns', 2, .001, 1e9],
   ['phase_deg', '相位延后', '°', 0, -360, 360],
   ['er', '介电常数 Dk', '', '', 1, 15],
   ['pitch_mm', '电场细网格', 'mm', 0.16, 0.10, 0.5],
@@ -20,7 +24,11 @@ const defaults = keys => Object.fromEntries(keys.map(k => [k, FIELDS.get(k)[3]])
 export const blankPort = () => ({ start: '', end: '', ref_start: '', ref_end: '' });
 export const newPath = source => ({ name: '', port: blankPort(), ...defaults(source ? SOURCE : RECEIVER) });
 export function newSetup() {
-  return { reference: '', ...defaults(SETTINGS), sources: [newPath(true)], receivers: [newPath(false)] };
+  return { reference: '', ...defaults(SETTINGS), engine: 'auto', ...defaults(['duration_ns', 'step_ns']), sources: [newPath(true)], receivers: [newPath(false)] };
+}
+
+export function needsSpice(s) {
+  return s.sources.some(r => r.stimulus) || s.receivers.some(r => r.ladder?.length);
 }
 
 export function reversePath(row) {
@@ -99,6 +107,18 @@ export function validateSetup(s) {
         editable(row.component, ['value_pF']))));
   assert(record(s) && text(s.reference) && editable(s, SETTINGS) &&
     paths(s.sources, SOURCE) && paths(s.receivers, RECEIVER), '板图瞬态的网络、端口或器件配置不完整');
+  assert(s.engine === undefined || ['auto', 'ngspice'].includes(s.engine), '不支持的板图求解器');
+  for (const key of ['duration_ns', 'step_ns']) {
+    assert(s[key] === undefined || editable(s, [key]), '瞬态时间设置无效');
+  }
+  for (const row of s.sources) {
+    if (row.stimulus !== undefined) validateStimulus(row.stimulus);
+    assert(row.ladder === undefined, '外接电路仅适用于受扰端');
+  }
+  for (const row of s.receivers) {
+    if (row.ladder !== undefined) readLadder(row.ladder, true);
+    assert(row.stimulus === undefined, '请在施扰端设置激励');
+  }
 }
 
 // Resolve by verified net and pad IDs after reopening an archive. Lost terminals
@@ -115,10 +135,13 @@ export function bindSetup(saved, board) {
   };
   const copy = (row, keys) => Object.fromEntries(keys.map(k => [k, row[k]]));
   Object.assign(s, copy(saved, SETTINGS));
+  for (const key of ['engine', 'duration_ns', 'step_ns']) if (saved[key] !== undefined) s[key] = saved[key];
   s.reference = keep(saved.reference, nets.has(saved.reference));
   const restore = (row, keys) => {
     const name = keep(row.name, nets.has(row.name));
     const out = { name, port: blankPort(), ...copy(row, keys) };
+    if (row.stimulus) out.stimulus = structuredClone(row.stimulus);
+    if (row.ladder?.length) out.ladder = readLadder(row.ladder, true);
     const r = row.series;
     if (r) {
       if (name && (!r.pad || nets.get(name).has(r.pad)) && (!r.other_net || nets.has(r.other_net)) &&
@@ -171,7 +194,9 @@ export function transientConfig(s, board, confirmed, partial) {
     nets.add(name);
     assert(Object.values(port).every(Boolean), name + ' · 请选齐入口、出口及两端对应的参考脚');
     assert(port.start !== port.end && port.ref_start !== port.ref_end, name + ' · 入口与出口不能是同一脚');
+    if (row.stimulus) return { name, port, stimulus: readStimulus(row.stimulus) };
     const data = { name, port, ...read(row, keys) };
+    if (row.ladder?.length) data.ladder = readLadder(row.ladder);
     if (row.series) {
       const r = row.series;
       assert(r.other_net && !nets.has(r.other_net), name + ' · 串阻两端须为独立铜网，不能与其他回路重用');
@@ -186,8 +211,15 @@ export function transientConfig(s, board, confirmed, partial) {
     }
     return data;
   };
-  const config = { action: 'board_transient', periodic: true, reference, ...read(rowSet, SETTINGS),
+  const keys = rowSet.sources.every(row => row.stimulus) ? SETTINGS.slice(1) : SETTINGS;
+  const config = { action: 'board_transient', periodic: true, reference, ...read(rowSet, keys),
     sources: rowSet.sources.map(r => path(r, SOURCE)), receivers: rowSet.receivers.map(r => path(r, RECEIVER)) };
+  if (rowSet.engine === 'ngspice' || needsSpice(rowSet)) {
+    Object.assign(config, { engine: 'ngspice', periodic: false }, read(rowSet, ['duration_ns', 'step_ns']));
+    assert(config.step_ns <= config.duration_ns && config.duration_ns / config.step_ns <= 500000,
+      '最大步长不得超过仿真时长，预计步数上限为 50 万');
+    assert(config.receivers.every(r => r.sample_ns <= config.duration_ns), '采样时刻超出仿真时长');
+  }
   assert([.5, 1, 1.5].includes(config.closure_mm), '板外闭合高度请选择 0.5、1 或 1.5 mm');
   assert(confirmed === true, '请先确认叠层、端口方向、闭合假设和实际工况');
   return { ...config, confirmed: true, known_terms_only: partial === true };

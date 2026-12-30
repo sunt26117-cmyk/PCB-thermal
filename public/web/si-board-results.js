@@ -4,6 +4,7 @@ import { multiWindow } from './signal-integrity-multi.js';
 import { button, node } from './signal-integrity-screen.js';
 import { createSignalDownloads } from './si-export.js';
 import { downloadResult } from './result-export.js';
+import { describeElement } from './si-ladder.js';
 import { boardSpiceDeck } from './si-board-spice.js';
 
 const SOURCE_COLORS = ['#64b3ff', '#f6c976', '#c99fff', '#84d887', '#ff979a', '#9db6c7'];
@@ -37,7 +38,11 @@ export function boardFilterNotes(receiver, baseline) {
       (component.value_pF > 0 ? fmt(component.value_pF, 'pF') : '未装') +
       ' · 信号焊盘 ' + component.pad + ' → 参考焊盘 ' + component.ground_pad);
   }
-  if (baseline) notes.push(series ? '未滤波基线短接串联电阻，无附加并联电容。' : '未滤波基线无附加并联电容。');
+  if (receiver.ladder?.length) {
+    notes.push('外接电路从 ' + receiver.port.end + ' 到输入电容，测量末端电压。');
+    receiver.ladder.forEach((part, i) => notes.push((i + 1) + '. ' + describeElement(part)));
+    notes.push('基线移除外接电路、短接板上串阻并去掉附加并联电容。');
+  } else if (baseline) notes.push(series ? '未滤波基线短接串联电阻，无附加并联电容。' : '未滤波基线无附加并联电容。');
   return notes;
 }
 
@@ -68,6 +73,60 @@ export function boardReceiverChart(row, baseline, partial = false) {
   for (const [key] of components) chart[key] = onAxis(row.time_ns, row[key]);
   const series = [WAVE_SERIES[0], ...(baseline ? [BASELINE_SERIES] : []), ...components, ...extra];
   return { chart, extra, series };
+}
+
+function spectrumPanel(s, index, partial) {
+  if (!s.available) return node('p', '频谱不可用 · ' + s.reason, 'si-help');
+  const panel = node('details', null, 'si-chain si-spectrum');
+  const peak = '最强频点 ' + fmt(s.dominant_kHz, 'kHz', 6) + ' · ' + fmt(s.dominant_mV, 'mV', 6);
+  panel.append(node('summary', (partial ? '已知项频谱' : '受扰端频谱') + ' · ' + peak));
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 500 100');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', '有限时窗单边幅度谱，' + peak);
+  const path = document.createElementNS(svg.namespaceURI, 'path');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('vector-effect', 'non-scaling-stroke');
+  path.setAttribute('fill', 'none');
+  svg.append(path);
+  const axis = node('div', null, 'si-help si-spectrum-axis');
+  const cursor = node('p', null, 'si-help');
+  const help = '移入图中读取最近的频点。纵轴满幅 ' + fmt(s.dominant_mV, 'mV', 6);
+  const focus = Math.min(s.bandwidth_kHz, Math.max(4 * s.dominant_kHz, 16 * s.resolution_kHz));
+  const toggle = button('全频带', () => plot(end === focus ? s.bandwidth_kHz : focus));
+  toggle.hidden = focus === s.bandwidth_kHz;
+  let end;
+  function plot(max) {
+    end = max;
+    toggle.textContent = max === focus ? '查看全频带' : '放大低频段';
+    const lines = [];
+    for (const [i, f] of s.frequency_kHz.entries()) {
+      if (f > max) break;
+      lines.push('M' + (1 + 498 * f / max).toFixed(2) + ',98v-' + (95 * s.amplitude_mV[i] / s.dominant_mV).toFixed(2));
+    }
+    path.setAttribute('d', 'M1,2V98H499 ' + lines.join(' '));
+    axis.replaceChildren(...[0, .25, .5, .75, 1].map(t => node('span', fmt(max * t, 'kHz', 6))));
+    cursor.textContent = help;
+  }
+  svg.addEventListener('pointermove', event => {
+    const rect = svg.getBoundingClientRect();
+    const f = end * ((event.clientX - rect.left) / rect.width * 500 - 1) / 498;
+    let i = nearestSample(s.frequency_kHz, f);
+    if (i && s.frequency_kHz[i] > end) i--;
+    cursor.textContent = fmt(s.frequency_kHz[i], 'kHz', 6) + ' · ' + fmt(s.amplitude_mV[i], 'mV', 6);
+  });
+  svg.addEventListener('pointerleave', () => { cursor.textContent = help; });
+  plot(focus);
+  const reduced = s.frequency_kHz.length < s.bin_count ? '图和 CSV 按频段保留峰值。' : '';
+  panel.append(svg, axis, cursor, node('p', 'Hann 窗 · 频点间隔 ' + fmt(s.resolution_kHz, 'kHz', 6) +
+    ' · 单边峰值幅度。最强频点可能来自谐波或启动瞬态。' + reduced, 'si-help'));
+  panel.append(toggle, button('导出频谱 CSV', () => {
+    const data = s.frequency_kHz.map((f, i) => f + ',' + s.amplitude_mV[i]);
+    downloadResult([partial ? 'frequency_kHz,partial_amplitude_mV' : 'frequency_kHz,amplitude_mV', ...data, ''].join('\r\n'), 'text/csv;charset=utf-8',
+      'SI-RX-' + (index + 1) + (partial ? '-partial' : '') + '-spectrum.csv');
+  }));
+  return panel;
 }
 
 function table(headings, className = 'si-results-table') {
@@ -138,7 +197,16 @@ export function createBoardResults(root, { onLocate }) {
   tools.append(...windowButtons.values(), button('放大', () => zoom(1.4, 0.5)), button('缩小', () => zoom(1 / 1.4, 0.5)));
   const spice = button('导出当前通道 ngspice 网表', downloadSpice);
   spice.dataset.siSpice = '';
-  tools.append(spice);
+  const csv = button('导出波形 CSV', () => {
+    const { time_ns, total_mV, baseline_mV } = graph.chart;
+    const rows = [result.known_terms_only
+      ? 'time_ns,partial_total_mV' + (baseline_mV ? ',partial_baseline_mV' : '')
+      : 'time_ns,total_mV' + (baseline_mV ? ',baseline_mV' : '')];
+    time_ns.forEach((t, i) => rows.push([t, total_mV[i], ...(baseline_mV ? [baseline_mV[i]] : [])].join(',')));
+    downloadResult(rows.join('\r\n') + '\r\n', 'text/csv;charset=utf-8', 'SI-RX-' + (selected + 1) +
+      (result.known_terms_only ? '-partial' : '') + '.csv');
+  });
+  tools.append(csv, spice);
   const spiceHelp = node('p', null, 'si-help');
   const spiceError = node('div', null, 'si-notice');
   spiceError.dataset.tone = 'error';
@@ -162,6 +230,10 @@ export function createBoardResults(root, { onLocate }) {
     if (spice.disabled || !result) return;
     spiceError.hidden = true;
     try {
+      if (result.waveform.engine === 'ngspice') {
+        downloadResult(result.waveform.deck, 'text/plain;charset=utf-8', 'SI-board.cir');
+        return;
+      }
       const filename = 'SI-RX-' + String(selected + 1).padStart(2, '0') + '.cir';
       downloadResult(boardSpiceDeck(result, selected), 'text/plain;charset=utf-8', filename);
     } catch (error) {
@@ -194,7 +266,13 @@ export function createBoardResults(root, { onLocate }) {
   }
 
   function setWindow(mode) {
-    range = multiWindow(cfg.sources, row, mode);
+    if (result.waveform.engine === 'ngspice' && mode !== 'cycle') {
+      const { duration_ns: duration, step_ns: dt } = result.waveform;
+      const span = Math.min(duration, Math.max(duration / 50, 32 * dt));
+      const center = mode === 'sample' ? row.sample_ns : row.peak_ns;
+      const left = Math.max(0, Math.min(duration - span, center - .35 * span));
+      range = [left, left + span];
+    } else range = multiWindow(cfg.sources, row, mode);
     cursor = null;
     for (const [key, control] of windowButtons) control.setAttribute('aria-pressed', String(mode === key));
     paint();
@@ -217,7 +295,7 @@ export function createBoardResults(root, { onLocate }) {
 
   function baselineRow(index) {
     const receiver = cfg.receivers[index];
-    return receiver.series || receiver.component ? result.baseline?.receivers[index] : null;
+    return receiver.series || receiver.component || receiver.ladder?.length ? result.baseline?.receivers[index] : null;
   }
 
   function makeMatrix() {
@@ -267,6 +345,13 @@ export function createBoardResults(root, { onLocate }) {
         fmt(rx.sample_mV, 'mV'), fmt(rx.over_limit_ns, 'ns')]);
       return select;
     });
+    if (result.waveform.engine === 'ngspice') {
+      const w = result.waveform;
+      summary.replaceChildren(node('p', 'ngspice · 时窗 ' + fmt(w.duration_ns, 'ns') + ' · 最大步长 ' +
+        fmt(w.step_ns, 'ns') + ' · ' + w.raw_points.toLocaleString() +
+        ' 个求解点。按直流工作点启动，统计整个时窗。所有施扰源同时激励。', 'si-help'), grid);
+      return;
+    }
     const period = result.waveform.mixed_frequency ? '联合周期' : 'PWM 周期';
     summary.replaceChildren(node('p', period + ' ' + fmt(result.waveform.period_ns, 'ns') +
       '。峰值和超限累计按完整周期统计。选择受扰端查看详情。', 'si-help'), grid);
@@ -282,7 +367,7 @@ export function createBoardResults(root, { onLocate }) {
     graph = boardReceiverChart(row, baseline, result.omitted?.some(o => o.receiver === row.name));
     for (const [i, control] of receiverButtons.entries()) control.setAttribute('aria-pressed', String(i === index));
     receiverLabel.textContent = name + ' · 受扰端波形' + (result.known_terms_only ? '（仅已取得的耦合项）' : '');
-    canvas.setAttribute('aria-label', name + ' 的总扰动及各施扰源贡献波形');
+    canvas.setAttribute('aria-label', name + ' 的受扰波形');
     active.clear();
     legend.replaceChildren();
     for (const [key, label, color] of graph.series) {
@@ -324,10 +409,11 @@ export function createBoardResults(root, { onLocate }) {
       rowHeader(tr, source.name);
       rowValues(tr, [fmt(source.frequency_kHz, 'kHz', 8), fmt(source.peak_abs_mV, 'mV'), fmt(source.sample_mV, 'mV')]);
     }
-    detail.append(grid);
+    if (row.contributions.length) detail.append(grid);
+    if (row.spectrum) detail.append(spectrumPanel(row.spectrum, index, result.known_terms_only));
     const cautions = [...(result.waveform.warnings ?? []), ...(row.warnings ?? [])];
     if (cautions.length) detail.append(warningDetails('波形模型说明', cautions));
-    setWindow('peak');
+    setWindow(result.waveform.engine === 'ngspice' ? 'cycle' : 'peak');
   }
 
   function clear() {
@@ -380,10 +466,16 @@ export function createBoardResults(root, { onLocate }) {
     const assumptions = warnings.filter(message => !critical.has(message));
     if (assumptions.length) notes.append(warningDetails('板上提取假设与限制', assumptions));
     downloads.replaceChildren(createSignalDownloads(config, { ...data, action: 'board_transient' }));
-    spice.disabled = Boolean(data.known_terms_only || data.omitted?.length);
+    const advanced = data.waveform.engine === 'ngspice';
+    const tooLarge = advanced && !data.known_terms_only && !data.waveform.deck;
+    spice.disabled = Boolean(tooLarge || data.known_terms_only || data.omitted?.length);
+    spice.textContent = advanced ? '导出整组 ngspice 网表' : '导出当前通道 ngspice 网表';
     spiceHelp.textContent = (spice.disabled ? '当前结果存在耦合缺项，补齐后可导出。' : '') +
       '网表用于独立电路复核，需使用外部 ngspice。';
-    windowButtons.get('cycle').textContent = data.waveform.mixed_frequency ? '全联合周期' : '全周期';
+    if (tooLarge) spiceHelp.textContent = '网表超过导出上限，可缩短时窗后重算。';
+    else if (advanced && !spice.disabled) spiceHelp.textContent =
+      'CSV 为图上采样点。复算网表可用 ngspice -n -b -r trace.raw SI-board.cir';
+    windowButtons.get('cycle').textContent = advanced ? '全时窗' : data.waveform.mixed_frequency ? '全联合周期' : '全周期';
     empty.hidden = true;
     body.hidden = false;
     showReceiver(0);

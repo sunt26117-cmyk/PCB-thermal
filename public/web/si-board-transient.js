@@ -1,6 +1,8 @@
-// One board, one set of directed ports, one solve for both 1×1 and multi-source PWM.
+// One board, one set of directed ports, one solve for both 1×1 and multi-source transients.
 import { node, button } from './signal-integrity-screen.js';
-import { newSetup, newPath, bindSetup, reversePath, blankPort, receiverShunts, resistors, terminalNet,
+import { stimulusEditor } from './si-board-stimulus.js';
+import { ladderEditor } from './si-ladder.js';
+import { needsSpice, newSetup, newPath, bindSetup, reversePath, blankPort, receiverShunts, resistors, terminalNet,
   transientConfig, SOURCE, RECEIVER, SETTINGS, FIELDS } from './si-board-setup.js';
 import { createBoardResults } from './si-board-results.js';
 
@@ -421,20 +423,44 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     const conditions = node('details', null, 'si-tr-conditions');
     const summary = node('summary');
     const update = () => {
-      summary.textContent = source ? 'PWM 激励 · ' + row.swing_V + ' V / ' + row.current_A + ' A · ' + row.phase_deg + '°'
+      summary.textContent = row.stimulus ? '自定义激励 · 电压与电流'
+        : source ? 'PWM 激励 · ' + row.swing_V + ' V / ' + row.current_A + ' A · ' + row.phase_deg + '°'
         : '接收工况 · ' + row.receiver_ohm + ' Ω / ' + row.input_pF + ' pF';
     };
     update();
     conditions.oninput = update;
-    conditions.append(summary, block('si-fields', ...(source ? SOURCE : RECEIVER).map(k => number(row, k))));
+    conditions.append(summary);
+    if (source) conditions.append(stimulusEditor(row, invalidate, render));
+    if (!row.stimulus) conditions.append(block('si-fields', ...(source ? SOURCE : RECEIVER).map(k => number(row, k))));
     const group = block('si-panel si-tr-' + role, head, tabs, netField(role), paths, conditions);
     if (!source && row.name && setup.reference) {
       group.insertBefore(seriesPanel(row), paths);
       if (!row.series || row.series.other_net) group.append(componentPanel(row));
     }
+    if (!source) group.append(ladderEditor(row, (rebuild = true) => {
+      invalidate();
+      if (rebuild) render();
+    }));
     return group;
   }
+  function simulation() {
+    const forced = needsSpice(setup);
+    const engine = select([['auto', forced ? '自动 · ngspice' : '自动 · PWM 快速解析'],
+      ['ngspice', 'ngspice · 指定时长']], setup.engine, value => {
+      setup.engine = value;
+      invalidate();
+      render();
+    });
+    engine.dataset.siEngine = '';
+    const box = block('si-tr-clock', field('瞬态求解器', engine));
+    if (forced || setup.engine === 'ngspice') {
+      box.append(block('si-fields', number(setup, 'duration_ns'), number(setup, 'step_ns')),
+        node('p', '按初始直流工作点启动，统计整个时窗。自定义激励或外接电路自动使用 ngspice。', 'si-help'));
+    }
+    return box;
+  }
   function render() {
+    const ladderOpen = fields.querySelector('.si-ladder')?.open ?? false;
     const open = [...fields.querySelectorAll('.si-tr-conditions')].map(d => d.open);
     const nets = node('datalist');
     nets.id = 'si-tr-nets';
@@ -450,9 +476,11 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       block('si-fields', ...SETTINGS.slice(2).map(key => number(setup, key))),
       node('p', '参考脚连接到同侧端口。按所选高度在板外直连，回流从出口参考脚流向入口参考脚。不同地网不能直接合并。', 'si-help'));
     fields.replaceChildren(nets, block('si-panel', netField('reference'),
-      block('si-fields', number(setup, 'frequency_kHz'), number(setup, 'er')), settings,
-      node('p', 'PWM 与接收端初值仅作示例。请展开下方工况，填入实际电流、边沿和负载。', 'si-help')),
+      block('si-fields', ...(!setup.sources.every(row => row.stimulus) ? [number(setup, 'frequency_kHz')] : []),
+        number(setup, 'er')), settings, simulation(),
+      node('p', '展开施扰端激励可切换波形或导入 CSV。请核对初值与实际负载。', 'si-help')),
       ...roles.map(pathPanel));
+    fields.querySelector('.si-ladder').open = ladderOpen;
     fields.querySelectorAll('.si-tr-conditions').forEach((d, i) => { d.open = open[i] ?? false; });
     if (![...fields.querySelectorAll('[data-target]')].some(b => b.dataset.target === target)) target = 'sources.name';
     updateTarget();
@@ -465,6 +493,12 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       value || !board?.nets?.length;
     show.disabled = value;
   }
+  // Invalid numeric controls inside collapsed editors must be reachable.
+  form.addEventListener('invalid', event => {
+    for (let el = event.target; el && el !== form; el = el.parentElement) {
+      if (el.tagName === 'DETAILS') el.open = true;
+    }
+  }, true);
   partial.el.onchange = invalidate;
   form.onsubmit = event => {
     event.preventDefault();

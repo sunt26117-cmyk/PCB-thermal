@@ -10,7 +10,8 @@ BLDC PCB Thermal CAE 1.0.0 · Windows x64
 BLDC_PCB_Thermal_v1.0.exe --browser
 
 如需在无网机器上从源码构建，请在 Windows x64、相同 Python 版本的联网机器运行：
-python -m pip download -r requirements.txt -d wheelhouse
+python -m pip download -r requirements.txt zstandard==0.23.0 -d wheelhouse
+Invoke-WebRequest https://conda.anaconda.org/conda-forge/win-64/ngspice-exe-41-h295a5eb_0.conda -OutFile .\wheelhouse\ngspice-exe-41-h295a5eb_0.conda
 
 复制 wheelhouse 到套件，在 PowerShell 中设置环境并运行打包：
 $env:PIP_NO_INDEX = '1'
@@ -20,6 +21,12 @@ $env:PIP_FIND_LINKS = (Resolve-Path .\wheelhouse).Path
 Windows x64 默认安装 Intel MKL Pardiso。启动时按进程亲和性、物理核心数和线程设置取小值，最多 8 线程。
 PCB_THERMAL_CPU_THREADS 可进一步限制线程。设置 PCB_THERMAL_DISABLE_PARDISO=1 可强制使用 SuperLU。
 热矩阵首次直接分解从 15,000 个未知量起尝试 Pardiso。小矩阵、非对称矩阵或加速校验失败时使用 SuperLU。
+
+板图瞬态的自定义激励、频谱和外接电路需要 ngspice 控制台及 Visual C++ x64 运行库。
+build_exe.bat 校验安装包、程序和许可证的 SHA-256 后再打包。wheelhouse 优先于在线下载。
+源码直接启动可先设置 PCB_THERMAL_NGSPICE 为可信 ngspice_con.exe 的绝对路径，
+也可在构建后使用 run_native.bat 自动读取 .venv\ngspice。普通 PWM 解析模式无需 ngspice。
+该脚本生成桌面基础包。含原生 AMGCL、STEP、cuDSS 的完整包另按仓库 windows-full.yml 构建。
 
 3. 运行状态
 主进程和求解进程内存显示在顶部状态栏。停止计算会回收活动求解进程。

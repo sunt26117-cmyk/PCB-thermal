@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readStimulus, validateStimulus } from './si-board-stimulus.js';
+
+const dc = { kind: 'dc', value: '0' };
+const csv = { kind: 'pwl', text: '', timeUnit: 'ns', valueUnit: 'V', timeColumn: 1, valueColumn: 2,
+  relative: false, skipLines: 0 };
+const read = (voltage: object, current = dc) => readStimulus({ voltage, current });
+
+test('reads independent voltage and current columns in scope CSV with explicit units and origin', () => {
+  const text = 'Rigol export\r\n"Time (us)",Ch1[mV],Ch2[mA]\r\n-0.5,2e3,-200\r\n0,0,400\r\n1,500,0';
+  const v = { ...csv, text, timeUnit: 'µs', valueUnit: 'mV', skipLines: 1 };
+  const i = { ...v, valueColumn: '3', valueUnit: 'mA', relative: true };
+  const output = readStimulus({ voltage: v, current: i });
+  assert.deepEqual(output.voltage, { kind: 'pwl', points: [[-500, 2], [0, 0], [1000, .5]] });
+  assert.deepEqual(output.current, { kind: 'pwl', points: [[0, -.2], [500, .4], [1500, 0]] });
+  assert.deepEqual(output, readStimulus(output));
+  assert.equal(v.text, text);
+});
+
+test('reads two-column tab, semicolon and whitespace recordings and accepts editable drafts', () => {
+  for (const separator of ['\t', ';', ' ']) {
+    const text = [[0, 1], [10, -2.3]].map(p => p.join(separator)).join('\n');
+    assert.deepEqual(read({ ...csv, text }).voltage.points, [[0, 1], [10, -2.3]]);
+  }
+  validateStimulus({ voltage: csv, current: dc });
+  validateStimulus({ voltage: { ...dc, value: '' }, current: dc });
+  assert.throws(() => read(csv));
+  assert.throws(() => read({ ...dc, value: '' }));
+});
+
+test('reads numeric generator settings and rejects invalid or out-of-range values', () => {
+  const sine = { kind: 'sine', amplitude: '2.4', offset: '-1e-2', frequency_kHz: '60', phase_deg: '-90' };
+  for (const kind of ['sine', 'triangle', 'sawtooth']) {
+    const s = kind === 'sawtooth' ? { ...sine, kind, reset_pct: '4' } : { ...sine, kind };
+    assert.deepEqual(read(s).voltage, { kind, amplitude: 2.4, offset: -.01, frequency_kHz: 60, phase_deg: -90,
+      ...(kind === 'sawtooth' ? { reset_pct: 4 } : {}) });
+  }
+  const noise = { kind: 'noise', seed: 42, interval_ns: 25, amplitude: .4, offset: -.1 };
+  assert.deepEqual(read(noise).voltage, noise);
+  for (const bad of [{ ...noise, seed: .1 }, { ...noise, interval_ns: 0 }, { ...sine, amplitude: -1 },
+    { ...sine, offset: 1e5 }, { ...sine, kind: 'arbitrary_code' }, { ...dc, value: true },
+    { ...dc, value: '0xa' }, { ...dc, value: '1e999' }]) assert.throws(() => read(bad));
+});
+
+test('reports invalid records, repeated times, unit mismatches and oversized captures', () => {
+  for (const props of [
+    { text: '0,1\n0,4' }, { text: '0,1\n-1,2' }, { text: '0,1\n1,' }, { text: '0,Inf\n2,4' },
+    { text: 'nan,nan\n0,0\n1,1' }, { text: 't (s),y (A)\n0,0\n1,2' },
+    { text: '0,1\n2,4', valueColumn: 1 }, { text: '0,1\n2,4', valueColumn: 3 },
+    { text: 'x'.repeat(256 * 1024 + 1) }, { text: Array.from({length: 8193}, (_, i) => i + ',0').join('\n') },
+    { text: '0,1\n2,.4', timeUnit: 'constructor' },
+    { points: [[0, 1], [1, Infinity]] },
+  ]) assert.throws(() => read({ ...csv, ...props }));
+});
+
+test('independent PWM accepts signed levels and rejects overlapping ramps', () => {
+  const pwm = { kind: 'pwm', frequency_kHz: 1000, duty_pct: 30, low: -2, high: 3, rise_ns: 20, fall_ns: 50, phase_deg: -90 };
+  assert.deepEqual(read(pwm).voltage, pwm);
+  assert.throws(() => read({ ...pwm, rise_ns: 301 }), /边沿/);
+  assert.throws(() => read({ ...pwm, fall_ns: 701 }), /边沿/);
+});

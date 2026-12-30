@@ -56,6 +56,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip list --path windows-full/cad --format=freeze | Set-Content -Encoding utf8 windows-full/evidence/cad-packages.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify pinned ngspice console and real board transient
+        shell: pwsh
+        run: |
+          python -m pip install zstandard==0.23.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python desktop/fetch_ngspice.py windows-full/ngspice
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = (Resolve-Path windows-full/ngspice).Path
+          "PCB_THERMAL_NGSPICE_ROOT=$root" >> $env:GITHUB_ENV
+          $env:PCB_THERMAL_NGSPICE = Join-Path $root ngspice_con.exe
+          npm run test:si-spice -- --bldc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and exercise the native CPU libraries
         shell: cmd
         working-directory: desktop/amgcl
@@ -110,6 +122,8 @@ jobs:
           exe = root / 'release' / 'BLDC_PCB_Thermal_v1.0.exe'
           contents = {name.replace('\\', '/').lower() for name in CArchiveReader(str(exe)).toc}
           required = {
+              'ngspice/ngspice_con.exe',
+              'licenses/ngspice/copying',
               'amgcl/amg_cpu.dll',
               'amgcl/raster_cpu.dll',
               'cad/ocp/ocp.cp312-win_amd64.pyd',

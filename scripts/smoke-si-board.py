@@ -60,7 +60,115 @@ def check_spice_download(page, spice_dir, filename, result, ngspice):
 
 
 
-def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None):
+def check_advanced(page, run, screenshots, spice_dir):
+    # Isolate the virtual ladder at B's outlet so that the baseline measures
+    # precisely the effect of the ordered R and C added in the editor.
+    page.select_option('[data-component="shunt"]', '')
+    source = page.locator('.si-tr-sources .si-tr-conditions')
+    source.locator('summary').click()
+    source.locator('[data-stimulus-mode]').select_option('custom')
+    source.locator('[data-stimulus-channel="voltage"]').select_option('pwl')
+    csv = 'Time(ns),Probe(mV)\n0,0\n12,0\n32,5000\n312,5000\n332,0\n980,0'
+    source.get_by_label('原始幅值单位').select_option('mV')
+    source.locator('input[type=file]').set_input_files(
+        {'name': 'scope-voltage.csv', 'mimeType': 'text/csv', 'buffer': csv.encode()})
+    source.get_by_text('6 点 · 0 至 980 ns').wait_for()
+    source.locator('[data-stimulus-channel="current"]').select_option('sine')
+    source.locator('[data-stimulus-field="frequency_kHz"]').fill('2000')
+    source.locator('[data-stimulus-field="amplitude"]').fill('0.4')
+    source.locator('summary').click()
+    ladder = page.locator('.si-ladder')
+    ladder.locator('summary').click()
+    ladder.locator('[data-add-part="R"]').click()
+    ladder.locator('[data-ladder-field="ohm"]').fill('220')
+    ladder.locator('[data-add-part="C"]').click()
+    ladder.locator('[data-ladder-field="pF"]').fill('330')
+    page.fill('[data-setting="duration_ns"]', '1000')
+    page.fill('[data-setting="step_ns"]', '1')
+    assert page.input_value('[data-si-engine]') == 'auto'
+    if screenshots:
+        page.screenshot(path=screenshots / 'advanced-ports.png')
+
+    cfg, result = run()
+    assert cfg['engine'] == 'ngspice' and not cfg['periodic']
+    stimulus = cfg['sources'][0]['stimulus']
+    assert stimulus['voltage']['points'] == [[0, 0], [12, 0], [32, 5], [312, 5], [332, 0], [980, 0]]
+    assert stimulus['current']['kind'] == 'sine' and stimulus['current']['amplitude'] == .4
+    r, c = cfg['receivers'][0]['ladder']
+    assert (r['kind'], r['connection'], r['ohm']) == ('R', 'series', 220)
+    assert (c['kind'], c['connection'], c['pF']) == ('C', 'shunt', 330)
+    wave = result['waveform']
+    assert wave['engine'] == 'ngspice' and wave['raw_points'] > 20 and wave['duration_ns'] == 1000
+    active, baseline = [result[key]['receivers'][0] for key in ('waveform', 'baseline')]
+    for row in (active, baseline):
+        assert row['time_ns'][0] == 0 and row['time_ns'][-1] == 1000
+        assert len(row['time_ns']) == len(row['total_mV']) and all(map(math.isfinite, row['total_mV']))
+    assert 0 < active['peak_abs_mV'] < baseline['peak_abs_mV']
+    view = page.locator('.si-board-results:visible')
+    assert view.locator('canvas').is_visible() and view.get_by_text('滤波对照', exact=True).is_visible()
+    baseline_toggle = view.get_by_label('未滤波基线', exact=True)
+    assert baseline_toggle.is_checked()
+    baseline_toggle.uncheck()
+    baseline_toggle.check()
+    with page.expect_download() as pending:
+        view.get_by_role('button', name='导出波形 CSV').click()
+    download = pending.value
+    lines = download.path().read_text(encoding='utf-8-sig').splitlines()
+    assert lines[0] == 'time_ns,total_mV,baseline_mV'
+    samples = [[float(value) for value in line.split(',')] for line in lines[1:]]
+    assert [sample[0] for sample in samples] == active['time_ns']
+    assert math.isclose(max(abs(sample[1]) for sample in samples), active['peak_abs_mV'])
+    assert math.isclose(max(abs(sample[2]) for sample in samples), baseline['peak_abs_mV'])
+    spectrum = active['spectrum']
+    assert spectrum['available'] and spectrum['dominant_mV'] > 0
+    view.locator('.si-spectrum summary').click()
+    chart = view.locator('.si-spectrum svg')
+    chart.hover()
+    assert 'mV' in view.locator('.si-spectrum p').first.inner_text()
+    view.get_by_role('button', name='查看全频带').click()
+    view.get_by_role('button', name='放大低频段').click()
+    with page.expect_download() as pending:
+        view.get_by_role('button', name='导出频谱 CSV').click()
+    lines = pending.value.path().read_text(encoding='utf-8-sig').splitlines()
+    assert lines[0] == 'frequency_kHz,amplitude_mV'
+    pairs = [tuple(map(float, line.split(','))) for line in lines[1:]]
+    assert pairs == list(zip(spectrum['frequency_kHz'], spectrum['amplitude_mV']))
+    assert (spectrum['dominant_kHz'], spectrum['dominant_mV']) in pairs
+    with page.expect_download() as pending:
+        view.locator('[data-si-spice]').click()
+    download = pending.value
+    assert download.suggested_filename == 'SI-board.cir'
+    assert download.path().read_text(encoding='utf-8-sig') == wave['deck']
+    if spice_dir:
+        download.save_as(spice_dir / 'advanced.cir')
+    if screenshots:
+        baseline_toggle.scroll_into_view_if_needed()
+        page.screenshot(path=screenshots / 'advanced-result.png')
+
+    view.locator('.si-grid-cell').first.click()
+    draft = page.evaluate('panel.getDraft()')
+    page.evaluate('saved => panel.restoreDraft(saved)', draft)
+    page.wait_for_selector('#si-transient-run:enabled')
+    saved = page.evaluate('panel.getDraft().board.transient')
+    assert saved == draft['board']['transient']
+    assert saved['sources'][0]['stimulus']['voltage']['text'] == csv
+    assert not page.locator('.si-tr-submit input').last.is_checked()
+    if source.get_attribute('open') is None:
+        source.locator('summary').click()
+    assert source.locator('textarea').input_value() == csv
+    assert source.locator('[data-stimulus-channel="current"]').input_value() == 'sine'
+    if ladder.get_attribute('open') is None:
+        ladder.locator('summary').click()
+    assert ladder.locator('[data-ladder-field="ohm"]').input_value() == '220'
+    assert ladder.locator('[data-ladder-field="pF"]').input_value() == '330'
+    restored_cfg, restored = run()
+    assert restored_cfg == cfg
+    assert math.isclose(restored['waveform']['receivers'][0]['peak_abs_mV'], active['peak_abs_mV'], rel_tol=1e-9)
+    print('PASS board UI, measured voltage CSV, sinusoidal current, virtual RC, ngspice, baseline and draft re-run;',
+          'peak mV', active['peak_abs_mV'], 'baseline mV', baseline['peak_abs_mV'])
+
+
+def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False):
     if bldc:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -132,7 +240,7 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None):
                                 ('receivers', ('P1_1', 'P5_1', 'C11_1', 'C6_1'))]:
             for key, value in zip(('start', 'end', 'ref_start', 'ref_end'), terminals):
                 page.select_option(f'[data-pad="{role}.{key}"]', value)
-            box = page.locator(f'.si-tr-{role} details')
+            box = page.locator(f'.si-tr-{role} .si-tr-conditions')
             box.locator('summary').click()
             for key, value in cfg[role][0].items():
                 if key not in ('name', 'port'):
@@ -182,6 +290,11 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None):
         page.wait_for_selector('.si-board-results .si-grid-cell', timeout=30000)
         assert calls[-1][0]['action'] == 'board_transient'
         return calls[-1]
+
+    if advanced:
+        check_advanced(page, run, screenshots, spice_dir)
+        assert not failures, failures
+        return
 
     cfg, result = run()
     assert cfg['receivers'][0]['component']['pad'] == 'C7_1'
@@ -252,7 +365,9 @@ if __name__ == '__main__':
     parser.add_argument('--screenshots', type=Path)
     parser.add_argument('--ngspice', help='Optional external ngspice executable to compare peak and sample')
     parser.add_argument('--spice-dir', type=Path, help='Save the checked ngspice download to this directory')
-    parser.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
+    scenario.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
     args = parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
@@ -262,7 +377,7 @@ if __name__ == '__main__':
         browser = pw.chromium.launch(**(dict(executable_path=args.browser) if args.browser else dict(channel='msedge')))
         page = browser.new_page(viewport=dict(width=1366, height=850))
         try:
-            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice)
+            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice, args.advanced)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

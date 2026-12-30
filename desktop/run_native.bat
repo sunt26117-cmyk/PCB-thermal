@@ -13,6 +13,7 @@ if errorlevel 1 (
     ".venv\Scripts\python.exe" -m pip install -r requirements.txt
     if errorlevel 1 goto fail
 )
+if not defined PCB_THERMAL_NGSPICE if exist ".venv\ngspice\ngspice_con.exe" set "PCB_THERMAL_NGSPICE=%CD%\.venv\ngspice\ngspice_con.exe"
 ".venv\Scripts\python.exe" app_desktop.py %*
 if errorlevel 1 goto fail
 exit /b 0

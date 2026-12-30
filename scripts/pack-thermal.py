@@ -25,7 +25,7 @@ def check_kit(root):
     """Compare a fresh desktop source kit against the actual desktop runtime."""
     name = 'BLDC_PCB_Thermal_Windows_EXE_Kit'
     paths = {'solver/' + key: file for key, file in runtime_files(root / 'solver')}
-    for key in ('app_desktop.py', 'amgx_runtime.py', 'runtime_status.py', 'project_library.py',
+    for key in ('app_desktop.py', 'fetch_ngspice.py', 'amgx_runtime.py', 'runtime_status.py', 'project_library.py',
                 'BLDC_PCB_Thermal.spec', 'amgcl/amg_cpu.cpp', 'amgcl/amg_cpu.h', 'amgcl/raster_cpu.cpp'):
         paths[key] = root / 'desktop' / key
     for key in ('public/index.html', 'public/bridge.js'):

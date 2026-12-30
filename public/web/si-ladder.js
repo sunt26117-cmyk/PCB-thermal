@@ -1,0 +1,136 @@
+// Ordered, virtual components between the selected board outlet and Cin.
+// Numeric fields only. Never accept user-provided SPICE statements.
+import { node, button } from './signal-integrity-screen.js';
+
+const types = {
+  R: ['电阻', 'series', 'ohm'],
+  L: ['电感', 'series', 'nH', 'dcr_ohm'],
+  C: ['电容', 'shunt', 'pF', 'esr_ohm', 'esl_nH'],
+  FB: ['磁珠', 'series', 'nH', 'ohm', 'dcr_ohm'],
+  TVS: ['单向 TVS', 'shunt', 'bv_V', 'rs_ohm', 'pF'],
+};
+const params = {
+  ohm: ['电阻', 'Ω', 100, 1e-4, 1e9],
+  nH: ['电感', 'nH', 100, .001, 1e9],
+  dcr_ohm: ['直流电阻', 'Ω', .05, 0, 1e6],
+  pF: ['电容', 'pF', 1000, 1e-5, 1e9],
+  esr_ohm: ['ESR', 'Ω', .01, 0, 1e6],
+  esl_nH: ['ESL', 'nH', 1, 0, 1e6],
+  bv_V: ['击穿电压', 'V', 5.6, .1, 1e5],
+  rs_ohm: ['串联电阻', 'Ω', .5, 1e-4, 1e6],
+};
+function spec(kind, key) {
+  if (kind === 'FB' && key === 'ohm') return ['并联损耗电阻', 'Ω', 600, 1e-4, 1e9];
+  if (kind === 'TVS' && key === 'pF') return ['结电容', 'pF', 30, 0, 1e9];
+  return params[key];
+}
+export function newElement(kind) {
+  const [, connection, ...keys] = types[kind];
+  return { kind, connection, ...Object.fromEntries(keys.map(key => [key, spec(kind, key)[2]])) };
+}
+
+export function readLadder(items, draft = false) {
+  if (!Array.isArray(items) || items.length > 12) throw Error('接收端外接电路最多允许 12 个元件');
+  return items.map((item, index) => {
+    const { kind, connection } = item ?? {};
+    if (typeof kind !== 'string' || !Object.hasOwn(types, kind) ||
+        !['series', 'shunt'].includes(connection) || (kind === 'TVS' && connection !== 'shunt'))
+      throw Error('外接电路的元件或连接方式无效');
+    const part = { kind, connection };
+    for (const key of types[kind].slice(2)) {
+      const [name, unit, , min, max] = spec(kind, key);
+      const raw = item[key];
+      if (!Number.isFinite(raw) && !(typeof raw === 'string' && raw.length < 64))
+        throw Error('外接电路缺少有效参数');
+      if (!draft && (!String(raw).trim() || !(Number(raw) >= min && Number(raw) <= max)))
+        throw Error('外接元件 ' + (index + 1) + ' · ' + name + ' 应为 ' + min + ' 至 ' + max + ' ' + unit);
+      part[key] = draft ? raw : Number(raw);
+    }
+    return part;
+  });
+}
+
+export function describeElement(part) {
+  const [name, , ...keys] = types[part.kind];
+  const values = keys.map(k => {
+    const [title, unit] = spec(part.kind, k);
+    return title + ' ' + part[k] + ' ' + unit;
+  });
+  return (part.connection === 'series' ? '串联' : '并联') + name + ' · ' + values.join(' / ');
+}
+
+export function ladderEditor(row, change) {
+  const box = node('details', null, 'si-ladder');
+  const parts = row.ladder ?? [];
+  const update = () => { row.ladder = parts; change(); };
+  box.append(node('summary', '接收端外接电路' + (parts.length ? ' · ' + parts.length + ' 件' : ' · 可选')));
+  const end = row.port.end || '出口焊盘';
+  box.append(node('p', '从 ' + end + ' 起按顺序连接，支路接出口参考脚。测点与输入电容位于末端。外接元件不改变板图。', 'si-help'));
+  if (parts.length) {
+    const flow = node('div', null, 'si-ladder-flow');
+    flow.append(node('span', end));
+    for (const [i, part] of parts.entries()) {
+      const chip = node('span', (part.connection === 'series' ? '→ ' : '↓ ') + part.kind + (i + 1));
+      chip.title = describeElement(part);
+      flow.append(chip);
+    }
+    flow.append(node('span', '→ 测点'));
+    box.append(flow);
+  }
+  parts.forEach((part, index) => {
+    const { kind } = part;
+    const group = node('div', null, 'si-ladder-item');
+    const header = node('div', null, 'si-control-group');
+    const mode = node('select');
+    mode.setAttribute('aria-label', '元件 ' + (index + 1) + ' 连接方式');
+    mode.append(new Option('串联', 'series'), new Option('并到参考脚', 'shunt'));
+    mode.value = part.connection;
+    mode.disabled = kind === 'TVS';
+    mode.onchange = () => { part.connection = mode.value; update(); };
+    header.append(node('strong', kind + (index + 1)), mode);
+    for (const dir of [-1, 1]) {
+      const to = index + dir;
+      const move = button(dir < 0 ? '↑' : '↓', () => {
+        [parts[index], parts[to]] = [parts[to], parts[index]];
+        update();
+      });
+      move.disabled = !parts[to];
+      move.title = dir < 0 ? '前移' : '后移';
+      header.append(move);
+    }
+    header.append(button('移除', () => { parts.splice(index, 1); update(); }));
+    const fields = node('div', null, 'si-fields');
+    for (const key of types[kind].slice(2)) {
+      const [name, unit, , min, max] = spec(kind, key);
+      const item = node('label', null, 'si-field');
+      const input = node('input');
+      input.type = 'number';
+      input.step = 'any';
+      input.value = part[key];
+      input.min = min;
+      input.max = max;
+      input.required = true;
+      input.dataset.ladderField = key;
+      input.oninput = () => {
+        part[key] = input.value;
+        box.querySelector('.si-ladder-flow').children[index + 1].title = describeElement(part);
+        change(false);
+      };
+      item.append(node('span', name + ' (' + unit + ')'), input);
+      fields.append(item);
+    }
+    group.append(header, fields);
+    if (kind === 'FB') group.append(node('p', '磁珠按直流电阻串联并联 RL 支路估算，参数需按阻抗曲线拟合。', 'si-help'));
+    if (kind === 'TVS') group.append(node('p', '阴极接信号，阳极接参考。仅估算钳位，不能判断器件浪涌耐量。', 'si-help'));
+    box.append(group);
+  });
+  const add = node('div', null, 'si-control-group');
+  for (const [kind, [label]] of Object.entries(types)) {
+    const btn = button('＋' + label, () => { parts.push(newElement(kind)); update(); });
+    btn.dataset.addPart = kind;
+    btn.disabled = parts.length >= 12;
+    add.append(btn);
+  }
+  box.append(add, node('p', '元件初值仅供试算。并联电阻可作端接。对照组移除外接电路，短接板上串阻、移除板上外加电容。', 'si-help'));
+  return box;
+}

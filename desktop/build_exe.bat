@@ -10,6 +10,15 @@ if not exist ".venv\Scripts\python.exe" (
 )
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto fail
+".venv\Scripts\python.exe" -m pip install zstandard==0.23.0
+if errorlevel 1 goto fail
+set "PCB_THERMAL_NGSPICE_ROOT=%CD%\.venv\ngspice"
+if exist "wheelhouse\ngspice-exe-41-h295a5eb_0.conda" (
+    ".venv\Scripts\python.exe" fetch_ngspice.py "%PCB_THERMAL_NGSPICE_ROOT%" --archive "wheelhouse\ngspice-exe-41-h295a5eb_0.conda"
+) else (
+    ".venv\Scripts\python.exe" fetch_ngspice.py "%PCB_THERMAL_NGSPICE_ROOT%"
+)
+if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m PyInstaller --clean --noconfirm BLDC_PCB_Thermal.spec
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" verify_manifest.py "dist\BLDC_PCB_Thermal_v1.0.exe"

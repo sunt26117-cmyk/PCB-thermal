@@ -204,3 +204,46 @@ test('an actual series bridge connects opposite pad nets, reverses both sides an
   assert.throws(make, /独立铜网/);
   assert.throws(() => transientConfig({ ...setup, closure_mm: 7 }, board, true), /闭合高度/);
 });
+
+test('board custom drive and external circuit survive draft restore and switch to a finite transient', () => {
+  const { board, setup } = fixture();
+  const stimulus = {
+    voltage: { kind: 'pwl', points: [[0, 0], [10, 5], [45, 5], [60, 0]] },
+    current: { kind: 'sine', frequency_kHz: '500', amplitude: '0.1', offset: '0', phase_deg: '10' },
+  };
+  const ladder = [{ kind: 'R', connection: 'series', ohm: '50' },
+    { kind: 'C', connection: 'shunt', pF: '100', esr_ohm: '.02', esl_nH: '1' }];
+  Object.assign(setup.sources[0], { stimulus });
+  Object.assign(setup.receivers[0], { ladder });
+  const saved = { ...setup, duration_ns: '4000', step_ns: '1' };
+  const { setup: bound, lost } = bindSetup(JSON.parse(JSON.stringify(saved)), board);
+  assert.equal(lost, false);
+  const cfg = transientConfig(bound, board, true);
+  assert.equal(cfg.periodic, false);
+  assert.equal(cfg.engine, 'ngspice');
+  assert.equal(cfg.duration_ns, 4000);
+  assert.equal(cfg.step_ns, 1);
+  assert.equal(cfg.sources[0].stimulus.current.frequency_kHz, 500);
+  assert.equal(cfg.sources[0].swing_V, undefined);
+  const independent = transientConfig({ ...bound, sources: bound.sources.slice(0, 1), frequency_kHz: '' }, board, true);
+  assert.equal(independent.frequency_kHz, undefined);
+  assert.equal(cfg.sources[1].phase_deg, 90);
+  assert.equal(cfg.receivers[0].ladder[1].esr_ohm, .02);
+  assert.throws(() => transientConfig(bound, board, false), /确认/);
+  assert.throws(() => transientConfig({ ...bound, step_ns: '.001' }, board, true), /50 万/);
+  assert.throws(() => transientConfig({ ...bound, step_ns: '5000' }, board, true), /最大步长/);
+});
+
+test('board engine selection and external component validation do not affect legacy PWM jobs', () => {
+  const { board, setup } = fixture();
+  assert.equal(transientConfig({ ...setup, engine: 'ngspice' }, board, true).periodic, false);
+  assert.equal(transientConfig(setup, board, true).periodic, true);
+  const resistor = { kind: 'R', connection: 'series', ohm: '120' };
+  const receiver = setup.receivers[0];
+  const run = (ladder: object[]) => transientConfig({ ...setup, receivers: [{ ...receiver, ladder }] }, board, true);
+  assert.equal(run([resistor]).engine, 'ngspice');
+  for (const item of [{ ...resistor, ohm: '0' }, { ...resistor, ohm: '-5' }, { ...resistor, ohm: 'Infinity' },
+    { ...resistor, kind: 'TVS' }, { ...resistor, kind: 'constructor' }, { ...resistor, connection: 'float' }])
+    assert.throws(() => run([item]), /外接/);
+  assert.throws(() => run(Array(13).fill(resistor)), /12/);
+});

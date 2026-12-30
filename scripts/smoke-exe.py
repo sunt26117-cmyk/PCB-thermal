@@ -69,6 +69,28 @@ def bldc_si(base, headers):
     assert min(values) < loop['mutual_nH'] < max(values)
     print('BLDC W -> W_AD (nH)', loop['mutual_nH'], 'range', min(values), max(values), flush=True)
 
+    # Exercise the packaged console and Windows Job Object via the real server.
+    payload['signal_integrity'] = dict(
+        action='board_transient', engine='ngspice', periodic=False, confirmed=True,
+        reference='GND', er=4.2, pitch_mm=.16, mesh_mm=1., contact_mm=.35, temperature_C=55.,
+        closure_mm=1., frequency_kHz=20., duration_ns=50000., step_ns=.75,
+        sources=[dict(name='W', port=dict(start='P7_1', end='Q6_4', ref_start='P4_2', ref_end='R2_1'),
+                      swing_V=12., current_A=.08, phase_deg=0., delay_ns=3., duty_pct=50.,
+                      rise_ns=15., fall_ns=22., current_rise_ns=19., current_fall_ns=27.)],
+        receivers=[dict(name='H_A', port=dict(start='P1_1', end='P5_1', ref_start='C11_1', ref_end='C6_1'),
+                        receiver_ohm=200., input_pF=10., limit_mV=20., sample_ns=22.,
+                        series=dict(kind='R', ref='R3', pad='R3_1', other_pad='R3_2', other_net='$1N3189',
+                                    value_ohm=100.),
+                        component=dict(kind='C', ref='C6', pad='C6_2', ground_pad='C6_1', value_pF=1000.,
+                                       side='source'))])
+    si = solve(base, headers, 'run', payload, 300)[0]['signal_integrity']
+    assert not si['omitted'] and si['waveform']['engine'] == 'ngspice'
+    rx = si['waveform']['receivers'][0]
+    reference = si['baseline']['receivers'][0]['peak_abs_mV']
+    assert math.isclose(rx['peak_abs_mV'], .01613884, rel_tol=.01)
+    assert math.isclose(reference, .19230578, rel_tol=.01) and rx['spectrum']['available']
+    print('Bundled ngspice BLDC W -> H_A filtered / baseline (mV)', rx['peak_abs_mV'], reference, flush=True)
+
 
 def large_cpu_payload(archive):
     # Public 100 mm BLDC fixture. Retain the full VIN path and automatic

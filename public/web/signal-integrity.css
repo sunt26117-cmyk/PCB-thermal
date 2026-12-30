@@ -352,3 +352,20 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 @media (max-height: 660px), (max-width: 820px) {
   .si-tr-submit { position: static; }
 }
+.si-ladder, .si-ladder > .si-control-group { margin-top: 10px; }
+.si-ladder-item, .si-ladder-flow {
+  padding: 8px;
+  margin-top: 6px;
+  border: 1px solid var(--border-dark);
+  border-radius: 5px;
+}
+.si-ladder-flow { display: flex; gap: 6px; flex-wrap: wrap; color: var(--accent); font-size: 12px; overflow-wrap: anywhere; }
+.si-ladder-item select { flex: 1; min-width: 96px; }
+.si-ladder-item strong { font-size: 12px; }
+.si-tr-clock { padding-top: 8px; }
+.si-tr-clock .si-field { min-width: 0; }
+
+.si-spectrum svg { display: block; width: 100%; max-height: 160px; margin-top: 8px; color: var(--accent); }
+.si-spectrum-axis { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.si-spectrum .si-button + .si-button { margin-left: 8px; }
+@media (max-width: 640px) { .si-spectrum-axis span:nth-child(even) { display: none; } }
