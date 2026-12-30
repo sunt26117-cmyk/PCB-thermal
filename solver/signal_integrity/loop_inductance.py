@@ -28,7 +28,20 @@ def _budget(extra):
     g._check(ok and required < g.memory.limit_bytes(), "互感网格超出内存预算，请增大网格间距")
 
 
-def _selection(board, cfg, reference, label, contact):
+def _route(row, ports, reference):
+    start, end, return_start, return_end = ports[:4]
+    links = [(end, return_start), (return_end, start)]
+    if 'bridge' in row:
+        pad, other_pad = ports[4:]
+        outgoing = [("outgoing", row["net"], (start, pad)),
+                    ("outgoing_after", row["bridge"]["other_net"], (other_pad, end))]
+        links.append((pad, other_pad))
+    else:
+        outgoing = [("outgoing", row["net"], (start, end))]
+    return outgoing + [("return_path", reference, (return_start, return_end))], links
+
+
+def _selection(board, cfg, reference, label, contact, *, allow_bridge=False):
     row = cfg.get(label)
     g._check(isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip()
                                            for k in _KEYS), "每个回路须指定铜网、去程和回程的起止引脚")
@@ -36,16 +49,31 @@ def _selection(board, cfg, reference, label, contact):
     g._check(net in board["nets"] and net != reference, "去程铜网须已导通，且与参考网不同")
     layers = len(board["nets"][reference])
     g._check(len(board["nets"][net]) == layers, "铜层顺序不一致")
+    selected = {k: row[k] for k in _KEYS}
+    end_net = net
+    if "bridge" in row:
+        bridge = row["bridge"]
+        g._check(allow_bridge and isinstance(bridge, dict) and set(bridge) == {"other_net", "pad", "other_pad"}
+                 and all(isinstance(v, str) and v.strip() for v in bridge.values()),
+                 "跨网回路须先绑定并核实两端串阻")
+        end_net = bridge["other_net"]
+        g._check(end_net in board["nets"] and end_net not in (net, reference),
+                 "串阻必须跨接两个不同且独立于参考网的铜网")
+        selected["bridge"] = dict(bridge)
     ports = [g._locate(row[key], label+" "+key, board, target, contact)
-             for key, target in zip(_KEYS[1:], (net, net, reference, reference))]
-    for a, b in (ports[:2], ports[2:]):
+             for key, target in zip(_KEYS[1:], (net, end_net, reference, reference))]
+    if "bridge" in selected:
+        ports.extend(g._locate(bridge[key], label+" "+key, board, target, contact)
+                     for key, target in (("pad", net), ("other_pad", end_net)))
+    paths, links = _route(selected, ports, reference)
+    for _, _, (a, b) in paths:
         g._check(a["id"] != b["id"], "同一铜网的起止引脚不能相同")
         if a["layer"] == b["layer"] and "region" in a and "region" in b:
             g._check(not a["region"].intersects(b["region"]), "起止引脚的接触区重叠")
-    for a, b in ((ports[1], ports[2]), (ports[3], ports[0])):
+    for a, b in links:
         g._check(a["layer"] == b["layer"] and a["layer"] in (0, layers-1),
                  "假设连接的两引脚必须位于同一外层，不能推断跨层引线")
-    return {k: row[k] for k in _KEYS}, ports
+    return selected, ports
 
 
 def _deposit(grid, xy, moments, h):
@@ -179,8 +207,8 @@ def _loop(board, reference, selection, stack, pitch, shape, heights):
     sheets = {}
     vertical = []
     info = dict(row)
-    for name, net, ends in (("outgoing", row["net"], ports[:2]),
-                            ("return_path", reference, ports[2:])):
+    paths, connections = _route(row, ports, reference)
+    for name, net, ends in paths:
         for k, geom in enumerate(board["nets"][net]):
             if not geom.is_empty and k not in sheets:
                 sheets[k] = np.zeros((2, *shape))
@@ -188,7 +216,7 @@ def _loop(board, reference, selection, stack, pitch, shape, heights):
         info[name] = _path(board, net, ends, stack, pitch, sheets, vertical)
     ncu = len(stack[0])
     links = []
-    for a, b in ((ports[1], ports[2]), (ports[3], ports[0])):
+    for a, b in connections:
         k = a["layer"]
         level = ncu if k == 0 else ncu+1
         if level not in sheets:
@@ -251,7 +279,7 @@ def _kernel(shape, h, separation):
 
 
 def _axial_sweep(va, vb, heights):
-    """Move only the outer ends of the four leads on each loop.
+    """Move only the outer ends of the assumed connections on each loop.
 
     The contact positions, copper current and barrel lengths stay fixed. Each
     connection goes up and down by the same extra length, preserving closure.
@@ -353,7 +381,7 @@ def _sensitivity(coarse, fine, external, errors):
                          max_shift_nH=change)
 
 
-def estimate(d, board, cfg):
+def estimate(d, board, cfg, *, allow_bridge=False):
     """Return a JSON-safe screening estimate, or no number and an explanation."""
     notes = list(board.get("warnings", []))
     result = dict(status="unavailable", mutual_nH=None, warnings=notes,
@@ -376,9 +404,16 @@ def estimate(d, board, cfg):
         stack = g._stack(d, len(board["nets"][reference]))
         t, z, _ = stack
         heights = np.array([np.r_[z, -.5*t[0]-h, z[-1]+.5*t[-1]+h] for h in _HEIGHTS])
-        loops = [_selection(board, cfg, reference, label, contact) for label in ("source", "victim")]
+        loops = [_selection(board, cfg, reference, label, contact, allow_bridge=allow_bridge and label == "victim")
+                 for label in ("source", "victim")]
         g._check(loops[0][0]["net"] != loops[1][0]["net"], "两回路须选择不同的去程铜网")
-        if any(board.get("slots", {}).get(net) for net in (reference, *(r["net"] for r, _ in loops))):
+        used_nets = [reference, *(r["net"] for r, _ in loops)]
+        bridge = loops[1][0].get("bridge")
+        if bridge:
+            g._check(bridge["other_net"] != loops[0][0]["net"], "串阻接收侧铜网不能与施扰网相同")
+            used_nets.append(bridge["other_net"])
+            notes.append("串阻两侧各施加有向 1 A，两个焊盘按所选板外闭合高度直连。该段也参与闭合高度试算。")
+        if any(board.get("slots", {}).get(net) for net in used_nets):
             result["method"] += "，含槽壁周向及轴向电流"
             result["limitations"].append("槽壁按各层及周长分段，轴向电流元采用等面积半径。"
                                          "槽中心驱动假设引脚在该层接通整个槽沿，请核实实际接触范围。")

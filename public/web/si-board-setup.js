@@ -1,0 +1,194 @@
+// Saved drafts contain only editable inputs. Never reuse extracted data or consent.
+import { WAVE_FIELDS } from './signal-integrity-core.js';
+
+export const SOURCE = ['swing_V', 'current_A', 'rise_ns', 'fall_ns', 'current_rise_ns',
+  'current_fall_ns', 'duty_pct', 'delay_ns', 'phase_deg'];
+export const RECEIVER = ['receiver_ohm', 'input_pF', 'limit_mV', 'sample_ns'];
+export const SETTINGS = ['frequency_kHz', 'er', 'pitch_mm', 'mesh_mm', 'temperature_C', 'contact_mm', 'closure_mm'];
+export const FIELDS = new Map([...WAVE_FIELDS,
+  ['phase_deg', '相位延后', '°', 0, -360, 360],
+  ['er', '介电常数 Dk', '', '', 1, 15],
+  ['pitch_mm', '电场细网格', 'mm', 0.16, 0.10, 0.5],
+  ['mesh_mm', '回路网格', 'mm', 1, 0.25, 1.5],
+  ['contact_mm', '接触直径', 'mm', 0.35, 0.05, 5],
+  ['temperature_C', '铜温', '°C', 20, -50, 200],
+  ['closure_mm', '板外闭合高度', 'mm', 1],
+  ['value_ohm', '串联电阻', 'Ω', '', 1e-6, 1e7],
+  ['value_pF', '并联电容', 'pF', '', 1e-5, 1e7],
+].map(row => [row[0], row]));
+const defaults = keys => Object.fromEntries(keys.map(k => [k, FIELDS.get(k)[3]]));
+export const blankPort = () => ({ start: '', end: '', ref_start: '', ref_end: '' });
+export const newPath = source => ({ name: '', port: blankPort(), ...defaults(source ? SOURCE : RECEIVER) });
+export function newSetup() {
+  return { reference: '', ...defaults(SETTINGS), sources: [newPath(true)], receivers: [newPath(false)] };
+}
+
+export function reversePath(row) {
+  const { start, end, ref_start, ref_end } = row.port;
+  row.port = { start: end, end: start, ref_start: ref_end, ref_end: ref_start };
+  if (row.series) {
+    const r = row.series;
+    [row.name, r.other_net] = [r.other_net, row.name];
+    [r.pad, r.other_pad] = [r.other_pad, r.pad];
+    if (row.component) row.component.side = row.component.side === 'source' ? 'input' : 'source';
+  }
+}
+
+function twoPadParts(board, name, kind) {
+  if (!name || !board) return [];
+  const parts = new Map();
+  for (const n of board.nets) for (const pin of n.pins) {
+    const ref = pin.id.slice(0, pin.id.lastIndexOf('_'));
+    if (ref.match(/^[A-Za-z]+/)?.[0].toUpperCase() !== kind) continue;
+    if (!parts.has(ref)) parts.set(ref, []);
+    parts.get(ref).push({ net: n.name, pin });
+  }
+  const result = [];
+  for (const [ref, pins] of parts) {
+    if (pins.length !== 2) continue;
+    const a = pins.find(p => p.net === name)?.pin;
+    const b = pins.find(p => p.net !== name);
+    if (a && b && (a.layer === b.pin.layer || a.diameter || b.pin.diameter))
+      result.push({ ref, pad: a.id, other_pad: b.pin.id, other_net: b.net });
+  }
+  return result;
+}
+
+export function shunts(board, name, reference) {
+  return twoPadParts(board, name, 'C').filter(p => p.other_net === reference).map(p => ({
+    kind: 'C', ref: p.ref, pad: p.pad, ground_pad: p.other_pad, value_pF: '',
+  }));
+}
+
+export function resistors(board, name, reference) {
+  return twoPadParts(board, name, 'R').filter(p => p.other_net !== reference)
+    .map(p => ({ kind: 'R', ...p, value_ohm: '' }));
+}
+
+export function receiverShunts(board, row, reference) {
+  const first = shunts(board, row.name, reference);
+  if (!row.series) return first;
+  return [...first.map(c => ({ ...c, side: 'source' })),
+    ...shunts(board, row.series.other_net, reference).map(c => ({ ...c, side: 'input' }))];
+}
+
+export function terminalNet(row, key, reference) {
+  if (key.startsWith('ref_') || key === 'ground_pad') return reference;
+  if (row.series && (key === 'end' || key === 'other_pad' ||
+      (key === 'pad' && row.component?.side !== 'source'))) return row.series.other_net;
+  return row.name;
+}
+
+const assert = (ok, message) => { if (!ok) throw Error(message); };
+const record = v => v && typeof v === 'object' && !Array.isArray(v);
+const text = v => typeof v === 'string' && v.length <= 1024;
+const editable = (obj, keys) => keys.every(k => text(obj[k]) || Number.isFinite(obj[k]));
+export function validateSetup(s) {
+  if (s == null) return;
+  const paths = (rows, keys) => Array.isArray(rows) && rows.length >= 1 && rows.length <= 6 &&
+    rows.every(row => record(row) && text(row.name) && record(row.port) &&
+      Object.keys(blankPort()).every(k => text(row.port[k])) && editable(row, keys) &&
+      (row.series == null || (keys === RECEIVER && record(row.series) && row.series.kind === 'R' &&
+        [row.series.ref, row.series.pad, row.series.other_pad, row.series.other_net].every(text) &&
+        (row.series.virtual === undefined || typeof row.series.virtual === 'boolean') &&
+        editable(row.series, ['value_ohm']))) &&
+      (row.component == null || (keys === RECEIVER && record(row.component) && row.component.kind === 'C' &&
+        [row.component.ref, row.component.pad, row.component.ground_pad].every(text) &&
+        (row.component.virtual === undefined || typeof row.component.virtual === 'boolean') &&
+        (row.component.side === undefined || (row.series && ['input', 'source'].includes(row.component.side))) &&
+        editable(row.component, ['value_pF']))));
+  assert(record(s) && text(s.reference) && editable(s, SETTINGS) &&
+    paths(s.sources, SOURCE) && paths(s.receivers, RECEIVER), '板图瞬态的网络、端口或器件配置不完整');
+}
+
+// Resolve by verified net and pad IDs after reopening an archive. Lost terminals
+// are cleared individually. A changed ground cannot retain its previous shunts.
+export function bindSetup(saved, board) {
+  const s = newSetup();
+  let lost = false;
+  if (!saved) return { setup: s, lost };
+  validateSetup(saved);
+  const nets = new Map(board.nets.map(n => [n.name, new Set(n.pins.map(p => p.id))]));
+  const keep = (v, ok) => {
+    if (v && !ok) lost = true;
+    return ok ? v : '';
+  };
+  const copy = (row, keys) => Object.fromEntries(keys.map(k => [k, row[k]]));
+  Object.assign(s, copy(saved, SETTINGS));
+  s.reference = keep(saved.reference, nets.has(saved.reference));
+  const restore = (row, keys) => {
+    const name = keep(row.name, nets.has(row.name));
+    const out = { name, port: blankPort(), ...copy(row, keys) };
+    const r = row.series;
+    if (r) {
+      if (name && (!r.pad || nets.get(name).has(r.pad)) && (!r.other_net || nets.has(r.other_net)) &&
+          (!r.other_pad || nets.get(r.other_net)?.has(r.other_pad)) &&
+          (r.virtual || resistors(board, name, s.reference).some(item => item.ref === r.ref &&
+            item.pad === r.pad && item.other_net === r.other_net && item.other_pad === r.other_pad))) {
+        out.series = { ...copy(r, ['kind', 'ref', 'pad', 'other_pad', 'other_net', 'value_ohm']), virtual: !!r.virtual };
+      } else lost = true;
+    }
+    for (const key of Object.keys(out.port)) {
+      const net = terminalNet(out, key, s.reference);
+      out.port[key] = keep(row.port[key], nets.get(net)?.has(row.port[key]));
+    }
+    const c = row.component;
+    if (c) {
+      const where = terminalNet(row, 'pad', s.reference);
+      if (name && (!r || out.series) && s.reference && (!c.pad || nets.get(where)?.has(c.pad)) &&
+          (!c.ground_pad || nets.get(s.reference).has(c.ground_pad)) &&
+          (c.virtual || shunts(board, where, s.reference).some(item =>
+            item.ref === c.ref && item.pad === c.pad && item.ground_pad === c.ground_pad))) {
+        out.component = { ...copy(c, ['kind', 'ref', 'pad', 'ground_pad', 'value_pF']), virtual: !!c.virtual };
+        if (r) out.component.side = c.side ?? 'input';
+      } else lost = true;
+    }
+    return out;
+  };
+  s.sources = saved.sources.map(r => restore(r, SOURCE));
+  s.receivers = saved.receivers.map(r => restore(r, RECEIVER));
+  return { setup: s, lost };
+}
+
+export function transientConfig(s, board, confirmed, partial) {
+  assert(board?.nets?.length, '请先读取含可信网络的 PCB');
+  const bound = bindSetup(s, board);
+  assert(!bound.lost, '所选网络或焊盘已失效，请重新选择');
+  const rowSet = bound.setup;
+  const number = (key, raw) => {
+    const [, label, , , min, max] = FIELDS.get(key);
+    const v = Number(raw);
+    assert(String(raw).trim() && Number.isFinite(v) && !(v < min || v > max), '请检查' + label);
+    return v;
+  };
+  const read = (obj, keys) => Object.fromEntries(keys.map(k => [k, number(k, obj[k])]));
+  const { reference } = rowSet;
+  assert(reference, '请选择实际回流参考网');
+  const nets = new Set([reference]);
+  const path = (row, keys) => {
+    const { name, port, component } = row;
+    assert(name && !nets.has(name), '请为各施扰、受扰回路和参考网选择不同的网络');
+    nets.add(name);
+    assert(Object.values(port).every(Boolean), name + ' · 请选齐入口、出口及两端对应的参考脚');
+    assert(port.start !== port.end && port.ref_start !== port.ref_end, name + ' · 入口与出口不能是同一脚');
+    const data = { name, port, ...read(row, keys) };
+    if (row.series) {
+      const r = row.series;
+      assert(r.other_net && !nets.has(r.other_net), name + ' · 串阻两端须为独立铜网，不能与其他回路重用');
+      assert(r.pad && r.other_pad && r.pad !== port.start && r.other_pad !== port.end,
+        name + ' · 请指定串阻两端焊盘，并在两侧另选入口与测量点');
+      nets.add(r.other_net);
+      data.series = { ...r, value_ohm: number('value_ohm', r.value_ohm) };
+    }
+    if (component) {
+      assert(component.pad && component.ground_pad, name + ' · 请指定电容两端焊盘');
+      data.component = { ...component, value_pF: number('value_pF', component.value_pF) };
+    }
+    return data;
+  };
+  const config = { action: 'board_transient', periodic: true, reference, ...read(rowSet, SETTINGS),
+    sources: rowSet.sources.map(r => path(r, SOURCE)), receivers: rowSet.receivers.map(r => path(r, RECEIVER)) };
+  assert([.5, 1, 1.5].includes(config.closure_mm), '板外闭合高度请选择 0.5、1 或 1.5 mm');
+  assert(confirmed === true, '请先确认叠层、端口方向、闭合假设和实际工况');
+  return { ...config, confirmed: true, known_terms_only: partial === true };
+}

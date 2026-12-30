@@ -1,0 +1,366 @@
+import { BASELINE_SERIES, WAVE_SERIES, finite, formatValue, nearestSample, zoomRange } from './signal-integrity-core.js';
+import { graphFraction, paintWave } from './signal-integrity-canvas.js';
+import { multiWindow } from './signal-integrity-multi.js';
+import { button, node } from './signal-integrity-screen.js';
+import { createSignalDownloads } from './si-export.js';
+
+const SOURCE_COLORS = ['#64b3ff', '#f6c976', '#c99fff', '#84d887', '#ff979a', '#9db6c7'];
+const CAP_TERMS = [['cm_pF', 'Cm', 'pF']];
+const SERIES_CAP_TERMS = [['cm_source_pF', 'Cm 源侧', 'pF'], ['cm_input_pF', 'Cm 接收侧', 'pF']];
+const LOOP_TERMS = [['mutual_nH', 'M', 'nH'], ['transfer_mOhm', 'Rt', 'mΩ']];
+const TERM_LABELS = {
+  cm_pF: '互容 Cm', cm_source_pF: '源侧互容 Cm', cm_input_pF: '接收侧互容 Cm',
+  mutual_nH: '互感 M', transfer_mOhm: '回流转移电阻 Rt', drive_mOhm: '驱动端电阻',
+};
+const fmt = (value, unit, digits = 4) => finite(value) ? formatValue(value, digits) + ' ' + unit : '—';
+
+export function boardPairTerms(pair, series) {
+  const capacitive = series ? SERIES_CAP_TERMS : CAP_TERMS;
+  return [...capacitive, ...LOOP_TERMS].map(([key, label, unit]) => {
+    const missing = !finite(pair[key]);
+    return { missing, text: label + ' ' + (missing ? '未取得' : fmt(pair[key], unit, 6)) };
+  });
+}
+
+export function boardFilterNotes(receiver, baseline) {
+  const { series, component } = receiver;
+  const notes = [];
+  if (series) {
+    notes.push('串联电阻 ' + series.ref + ' ' + fmt(series.value_ohm, 'Ω') + ' · ' +
+      receiver.name + ' 源侧 ' + series.pad + ' → ' + series.other_net + ' 接收侧 ' + series.other_pad);
+  }
+  if (component) {
+    const side = series ? (component.side === 'source' ? '源侧' : '接收侧') : '受扰网';
+    notes.push(side + '并联电容' + (component.ref ? ' ' + component.ref : '') + ' ' +
+      (component.value_pF > 0 ? fmt(component.value_pF, 'pF') : '未装') +
+      ' · 信号焊盘 ' + component.pad + ' → 参考焊盘 ' + component.ground_pad);
+  }
+  if (baseline) notes.push(series ? '未滤波基线短接串联电阻，无附加并联电容。' : '未滤波基线无附加并联电容。');
+  return notes;
+}
+
+function interpolate(time, values, axis) {
+  let right = 1;
+  return axis.map(instant => {
+    while (right < time.length - 1 && time[right] < instant) right++;
+    if (instant <= time[0]) return values[0];
+    if (instant >= time[right]) return values[right];
+    const left = right - 1;
+    return values[left] + (values[right] - values[left]) * (instant - time[left]) / (time[right] - time[left]);
+  });
+}
+
+export function boardReceiverChart(row, baseline, partial = false) {
+  // The two runs record different extrema and crossings. Keep both time grids
+  // in the plot so neither peak disappears, and leave the raw export intact.
+  const axis = baseline ? [...new Set([...row.time_ns, ...baseline.time_ns])].sort((a, b) => a - b) : row.time_ns;
+  const onAxis = (time, values) => baseline ? interpolate(time, values, axis) : values;
+  const chart = { time_ns: axis, total_mV: onAxis(row.time_ns, row.total_mV) };
+  if (baseline) chart.baseline_mV = onAxis(baseline.time_ns, baseline.total_mV);
+  const extra = row.contributions.map((source, index) => {
+    const key = 'source_' + index;
+    chart[key] = onAxis(row.time_ns, source.signal_mV);
+    return [key, '源 ' + source.name, SOURCE_COLORS[index]];
+  });
+  const components = partial ? [] : WAVE_SERIES.slice(1).filter(([key]) => Array.isArray(row[key]));
+  for (const [key] of components) chart[key] = onAxis(row.time_ns, row[key]);
+  const series = [WAVE_SERIES[0], ...(baseline ? [BASELINE_SERIES] : []), ...components, ...extra];
+  return { chart, extra, series };
+}
+
+function table(headings, className = 'si-results-table') {
+  const grid = node('table', null, className);
+  const header = grid.createTHead().insertRow();
+  for (const title of headings) {
+    const th = node('th', title);
+    th.scope = 'col';
+    header.append(th);
+  }
+  return { grid, body: grid.createTBody() };
+}
+
+function rowHeader(row, content) {
+  const th = node('th');
+  th.scope = 'row';
+  if (typeof content === 'string') th.textContent = content;
+  else th.append(content);
+  row.append(th);
+  return th;
+}
+
+function rowValues(row, values) {
+  for (const value of values) row.insertCell().textContent = value;
+}
+
+function warningList(messages) {
+  const list = node('ul', null, 'si-warnings');
+  for (const message of new Set(messages)) list.append(node('li', message));
+  return list;
+}
+
+function warningDetails(label, messages) {
+  const details = node('details', null, 'si-chain');
+  details.append(node('summary', label), warningList(messages));
+  return details;
+}
+
+const route = (start, end) => start + ' → ' + end;
+const receiverName = receiver => receiver.series ? route(receiver.name, receiver.series.other_net) : receiver.name;
+
+function addPort(heading, port) {
+  heading.append(node('small', route(port.start, port.end)),
+    node('small', '回流 ' + route(port.ref_end, port.ref_start)));
+}
+
+export function createBoardResults(root, { onLocate }) {
+  const section = node('section', null, 'si-panel si-multi-results si-board-results');
+  section.setAttribute('aria-label', '当前板瞬态结果');
+  const heading = node('div', null, 'si-panel-head');
+  const downloads = node('div');
+  heading.append(node('h3', '当前板瞬态结果'), downloads);
+  const body = node('div');
+  const empty = node('p', '完成计算后查看耦合矩阵和受扰端波形。', 'si-help');
+  const reference = node('p', null, 'si-help');
+  const omitted = node('div');
+  const matrix = node('div', null, 'si-grid-scroll');
+  const summary = node('div');
+  const notes = node('div');
+  const receiverLabel = node('h4');
+  const tools = node('div', null, 'si-control-group');
+  tools.dataset.waveTools = '';
+  const windowButtons = new Map([
+    ['cycle', button('全周期', () => setWindow('cycle'))],
+    ['peak', button('峰值局部', () => setWindow('peak'))],
+    ['sample', button('采样局部', () => setWindow('sample'))],
+  ]);
+  tools.append(...windowButtons.values(), button('放大', () => zoom(1.4, 0.5)), button('缩小', () => zoom(1 / 1.4, 0.5)));
+  const canvas = node('canvas');
+  canvas.setAttribute('role', 'img');
+  const stage = node('div', null, 'si-wave-stage');
+  stage.append(canvas);
+  const legend = node('div', null, 'si-series');
+  const readout = node('div', null, 'si-wave-cursor');
+  const detail = node('div');
+  detail.dataset.detail = '';
+  body.append(reference, omitted, matrix, notes, summary, receiverLabel, tools, stage, legend, readout, detail);
+  section.append(heading, empty, body);
+  root.replaceChildren(section);
+
+  let result, cfg, selected, selectedCell, receiverButtons, graph, row, range, cursor;
+  const active = new Set();
+
+  function paint() {
+    if (!graph || !range) return;
+    const { chart, series, extra } = graph;
+    paintWave(canvas, chart, range, active, { limit: cfg.receivers[selected].limit_mV, sample: row.sample_ns }, cursor, extra);
+    if (!finite(cursor)) {
+      readout.textContent = '移入图中读取各曲线。Ctrl + 滚轮可在指针处缩放。';
+      return;
+    }
+    const index = nearestSample(chart.time_ns, cursor);
+    readout.textContent = [fmt(chart.time_ns[index], 'ns'),
+      ...series.filter(([key]) => active.has(key)).map(([key, label]) => label + ' ' + fmt(chart[key][index], 'mV')),
+    ].join(' · ');
+  }
+
+  function zoom(factor, fraction) {
+    if (!range) return;
+    const anchor = range[0] + fraction * (range[1] - range[0]);
+    range = zoomRange(range, factor, anchor, row.period_ns);
+    cursor = null;
+    for (const control of windowButtons.values()) control.setAttribute('aria-pressed', 'false');
+    paint();
+  }
+
+  function setWindow(mode) {
+    range = multiWindow(cfg.sources, row, mode);
+    cursor = null;
+    for (const [key, control] of windowButtons) control.setAttribute('aria-pressed', String(mode === key));
+    paint();
+  }
+
+  canvas.addEventListener('wheel', event => {
+    if (!range || !event.ctrlKey || !event.deltaY) return;
+    event.preventDefault();
+    zoom(event.deltaY < 0 ? 1.4 : 1 / 1.4, graphFraction(canvas, event.clientX));
+  }, { passive: false });
+  canvas.addEventListener('pointermove', event => {
+    if (!range) return;
+    cursor = range[0] + graphFraction(canvas, event.clientX) * (range[1] - range[0]);
+    paint();
+  });
+  canvas.addEventListener('pointerleave', () => {
+    cursor = null;
+    paint();
+  });
+
+  function baselineRow(index) {
+    const receiver = cfg.receivers[index];
+    return receiver.series || receiver.component ? result.baseline?.receivers[index] : null;
+  }
+
+  function makeMatrix() {
+    const { grid, body: rows } = table(['受扰端 ↓ / 施扰源 →', ...cfg.sources.map(source => source.name)], 'si-screen-table');
+    grid.setAttribute('aria-label', '耦合矩阵');
+    for (const [j, source] of cfg.sources.entries()) addPort(grid.tHead.rows[0].cells[j + 1], source.port);
+    for (const [i, receiver] of cfg.receivers.entries()) {
+      const tr = rows.insertRow();
+      addPort(rowHeader(tr, receiverName(receiver)), receiver.port);
+      for (const [j, pair] of result.matrix[i].entries()) {
+        const values = boardPairTerms(pair, receiver.series);
+        const source = cfg.sources[j];
+        const locate = button('', () => {
+          selectedCell?.setAttribute('aria-pressed', 'false');
+          selectedCell = locate;
+          locate.setAttribute('aria-pressed', 'true');
+          if (selected !== i) showReceiver(i);
+          onLocate(i, j);
+        }, 'si-grid-cell');
+        locate.setAttribute('aria-pressed', 'false');
+        locate.setAttribute('aria-label', '定位 ' + source.name + ' 对 ' + receiverName(receiver) + ' 的耦合 · ' +
+          values.map(value => value.text).join(' · '));
+        for (const { text, missing } of values) {
+          const line = node('small', text);
+          if (missing) line.classList.add('si-board-result-missing');
+          locate.append(line);
+        }
+        tr.insertCell().append(locate);
+      }
+    }
+    matrix.replaceChildren(grid);
+  }
+
+  function makeSummary() {
+    const compare = cfg.receivers.some((_, index) => baselineRow(index));
+    const { grid, body: rows } = table(['受扰端', '绝对峰值', ...(compare ? ['未滤波峰值'] : []), '采样电压', '超限累计']);
+    receiverButtons = result.waveform.receivers.map((rx, index) => {
+      const tr = rows.insertRow();
+      const select = button(receiverName(cfg.receivers[index]), () => {
+        if (index === selected) return;
+        selectedCell?.setAttribute('aria-pressed', 'false');
+        selectedCell = null;
+        showReceiver(index);
+      });
+      rowHeader(tr, select);
+      rowValues(tr, [fmt(rx.peak_abs_mV, 'mV'), ...(compare ? [fmt(baselineRow(index)?.peak_abs_mV, 'mV')] : []),
+        fmt(rx.sample_mV, 'mV'), fmt(rx.over_limit_ns, 'ns')]);
+      return select;
+    });
+    const period = result.waveform.mixed_frequency ? '联合周期' : 'PWM 周期';
+    summary.replaceChildren(node('p', period + ' ' + fmt(result.waveform.period_ns, 'ns') +
+      '。峰值和超限累计按完整周期统计。选择受扰端查看详情。', 'si-help'), grid);
+  }
+
+  function showReceiver(index) {
+    selected = index;
+    row = result.waveform.receivers[index];
+    const baseline = baselineRow(index);
+    const receiver = cfg.receivers[index];
+    const name = receiverName(receiver);
+    graph = boardReceiverChart(row, baseline, result.omitted?.some(o => o.receiver === row.name));
+    for (const [i, control] of receiverButtons.entries()) control.setAttribute('aria-pressed', String(i === index));
+    receiverLabel.textContent = name + ' · 受扰端波形' + (result.known_terms_only ? '（仅已取得的耦合项）' : '');
+    canvas.setAttribute('aria-label', name + ' 的总扰动及各施扰源贡献波形');
+    active.clear();
+    legend.replaceChildren();
+    for (const [key, label, color] of graph.series) {
+      const aggregate = key === 'total_mV' || key === 'baseline_mV';
+      const source = key.startsWith('source_');
+      if (aggregate || (source ? cfg.sources.length > 1 : cfg.sources.length === 1)) active.add(key);
+      const control = node('input');
+      control.type = 'checkbox';
+      control.checked = active.has(key);
+      control.onchange = () => {
+        if (control.checked) active.add(key);
+        else active.delete(key);
+        paint();
+      };
+      const item = node('label');
+      const dot = node('i', null, 'si-dot');
+      dot.style.setProperty('--dot', color);
+      item.append(control, dot, document.createTextNode(label));
+      legend.append(item);
+    }
+    const limits = '绝对峰值时刻 ' + fmt(row.peak_ns, 'ns') + ' · 采样时刻 ' + fmt(row.sample_ns, 'ns') +
+      ' · 电压阈值 ±' + fmt(receiver.limit_mV, 'mV') +
+      ' · 首次超限 ' + (finite(row.first_exceeded_ns) ? fmt(row.first_exceeded_ns, 'ns') : '未超限');
+    detail.replaceChildren(node('p', limits, 'si-help'),
+      ...boardFilterNotes(receiver, baseline).map(message => node('p', message, 'si-help')));
+    if (baseline) {
+      const { grid, body: rows } = table(['滤波对照', '未滤波', '当前工况', '变化量']);
+      for (const [label, key, unit] of [['绝对峰值', 'peak_abs_mV', 'mV'], ['采样电压', 'sample_mV', 'mV'],
+        ['超限累计', 'over_limit_ns', 'ns']]) {
+        const tr = rows.insertRow();
+        rowHeader(tr, label);
+        rowValues(tr, [fmt(baseline[key], unit), fmt(row[key], unit), fmt(row[key] - baseline[key], unit)]);
+      }
+      detail.append(grid);
+    }
+    const { grid, body: rows } = table(['施扰源', '频率', '贡献绝对峰值', '采样贡献']);
+    for (const source of row.contributions) {
+      const tr = rows.insertRow();
+      rowHeader(tr, source.name);
+      rowValues(tr, [fmt(source.frequency_kHz, 'kHz', 8), fmt(source.peak_abs_mV, 'mV'), fmt(source.sample_mV, 'mV')]);
+    }
+    detail.append(grid);
+    const cautions = [...(result.waveform.warnings ?? []), ...(row.warnings ?? [])];
+    if (cautions.length) detail.append(warningDetails('波形模型说明', cautions));
+    setWindow('peak');
+  }
+
+  function clear() {
+    result = cfg = selected = selectedCell = receiverButtons = graph = row = range = cursor = null;
+    active.clear();
+    for (const element of [downloads, omitted, matrix, summary, notes, legend, detail]) element.replaceChildren();
+    readout.textContent = '';
+    paintWave(canvas, null);
+    empty.hidden = false;
+    body.hidden = true;
+  }
+
+  function show(data, config) {
+    clear();
+    const matches = waveform => waveform?.multi && waveform.receivers?.length === config.receivers.length &&
+      waveform.receivers.every((entry, index) => entry.name === config.receivers[index].name);
+    if (!config.sources.length || !config.receivers.length || !matches(data.waveform) ||
+        (data.baseline && !matches(data.baseline)) || data.matrix?.length !== config.receivers.length ||
+        data.matrix.some(pairs => pairs?.length !== config.sources.length)) {
+      throw Error('板上求解返回的波形或耦合矩阵与端口配置不一致。');
+    }
+    result = data;
+    cfg = config;
+    reference.textContent = '参考网 ' + cfg.reference + ' · Cm 互容 · M 有向互感 · Rt 有向回流转移电阻。' +
+      '选择矩阵单元在板图定位对应端口。' + (data.extraction_reused ? '本次复用已提取的耦合参数。' : '');
+    makeMatrix();
+    makeSummary();
+    if (data.known_terms_only || data.omitted?.length) {
+      const notice = node('p', '仅计算已取得的耦合项。以下缺项未计入扰动，峰值、采样和超限统计均为部分结果。', 'si-notice');
+      notice.dataset.tone = 'warn';
+      notice.setAttribute('role', 'status');
+      omitted.append(notice);
+      if (data.omitted?.length) {
+        const reasons = warningDetails('缺项原因 · ' + data.omitted.length, data.omitted.map(item => {
+          const side = item.side === 'source' ? '源侧 ' : item.side === 'input' ? '接收侧 ' : '';
+          const term = side + (TERM_LABELS[item.term] ?? item.term);
+          return route(item.source, item.receiver) + ' · ' + term + (item.net ? '（' + item.net + '）' : '') + ' · ' + item.reason;
+        }));
+        reasons.open = data.omitted.length <= 3;
+        omitted.append(reasons);
+      }
+    }
+    const warnings = data.warnings ?? [];
+    const critical = new Set([...(data.critical_warnings ?? []),
+      ...warnings.filter(message => /变号|改变符号|极性|未通过.*复核/.test(message))]);
+    if (critical.size) notes.append(warningList(critical));
+    const assumptions = warnings.filter(message => !critical.has(message));
+    if (assumptions.length) notes.append(warningDetails('板上提取假设与限制', assumptions));
+    downloads.replaceChildren(createSignalDownloads(config, { ...data, action: 'board_transient' }));
+    windowButtons.get('cycle').textContent = data.waveform.mixed_frequency ? '全联合周期' : '全周期';
+    empty.hidden = true;
+    body.hidden = false;
+    showReceiver(0);
+  }
+
+  clear();
+  return { show, clear, paint };
+}

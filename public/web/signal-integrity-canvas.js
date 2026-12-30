@@ -3,7 +3,7 @@ import {
 } from './signal-integrity-core.js';
 
 const boardColors = {
-  aggressor: '#ffb368', victim: '#6acaff', ground: '#c7a2ff', other: '#629e94',
+  aggressor: '#ffb368', victim: '#6acaff', after: '#6acaff', ground: '#c7a2ff', other: '#629e94',
   source: '#ffc578', sink: '#ff967f', positive: '#91d6ff', negative: '#d4b3ff',
 };
 
@@ -74,7 +74,7 @@ export function createBoardPainter(canvas) {
   let cachedPreview = null;
   const rasters = new Map();
   const paths = new WeakMap();
-  return ({ selection, board, preview, layer, camera, highlights, closest, contacts, overlay }) => {
+  return ({ selection, board, preview, layer, camera, highlights, closest, contacts, links = [], overlay }) => {
     const draw = surface(canvas);
     if (!draw || !board || !camera) return;
     const { ctx, width, height } = draw;
@@ -195,6 +195,65 @@ export function createBoardPainter(canvas) {
         formatValue(closest.gap_mm) + ' mm', '#fff2aa');
     }
 
+    // Place component values and terminals without obscuring nearby labels.
+    const occupied = [];
+    const flag = (x, y, text, color) => {
+      ctx.font = '11px "Microsoft YaHei UI", sans-serif';
+      const span = ctx.measureText(text).width + 12;
+      for (const dy of [-6, 21, -28, 43, -50, 65]) {
+        const top = clamp(y + dy, 16, height - 6);
+        for (const dx of [8, -8 - span]) {
+          const left = x + dx;
+          if (left < 1 || left + span >= width || occupied.some(box =>
+            Math.abs(box.y - top) < 20 && left < box.right && left + span > box.x)) continue;
+          occupied.push({ x: left, y: top, right: left + span });
+          annotate(ctx, left, top, text, color);
+          return;
+        }
+      }
+    };
+    // Schematic direction markers join terminals. They do not represent routed centerlines.
+    for (const { a, b, type, role, name } of links) {
+      if (a.layer !== layer || b.layer !== layer) continue;
+      const [x, y] = screen(a.x, a.y), [ex, ey] = screen(b.x, b.y);
+      const length = Math.hypot(ex - x, ey - y);
+      const capacitor = type === 'capacitor';
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(Math.atan2(ey - y, ex - x));
+      ctx.strokeStyle = ctx.fillStyle = capacitor ? '#fce599' : boardColors[role];
+      ctx.lineWidth = capacitor ? 2.5 : 1.5;
+      ctx.setLineDash(type === 'return' ? [5, 4] : []);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      if (type === 'resistor') {
+        const half = Math.min(11, length / 3);
+        const x0 = length / 2 - half;
+        ctx.lineTo(x0, 0);
+        ctx.rect(x0, -4, half * 2, 8);
+        ctx.moveTo(x0 + 2 * half, 0);
+      } else if (capacitor) {
+        const gap = Math.min(length / 5, 3);
+        for (const edge of [length / 2 - gap, length / 2 + gap]) {
+          if (edge < length / 2) ctx.lineTo(edge, 0);
+          ctx.moveTo(edge, -7);
+          ctx.lineTo(edge, 7);
+          ctx.moveTo(edge, 0);
+        }
+      }
+      ctx.lineTo(length, 0);
+      ctx.stroke();
+      if (!name && length >= 12) {
+        ctx.beginPath();
+        ctx.moveTo(length * .6 + 5, 0);
+        ctx.lineTo(length * .6 - 4, -4);
+        ctx.lineTo(length * .6 - 4, 4);
+        ctx.fill();
+      }
+      ctx.restore();
+      if (name && Math.min(x, ex) < width && Math.max(x, ex) >= 0 &&
+          Math.min(y, ey) < height && Math.max(y, ey) >= 0) flag((x + ex)/2, (y + ey)/2, name, '#fce599');
+    }
     for (const { role, label, point } of contacts) {
       if (point.layer !== layer) continue;
       const [x, y] = screen(point.x, point.y);
@@ -202,7 +261,7 @@ export function createBoardPainter(canvas) {
       ctx.strokeStyle = boardColors[role];
       ctx.lineWidth = 2;
       ctx.strokeRect(x - 5, y - 5, 10, 10);
-      annotate(ctx, clamp(x + 8, 2, width - 44), Math.max(16, y - 6), label, boardColors[role]);
+      flag(x, y, label, boardColors[role]);
     }
   };
 }

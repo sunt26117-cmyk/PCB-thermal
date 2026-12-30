@@ -20,7 +20,7 @@ class Slot:
     contacts: dict             # layer -> verified finite-length rim arcs, mm
 
 
-def _anchors(d, layers):
+def _anchors(d, layers, declared):
     # intake.flying already converted the source coordinates to mm. Repeated
     # DIP records are identical. Do not turn them into two current terminals.
     seen = set()
@@ -30,16 +30,19 @@ def _anchors(d, layers):
     for ref, obj in parts.items():
         if not isinstance(obj,dict) or (obj.get('pins') is not None and not isinstance(obj['pins'],list)):
             raise ValueError('引脚表格式无效，请重新导入飞针文件')
+        declared[ref] = set()
         k = len(layers)-1 if obj.get('bottom') else 0
         for info in obj.get('pins') or ():
             if not isinstance(info,(tuple,list)) or len(info) != 4:
                 raise ValueError('引脚记录需包含编号、X、Y、网名')
             pin, x, y, net = info
+            pin_id = f'{ref}_{pin}'
+            declared[ref].add(pin_id)
             if type(x) not in (int,float) or type(y) not in (int,float):
                 raise ValueError('引脚坐标需为毫米数值')
             if not net:
                 continue
-            row = (str(net), f'{ref}_{pin}', k, float(x), float(y))
+            row = (str(net), pin_id, k, float(x), float(y))
             if row not in seen:
                 seen.add(row)
                 yield (*row, True)
@@ -47,9 +50,14 @@ def _anchors(d, layers):
         if layer.negative:
             continue
         for flash in layer.flashes():
+            pin = '_'.join(map(str,flash.pin)) if flash.pin else None
+            if pin:
+                declared.setdefault(flash.pin[0], set()).add(pin)
+            elif flash.ref:
+                # An identified part with an unnumbered flash has an unknown pin count.
+                declared.setdefault(flash.ref, set()).add(None)
             if not flash.net or flash.net == 'N/C':
                 continue
-            pin = '_'.join(map(str,flash.pin)) if flash.pin else None
             yield flash.net, pin, k, flash.x, flash.y, False
 
 
@@ -120,8 +128,8 @@ def _build(d):
     pins, pin_ids = defaultdict(list), {}
     excluded, missed = set(), []
     drill_tree = s.STRtree(discs)
-    pad_sites, unverified = {}, []
-    for index, (net, pin, k, x, y, external) in enumerate(_anchors(d, layers)):
+    pad_sites, unverified, declared = {}, [], {}
+    for index, (net, pin, k, x, y, external) in enumerate(_anchors(d, layers, declared)):
         if index >= 100000 or len(net) > 256 or (pin and len(pin) > 256):
             raise ValueError('网络或引脚数据超过信号分析上限')
         if not math.isfinite(x) or not math.isfinite(y):
@@ -211,6 +219,8 @@ def _build(d):
     indexes = [(tree, [by_group.get(root(starts[k]+j)) for j in range(len(tree.geometries))])
                for k,tree in enumerate(trees)]
     return dict(_domain=translate(domain,-x0,-y0), _indexes=indexes, _drill_owners=owners,
+                _declared_part_pins=declared, _drill_index=drill_tree,
+                _drill_layers={i: {level[j] for j in ids} for i,ids in rims.items()},
                 _slot_rims=[(owners[i],translate(discs[i].exterior,-x0,-y0),h.diameter)
                             for i,h in enumerate(holes) if h.is_slot and h.plated],
                 slots=slots, _slot_thickness_mm=d.get('thick'),

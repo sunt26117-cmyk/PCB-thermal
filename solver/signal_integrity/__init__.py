@@ -1,11 +1,13 @@
-"""Desktop signal-integrity analyses. Numerical solutions are never cached."""
+"""Desktop signal-integrity analyses with a single board-local cache."""
 import copy
 import json
 
 # The desktop process runs jobs serially. Retain at most one immutable geometry
-# and its exact JSON input, never user-configured port, pair or waveform results.
+# and its exact JSON input. Only board_transient may retain one validated
+# extraction alongside this entry. Never retain waveforms or field arrays.
 _recent = None
 _MAX_KEY_BYTES = 6 * 1024**2
+_MAX_GEOMETRY_BYTES = 96 * 1024**2
 
 
 def _geometry_key(d):
@@ -14,11 +16,13 @@ def _geometry_key(d):
     buf = bytearray()
     try:
         for chunk in writer.iterencode(payload):
-            if len(chunk) + len(buf) > _MAX_KEY_BYTES:
+            remaining = _MAX_KEY_BYTES - len(buf)
+            if len(chunk) > remaining:
                 return None
-            buf.extend(chunk.encode("utf-8"))
-            if len(buf) > _MAX_KEY_BYTES:
+            encoded = chunk.encode("utf-8")
+            if len(encoded) > remaining:
                 return None
+            buf.extend(encoded)
     except (TypeError, ValueError, OverflowError):
         return None
     return bytes(buf)
@@ -32,7 +36,10 @@ def _fits_cache(key, board):
     # Budget generously for GEOS objects, Python pin dictionaries and indexes.
     shapes = [g for stack in board["nets"].values() for g in stack]
     vertices = sum(int(s.get_num_coordinates(g)) for g in shapes)
+    vertices += int(s.get_num_coordinates(board["_domain"]))
     vertices += int(s.get_num_coordinates(board["_drill_cut"]))
+    if '_drill_index' in board:
+        vertices += int(s.get_num_coordinates(board['_drill_index'].geometries).sum())
     vertices += sum(int(s.get_num_coordinates(rim)) for _,rim,_ in board.get('_slot_rims', ()))
     for slots in board.get('slots', {}).values():
         for slot in slots:
@@ -43,9 +50,12 @@ def _fits_cache(key, board):
         vertices += int(s.get_num_coordinates(tree.geometries).sum())
         islands += len(tree.geometries)
     pins = sum(len(v) for v in board["pins"].values())
-    holes = sum(len(v) for v in board["vias"].values()) + len(board.get('_slot_rims', ()))
+    pins += sum(map(len, board.get('_declared_part_pins', {}).values()))
+    holes = len(board['_drill_owners'])
     estimate = len(key) + vertices*96 + (pins+holes+islands+len(shapes))*2048
-    return estimate <= min(64 * 1024**2, memory.limit_bytes()//32)
+    # PCB2's indexed copper and drills budget about 72 MiB. Keep at most one
+    # board and at most 1/32 of the current desktop RAM/commit budget.
+    return estimate <= min(_MAX_GEOMETRY_BYTES, memory.desktop_budget_bytes()//32)
 
 
 def _cross_sections(d, board, cfg):
@@ -87,7 +97,8 @@ def run(d):
     if action == "waveform":
         from .waveform import solve_waveform
         return solve_waveform(cfg)
-    if action not in ("inspect", "pair", "ground", "screen", "returns", "field", "board_caps", "loop"):
+    if action not in ("inspect", "pair", "ground", "screen", "returns", "field", "board_caps", "loop",
+                      "board_pick", "board_transient"):
         raise ValueError("未知信号耦合分析类型")
 
     import progress
@@ -97,7 +108,14 @@ def run(d):
     reuse = key is not None and cached is not None and cached[0] == key
     progress.emit_now(message="复用当前板图的铜网" if reuse else "解析铜图、引脚与镀孔")
     board = cached[1] if reuse else geometry.build(d)
-    if action == "ground":
+    extraction = cached[2] if reuse else {}
+    if action == "board_pick":
+        from .board_contacts import pick
+        result = pick(board, cfg)
+    elif action == "board_transient":
+        from .board_transient import solve
+        result = solve(d, board, cfg, extraction)
+    elif action == "ground":
         from .ground import solve_ground
         result = solve_ground(d, board, cfg)
     elif action == "board_caps":
@@ -137,5 +155,5 @@ def run(d):
     result["geometry_reused"] = reuse
     # A failed parse, invalid selection or failed solve cannot poison the entry.
     if not reuse:
-        _recent = (key, board) if key is not None and _fits_cache(key, board) else None
+        _recent = (key, board, extraction) if key is not None and _fits_cache(key, board) else None
     return result

@@ -5,6 +5,7 @@ import {
 import { createBoardPainter, graphFraction, paintWave } from './signal-integrity-canvas.js';
 import { createSignalDownloads } from './si-export.js';
 import { prepareDialog } from './modal.js';
+import { createBoardTransient } from './si-board-transient.js';
 import { initSignalMulti } from './signal-integrity-multi.js';
 import { initScreen, cellEvidence } from './signal-integrity-screen.js';
 import { initReturns } from './signal-integrity-returns.js';
@@ -91,7 +92,7 @@ function buildDialog() {
       '</div>' +
     '</header>' +
     '<nav class="si-tabs" role="tablist" aria-label="信号完整性分析">' +
-      tabButton('board', '板上分析') + tabButton('wave', '耦合瞬态') + tabButton('multi', '多路瞬态') + '</nav>' +
+      tabButton('board', '板上分析') + tabButton('transient', '板图瞬态') + tabButton('wave', '耦合瞬态') + tabButton('multi', '多路瞬态') + '</nav>' +
     '<section id="si-view-board" class="si-pane si-board-layout" role="tabpanel" aria-labelledby="si-tab-board" hidden>' +
       '<section class="si-panel si-board-panel" aria-label="交互板图">' +
         '<div class="si-panel-head"><h3>PCB 选网与定位</h3>' +
@@ -161,6 +162,7 @@ function buildDialog() {
         '<div class="si-screen-layout" id="si-returns-pane" hidden></div>' +
       '</div>' +
     '</section>' +
+    '<section id="si-view-transient" class="si-pane si-board-layout" role="tabpanel" aria-labelledby="si-tab-transient" hidden></section>' +
     '<section id="si-view-wave" class="si-pane si-wave-layout" role="tabpanel" aria-labelledby="si-tab-wave" hidden>' +
       '<form id="si-wave-form" class="si-panel si-wave-form" aria-labelledby="si-wave-heading">' +
         '<div class="si-panel-head"><h3 id="si-wave-heading">耦合参数</h3>' +
@@ -292,7 +294,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   const groundForm = id('ground-form');
   const activeSeries = new Set(CHART_SERIES.map(([key]) => key));
   const generation = { inspect: 0, pair: 0, ground: 0, wave: 0, multi: 0, highlight: 0,
-    screen: 0, returns: 0, field: 0 };
+    screen: 0, returns: 0, field: 0, transient: 0 };
   let working = null;
   let reloadBoard = false;
   let configured = false, pendingBoard = null, restoring = false, summary = '', stale = false;
@@ -340,7 +342,8 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     setStatus(kind);
   }
   function matrixMode(mode) {
-    for (const node of list('.si-board-panel, .si-board-options')) node.hidden = Boolean(mode);
+    find('#si-view-board > .si-board-options').hidden = Boolean(mode);
+    if (state.tab !== 'transient') map.hidden = Boolean(mode);
     id('matrices').hidden = !mode;
     for (const name of ['screen', 'returns']) {
       id(name + '-pane').hidden = name !== mode;
@@ -388,6 +391,32 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   id('matrix-returns').onclick = () => matrixMode('returns');
   id('back-map').onclick = () => matrixMode(null);
 
+  const map = find('.si-board-panel');
+  const transient = createBoardTransient({
+    pane: id('view-transient'), map, getProject, edit: edited, redraw: drawBoard,
+    run: (config, receive) => solve('transient', config, receive),
+    locate(points) {
+      if (!points.length) return;
+      switchLayer(points[0].layer);
+      const xs = points.map(p => p.x), ys = points.map(p => p.y);
+      focusBounds([Math.min(...xs) - .5, Math.min(...ys) - .5, Math.max(...xs) + .5, Math.max(...ys) + .5]);
+    },
+    showNets(names) {
+      const missing = names.filter(n => !highlightCache.some(item => item.net === n));
+      if (!missing.length || working || !state.board) return;
+      solve('highlight', { action: 'inspect', highlight_nets: names }, data => {
+        state.supplemental = data.highlights ?? [];
+        refreshHighlights();
+        if (!state.supplemental.length) setStatus('inspect', '选中铜网轮廓过大，仅显示焊盘。点选和求解使用完整铜面。', 'warn');
+        drawBoard();
+      });
+    },
+  });
+  for (const panel of [waveForm, find('.si-multi-form')]) {
+    const link = actionButton('从当前板计算', () => setTab('transient'));
+    link.classList.add('si-primary');
+    panel.querySelector('.si-panel-head').append(link);
+  }
   const haveBoard = () => hasBoard?.() !== false;
   const layerLabel = index => {
     if (!Number.isInteger(index) || index < 0) return '—';
@@ -426,7 +455,13 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       node.setAttribute('aria-selected', String(current));
       node.tabIndex = current ? 0 : -1;
     }
+    const picking = tab === 'transient';
+    const mapHome = id(picking ? 'view-transient' : 'view-board');
+    if (map.parentElement !== mapHome) mapHome.prepend(map);
+    map.hidden = !picking && !id('matrices').hidden;
+    id('view-transient').hidden = !picking;
     id('view-board').hidden = tab !== 'board';
+    transient.activate(picking, state.selection);
     id('view-wave').hidden = tab !== 'wave';
     id('view-multi').hidden = tab !== 'multi';
     paintVisible();
@@ -434,7 +469,10 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
 
   function paintVisible() {
     if (!dialog.open) return;
-    if (state.tab === 'board') drawBoard();
+    if (state.tab === 'transient') {
+      drawBoard();
+      transient.paint();
+    } else if (state.tab === 'board') drawBoard();
     else if (state.tab === 'wave') drawWave();
     else multi.paint();
   }
@@ -465,8 +503,10 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   }
 
   function drawBoard() {
-    if (!id('matrices').hidden) return;
-    boardPainter({ ...state, preview: getBoard?.(), highlights: highlightCache, contacts: contactPositions() });
+    if (map.hidden || !['transient', 'board'].includes(state.tab)) return;
+    const preview = getBoard?.();
+    const view = state.tab === 'transient' ? transient.drawing() : { contacts: contactPositions() };
+    boardPainter({ ...state, ...view, preview, highlights: highlightCache });
   }
 
   function renderBoardControls() {
@@ -512,6 +552,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       state.selection.aggressor === state.selection.victim;
     id('ground').disabled = Boolean(working) || !ground || !GROUND_ROLES.every(([role]) =>
       portValue(state.ports[role], state.copperPoints[role]));
+    transient.setBusy(Boolean(working));
     id('wave-run').disabled = Boolean(working);
     id('multi-run').disabled = Boolean(working);
     if (id('save-project')) id('save-project').disabled = Boolean(working);
@@ -537,6 +578,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     matrixMode(null);
     screen.reset(null);
     returns.reset(null);
+    transient.reset(null);
     resetSection();
     // Rereading the current board must withdraw an applied ground result
     // and its waveform just as changing a port would. Manual entries survive.
@@ -579,7 +621,8 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     const token = ++generation[kind];
     const statusKey = kind === 'highlight' ? 'inspect' : kind;
     working = { kind, token, statusKey };
-    setStatus(statusKey, ({board_caps: '计算全板互容与网格敏感性…', loop: '计算有向闭合回路互感…'})[config.action] || ({
+    setStatus(statusKey, ({board_pick: '核对当前层的铜面和焊盘…',
+      board_transient: '提取互容、互感与共地电阻，求解周期瞬态…', board_caps: '计算全板互容与网格敏感性…', loop: '计算有向闭合回路互感…'})[config.action] || ({
       inspect: '读取铜层和网表…', pair: '分析铜边间距和覆盖…', ground: '求解共地回路…',
       wave: '计算周期波形…', multi: '计算各受扰端波形…', highlight: '读取参考网铜面…',
       screen: '筛查铜网与接收脚…', returns: '计算单位回流响应…', field: '计算局部电场灵敏度…',
@@ -629,6 +672,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
         screen.reset(data);
         returns.reset(data);
         multi.refreshNets(nets());
+        if (!pendingBoard) transient.reset(data);
         if (pendingBoard) {
           restoreBoard(pendingBoard);
           pendingBoard = null;
@@ -1052,6 +1096,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     const view = boardView();
     if (!view) return;
     const [x, y] = view.board(...boardMouse(event));
+    if (state.tab === 'transient') return transient.pick(state.layer, x, y, 7 / view.scale);
     const role = id('pick').value;
     const isNet = role.startsWith('screen-') || NET_ROLES.some(([id]) => id === role);
     const reference = isNet ? '' : state.selection.ground;
@@ -1209,7 +1254,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     control.onkeydown = event => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
-      const tabs = ['board', 'wave', 'multi'];
+      const tabs = ['board', 'transient', 'wave', 'multi'];
       const step = event.key === 'ArrowLeft' ? -1 : 1;
       const tab = event.key === 'Home' ? 'board' : event.key === 'End' ? 'multi' :
         tabs[(tabs.indexOf(state.tab) + step + tabs.length) % tabs.length];
@@ -1392,7 +1437,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       selection: state.selection, ports: state.ports, copperPoints: state.copperPoints,
       reference: id('reference').value, distance: id('distance').value,
       sectionIndex: state.sectionIndex, er: id('er').value, direction: id('direction').value,
-      localField, screen: screen.getDraft(), returns: returns.getDraft(),
+      localField, screen: screen.getDraft(), returns: returns.getDraft(), transient: transient.getDraft(),
     };
   }
 
@@ -1413,12 +1458,14 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     }
     const lostScreen = screen.restoreDraft(saved.screen);
     const lostPorts = returns.restoreDraft(saved.returns);
+    const lostTransient = transient.reset(state.board, saved.transient);
     switchLayer(saved.layer);
-    if (unmatched || lostScreen || lostPorts) {
+    if (unmatched || lostScreen || lostPorts || lostTransient) {
       stale = Boolean(summary);
       showSummary();
       setStatus('inspect', '有已保存的信号网络或端点未在当前板图中找到，请重新核对。', 'warn');
     } else if (['screen','returns'].includes(saved.matrix)) matrixMode(saved.matrix);
+    if (state.tab === 'transient') map.hidden = false;
   }
 
   function getDraft() {
@@ -1464,7 +1511,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       showSegmentSource();
       multi.restoreDraft(saved?.multi);
       setStatus('multi');
-      setTab(['wave','multi','board'].includes(saved?.tab) ? saved.tab : haveBoard() ? 'board' : 'wave');
+      setTab(['wave','multi','board','transient'].includes(saved?.tab) ? saved.tab : haveBoard() ? 'board' : 'wave');
       reloadBoard = haveBoard();
       renderBoardControls();
     });
@@ -1474,6 +1521,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   const resize = new ResizeObserver(paintVisible);
   resize.observe(boardCanvas);
   resize.observe(plotCanvas);
+  resize.observe(id('view-transient'));
   quiet(() => {
     screen.reset(null);
     returns.reset(null);

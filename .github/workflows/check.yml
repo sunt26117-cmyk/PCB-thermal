@@ -36,6 +36,7 @@ jobs:
       - run: npm run test:stage3
       - run: npm run test:stage3h
       - run: npm run test:memory
+      - run: npm run test:si-board
       - run: python -B -X utf8 solver/verify_seam_status.py
       - run: npm run test:seam-location
       - run: npm run test:board-metrics
@@ -97,6 +98,7 @@ jobs:
       - run: npm run test:stage3
       - run: npm run test:stage3h
       - run: npm run test:memory
+      - run: npm run test:si-board
       - run: npm run test:adaptive
       - run: npm run test:v15:quadtree
       - run: npm run test:v15:full_fine

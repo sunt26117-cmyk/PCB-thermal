@@ -962,7 +962,8 @@ function setupSignalIntegrity() {
     if (!window.__NATIVE_DESKTOP__) throw Error('信号耦合需要 Windows 桌面版');
     const revision = store.state.projectRevision;
     const payload = signalPayload(store.state.project, cfg);
-    const labels = { inspect: '识别铜网', pair: '分析铜网间距', ground: '计算共地电压',
+    const labels = { board_pick: '核对所选网络与焊盘', board_transient: '从板图提取并计算串扰',
+      inspect: '识别铜网', pair: '分析铜网间距', ground: '计算共地电压',
       board_caps: '提取全板互容', loop: '估算闭合回路互感',
       screen: '筛查板上干扰路径', returns: '计算多端共地压降', field: '估算局部电场耦合', waveform: '计算接收端干扰' };
     job = newJobId();
@@ -994,7 +995,7 @@ function setupSignalIntegrity() {
   });
   // Do not discard a signal analysis for an unrelated heater or probe edit.
   const signature = p => JSON.stringify([p.w, p.h, p.layers, p.thick, p.cu, p.gaps, p.ambient,
-    p.viaWall, p.vias, p.pth]);
+    p.viaWall, p.vias, p.pth, p.edge, p.drill, p.parts]);
   let files = store.state.project.files;
   let previous = signature(store.state.project);
   store.subscribe((state, channel) => {

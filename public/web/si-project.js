@@ -1,6 +1,7 @@
 // SI inputs are edited independently from the thermal project. Keep form values
 // as entered (including blank optional fields) and never persist sampled traces.
 import { GROUND_ROLES, formatValue } from './signal-integrity-core.js';
+import { validateSetup } from './si-board-setup.js';
 import { multiDraft } from './signal-integrity-multi.js';
 
 export function formValues(form) {
@@ -21,6 +22,11 @@ export function signalSummary(config, result) {
   const mV = value => Number.isFinite(value) ? formatValue(value, 4) + ' mV' : '待复核';
   const pair = config.aggressor + ' → ' + config.victim;
   switch (config.action) {
+    case 'board_transient': {
+      const peak = Math.max(...result.waveform.receivers.map(row => row.peak_abs_mV));
+      return '板图瞬态 ' + config.sources.length + ' × ' + config.receivers.length +
+        (result.known_terms_only ? ' · 仅已知项' : '') + ' · 峰值 ' + mV(peak);
+    }
     case 'waveform': {
       if (!result.multi) return '单路 PWM · 峰值 ' + mV(result.peak_abs_mV);
       const peaks = result.receivers.map(row => row.peak_abs_mV).filter(Number.isFinite);
@@ -57,6 +63,7 @@ export function validateSignalDraft(draft) {
     throw Error('信号参数的局部平行段依据无效');
   }
   if (board != null) {
+    validateSetup(board.transient);
     const rows = (arr, min, max) => Array.isArray(arr) && arr.length >= min && arr.length <= max && arr.every(record);
     if (!record(board.selection) || !record(board.ports) || !record(board.copperPoints) ||
         !Array.isArray(board.screen?.sources) || board.screen.sources.length > 6 ||

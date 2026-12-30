@@ -309,7 +309,7 @@ def _schedule(cfg, sources, receivers, periodic, multi):
     return pulses, source_info, breaks, mixed, detail
 
 
-def solve_waveform(cfg):
+def solve_waveform(cfg, *, board=False):
     """Solve one or several independent receiver networks with periodic PWM."""
     periodic = cfg.get('periodic', True)
     if type(periodic) is not bool:
@@ -324,7 +324,7 @@ def solve_waveform(cfg):
         return _receiver(cfg, pulses, [], breaks, periodic)
     rows = []
     for receiver in receivers:
-        row = _receiver(receiver, pulses, info, breaks, periodic, detail)
+        row = _receiver(receiver, pulses, info, breaks, periodic, detail, board=board)
         rows.append(dict(row, name=receiver['name']))
     return dict(action='waveform', multi=True, receivers=rows, period_ns=float(breaks[-1]),
                 sources=info, mixed_frequency=mixed,
@@ -332,7 +332,7 @@ def solve_waveform(cfg):
                           '地电位差与互感按支路带符号叠加。若多路共用同一电流，须避免重复录入。'])
 
 
-def _receiver(cfg, pulses, sources, breaks, periodic, detail=1.):
+def _receiver(cfg, pulses, sources, breaks, periodic, detail=1., *, board=False):
     period = float(breaks[-1])
     links = cfg.get('couplings') if sources else [cfg]
     if (not isinstance(links, list) or len(links) != len(pulses) or
@@ -438,6 +438,9 @@ def _receiver(cfg, pulses, sources, breaks, periodic, detail=1.):
                      baseline_settling_1pct_ns=_settling(base),
                      pole_ns=[p[0] for p in poles])
     warnings = [
+        '集中参数线性估算，电压和换流电流由给定的梯形波决定，不根据负载反求。未计入钳位、反射和频变损耗。',
+        '互感包含假设板外连接的贡献。共阻项使用同一换流电流，请核实参考方向和实际回流。'
+    ] if board else [
         '集中参数线性估算，假定开关电压与换流电流为梯形波。未包含钳位、反射、频变损耗及板外回路。',
         '请核对输入或从局部截面带入的互容与回路互感。共阻项和互感项使用同一换流电流，注意参考端方向和重复计入。'
     ]

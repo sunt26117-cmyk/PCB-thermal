@@ -171,6 +171,39 @@ def overlapping_paths():
     print("PASS partial overlap changes polarity with closure height", m, case["mutual_nH"], "nH")
 
 
+def series_paths():
+    d, board, cfg = fixture()
+    # Split the old B rail and place the resistor contacts on opposite banks.
+    board["nets"]["B"] = [s.box(1., 2.55, 9.8, 3.45)]
+    board["nets"]["E"] = [s.box(10.2, 2.55, 19., 3.45)]
+    board["pins"]["B"][1].update(id="R7_1", x=9.5)
+    board["pins"]["E"] = [dict(id="R7_2", x=10.5, y=3., layer=0),
+                          dict(id="E1", x=18., y=3., layer=0)]
+    board["vias"]["E"], board["via_layers"]["E"] = [], []
+    bridge = dict(pad="R7_1", other_pad="R7_2", other_net="E")
+    victim = dict(cfg["victim"], end="E1", bridge=bridge)
+    request = dict(cfg, victim=victim)
+    # A flag supplied in manual JSON cannot authorize a component-free hop.
+    assert loop.estimate(d, board, dict(request, allow_bridge=True))["status"] == "unavailable"
+    with patch.object(loop, "_path", wraps=loop._path) as path:
+        report = loop.estimate(d, board, request, allow_bridge=True)
+        mutual = validate(report)
+        assert path.call_count == 10
+    result = report["victim"]
+    assert result["outgoing"]["net"] == "B" and result["outgoing_after"]["net"] == "E"
+    assert result["outgoing_after"]["drive_mOhm"] > 0 and result["outgoing_after"]["kcl_error_A"] < 1e-7
+    assert result["assumed_links"][-1] == dict(start="R7_1", end="R7_2", layer=0, span_mm=1.)
+    reversed_victim = dict(reverse(victim), net="E", bridge=dict(pad="R7_2", other_pad="R7_1", other_net="B"))
+    rev = loop.estimate(d, board, dict(cfg, victim=reversed_victim), allow_bridge=True)
+    assert math.isclose(validate(rev), -mutual, abs_tol=1e-8)
+    for change in (dict(end="B0"), dict(start="R7_1"), dict(end="R7_2"),
+                   dict(bridge=dict(bridge, other_net="B")), dict(bridge=dict(bridge, pad="R7_2")),
+                   dict(bridge=dict(bridge, other_pad=dict(layer=0, x=10.5, y=3.)))):
+        bad = loop.estimate(d, board, dict(cfg, victim=dict(victim, **change)), allow_bridge=True)
+        assert bad["status"] == "unavailable" and bad["mutual_nH"] is None and bad["warnings"]
+    print("PASS two copper segments, explicit resistor link, closure and reversal", mutual, "nH")
+
+
 def bldc():
     import engine
     from intake import archive
@@ -204,5 +237,6 @@ if __name__ == "__main__":
     analytic()
     synthetic()
     overlapping_paths()
+    series_paths()
     if args.bldc:
         bldc()

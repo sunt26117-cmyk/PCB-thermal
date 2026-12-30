@@ -275,10 +275,24 @@ def _one(board, gaps, thickness, er, pitch, names, nsrc, ref, margin):
     return charges,meta
 
 
-def extract(d, board, cfg):
+def extract(d, board, cfg, *, extra_victims=()):
     sources,victims,_,ref,ports = screen._selection(board,cfg)
     if not ref:
         raise ValueError('全板提取需要指定参考网')
+    if extra_victims:
+        # Validated series paths can each expose one more physical electrode.
+        # Include these before optional resistor neighbors, even for a virtual
+        # link or a truncated component chain. All share one field solution.
+        if (not isinstance(extra_victims, list) or len(extra_victims) > len(victims) or
+                any(not isinstance(v, dict) or not v.get('pin') or not v.get('reference_pin')
+                    for v in extra_victims)):
+            raise ValueError('每条串阻路径须指定另一侧的测量脚及参考脚')
+        more = [v.get('net') for v in extra_victims]
+        _, extra, _, _, pins = screen._selection(board, dict(cfg, victims=more, endpoints=extra_victims))
+        if set(extra) & set(victims):
+            raise ValueError('串阻另一侧不能复用已选受扰网')
+        victims.extend(extra)
+        ports.update(pins)
     er = _number(cfg.get('er'),1,15,'相对介电常数 Dk')
     pitch = _number(cfg.get('pitch_mm',.16),.10,.5,'全板电场网格 mm')
     margin = _number(cfg.get('margin_mm',4.),1,20,'侧向空气域 mm')
@@ -289,14 +303,16 @@ def extract(d, board, cfg):
     gaps = list(np.diff(z)-.5*(cu[1:]+cu[:-1]))
     links = screen._components(d,board)
     chains = [screen._chain(board,links,b,ports[b]) for b in victims]
-    # Include nets across actual two-terminal R parts. Do not silently infer
-    # signal direction from designators or treat an IC as a two-port.
+    # Ordinary screening also offers adjacent R nets. For an explicit series
+    # circuit the caller already supplied both electrodes. Do not recursively
+    # refine around unrelated neighbors of its measurement node.
     names = sources+victims
-    for chain in chains:
-        for edge in chain['links']:
-            adj = edge['to_net']
-            if edge['kind']=='R' and adj not in names and adj!=ref and len(names)<24:
-                names.append(adj)
+    if not extra_victims:
+        for chain in chains:
+            for edge in chain['links']:
+                adj = edge['to_net']
+                if edge['kind']=='R' and adj not in names and adj!=ref and len(names)<24:
+                    names.append(adj)
     matrices,meshes = [],[]
     for h in (1.5*pitch,pitch):
         progress.emit_now(message=f'全板互容筛查，XY 最小网格 {h:.3g} mm')

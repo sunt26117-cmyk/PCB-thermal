@@ -48,7 +48,7 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
                  'verify_mesh_ipc.py', 'verify_runtime.py', 'verify_desktop_amgx.py',
                  'verify_acceleration_ui.py', 'verify_layer_ui.py', 'verify_project_library.py'):
         zf.write(desktop_dir / name, prefix + name)
-    for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'amgx-build.md', 'si-loop-sensitivity.md',
+    for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'amgx-build.md', 'si-loop-sensitivity.md', 'si-board-transient.md',
                  'electrothermal-acceleration.md', 'desktop-pulse-v24.md', 'win64l-large-board.md',
                  'amgx-large-board.md', 'amgx-benchmark.md', 'si-plated-slots.md',
                  'v24-q3.md', 'v24-source-edges.md', 'v24-mesh-cost.md', 'mesh-performance.md', 'si-mixed-pwm.md'):
