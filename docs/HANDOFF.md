@@ -1,8 +1,20 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-## L6 桌面开发版
+## L6 Windows x64 完整版交接
 
-从 `891b3aa` 接续。桌面程序的版本标记为 L6，下面 L5 章节的下载链接仍指向旧构建。单文件浏览器和 `thermal.zip` 保持冻结。此次没有发布新 EXE。
+从 `891b3aa` 接续，构建对应[源码 e8206e7](https://github.com/sunt26117-cmyk/PCB-thermal/commit/e8206e7fc54596366e32d80d3404d409b2cb83fa)。单文件浏览器和 `thermal.zip` 保持冻结。EXE 仅随 Actions 构建产物交付。下方 L5 章节保留历史记录。
+
+- [下载 L6 完整包](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52748185555/artifacts/18241036615)需登录 GitHub。产物过期后可从[构建记录](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52748185555)查看配置，按上述提交检出源码复现。
+- 完整解压后运行 `release/BLDC_PCB_Thermal_v1.0.exe`，核对标题“v1.0 L6 · 完整版”。运行库要求见[启动说明](win64l-start.txt)。
+- EXE 大小为 940,118,110 字节。用 PowerShell 执行 `Get-FileHash .\release\BLDC_PCB_Thermal_v1.0.exe -Algorithm SHA256`，结果应为 `c526436055fae9ee9742cce0995a4a6b4abe96f84402527ec7ca55f60e8e50c5`。
+
+### Windows 成品验证
+
+原生 WebView2 窗口、STEP 导入、多核 CPU 求解与内置 ngspice 测试通过。BLDC 自动时间步仿真时长为 2 s，VIN 8 A 算例耗时 63.454 s，六颗 MOS 各 1 W 的密集铜算例耗时约 261.5 s。耗时仅代表该次 Windows 运行机，详见包内 `evidence/`。已打包 cuDSS，AMGX 需外置。尚未在 NVIDIA 实卡上验证。
+
+### 后续工作
+
+优先复算 V24 R10 两档整板并核对 Q5 参考解。上述 2 s 测试未核定 150 °C 限温下的载流能力。
 
 | 模块 | 已有证据 | 仍需处理 |
 |---|---|---|
@@ -13,7 +25,9 @@
 
 验收入口包括 `npm run test:submodel-desktop`、`npm run test:si-board -- --bldc`、`npm run test:si-spice -- --bldc`、`python -B solver/verify_si_board_routes.py --spice`。在桌面浏览器测试环境下，用 `python -B scripts/smoke-si-board.py --browser PATH --routes` 核验路由与工程重开。另用 `--metadata` 和 `--advanced` 分别覆盖缺失元数据与有限时窗。桌面源码套件含新版波形比较脚本，V24 研究脚本和固定验证数据随完整 Git 源码交接。
 
-本轮在 Linux x64 完成前端 239 项、子模型 11 项、电热 10 项、原生窗口、V08–V14、双向映射缓存及短时步回归。板图和 ngspice 均用仓库 BLDC 夹具测试，另跑 Chromium 的网名缺失、跨接与工程重开、有限窗流程。桌面套件已校验 188 个运行文件。测试中 Windows 原生 PCG 和 Pardiso 专项未执行，运行日志分别标记线程限制和使用 SuperLU。没有进行实物波形或实卡标定。
+### Linux 源码回归
+
+本轮在 Linux x64 完成前端 239 项、子模型 11 项、电热 10 项、原生窗口、V08–V14、双向映射缓存及短时步回归。板图和 ngspice 均用仓库 BLDC 夹具测试，另跑 Chromium 的网名缺失、跨接与工程重开、有限窗流程。桌面套件已校验 188 个运行文件。Linux 测试中 Windows 原生 PCG 和 Pardiso 专项未执行，运行日志分别标记线程限制和使用 SuperLU。没有进行实物波形或实卡标定。
 
 ## L5 集成与交付
 
