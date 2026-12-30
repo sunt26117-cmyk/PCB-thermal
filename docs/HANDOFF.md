@@ -1,5 +1,20 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
+## L6 桌面开发版
+
+从 `891b3aa` 接续。桌面程序的版本标记为 L6，下面 L5 章节的下载链接仍指向旧构建。单文件浏览器和 `thermal.zip` 保持冻结。此次没有发布新 EXE。
+
+| 模块 | 已有证据 | 仍需处理 |
+|---|---|---|
+| [V24 与 150 °C 搜索](v24-blocks.md) | R9 的 36 A 只有一个母格超过 1 K。R10 使用原来的三档训练电流再加密一次。两种局部窗口在原超差区域差值低于 0.042 K。R10 整板粗档 35 A 最高板温 148.051 °C | 运行 [Windows V24 frozen R10](../.github/workflows/windows-v24-margin.yml) 复算两档整板。另查 [Q5 的规则参考](v24-uniform.md)。任何一次局部或分块对照都不能自动核定载流 |
+| [原生热窗](native-thermal-window.md) | 四邻域铜岛使用独立节点，按真实过孔、焊盘、探针和热容分配。各边热流偏差绝对值之和参与质量评级 | Q3 固定扩边算例的探针差已小于 1 K。对照更细网格，局部极值和接缝仍需复核。多铜岛细分可能增加自由度 |
+| [板图瞬态](si-board-transient.md) | 逐回路选择入口与出口参考网，核对单点跨接和实际焊盘，在板图点选板外线束，比较互感与直连的差异。保留原接收端元件与 ngspice | 只建模单条星形跨接。缺少可信网名和脚号时提示补齐。板外线束仅影响磁耦合。实际阻抗和[示波器数据](si-measurement.md)仍需实物标定 |
+| [硬件与工况](thermal-input-review.md) | 延用此前多核 CPU 和可选 GPU 机制 | 尚缺 4、8、16 核及 GPU 对比和逐器件电流、开关参数。固定负载功耗查表不能外推至任意电流 |
+
+验收入口包括 `npm run test:submodel-desktop`、`npm run test:si-board -- --bldc`、`npm run test:si-spice -- --bldc`、`python -B solver/verify_si_board_routes.py --spice`。在桌面浏览器测试环境下，用 `python -B scripts/smoke-si-board.py --browser PATH --routes` 核验路由与工程重开。另用 `--metadata` 和 `--advanced` 分别覆盖缺失元数据与有限时窗。桌面源码套件含新版波形比较脚本，V24 研究脚本和固定验证数据随完整 Git 源码交接。
+
+本轮在 Linux x64 完成前端 239 项、子模型 11 项、电热 10 项、原生窗口、V08–V14、双向映射缓存及短时步回归。板图和 ngspice 均用仓库 BLDC 夹具测试，另跑 Chromium 的网名缺失、跨接与工程重开、有限窗流程。桌面套件已校验 188 个运行文件。测试中 Windows 原生 PCG 和 Pardiso 专项未执行，运行日志分别标记线程限制和使用 SuperLU。没有进行实物波形或实卡标定。
+
 ## L5 集成与交付
 
 基线为 [L4 源码 95a6f5f](https://github.com/sunt26117-cmyk/PCB-thermal/commit/95a6f5f)。[上一版 L4 完整包](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/52709531320/artifacts/18222949725)有保留期，需登录 GitHub。以下新功能在 L5 源码中。构建结果请按提交号查看 [Windows 完整版工作流](https://github.com/sunt26117-cmyk/PCB-thermal/actions/workflows/windows-full.yml)。浏览器单文件与历史 EXE 均未替换。
@@ -87,7 +102,7 @@ PCB2 私有工程与逐格回放独立交付，未提交原图、工程或坐标
 | 任务 | 本次范围与结论 |
 |---|---|
 | P0-A 局部与整板 | [Gerber 局部重采样](v24-source-patch.md)已接入指定工况的整板迭代。六窗最差差值降至 0.90 K 以内。[规则参考](v24-reference-stages.md)原始 0.50/0.25 mm 的 10 A 最大差仍为 8.573616 K。 |
-| P0-B 150 °C 反推 | 早期双档搜索区间最坏偏差为 0.30349%。[R9](v24-blocks.md) 在 35 A 下最大差降至 0.979309 K。[2,800 万行规则参考](v24-uniform.md)仍有局部误差。保留 `formal_pass=false`，载流上限仍待独立验证。 |
+| P0-B 150 °C 反推 | [R9](v24-blocks.md) 搜索区间最坏偏差 0.05625%，36 A 最大差 1.008164 K。[2,800 万行规则参考](v24-uniform.md)仍有局部误差。保留 `formal_pass=false`，载流上限仍待独立验证。 |
 | P0-C Windows | [公开板九次验证](handoff/desktop/win64l-cpu-final.json)用原生 Windows x64 两物理核，标准档 2.66×，快速预估 4.63×。4、8、16 物理核的本机性能仍需对应硬件。 |
 | P0-C GPU | [可选 AMGX](amgx-large-board.md)已接独立自检、桌面选择、同一步 CPU 回退和[配对基准](amgx-benchmark.md)。完整版内置 cuDSS，AMGX 使用可信外部库。K 版 RTX 5060 记录限于旧版与当时的网格，新版硬件速度和显存仍待实卡确认。 |
 | P1 信号与标定 | [金属化槽的回流路径](si-plated-slots.md)、[PWM 波形比对](si-measurement.md)已实现。仍需真实连接器、回流、端接和示波器波形。热仿真须核对成品铜厚、孔铜、叠层、焊盘和实际损耗，详见[工况审查](thermal-input-review.md)。 |

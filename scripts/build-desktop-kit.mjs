@@ -49,12 +49,14 @@ with zipfile.ZipFile(kit_public, 'w', compression=zipfile.ZIP_DEFLATED, compress
                  'verify_acceleration_ui.py', 'verify_layer_ui.py', 'verify_project_library.py'):
         zf.write(desktop_dir / name, prefix + name)
     for name in ('windows-cpu-benchmark.md', 'gpu-extended.md', 'amgx-build.md', 'si-loop-sensitivity.md', 'si-board-transient.md',
-                 'si-stimulus.md', 'si-spice-engine.md', 'amg-reuse.md',
+                 'si-stimulus.md', 'si-spice-engine.md', 'si-measurement.md', 'amg-reuse.md',
+                 'native-thermal-window.md',
                  'electrothermal-acceleration.md', 'desktop-pulse-v24.md', 'win64l-large-board.md',
                  'amgx-large-board.md', 'amgx-benchmark.md', 'si-plated-slots.md',
                  'v24-q3.md', 'v24-source-edges.md', 'v24-mesh-cost.md', 'mesh-performance.md', 'si-mixed-pwm.md'):
         zf.write(root / 'docs' / name, prefix + 'docs/' + name)
-    for name in ('package-windows.py', 'verify_windows_amgx.py', 'test_verify_windows_amgx.py'):
+    for name in ('package-windows.py', 'verify_windows_amgx.py', 'test_verify_windows_amgx.py',
+                 'compare-si-waveforms.py'):
         zf.write(root / 'scripts' / name, prefix + 'scripts/' + name)
     # Explicit source allowlist. Never ship locally compiled DLLs or the build checkout.
     for name in ('LICENSE.md', 'NOTICES.txt', 'README.md', 'build.cmd', 'amg_cpu.h',

@@ -256,7 +256,7 @@ def exercise(page, base, step, evidence, directory, previous=None):
                                 && !document.querySelector('#btnEcu').disabled""", timeout=120000)
         block = page.evaluate("window.__SOLVER_CAPS__.block_border_cpu")
         assert block is True, 'The UI did not receive the native enclosure solver capability'
-        assert info['build_label'] == 'v1.0 L5 · 完整版'
+        assert info['build_label'] == 'v1.0 L6 · 完整版'
         assert page.locator('.header-brand .ver-tag').text_content() == info['build_label']
         if previous is not None:
             reopen_project(page, directory, previous)
