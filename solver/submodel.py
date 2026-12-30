@@ -16,6 +16,7 @@ Implements:
 - Four-side (left/right/bottom/top) + copper/dielectric Q_cut verification to catch
   directional flux cancellation.
 """
+from contextlib import contextmanager
 import gc
 import math
 import os
@@ -31,7 +32,7 @@ from thermal_ports import extend
 from pcbthermal import fvm, gerber, copper, memory
 from pcbthermal.geometry import part_weights
 from pcbthermal.model import Problem, Dielectric, ImportedCopper
-from physics_nonlinear import apply_nonlinear_state, eval_component_powers, has_nonlinear, table_feedback
+from physics_nonlinear import active_config, apply_nonlinear_state, eval_component_powers, has_nonlinear, table_feedback
 from nonlinear_step import (
     PicardStepper,
     solve_steady_picard,
@@ -435,6 +436,23 @@ def _clip_rect(x, y, a, c, x0, y0, x1, y1):
     return (0.5 * (rx0 + rx1) - x0, 0.5 * (ry0 + ry1) - y0, rx1 - rx0, ry1 - ry0)
 
 
+def _face_workers(raster_shape, estimate):
+    """Respect the desktop CPU policy and reserve scratch for simultaneous sparse batches."""
+    if not _NATIVE_64 or math.prod(raster_shape) < 4 * copper.WINDOW_BATCH_PIXELS:
+        return 1
+    from pcbthermal.cpu_policy import cpu_profile
+    limit = min(4, cpu_profile()['threads'])
+    if limit < 2:
+        return 1
+    # Extra workers are optional. The ordinary budget already includes one
+    # face solve and the full network. Keep headroom for sparse fill-in.
+    base = memory.process_rss_bytes() + estimate
+    for count in range(limit, 1, -1):
+        if memory.check_desktop_budget('submodel_faces', base + (count - 1) * 128 * 1024**2)[0]:
+            return count
+    return 1
+
+
 def _build_submodel_network(
     d,
     master_prob,
@@ -558,7 +576,9 @@ def _build_submodel_network(
     strip = 2 * (nx_f + ny_f) * dense_layers
     estimate = check_budget(sub_p, d, dense_layers, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
     mark_envelopes(sub_p, d, local=True)
-    net_f = fvm.Network(sub_p, nx_f, ny_f)
+    workers = _face_workers(sub_raster_shape, estimate + retained)
+    with copper.face_workers(workers):
+        net_f = fvm.Network(sub_p, nx_f, ny_f)
     if net_f.nl > dense_layers:
         estimate = check_budget(sub_p, d, net_f.nl, nx_f, ny_f, extra=retained + 8 * (total + 1) * strip) - retained
     if net_f.nl * nx_f * ny_f > MAX_SUBMODEL_CELLS:
@@ -662,6 +682,7 @@ def _build_submodel_network(
         n_vias=n_vias_sub,
         pixel_mm=sub_pix_mm,
         raster_shape=sub_raster_shape,
+        face_workers=workers,
     )
 
 
@@ -748,7 +769,9 @@ def _cut_links(net, T, bounds, sides):
     """
     i0, i1, j0, j1 = bounds
     cache = getattr(net, '_cut_via_cache', None)
-    if cache is None or cache[0] != bounds:
+    if cache is None:
+        cache = net._cut_via_cache = {}
+    if bounds not in cache:
         from pcbthermal import viawell
         crossing = []
         for block in net.via_blocks:
@@ -763,8 +786,8 @@ def _cut_links(net, T, bounds, sides):
             r, c, v = map(np.concatenate, viawell.matrix_entries(crossing, np.arange(T.size).reshape(T.shape)))
             mask = inside.ravel()[r] & ~inside.ravel()[c]
             links = (r[mask], c[mask], v[mask])
-        net._cut_via_cache = bounds, links
-    links = net._cut_via_cache[1]
+        cache[bounds] = links
+    links = cache[bounds]
     net_W = gross_W = 0.
     if links is not None:
         r, c, v = links
@@ -1271,9 +1294,10 @@ class CoarseObserver:
         self.prev_state = None
         self.result = dict(step_powers=[], snap_frames=[])
         self.segment = -1
+        self.flux_data = ()
 
     def flux(self, state):
-        return compute_q_cut_global(self.net, state[:self.net.K.shape[0]], self.window)
+        return compute_q_cut_global(self.net, state[:self.net.K.shape[0]], self.window, *self.flux_data)
 
     def steady(self, state, aux_map, powers, log):
         picard = None
@@ -1370,12 +1394,23 @@ class _JointObserver(CoarseObserver):
             self.outside[w['r_bot']:w['r_top'], w['c_left']:w['c_right']] = False
         self.replaced = {'Tj_' + d['sources'][i][0] for i in indices}
         self.ambient = d['ambient']
+        self.variable_copper = (active_config(d).get('copperK') or {}).get('enabled')
+        self.flux_observers = [child for child in children if isinstance(child, CoarseObserver)]
+
+    def _prepare_flux(self):
+        # All windows sample the same coarse state. Changing film or power
+        # alone does not change in-plane conductances.
+        if self.flux_observers and (self.variable_copper or not self.flux_observers[0].flux_data):
+            data = (*self.net._lateral_links(), _copper_sheet_shares(self.net))
+            for child in self.flux_observers:
+                child.flux_data = data
 
     def steady(self, state, aux_map, powers, log):
         peak = _DomainPeak(self.net, self.outside, self.ambient, aux_map, self.replaced)
         peak.record(0., state)
         self.steady_peak = peak.peak
         self.transient_peak = _DomainPeak(self.net, self.outside, self.ambient, aux_map, self.replaced)
+        self._prepare_flux()
         for child in self.children:
             child.steady(state, aux_map, powers, log)
 
@@ -1384,16 +1419,37 @@ class _JointObserver(CoarseObserver):
 
     def start(self, *args):
         self.segment += 1
+        self._prepare_flux()
         for child in self.children:
             child.start(*args)
 
     def step(self, *args):
+        self._prepare_flux()
         for child in self.children:
             child.step(*args)
 
     def finish(self, *args):
         for child in self.children:
             child.finish(*args)
+
+
+@contextmanager
+def _linear_factors():
+    """One independent symbolic analysis per domain, never share numeric solves across dt."""
+    previous = None
+
+    def factor(matrix):
+        nonlocal previous
+        lu = fvm.lu_factor(matrix, reuse=previous)
+        # SuperLU has no reusable symbolic phase. Do not keep it alive
+        # across stages while the next matrix and its factors are built.
+        previous = lu if isinstance(lu, fvm._PardisoFactor) else None
+        return lu
+
+    try:
+        yield factor
+    finally:
+        fvm._close_factor(previous)
 
 
 def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
@@ -1411,7 +1467,8 @@ def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
         w.recorder = SlimBoundaryStripRecorder(net, w.info, w.cut, w.sub['net'], w.aux, w.shared)
         children.append(CoarseObserver(net, w.info, w.recorder, None, None, theta_init_global, snap_targets))
     observer = _JointObserver(children, d, forced_steady_powers, forced_seg_waveforms, theta_init_global)
-    solved = solve_prepared(dict(d, focus=0, checkOnly=True, auditOnly=False), g_ctx, observer)
+    with _linear_factors() as observer.linear_factor:
+        solved = solve_prepared(dict(d, focus=0, checkOnly=True, auditOnly=False), g_ctx, observer)
     out = {}
     out.update(steady_peak=observer.steady_peak, steady_probes=solved['steady'][0], t=[], probes_t=[], aux_t=[],
                solved_ports=solved['ports'])
@@ -1436,6 +1493,8 @@ def _run_local_submodel_pass(
     global_res,
     base_state_f,
     snap_targets=None,
+    *,
+    linear_factor,
 ):
     """Solve local fine submodel via exact Dirichlet block elimination (steady + transient CN)."""
     net_f = sub_ctx['net']
@@ -1446,6 +1505,7 @@ def _run_local_submodel_pass(
     amb = float(d['ambient'])
     nl_cfg = d.get('nonlinear') or {}
     is_nl = has_nonlinear(d)
+    variable_copper = (active_config(d).get('copperK') or {}).get('enabled')
     run_mode = d.get('runMode', 'pulse')
     b_f = net_f.problem.board
 
@@ -1548,7 +1608,7 @@ def _run_local_submodel_pass(
     else:
         Q_I = (Q_sys @ base_p_sub)[idx_I]
         rhs = Q_I - K_IB @ theta_B_steady
-        theta_I = fvm.lu_factor(K_II).solve(rhs)
+        theta_I = linear_factor(K_II).solve(rhs)
         steady_full = np.zeros(n_tot, dtype=float)
         steady_full[idx_I] = theta_I
         steady_full[idx_B] = theta_B_steady
@@ -1670,7 +1730,7 @@ def _run_local_submodel_pass(
                     D_I = sp.diags(C_I / dt)
                     A_II = (D_I + 0.5 * K_II).tocsc()
                     B_II = (D_I - 0.5 * K_II).tocsr()
-                    lu_II = fvm.lu_factor(A_II)
+                    lu_II = linear_factor(A_II)
 
                 try:
                     for i in range(n_sub):
@@ -1684,7 +1744,8 @@ def _run_local_submodel_pass(
                                 boundary_at=lambda t: recorder.sample_theta_B(seg_i, t))
                             if len(wf_P) == 1:
                                 wf_P[0] = powers_sub.copy()
-                            gx_f, gy_f = net_f._lateral_links()
+                            if variable_copper:
+                                gx_f, gy_f = net_f._lateral_links()
                             bal_err = stepper.log['max_residual_W']
                         else:
                             theta_B_prev = recorder.sample_theta_B(seg_i, t_prev)
@@ -1782,7 +1843,9 @@ def _trace_memory(solve):
 
     @wraps(solve)
     def traced(*args, **kwargs):
-        owned = not tracemalloc.is_tracing()
+        # Native RSS includes solver workspaces. Tracing every allocation
+        # during Gerber processing can dominate the actual field solve.
+        owned = not tracemalloc.is_tracing() and (not _NATIVE_64 or memory.peak_rss_bytes() is None)
         if owned:
             tracemalloc.start()
         try:
@@ -1918,6 +1981,9 @@ def run_submodel(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirecti
 
 def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bidirectional_power=True,
                        outer_max_iter=6, outer_relax=.6, outer_tol_pct=.25, theta_init_global=None):
+    started = _time.perf_counter()
+    cpu_started = _time.process_time() if _NATIVE_64 else None
+    phases = {'coarse': {}, 'local': {}}
     cfg = d.get('submodel') or {}
     if not all(np.isfinite(float(x)) and float(x) >= 0 for x in
                (margin_mm, cfg.get('flux_tol_pct', 5), cfg.get('seam_tol_K', 1))):
@@ -1958,7 +2024,7 @@ def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bid
 
         results = _solve_windows(d, ctx, margin_mm, fine_cell_mm, target_names, bidirectional_power,
                                  outer_max_iter, outer_relax, outer_tol_pct, theta_init_global,
-                                 preplanned_infos=infos)
+                                 preplanned_infos=infos, phases=phases)
         trials.append(dict(
             round=attempt + 1,
             margin_mm=round(float(margin_mm), 3),
@@ -2008,7 +2074,15 @@ def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bid
         else ('full_board' if strategy == 'full_board'
               else ('fixed_single' if strategy == 'fixed' else stop_reason))
     )
+    elapsed = _time.perf_counter() - started
+    cpu_s = _time.process_time() - cpu_started if cpu_started is not None else None
     for r in results:
+        perf = r['perf']
+        perf['elapsed_ms'] = round(1000 * elapsed, 2)
+        perf['phases'] = phases
+        if cpu_s is not None and elapsed > 0:
+            perf['mean_active_cores'] = round(cpu_s / elapsed, 2)
+            perf['mkl_thread_limit'] = fvm.current_mkl_threads() if fvm.USE_PARDISO else None
         r['margin_trials'] = trials
         r['window_strategy'] = strategy
         r['stop_reason'] = stop_reason
@@ -2029,6 +2103,7 @@ def _solve_windows(
     outer_tol_pct=0.25,
     theta_init_global=None,
     preplanned_infos=None,
+    phases=None,
 ):
     """Run Adaptive Thermal Submodeling end-to-end and return full engineering diagnostics.
 
@@ -2039,7 +2114,8 @@ def _solve_windows(
       back to global coarse model with relaxation and divergence guard when nonlinear P(T)
       is active).
     """
-    t_start = _time.perf_counter()
+    if phases is None:
+        phases = {'coarse': {}, 'local': {}}
     peak_local_bytes = 0
     peak_os_bytes = memory.peak_rss_bytes()
 
@@ -2084,11 +2160,19 @@ def _solve_windows(
         )
 
     for outer_it in range(1, n_outer + 1):
-        _run_global_coarse_pass(d, g_ctx, windows, forced_steady_p, forced_seg_wf, theta_init_global, snap_targets)
+        coarse, local = phases['coarse'], phases['local']
+        start = _time.perf_counter()
+        with fvm.record_direct_factors(coarse):
+            _run_global_coarse_pass(d, g_ctx, windows, forced_steady_p, forced_seg_wf, theta_init_global, snap_targets)
+        coarse['seconds'] = coarse.get('seconds', 0.) + (_time.perf_counter() - start)
+        start = _time.perf_counter()
         for w in windows:
-            w.local = _run_local_submodel_pass(d, w.sub, b_g, w.info, w.recorder, w.coarse, w.base, snap_targets)
+            with fvm.record_direct_factors(local), _linear_factors() as factor:
+                w.local = _run_local_submodel_pass(d, w.sub, b_g, w.info, w.recorder, w.coarse, w.base,
+                                                  snap_targets, linear_factor=factor)
             w.local['snapshot_meta'] = snap_meta
             w.local['snap_key_marks'] = snap_key_marks
+        local['seconds'] = local.get('seconds', 0.) + (_time.perf_counter() - start)
         global_res = dict(windows[0].coarse)
         local_res = dict(windows[0].local)
         if do_outer and len(windows) > 1:
@@ -2197,7 +2281,6 @@ def _solve_windows(
         if do_outer and outer_status not in ('converged', 'divergence_guard_stopped'):
             outer_status = 'max_iter_reached'
 
-    elapsed_ms = (_time.perf_counter() - t_start) * 1000.0
     rss_final = memory.peak_rss_bytes()
     if rss_final is not None:
         peak_os_bytes = max(peak_os_bytes or 0.0, rss_final)
@@ -2217,7 +2300,7 @@ def _solve_windows(
             w.coarse['combined_board_peak'] = hottest['transient_board_peak_C']
             w.coarse['combined_board_time'] = hottest['transient_board_peak_s']
 
-    return [_describe_window(d, g_ctx, w, notes.copy(), elapsed_ms, peak_local_bytes, peak_os_bytes, do_outer,
+    return [_describe_window(d, g_ctx, w, notes.copy(), peak_local_bytes, peak_os_bytes, do_outer,
                              outer_status, outer_log) for w in windows]
 
 
@@ -2263,7 +2346,7 @@ def _seam_quality(info, active_I, steady_I, end_I, recorder, global_res):
     return result
 
 
-def _describe_window(d, g_ctx, w, notes, elapsed_ms, peak_local_bytes, peak_os_bytes, do_outer, outer_status, outer_log):
+def _describe_window(d, g_ctx, w, notes, peak_local_bytes, peak_os_bytes, do_outer, outer_status, outer_log):
     sub_ctx, win_info, recorder, copper_seam_jump = w.sub, w.info, w.recorder, w.jump
     local_res, global_res = w.local, w.coarse
     net_f, b_g = sub_ctx['net'], g_ctx['prob'].board
@@ -2387,8 +2470,8 @@ def _describe_window(d, g_ctx, w, notes, elapsed_ms, peak_local_bytes, peak_os_b
             history=outer_log,
         ),
         perf=dict(
-            elapsed_ms=round(elapsed_ms, 2),
-            peak_python_mb=round(peak_local_bytes / (1024.0 * 1024.0), 3),
+            face_worker_limit=sub_ctx['face_workers'],
+            peak_python_mb=round(peak_local_bytes / (1024.0 * 1024.0), 3) if tracemalloc.is_tracing() else None,
             peak_os_mb=round(peak_os_bytes / (1024.0 * 1024.0), 3) if peak_os_bytes is not None else None,
             memory_scope='native_process_peak' if peak_os_bytes is not None else 'wasm_python_tracemalloc',
             boundary_history_kb=round(recorder.memory_bytes() / 1024.0, 2),

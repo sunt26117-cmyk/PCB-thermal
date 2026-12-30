@@ -77,8 +77,56 @@ def test_refinement_and_cuts():
     np.testing.assert_array_equal(np.flatnonzero(cov[:, 0] == 0), [6, 7, 8, 9])
 
 
+def _dense_cuts(topo, cov, x0, y0, pix, layer):
+    """Original full-grid predicates, including subtraction before abs."""
+    rows, cols = cov.shape
+    x, y = np.meshgrid(x0 + (np.arange(cols) + 0.5) * pix,
+                       y0 + (rows - np.arange(rows) - 0.5) * pix - topo.y_origin)
+    p = topo.pitch
+    half = p * 0.5
+    for r, c in zip(*np.nonzero(topo.cut_pixels[layer])):
+        cov[(x > c*p-half) & (x < (c+1)*p+half) &
+            (y > r*p-half) & (y < (r+1)*p+half)] = 0
+    for r, c in zip(*np.nonzero(topo.cut_blocked_x[layer])):
+        cov[(np.abs(x - (c+1)*p) <= half) & (y >= r*p-half) & (y <= (r+1)*p+half)] = 0
+    for r, c in zip(*np.nonzero(topo.cut_blocked_y[layer])):
+        cov[(np.abs(y - (r+1)*p) <= half) & (x >= c*p-half) & (x <= (c+1)*p+half)] = 0
+    return cov
+
+
+def test_inherited_cut_parity():
+    # 1.5 * 0.1 is <= 0.1 + 0.05, but its distance from 0.1 exceeds 0.05.
+    # The vertical strip uses distance in x and inclusive endpoints in y.
+    topo = SimpleNamespace(pitch=0.1, y_origin=0.,
+                           cut_pixels=np.zeros((1, 2, 2), bool),
+                           cut_blocked_x=np.array([[[True], [False]]]),
+                           cut_blocked_y=np.zeros((1, 1, 2), bool))
+    cov = np.full((2, 2), 255, np.uint8)
+    inherited_cut_mask(topo, cov, 0., 0., 0.1, 0)
+    np.testing.assert_array_equal(cov, [[0, 255], [0, 255]])
+
+    rng = np.random.default_rng(705)
+    for case in range(128):
+        # Exact half-pitch ties, decimal rounding, then shifted partial windows.
+        p = (0.25, 0.1, 0.03, 1.0)[case % 4]
+        pix = p if case < 32 else rng.uniform(0.08, 1.5) * p
+        x0, y0, origin = (0., 0., 0.) if case < 32 else rng.uniform(
+            [-3., -3., -1.], [12., 12., 0.]) * p
+        ny, nx = rng.integers(1, 12, 2)
+        topo = SimpleNamespace(pitch=p, y_origin=origin,
+                               cut_pixels=rng.random((2, ny, nx)) < 0.04,
+                               cut_blocked_x=rng.random((2, ny, nx-1)) < 0.07,
+                               cut_blocked_y=rng.random((2, ny-1, nx)) < 0.07)
+        cov = rng.integers(1, 256, size=tuple(rng.integers(1, 25, 2)), dtype=np.uint8)
+        expected = _dense_cuts(topo, cov.copy(), x0, y0, pix, case % 2)
+        result = inherited_cut_mask(topo, cov, x0, y0, pix, case % 2)
+        assert result is cov
+        np.testing.assert_array_equal(cov, expected, err_msg=f'case {case}')
+
+
 if __name__ == '__main__':
     test_widths()
     test_mirror()
     test_refinement_and_cuts()
+    test_inherited_cut_parity()
     print('Raster alignment checks passed')

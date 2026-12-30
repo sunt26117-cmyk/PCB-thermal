@@ -244,6 +244,28 @@ def _close_factor(factor):
             pass
 
 
+@contextlib.contextmanager
+def record_direct_factors(counts):
+    """Count accepted factors in this thread, including any SuperLU fallbacks."""
+    outer = getattr(_REUSE, 'counts', None)
+    _REUSE.counts = counts
+    try:
+        yield
+    finally:
+        _REUSE.counts = outer
+
+
+def _accepted_factor(factor, rows, reused=False):
+    counts = getattr(_REUSE, 'counts', None)
+    if counts is not None:
+        backend = 'pardiso' if isinstance(factor, _PardisoFactor) else 'superlu'
+        counts[backend] = counts.get(backend, 0) + 1
+        counts['max_rows'] = max(counts.get('max_rows', 0), int(rows))
+        if reused:
+            counts['symbolic_reuses'] = counts.get('symbolic_reuses', 0) + 1
+    return factor
+
+
 def lu_factor(A, *, reuse=None):
     """!
     @brief Sparse direct factorisation of a thermal matrix (MKL Pardiso SPD on large matrices/symbolic reuse, else SuperLU symmetric mode).
@@ -274,7 +296,7 @@ def lu_factor(A, *, reuse=None):
                     b0 = A @ x0
                     rel = float(np.linalg.norm(A @ pf.solve(b0) - b0)) / max(float(np.linalg.norm(b0)), 1e-300)
                     if np.isfinite(rel) and rel <= SYMMETRIC_LU_TOLERANCE:
-                        return pf
+                        return _accepted_factor(pf, A.shape[0], can_reuse_pardiso and pf._use_phases)
                     _PARDISO_STATS["fallbacks"] += 1
                     log.warning("Pardiso SPD residual %.2e too large; falling back to SuperLU", rel)
                     _close_factor(pf)
@@ -291,7 +313,7 @@ def lu_factor(A, *, reuse=None):
                 b0 = A @ x0
                 rel = float(np.linalg.norm(A @ lu.solve(b0) - b0)) / max(float(np.linalg.norm(b0)), 1e-300)
                 if np.isfinite(rel) and rel <= SYMMETRIC_LU_TOLERANCE:
-                    return lu
+                    return _accepted_factor(lu, A.shape[0])
                 log.warning("Symmetric LU residual %.2e too large; using the default factorisation", rel)
         except (RuntimeError, ValueError, MemoryError) as exc:
             log.warning("Symmetric LU failed (%s); using the default factorisation", exc)
@@ -299,7 +321,7 @@ def lu_factor(A, *, reuse=None):
     else:
         _close_factor(reuse)
     try:
-        return spla.splu(A, permc_spec=ORDERING)
+        return _accepted_factor(spla.splu(A, permc_spec=ORDERING), A.shape[0])
     except RuntimeError as exc:
         raise ValueError('热矩阵分解失败，请检查孤立区域和散热边界') from exc
 

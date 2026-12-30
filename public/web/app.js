@@ -48,6 +48,7 @@ import {
   evaluateThermalVerdict,
   findActiveTopHotspots,
   formatPeakMemory,
+  formatSubmodelSolver,
   getPackageName,
   normalizeCauerPackage,
   parsePowerCsv,
@@ -4352,6 +4353,7 @@ function renderResultTabs() {
       );
       const areaRatio = win.area_ratio != null ? Number(win.area_ratio) : Math.min(1, winArea / boardArea);
       const memInfo = formatPeakMemory(perf);
+      const solverSummary = formatSubmodelSolver(perf);
       const trials = sub.margin_trials || [];
       const stratMap = { adaptive: '自适应扩边', fixed: '固定窗口', full_board: '整板细网格' };
       const stratLabel = stratMap[sub.window_strategy] || sub.window_strategy || '固定窗口';
@@ -4401,6 +4403,7 @@ function renderResultTabs() {
             <strong>耦合口径</strong>：${escapeHtml(sub.coupling_mode || '')} · <strong>外壳边界</strong>：${escapeHtml(sub.shell_boundary_note || '')}<br>
             <strong>子模型窗口</strong>：X [${Number(win.x_I_min ?? 0).toFixed(1)}, ${Number(win.x_I_max ?? 0).toFixed(1)}] × Y [${Number(win.y_I_min ?? 0).toFixed(1)}, ${Number(win.y_I_max ?? 0).toFixed(1)}] mm（面积占比 ${(areaRatio * 100).toFixed(1)}% · 截断边 ${nCut}/4）<br>
             <strong>细网格与性能</strong>：局部 ${msh.local_nx}×${msh.local_ny} (${msh.local_cells} 单元 · ${msh.dx_f_mm}×${msh.dy_f_mm} mm · 过孔 ${msh.vias_in_submodel ?? 0}) · 耗时 ${perf.elapsed_ms ?? '—'} ms · ${escapeHtml(memInfo.summary)} · 边界历史 ${perf.boundary_history_kb ?? '—'} KB<br>
+            ${solverSummary ? `<strong>本次计算</strong>　${escapeHtml(solverSummary)}<br>` : ''}
             <strong>窗口策略与终止</strong>：${escapeHtml(stratLabel)} · 试算 ${trials.length || 1} 轮 · 终止原因：${escapeHtml(subStopTxt)}<br>
             ${outerTxt}
             ${outer.history?.length ? ` · 末轮稳态 ΔP ${outer.history.at(-1).steady_dP_pct.toPrecision(4)}% · 瞬态 ΔP ${outer.history.at(-1).transient_dP_pct.toPrecision(4)}%` : ''}

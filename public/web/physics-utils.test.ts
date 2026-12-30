@@ -34,6 +34,7 @@ import {
   findActiveTopHotspots,
   buildSourceAuditRows,
   formatPeakMemory,
+  formatSubmodelSolver,
   CAUER_PRESETS,
   createCauerPackage,
   BUK7Q6R0_CAUER,
@@ -685,6 +686,18 @@ test('buildSourceAuditRows and formatPeakMemory handle available and missing sol
   assert.ok(wasmMem.osLabel.includes('WASM'));
   assert.ok(wasmMem.pythonLabel.includes('19.25 MB'));
   assert.equal(wasmMem.scope, 'wasm_python_tracemalloc');
+});
+
+test('submodel reports separate coarse and local backends, CPU use and configured limits', () => {
+  assert.equal(formatSubmodelSolver({ elapsed_ms: 10 }), '');
+  const phases = { coarse: { superlu: 2, seconds: 0.3 }, local: { pardiso: 9, seconds: 2.1, symbolic_reuses: 8 } };
+  const summary = formatSubmodelSolver({ phases, elapsed_ms: 3500, mean_active_cores: 1.34,
+    mkl_thread_limit: 4, face_worker_limit: 2 });
+  for (const item of ['粗板 SuperLU', '细窗 MKL Pardiso', '复用结构 8 次', '建网及其他 1.10 s',
+    '进程平均用核 1.34', 'MKL 线程上限 4', '铜层建网线程上限 2']) assert.ok(summary.includes(item), summary);
+  const serial = formatSubmodelSolver({ phases: { coarse: phases.coarse, local: phases.coarse }, mkl_thread_limit: 4 });
+  assert.ok(!serial.includes('MKL'));
+  assert.ok(!formatPeakMemory({ peak_os_mb: 140, peak_python_mb: null }).summary.includes('—'));
 });
 
 test('BUK7Q6R0-40H fits Fig. 5 single shot at fixed mounting base and Table 6 max', () => {

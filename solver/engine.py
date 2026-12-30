@@ -1129,7 +1129,11 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     def factor(A, bdr=border):
         if adaptive:
             return net.factor(A)
-        return Bordered(A, bdr) if bdr else fvm.lu_factor(A)
+        if bdr:
+            return Bordered(A, bdr)
+        if not is_nl and observer is not None:
+            return getattr(observer, 'linear_factor', fvm.lu_factor)(A)
+        return fvm.lu_factor(A)
 
     P = None
     if d.get('focus', 0):

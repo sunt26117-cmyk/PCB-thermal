@@ -19,6 +19,8 @@
 """
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 import functools
 import logging
 import math
@@ -217,7 +219,25 @@ def sample_coverage(raster, pix, width, height, n_rows, n_cols):
 
 
 # ------------------------------------------------------------------------------------------------ local conduction problems
-def _window_flux(sw):
+_FACE_POOL = ContextVar("face_pool", default=None)
+
+
+@contextmanager
+def face_workers(workers):
+    """Parallelize only independent pixel batches during a desktop window build."""
+    if workers < 2:
+        yield
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="thermal-face") as pool:
+        token = _FACE_POOL.set(pool)
+        try:
+            yield
+        finally:
+            _FACE_POOL.reset(token)
+
+
+def _window_flux(sw, required=None):
     """!
     @brief Effective conductance, left to right, of many windows of pixel sheet conductances.
     @details Potential 1 on the left face and 0 on the right (half-pixel links, so a uniform square window gives exactly its S), top and bottom insulated. Windows with one
@@ -231,7 +251,12 @@ def _window_flux(sw):
     lo, hi = sw.min(axis=(1, 2)), sw.max(axis=(1, 2))
     uniform = (hi - lo) <= 1e-9 * np.maximum(hi, 1e-300)
     flux[uniform] = hi[uniform] * r / c
-    todo = np.flatnonzero(~uniform & (hi > 0))
+    todo = ~uniform & (hi > 0)
+    if required is not None:
+        # The unused problems are independent diagonal blocks. Keep hi.max()
+        # over the original batch so the regularization below stays identical.
+        todo &= required
+    todo = np.flatnonzero(todo)
     if todo.size == 0:
         return flux
     w = sw[todo]
@@ -271,7 +296,7 @@ def _harmonic(a, b):
     return np.divide(2.0 * a * b, s, out=np.zeros_like(s), where=s > 0)
 
 
-def face_conductances(sheet, n, mapping="faces"):
+def face_conductances(sheet, n, mapping="faces", *, required=None):
     """!
     @brief Face conductances between neighbouring cells from the pixel sheet conductance (the cell grid is n x n pixels per cell).
     @details "faces": one local conduction problem per pair of neighbouring cells on the n x n pixels between the two cell centres (n even, flux along the pair), the
@@ -280,6 +305,7 @@ def face_conductances(sheet, n, mapping="faces"):
     @param sheet Pixel sheet conductance in W/K, array (ny n, nx n), float32 or float64, rows from the bottom; the faces are in W/K for square pixels.
     @param n Pixels per cell side (even, at least 2).
     @param mapping "faces" or "lambda".
+    @param required Optional pair of masks. Only selected entries will be consumed.
     @return Tuple (gx (ny, nx - 1), gy (ny - 1, nx)) in W/K.
     @throws ValueError For an odd n or an unknown mapping.
     """
@@ -293,18 +319,35 @@ def face_conductances(sheet, n, mapping="faces"):
     gx = np.zeros((ny, nx - 1))
     gy = np.zeros((ny - 1, nx))
     h = n // 2
+
+    def fill(windows, values, axis):
+        step = max(WINDOW_BATCH_PIXELS // (n * n * values.shape[1]), 1)
+        mask = required[axis] if required is not None else None
+
+        def batch(i):
+            keep = mask[i:i+step].ravel() if mask is not None else None
+            if keep is not None and not keep.any():
+                return
+            win = np.ascontiguousarray(windows[i:i+step], dtype=np.float64).reshape(-1, n, n)
+            # Each worker owns a disjoint range of output rows. Pixel sheet
+            # and masks are read-only; sparse solves have separate storage.
+            values[i:i+step] = _window_flux(win, keep).reshape(-1, values.shape[1])
+
+        pool = _FACE_POOL.get()
+        starts = range(0, len(values), step)
+        if pool is not None and len(starts) > 1:
+            for _ in pool.map(batch, starts):
+                pass
+        else:
+            for i in starts:
+                batch(i)
+
     if nx > 1:
         sx = sheet[: ny * n, h: h + (nx - 1) * n].reshape(ny, n, nx - 1, n).transpose(0, 2, 1, 3)        # windows from cell centre to cell centre
-        step = max(WINDOW_BATCH_PIXELS // (n * n * (nx - 1)), 1)
-        for i0 in range(0, ny, step):
-            win = np.ascontiguousarray(sx[i0:i0 + step], dtype=np.float64).reshape(-1, n, n)
-            gx[i0:i0 + step] = _window_flux(win).reshape(-1, nx - 1)
+        fill(sx, gx, 0)
     if ny > 1:
         sy = sheet[h: h + (ny - 1) * n, : nx * n].reshape(ny - 1, n, nx, n).transpose(0, 2, 3, 1)         # flow along y: the window is turned so that y runs left to right
-        step = max(WINDOW_BATCH_PIXELS // (n * n * nx), 1)
-        for i0 in range(0, ny - 1, step):
-            win = np.ascontiguousarray(sy[i0:i0 + step], dtype=np.float64).reshape(-1, n, n)
-            gy[i0:i0 + step] = _window_flux(win).reshape(-1, nx)
+        fill(sy, gy, 1)
     return gx, gy
 
 
@@ -538,17 +581,19 @@ class CopperSource:
         else:
             pixel_cover = _pixel_board_cover(outline, nx * n, ny * n, dx / n, dy / n)
             ax, ay = face_apertures(outline, nx, ny, dx, dy, cover=cover)
-        gx_u, gy_u = face_conductances(s, n, self.mapping)                          # the unmasked pixels (the sheet is physical: the cover is not applied)
-        gx_m, gy_m = face_conductances(s * pixel_cover, n, self.mapping)
-        gx_u *= ax * dy / dx
-        gy_u *= ay * dx / dy
-        gx_m *= dy / dx
-        gy_m *= dx / dy
-        # Cell centres on the board (the pixel at the centre of the cell has a board share above one half)
         h = n // 2
         inside = pixel_cover[h::n, h::n] >= 0.5
         keep_x = inside[:, :-1] & inside[:, 1:]
         keep_y = inside[:-1, :] & inside[1:, :]
+        # Both cell centres inside: use the masked problem. Only sliver
+        # cells need the complementary unmasked problem and aperture.
+        gx_u, gy_u = face_conductances(s, n, self.mapping, required=(~keep_x & (ax > 0), ~keep_y & (ay > 0)))
+        gx_m, gy_m = face_conductances(s * pixel_cover, n, self.mapping,
+                                       required=(keep_x & (ax > 0), keep_y & (ay > 0)))
+        gx_u *= ax * dy / dx
+        gy_u *= ay * dx / dy
+        gx_m *= dy / dx
+        gy_m *= dx / dy
         # Enforce zero conductance wherever the face aperture is zero (e.g. narrow air slot between active centers)
         gx = np.where(ax > 0.0, np.where(keep_x, gx_m, gx_u), 0.0)
         gy = np.where(ay > 0.0, np.where(keep_y, gy_m, gy_u), 0.0)

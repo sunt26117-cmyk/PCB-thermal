@@ -1797,6 +1797,28 @@ export function buildSourceAuditRows(sources, ports) {
   });
 }
 
+export function formatSubmodelSolver(perf) {
+  const phases = perf?.phases;
+  if (!phases?.coarse || !phases.local) return '';
+  const describe = (name, phase) => {
+    const methods = [phase.pardiso > 0 && 'MKL Pardiso', phase.superlu > 0 && 'SuperLU'].filter(Boolean);
+    const seconds = Number.isFinite(phase.seconds) ? ` ${phase.seconds.toFixed(2)} s` : '';
+    const reuse = phase.symbolic_reuses > 0 ? `，复用结构 ${Number(phase.symbolic_reuses)} 次` : '';
+    return `${name} ${methods.join(' + ') || '其他'}${seconds}${reuse}`;
+  };
+  const items = [describe('粗板', phases.coarse), describe('细窗', phases.local)];
+  if (Number.isFinite(perf.elapsed_ms) && Number.isFinite(phases.coarse.seconds) && Number.isFinite(phases.local.seconds)) {
+    const rest = Math.max(0, perf.elapsed_ms / 1000 - phases.coarse.seconds - phases.local.seconds);
+    items.push(`建网及其他 ${rest.toFixed(2)} s`);
+  }
+  if (Number.isFinite(perf.mean_active_cores)) items.push(`进程平均用核 ${perf.mean_active_cores.toFixed(2)}`);
+  if (perf.mkl_thread_limit > 0 && (phases.local.pardiso || phases.coarse.pardiso)) {
+    items.push(`MKL 线程上限 ${Number(perf.mkl_thread_limit)}`);
+  }
+  if (perf.face_worker_limit > 1) items.push(`铜层建网线程上限 ${Number(perf.face_worker_limit)}`);
+  return items.join(' · ');
+}
+
 export function formatPeakMemory(perf) {
   if (!perf) return { osLabel: '—', pythonLabel: '—', summary: '无内存统计' };
   const osVal = perf.peak_os_mb;
@@ -1811,7 +1833,7 @@ export function formatPeakMemory(perf) {
     osLabel,
     pythonLabel,
     scope: perf.memory_scope || (osVal != null ? 'native_process_peak' : 'wasm_python_tracemalloc'),
-    summary: `OS 峰值: ${osLabel} · ${pythonLabel}`,
+    summary: pythonLabel === '—' ? osLabel : `OS 峰值: ${osLabel} · ${pythonLabel}`,
   };
 }
 

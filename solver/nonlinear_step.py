@@ -340,6 +340,11 @@ class PicardStepper:
         # Only the RHS changes with Joule heating on a fixed regular network.
         # Adaptive boundary.system may change K even when fixed_matrix is true.
         self._cache_stage = joule is not None and self.fixed_matrix and not hasattr(net, 'mesh')
+        # A local P(T) table changes only the load when the heat-transfer
+        # coefficients are fixed. The Dirichlet boundary is sampled anew
+        # even when the interior matrix and old-state flux can be reused.
+        self._cache_local = (interior is not None and joule is None
+                             and self.fixed_matrix and not hasattr(net, 'mesh'))
         # Separate from GPU eligibility and probe-factor caching. Adaptive
         # boundary.system returns the original K only under these conditions.
         self._cache_adaptive_matrix = (
@@ -950,7 +955,8 @@ class PicardStepper:
             # The old temperature and conductances do not change during
             # this Picard loop. Never carry their product to another step,
             # rollback, event probe or temperature-dependent assembly.
-            if self._cache_adaptive_matrix and self.system is not None and K is self.system[0]:
+            if ((self._cache_adaptive_matrix or self._cache_local)
+                    and self.system is not None and K is self.system[0]):
                 if fixed_flux is None:
                     fixed_flux = K @ before[idx]
                 else:
@@ -1010,7 +1016,7 @@ class PicardStepper:
                     else:
                         matrix = sp.diags(C / dt) + weight * K
                         matrix = matrix.tocsr() if adaptive_cache or current_csr else matrix.tocsc()
-                if self._cache_stage or adaptive_cache:
+                if self._cache_stage or self._cache_local or adaptive_cache:
                     self._stage = key, matrix
                 self.log['matrix_builds'] = self.log.get('matrix_builds', 0) + 1
             self._refine_stage = None

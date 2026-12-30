@@ -6,7 +6,9 @@ binary copper, edge-aware island labels, blocked four-neighbour edges and the
 set of unresolved pixels.  The electrical network, the adaptive thermal mesh
 and the local submodel all consume the same decisions.
 """
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from functools import cache
 import hashlib
 import math
 
@@ -889,28 +891,45 @@ def inherited_cut_mask(topology, coverage, x0_mm, y0_mm, pix_mm, layer):
     rows, cols = coverage.shape
     x = x0_mm + (np.arange(cols) + 0.5) * pix_mm
     y = y0_mm + (rows - np.arange(rows) - 0.5) * pix_mm
-    xx, yy = np.meshgrid(x, y - topology.y_origin)
+    # Both axes increase in this view. Keep the original coordinate arithmetic
+    # so a centre on a threshold rounds exactly as in the full-grid predicates.
+    axes = (x, (y - topology.y_origin)[::-1])
+    bottom_up = coverage[::-1]
     p = topology.pitch
     half = 0.5 * p
     cut = topology.cut_pixels[layer]
-    if np.any(cut):
-        cr, cc = np.nonzero(cut)
-        for r, c in zip(cr.tolist(), cc.tolist()):
-            inside = ((xx > (c * p - 0.5 * p)) & (xx < ((c + 1) * p + 0.5 * p)) &
-                      (yy > (r * p - 0.5 * p)) & (yy < ((r + 1) * p + 0.5 * p)))
-            coverage[inside] = 0
-    # Vertical barriers: blocked edge between column c and c+1 at row r.
-    er, ec = np.nonzero(topology.cut_blocked_x[layer])
-    for r, c in zip(er.tolist(), ec.tolist()):
-        xb = (c + 1) * p
-        y0, y1 = r * p, (r + 1) * p
-        strip = ((np.abs(xx - xb) <= half) & (yy >= y0 - half) & (yy <= y1 + half))
-        coverage[strip] = 0
-    # Horizontal barriers: blocked edge between row r and r+1 at column c.
-    er, ec = np.nonzero(topology.cut_blocked_y[layer])
-    for r, c in zip(er.tolist(), ec.tolist()):
-        yb = (r + 1) * p
-        x0, x1 = c * p, (c + 1) * p
-        strip = ((np.abs(yy - yb) <= half) & (xx >= x0 - half) & (xx <= x1 + half))
-        coverage[strip] = 0
+
+    def candidates(axis, count):
+        # A full pitch of padding conservatively encloses all half-pitch cuts.
+        indices = range(count)
+        return slice(bisect_left(indices, axis[0], key=lambda i: (i + 1) * p + p),
+                     bisect_right(indices, axis[-1], key=lambda i: i * p - p))
+
+    sx = candidates(axes[0], cut.shape[1])
+    sy = candidates(axes[1], cut.shape[0])
+
+    @cache
+    def span(dim, i, kind):
+        axis = axes[dim]
+        end = (i + 1) * p
+        if kind == 'edge':
+            # abs(coord - end) <= half. Moving half to the other side
+            # of the subtraction can change inclusion by one pixel.
+            def distance(coord):
+                return coord - end
+            return slice(bisect_left(axis, -half, key=distance),
+                         bisect_right(axis, half, key=distance))
+        lo, hi = i * p - half, end + half
+        if kind == 'open':
+            return slice(bisect_right(axis, lo), bisect_left(axis, hi))
+        return slice(bisect_left(axis, lo), bisect_right(axis, hi))
+
+    # Every cut is a Cartesian product of two contiguous spans. Reuse the
+    # spans along long barriers without allocating any local 2D work arrays.
+    for mask, x_kind, y_kind in ((cut, 'open', 'open'),
+                                 (topology.cut_blocked_x[layer], 'edge', 'closed'),
+                                 (topology.cut_blocked_y[layer], 'closed', 'edge')):
+        rr, cc = np.nonzero(mask[sy, sx])
+        for r, c in zip(rr.tolist(), cc.tolist()):
+            bottom_up[span(1, sy.start + r, y_kind), span(0, sx.start + c, x_kind)] = 0
     return coverage
