@@ -1,5 +1,6 @@
 """Compare constrained k(T) boards with identical, unconstrained integration cells."""
 from functools import partial
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -43,6 +44,17 @@ class CopperReduction(unittest.TestCase):
         cls.full = mixed_board.build(dict(d, mixed_copper_reduction=False), problem)
         cls.small = mixed_board.build(d, problem)
 
+    def test_remote_copper_arc_keeps_its_own_temperature(self):
+        # A shallow copper bend can interpolate through a resin vertex
+        # when its fan is retriangulated. A straight run still compacts.
+        mesh = SimpleNamespace(xy=np.array([[.1, .1], [.12, .101], [.14, .1],
+                                            [.1, .2], [.12, .2], [.14, .2]]))
+        left, right = np.array([0, 1, 3, 4]), np.array([1, 2, 4, 5])
+        for fast in (True, False):
+            candidates = mixed_board._smooth_controls(
+                mesh, left, right, .125, np.full((3, 3), 2), [], fast, protect_arcs=True)
+            np.testing.assert_array_equal(candidates, [4])
+
     def test_close_samples_on_one_trace(self):
         # A shallow bend yields chords from the three near-duplicate
         # vertices to the next point on their own outline. Mistaking those
@@ -58,6 +70,8 @@ class CopperReduction(unittest.TestCase):
         reducer = partial(mixed_board._control_mesh, guard_gaps=True)
         self.assertGreater(h.reduce_slivers(.001, reducer=reducer), 0)
         self.assertLess(h.K.max(), old/1000.)
+        near = np.linalg.norm(h.mesh.xy-[1., 1.007], axis=1) < 1.e-6
+        self.assertTrue(near.any(), 'a near-coincident cluster must retain a control vertex')
         self.assertIsNone(h.prolong)  # No full-stack barrel or slot map needed.
         np.testing.assert_allclose(h.prolong_xy @ h.mesh.xy, h.integration_mesh.xy, atol=1.e-12)
         np.testing.assert_allclose(h.fill @ h.op.areas, [foil.area, domain.area], atol=1.e-12)

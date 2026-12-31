@@ -414,7 +414,7 @@ def _trace_edges(mesh, fill, locked, guard_gaps):
     return (a[interface], b[interface]), borders
 
 
-def _smooth_controls(mesh, a, b, pitch, levels, excluded, fast=False):
+def _smooth_controls(mesh, a, b, pitch, levels, excluded, fast=False, *, protect_arcs=False):
     """Interior samples of a single smooth material trace, outside loaded regions.
 
     All other vertices (including junctions, neck corners and near but
@@ -442,6 +442,11 @@ def _smooth_controls(mesh, a, b, pitch, levels, excluded, fast=False):
         straight = (e*f).sum(axis=1) < -.99*l1*l2
         near |= (straight & (l1+l2 < min(.2, pitch))
                  & (np.minimum(l1, l2) < min(.075, .45*pitch)))
+    if protect_arcs:
+        # A chord across a curved copper rim can give a pure-resin vertex a
+        # nonzero weight in the stiff copper sheet. Allow only near-straight
+        # chains (turn below 2.57 degrees), even on the fast preset.
+        smooth = (e*f).sum(axis=1) < -.999*l1*l2
     mid = mid[smooth & near]
     ix, iy = np.clip(np.floor(xy[mid]/pitch).astype(int), 0, np.array(levels.shape[::-1])-1).T
     mid = mid[minimum_filter(levels, size=3)[iy, ix] >= 2]
@@ -557,7 +562,14 @@ def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
     cross = p[:, 0]*q[:, 1]-p[:, 1]*q[:, 0]
     square = np.square(xy[np.roll(tri, 1, axis=1)]-xy[np.roll(tri, -1, axis=1)]).sum(axis=2)
     side = square.max(axis=1)
-    ids = np.flatnonzero((cross < 1.e-3*side) & (cross < threshold*np.sqrt(side)))
+    # On high-contrast foils retain ordinary shallow turns. Collapse only
+    # near-degenerate triangles whose linear gradient is poorly conditioned.
+    sliver = (cross < 1.e-3*side) & (cross < threshold*np.sqrt(side))
+    if guard_gaps:
+        # A true short pair has a nearby interpolation support. A flat
+        # obtuse triangle with long edges can span two different materials.
+        sliver &= (cross < 1.e-5*side) | (square.min(axis=1) < 1.e-6*side)
+    ids = np.flatnonzero(sliver)
     if not len(ids) and remote is None:
         return mesh, None
     priority = np.full(n, np.inf)
@@ -565,12 +577,26 @@ def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
     if remote is not None:
         # Keep slivers first. Restrict extra removals to short, low-turn
         # chains, and cap the number of successive independent passes.
-        extra = _smooth_controls(mesh, *traces, *remote)
+        extra = _smooth_controls(mesh, *traces, *remote, protect_arcs=guard_gaps)
         priority[extra] = np.minimum(priority[extra], 1.)
     priority[locked] = np.inf
     pairs = _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources,
                                 borders=borders, diagnostics=diagnostics)
     priority[pairs[:, 0]] = np.inf
+    if guard_gaps and len(ids):
+        # A chain may contain more than a reciprocal pair. Never interpolate
+        # every member onto a distant fan. Existing locks take precedence,
+        # otherwise retain the point with the least severe aspect ratio.
+        u, v, close = _sliver_edges(tri, ids, square, threshold)
+        if close.any():
+            links = sp.csr_matrix((np.ones(close.sum(), bool), (u[close], v[close])),
+                                  shape=(n, n))
+            _, labels = sp.csgraph.connected_components(links, directed=False)
+            nodes = np.flatnonzero(np.bincount(labels)[labels] > 1)
+            order = np.lexsort((-priority[nodes], labels[nodes]))
+            ordered = nodes[order]
+            first = np.r_[True, np.diff(labels[ordered]) != 0]
+            priority[ordered[first]] = np.inf
     rank = np.full(n, n)
     candidates = np.flatnonzero(priority < np.inf)
     if remote is not None:
