@@ -742,7 +742,14 @@ class MixedBoard:
             if holes.any():
                 lines = s.shortest_line(s.points(xy[holes]), self.case.domain)
                 xy[holes] = s.get_coordinates(s.get_point(lines, -1))
-            matrix = display_sampling(self.heat.mesh, xy, active, nx, ny, w, h)
+            # Sample on the same physical triangles as the probes and
+            # then compose with P once. Interpolating the re-triangulated
+            # control fan can move a sharp gradient across a copper rim.
+            p = self.heat.prolong_xy if self.integration_probes else None
+            mesh = self.heat.integration_mesh if p is not None else self.heat.mesh
+            matrix = display_sampling(mesh, xy, active, nx, ny, w, h)
+            if p is not None:
+                matrix = matrix @ p
             self._display = nx, ny, active, matrix
         _, _, active, matrix = self._display
         fields = T.reshape(-1, self.heat.C.shape[1])

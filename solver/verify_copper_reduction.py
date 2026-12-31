@@ -101,6 +101,9 @@ class CopperReduction(unittest.TestCase):
         rng = np.random.default_rng(25)
         t = rng.uniform(25., 90., h.C.shape)
         restored = (p @ t.T).T
+        for size in ((53, 41), (53, 41), (86, 73)):
+            np.testing.assert_allclose(self.small.project(t, *size), self.full.project(restored, *size),
+                                       rtol=0., atol=1.e-11, equal_nan=True)
         np.testing.assert_allclose(h.mean @ t.T, full.mean @ restored.T, atol=1.e-12, rtol=0.)
         extra = [['edge', 2, 5., 6.73, .7, .5]]
         np.testing.assert_allclose(self.small.sample(t, extra), self.full.sample(restored, extra),
