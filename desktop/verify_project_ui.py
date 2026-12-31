@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from time import monotonic
 from unittest.mock import patch
 
 from app_desktop import start_server
@@ -28,8 +29,15 @@ def exercise(page, out, restart):
         }""", str(value))
 
     def solve(button):
-        with page.expect_response(lambda r: r.url.endswith('/api/solve/run'), timeout=120000) as call:
-            click(button)
+        # The real BLDC PWM case includes board extraction on a shared CPU runner.
+        # Bound the UI wait separately from the smaller thermal project checks.
+        timeout_ms = 300000 if button == 'si-transient-run' else 120000
+        started = monotonic()
+        try:
+            with page.expect_response(lambda r: r.url.endswith('/api/solve/run'), timeout=timeout_ms) as call:
+                click(button)
+        finally:
+            print(f'{button} response wait {monotonic()-started:.2f} s (limit {timeout_ms//1000} s)', flush=True)
         assert call.value.ok, call.value.status
         if button == 'btnRunSolve':
             page.wait_for_function("document.querySelector('#workProgress').hidden", timeout=120000)
