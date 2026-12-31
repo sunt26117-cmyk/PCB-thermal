@@ -833,14 +833,7 @@ class FrozenFactor:
 
     def solve(self, matrix, rhs, signature, initial=None):
         if hasattr(self.net, 'mixed_backend'):
-            # Conforming P1/Q1 uses its own direct / iterative admission.
-            # Fixed steps share a numeric factor. A changed film or k(T)
-            # must update the numeric operator even if the graph matches.
-            if self.factor is None or not np.array_equal(signature, self.reference):
-                self.factor = self.net.mixed_backend.factor(matrix, reuse=self.factor)
-                self.reference = signature.copy()
-                self.count += 1
-            return self.factor.solve(rhs, initial=initial)
+            return self._mixed(matrix, rhs, signature, initial)
         if self.net.iterative or self.budget_fallback == 'cg':
             return self._cg(matrix, rhs, initial)
         if not getattr(self.net, 'auto_direct_retry', False):
@@ -854,6 +847,38 @@ class FrozenFactor:
                 raise
         # Drop the exception traceback and any temporary factor before CG.
         return self._retry_cg(matrix, rhs, initial)
+
+    def _mixed(self, matrix, rhs, signature, initial):
+        # PicardStepper owns a separate direct factor per (dt, weight), and
+        # isolates event probes from both the main stage and steady solve.
+        backend = self.net.mixed_backend
+        old = self.factor
+        if old is not None:
+            same = np.array_equal(signature, self.reference)
+            if same and signature.size == 6:
+                return old.solve(rhs, initial=initial)
+            # The first six entries are films. Compare every copper value
+            # against the *factored* state, never the last successful trial.
+            if (not same and not self.is_probe and old.route == 'direct'
+                    and signature.size > 6 and self.reference is not None):
+                ref = self.reference[6:]
+                if (signature.shape == self.reference.shape
+                        and np.array_equal(signature[:6], self.reference[:6])
+                        and np.all(ref > 0.) and np.isfinite(ref).all()
+                        and np.all(abs(signature[6:]-ref) <= .05*ref)):
+                    result = old.try_frozen(matrix, rhs)
+                    if result is not None:
+                        return result
+                old.stats['frozen_rejections'] += 1
+                self.retries += 1
+        # Even an identical k(T) signature must not hide a different stage
+        # matrix. The backend checks both graph and values before exact reuse.
+        self.factor = backend.factor(matrix, reuse=old)
+        self.reference = signature.copy()
+        before = self.factor.stats['factors']
+        result = self.factor.solve(rhs, initial=initial)
+        self.count += self.factor.stats['factors'] - before
+        return result
 
     def _retry_cg(self, matrix, rhs, initial):
         self.close()

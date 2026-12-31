@@ -1,6 +1,6 @@
 # 桌面热求解与网格 · 当前状态
 
-**先看这页判定当前功能和证据，再按需查[算法与架构](solver-algorithms.md)。** 本页覆盖 64 位桌面端。基线为 `main` 的 `027e4fd`，含其后的本地开发改动，尚未以独立提交或 Windows EXE 验收。旧版 [HANDOFF](HANDOFF.md) 与 [mixed-primary](mixed-primary.md) 中关于整板槽壁、冷态直流及载流反推的限制以本页的状态为准。历史包不能证明包含这些修改。
+**先看这页判定当前功能和证据，再按需查[算法与架构](solver-algorithms.md)。** 本页覆盖 64 位桌面端。整板槽壁与独立混合求解基线为 `dc9b66d`。本页也覆盖后续的温变铜热导优化。确认 Windows 版本时请核对对应构建的提交号与 SHA-256。旧版 [HANDOFF](HANDOFF.md) 与 [mixed-primary](mixed-primary.md) 中关于整板槽壁、冷态直流及载流反推的限制以本页的状态为准。历史包不能证明包含这些修改。
 
 [模块索引、主图操作与非线性实测](desktop-index.md) · [几何与加密](solver-algorithms.md#grade) · [热与电的离散](solver-algorithms.md#physics) · [重算与回退](solver-algorithms.md#reuse)
 
@@ -45,6 +45,7 @@
 | 原混合链路 | `verify_mixed_{board,primary,backend,dc,reuse,optimization,arcs,resin}.py`，`verify_hybrid_heat.py`，`verify_{progress,amgcl_progress,auto_hybrid}.py` | 通过。接入独立直流和反推后复跑了受影响的原有主求解、建网、后端、电网络及槽壁测试。 |
 | PCB2 真板 | 四层、3 个金属化槽。纯热快速档稳态与电热均衡档 8 A、6 颗各 1 W、2 s 脉冲，假设工况 | 纯热、冷态和稳态电热已验。修复极短边电位问题后，2 s 脉冲用预构网和指定直接法复测通过。未完成同板冷启动自动后端复跑。5 s 脉冲耗时 258.28 s 的截图是另一工况，无法直接对照。 |
 | 自适应与非线性 | `verify_adaptive.py`、`verify_nonlinear_reuse.py` | 通过。V08 热收支相对误差 9.86 × 10⁻¹⁴，V09 最大误差 3.16 × 10⁻¹³ K。非线性复用见[小板对照](desktop-index.md)。 |
+| 整板混合热网温变铜导热 | `verify_copper_reduction.py`、`verify_copper_increment.py`、`verify_copper_frozen.py` | 核对积分网和约束网的热容、窄缝与测点，逐层和逐单元热导增量对比完整重装，检查直接法复用、失败重分解和探测步隔离。 |
 | 独立冷态与反推 | `verify_mixed_cold.py`、`verify_mixed_ampacity.py` | 小板覆盖温漂、接触、电极、极短边、多网比例、反推保护、非收敛和冲突拒绝。反推试算场仅用于查看。 |
 | 2D 主图与缩放 | `desktop/verify_mesh_ipc.py`、`desktop/verify_auto_hybrid_ui.py`、`scripts/smoke-hybrid-zoom.py`、`npm run test:web` | Linux 桌面服务与 Chromium 小板通过。纯热、电热、冷态直流、反推分别显示 470、2,563、1,105、1,577 个单元。前端 298 项通过，含重开工程隔离旧结果。Windows 原生与 EXE 未验证。 |
 
@@ -63,7 +64,11 @@
 
 - **电热稳态快速档**。正式 `engine.run`，CPU 自动，0.16 mm，349,016 个热节点，160,025 个三角形和 3,942 个四边形。整板混合求解收敛，3 个金属化槽未触发网格回退。8 A 下铜耗 0.282558 W，最大压降 35.3197 mV，映射误差 1.11 × 10⁻¹⁶ W，KCL 误差 1.04 × 10⁻¹⁰ A。长期稳态峰值 279.50 °C，超过本测试的 175 °C 限值。网格测试通过与热设计达标须分开判断。
 
-### PCB2 整板混合电热 2 s 复测
+### PCB2 温变铜导热复测入口
+
+本地使用 `python solver/verify_mixed_pcb2.py --board <ZIP> --out <JSON> --backend direct --copper-level 1`。用 2 选择逐单元模型，省略该选项时沿用原基准。打开铜热导后报告持续稳态参考和瞬态峰温、测点、热自由度、分解与回代统计。以同一工况下参考温升为分母核对温升偏差。比较时保留自动步设置与 Picard 容差，另报实际步数、单位和后端。参考解不收敛时不能报告该次加速比。
+
+### PCB2 整板混合电热 2 s 复测（未启用温变铜热导）
 
 初次均衡档整板求解在极短边附近的电线性系统上失败。换基修复后复用同一输入预先生成的反馈网格，重建电路并走严格 `mixed_primary.run` 入口。自动时间步开启，线性后端指定直接法。Linux 实际用 SuperLU，测量不包含首次网格构建。以下数据用于检查求解链路与守恒。
 

@@ -131,10 +131,14 @@ def check_dc_project(project):
 
 
 def measure(board, *, current=8., seconds=2., quality='balanced', backend='auto', mesh=None,
-            check_dc=False):
+            check_dc=False, copper_level=0):
     data = payload(board, route='multicore', heat_s=seconds, cool_s=0., current_A=current,
                    mos_W=1., steps=12, auto_time_step=True, load_focus=False, solver='auto')
     data.update(hybrid_primary=True, auto_hybrid=True, hybrid_quality=quality, mixed_backend=backend)
+    if copper_level:
+        require(copper_level in (1, 2) and not check_dc, 'Copper k(T) requires an electrothermal run')
+        data['nonlinear'].update(enabled=True, copperK=dict(
+            enabled=True, level=copper_level, kRef=398., aK=-.13, tRef=25.))
     if check_dc:
         require(not mesh, '--mesh is only available for the pulse check')
         row = check_dc_project(data)
@@ -159,6 +163,9 @@ def measure(board, *, current=8., seconds=2., quality='balanced', backend='auto'
     elapsed, used = perf_counter()-start, process_time()-cpu
     info, electrical = result['mixed_mesh'], result['electrical']
     transient = result['nonlinear_log']['transient']
+    steady = result['nonlinear_log']['steady_reference']
+    if copper_level:
+        require(steady['converged'], 'Unresolved pre-pulse steady reference')
     geom = info['geometry']
     require(info['active'] and electrical['thermal_mesh'] == 'mixed', 'Expected mixed primary')
     require(geom['plated_slots'] == 3 and geom['slot_segments'] > 0, 'Missing slot wall')
@@ -173,6 +180,8 @@ def measure(board, *, current=8., seconds=2., quality='balanced', backend='auto'
     if mesh:
         np.savez(mesh, **{k:np.asarray(view['thermal'][k]) for k in ('xy', 'tri', 'quad', 'temperature_C')})
     return dict(elapsed_s=elapsed, cpu_s=used, peak_RSS_MiB=peak_rss_bytes()/2**20,
+                copper_level=copper_level, steady_reference=steady,
+                pulse_peak_C=result['transient_board_peak_C'],
                 current_A=current, heat_s=seconds, mos_W=1., probe_C=(np.array(result['z'][-1][0])
                 + data['ambient']).tolist(), **{k:electrical.get(k) for k in (
                     'peak_C', 'copper_W', 'max_drop_mV', 'mapping_max_error_W', 'power_error_W',
@@ -192,6 +201,8 @@ if __name__ == '__main__':
     parser.add_argument('--backend', default='auto')
     parser.add_argument('--quality', choices=['fast', 'balanced', 'fine'], default='balanced')
     parser.add_argument('--mesh', type=Path)
+    parser.add_argument('--copper-level', choices=(0, 1, 2), default=0, type=int,
+                        help='foil thermal conductivity: 0 fixed, 1 per layer, 2 per element')
     parser.add_argument('--check-dc', action='store_true',
                         help='check DC solves on shared meshes only (fast skips feedback)')
     args = vars(parser.parse_args())

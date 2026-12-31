@@ -11,6 +11,10 @@ from pcbthermal.cpu_policy import cpu_profile
 from .native_amg import FixedAMG
 
 
+_SOLVE_ERRORS = (ImportError, OSError, MemoryError, RuntimeError, ValueError, AttributeError,
+                 FloatingPointError, np.linalg.LinAlgError)
+
+
 def _budget(stage, extra):
     required = memory.process_rss_bytes() + int(extra)
     if not memory.check_desktop_budget('mixed_' + stage, required)[0]:
@@ -42,15 +46,54 @@ def _pyamg(matrix):
     return _fixed_v_cycle(hierarchy)
 
 
+def _checked_matrix(A):
+    if not sp.issparse(A) or A.ndim != 2 or A.shape[0] != A.shape[1] or not A.shape[0]:
+        raise ValueError('需要非空方形稀疏矩阵')
+    if A.dtype.kind not in 'fiu':
+        raise ValueError('需要实系数矩阵')
+    _budget('matrix', 32*A.nnz + 64*A.shape[0])
+    a = sp.csr_matrix(A, dtype=np.float64, copy=True)
+    a.check_format(full_check=True)
+    a.sum_duplicates()
+    a.sort_indices()
+    if not np.isfinite(a.data).all() or np.any(a.diagonal() <= 0):
+        raise ValueError('混合网格矩阵含无效值或孤立自由度')
+    return a
+
+
+def _checked_rhs(rhs, size):
+    b = np.asarray(rhs)
+    if b.dtype.kind not in 'fiu' or b.ndim not in (1, 2) or b.shape[0] != size:
+        raise ValueError('右端项维度或类型错误')
+    b = np.ascontiguousarray(b, dtype=np.float64)
+    if not np.isfinite(b).all():
+        raise ValueError('右端项含非有限值')
+    return b
+
+
+def _stiff(matrix):
+    diagonal = matrix.diagonal()
+    return diagonal.max() > 1.e4*np.median(diagonal)
+
+
+def _valid_solution(x, b):
+    return (isinstance(x, np.ndarray) and x.dtype == np.float64 and x.shape == b.shape
+            and np.isfinite(x).all())
+
+
 def _residual(a, b, x, norm_b, *, roundoff=False):
+    return _checked_defect(a, b, x, norm_b, roundoff)[:3]
+
+
+def _checked_defect(a, b, x, norm_b, roundoff):
     """Check the true FP64 residual, including the componentwise SpMV error floor."""
     r = b - a @ x
     absolute = float(np.linalg.norm(r))
     relative = absolute/max(norm_b, 1.e-300)
     if np.isfinite(relative) and relative <= 1.e-9:
-        return True, absolute, relative
+        return True, absolute, relative, r
     if not roundoff or not np.isfinite(relative) or relative > 1.e-6:
-        return False, absolute, relative
+        return False, absolute, relative, r
     # Nearly coincident CAD boundaries can give an otherwise well-anchored
     # operator 1e6 W/K local coefficients. Test every row against its own
     # FP64 rounding allowance. An unrelated stiff row cannot hide an error.
@@ -59,7 +102,7 @@ def _residual(a, b, x, norm_b, *, roundoff=False):
     excess = np.maximum(abs(r)-floor, 0.)
     ok = (np.linalg.norm(excess) <= 1.e-9*norm_b
           and abs(r.sum()) <= 1.e-8 * np.linalg.norm(b, 1))
-    return bool(ok), absolute, relative
+    return bool(ok), absolute, relative, r
 
 
 def _same_graph(a, b):
@@ -71,7 +114,8 @@ class Backend:
     """Own device resources for one run. Pass a previous factor to reuse its graph.
 
     A factor owns a private immutable operator snapshot. Updating it consumes the
-    old factor. Only a matching *numeric* matrix can keep its direct factors.
+    old factor. A direct factor always belongs to its exact numeric snapshot.
+    Defect correction against a temporary operator never updates this snapshot.
     """
     def __init__(self, requested='auto', config=None):
         if requested not in ('auto', 'direct', 'mkl', 'cg', 'amgcl', 'amgx', 'cudss'):
@@ -82,6 +126,7 @@ class Backend:
         for kind in ('thermal', 'electric'):
             self.stats[kind] = dict(actual=None, calls=0, factors=0, reuses=0, iterations=0,
                                     max_relative_residual=0., max_absolute_residual=0., calls_by_backend={}, fallbacks=[])
+        self.stats['thermal'].update(frozen_reuses=0, frozen_corrections=0, frozen_rejections=0)
         self._factors = WeakSet()
         self.unavailable = {}
         self.session = self.gpu_key = None
@@ -141,17 +186,7 @@ class Backend:
     def factor(self, A, *, kind='thermal', reuse=None):
         if kind not in ('electric', 'thermal'):
             raise ValueError('未知混合网格物理场')
-        if not sp.issparse(A) or A.ndim != 2 or A.shape[0] != A.shape[1] or not A.shape[0]:
-            raise ValueError('需要非空方形稀疏矩阵')
-        if A.dtype.kind not in 'fiu':
-            raise ValueError('需要实系数矩阵')
-        _budget('matrix', 32*A.nnz + 64*A.shape[0])
-        a = sp.csr_matrix(A, dtype=np.float64, copy=True)
-        a.check_format(full_check=True)
-        a.sum_duplicates()
-        a.sort_indices()
-        if not np.isfinite(a.data).all() or np.any(a.diagonal() <= 0):
-            raise ValueError('混合网格矩阵含无效值或孤立自由度')
+        a = _checked_matrix(A)
         if reuse is not None:
             if not isinstance(reuse, _Factor) or reuse.backend is not self or reuse.kind != kind:
                 raise ValueError('混合网格因子不属于当前求解器或物理场')
@@ -235,8 +270,7 @@ class _Factor:
             self.direct_bytes = (4096*n*max(1., np.sqrt(n/318320)) +
                                  96*matrix.nnz + 32*np.dot(high, high))
         self.routes = backend._routes(n, layered=sparse_board and n <= 400000)
-        diagonal = matrix.diagonal()
-        self.stiff = diagonal.max() > 1.e4*np.median(diagonal)
+        self.stiff = _stiff(matrix)
         self.route = self.routes[0]
         self.gpu_key = object()
         self.solver = self.previous_lu = self.preconditioner = None
@@ -260,6 +294,8 @@ class _Factor:
         elif self.route == 'amgcl' and self.solver is not None and not self.solver.changing:
             self._release()
         self.matrix = matrix
+        if self.kind == 'thermal' and self.route == 'direct':
+            self.stiff = _stiff(matrix)
 
     def _release(self):
         self.from_steady_cache = False
@@ -338,15 +374,63 @@ class _Factor:
         self.stats['iterations'] += int(it)
         return x
 
+    def _reference_solve(self, rhs):
+        # PyPardisoError inherits directly from Exception. Limit this catch to
+        # the triangular solve so a failed phase 33 can retry on a fresh LU.
+        try:
+            return self.solver.solve(rhs)
+        except Exception:
+            return None
+
+    def try_frozen(self, matrix, rhs):
+        """Try one heat RHS with the reference LU, leaving its exact CSR untouched.
+
+        Return to factor(matrix) on the same route if a trial fails. Only a
+        verified physical solution contributes to call and residual statistics.
+        """
+        if (self.kind != 'thermal' or self.route != 'direct' or self.solver is None
+                or self.from_steady_cache or self.cache_limit):
+            return None
+        a = _checked_matrix(matrix)
+        if not _same_graph(self.matrix, a):
+            return None
+        if np.array_equal(self.matrix.data, a.data):
+            self.stats['matrix_matches'] = self.stats.get('matrix_matches', 0) + 1
+            return self.solve(rhs)
+        b = _checked_rhs(rhs, a.shape[0])
+        if b.ndim == 2 and b.shape[1] != 1:
+            return None
+        shape, b = b.shape, b.ravel()
+        before = self.stats['factors']
+        try:
+            norm_b = float(np.linalg.norm(b))
+            stiff = _stiff(a)
+            previous = np.inf
+            x = self._reference_solve(b.copy())
+            for step in range(4):
+                if not _valid_solution(x, b):
+                    return None
+                ok, residual, relative, defect = _checked_defect(a, b, x, norm_b, stiff)
+                if ok:
+                    break
+                if step == 3 or not np.isfinite(residual) or residual >= .9*previous:
+                    return None
+                previous = residual
+                self.stats['frozen_corrections'] += 1
+                delta = self._reference_solve(defect)
+                if not _valid_solution(delta, b):
+                    return None
+                x += delta
+        except _SOLVE_ERRORS:
+            return None
+        self.stats['frozen_reuses'] += 1
+        self._record(False, before, residual, relative)
+        return x.reshape(shape)
+
     def solve(self, rhs, initial=None):
         if self.matrix is None:
             raise ValueError('混合网格因子已关闭')
-        b = np.asarray(rhs)
-        if b.dtype.kind not in 'fiu' or b.ndim not in (1, 2) or b.shape[0] != self.matrix.shape[0]:
-            raise ValueError('右端项维度或类型错误')
-        b = np.ascontiguousarray(b, dtype=np.float64)
-        if not np.isfinite(b).all():
-            raise ValueError('右端项含非有限值')
+        b = _checked_rhs(rhs, self.matrix.shape[0])
         if b.ndim == 2:
             return np.column_stack([self.solve(col, None if initial is None else initial[:, i])
                                     for i, col in enumerate(b.T)]) if b.shape[1] else b.copy()
@@ -364,8 +448,7 @@ class _Factor:
                         seed = initial
                         self.stats['warm_starts'] = self.stats.get('warm_starts', 0)+1
                 x = self._solve(b, seed)
-                if not (isinstance(x, np.ndarray) and x.dtype == np.float64 and x.shape == b.shape
-                        and np.isfinite(x).all()):
+                if not _valid_solution(x, b):
                     raise RuntimeError('后端解向量无效')
                 ok, residual, relative = _residual(self.matrix, b, x, norm_b, roundoff=self.stiff)
                 if not ok and self.route == 'direct':
@@ -378,8 +461,7 @@ class _Factor:
                             break
                 if not ok:
                     raise RuntimeError(f'FP64 真残差未通过（相对残差 {relative:.3g}）')
-            except (ImportError, OSError, MemoryError, RuntimeError, ValueError, AttributeError,
-                    FloatingPointError, np.linalg.LinAlgError) as exc:
+            except _SOLVE_ERRORS as exc:
                 message = f'{self.route}: {exc}'[:240]
                 if message not in self.stats['fallbacks'] and len(self.stats['fallbacks']) < 12:
                     self.stats['fallbacks'].append(message)
@@ -390,29 +472,32 @@ class _Factor:
                     field = '电网络' if self.kind == 'electric' else '热网络'
                     raise ValueError(f'混合网格{field}求解失败，'+'；'.join(failures)) from exc
                 continue
-            if relative > 1.e-9:
-                self.stats['roundoff_limited'] = self.stats.get('roundoff_limited', 0) + 1
-            if self.stats['factors'] == before:
-                self.stats['reuses'] += 1
-            if self.from_steady_cache:
-                self.stats['cross_run_reuses'] = 1
-                self.from_steady_cache = False
-            if self.cache_limit:
-                self._cache_checked_superlu()
-            # A predictor can have used the same route before the main solver
-            # reset the device status. Confirm it on the new factor's first RHS.
-            if self.kind == 'thermal' and (first_solve or self.stats['actual'] != self.actual):
-                import progress
-                if progress.is_active():
-                    gpu = self.actual in ('amgx', 'cudss')
-                    progress.emit_now(thermal_mesh='mixed', requested_backend=self.backend.requested,
-                                      actual_backend='gpu' if gpu else 'cpu', adaptive_solver=self.actual,
-                                      gpu_solver=self.actual if gpu else None,
-                                      fallback_reason=next(reversed(self.stats['fallbacks']), None))
-            calls = self.stats['calls_by_backend']
-            calls[self.actual] = calls.get(self.actual, 0) + 1
-            self.stats.update(actual=self.actual, calls=self.stats['calls']+1,
-                              max_relative_residual=max(self.stats['max_relative_residual'], relative),
-                              max_absolute_residual=max(self.stats['max_absolute_residual'], residual))
+            self._record(first_solve, before, residual, relative)
             return x
         raise ValueError('混合网格后端已耗尽')
+
+    def _record(self, first_solve, before, residual, relative):
+        if relative > 1.e-9:
+            self.stats['roundoff_limited'] = self.stats.get('roundoff_limited', 0) + 1
+        if self.stats['factors'] == before:
+            self.stats['reuses'] += 1
+        if self.from_steady_cache:
+            self.stats['cross_run_reuses'] = 1
+            self.from_steady_cache = False
+        if self.cache_limit:
+            self._cache_checked_superlu()
+        # A predictor can have used the same route before the main solver
+        # reset the device status. Confirm it on the new factor's first RHS.
+        if self.kind == 'thermal' and (first_solve or self.stats['actual'] != self.actual):
+            import progress
+            if progress.is_active():
+                gpu = self.actual in ('amgx', 'cudss')
+                progress.emit_now(thermal_mesh='mixed', requested_backend=self.backend.requested,
+                                  actual_backend='gpu' if gpu else 'cpu', adaptive_solver=self.actual,
+                                  gpu_solver=self.actual if gpu else None,
+                                  fallback_reason=next(reversed(self.stats['fallbacks']), None))
+        calls = self.stats['calls_by_backend']
+        calls[self.actual] = calls.get(self.actual, 0) + 1
+        self.stats.update(actual=self.actual, calls=self.stats['calls']+1,
+                          max_relative_residual=max(self.stats['max_relative_residual'], relative),
+                          max_absolute_residual=max(self.stats['max_absolute_residual'], residual))

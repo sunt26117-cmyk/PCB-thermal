@@ -705,6 +705,10 @@ export function completedSolverReport(result) {
           && Object.keys(run.calls_by_backend || {}).length <= 1
           ? `，分解 ${run.factors} 次、复用 ${run.reuses} 次` : '')
         + (run.warm_starts > 0 ? `，热启动 ${run.warm_starts} 次` : '') + threads);
+      if (run === mesh.backend.thermal && [run.frozen_reuses, run.frozen_corrections, run.frozen_rejections]
+          .every(n => Number.isSafeInteger(n) && n >= 0) && (run.frozen_reuses || run.frozen_rejections)) {
+        detail.push(`温变铜热导 · 冻结分解复用 ${run.frozen_reuses} 次，残差修正 ${run.frozen_corrections} 次，放弃复用 ${run.frozen_rejections} 次`);
+      }
     }
     return { backend: `整板混合网格 · ${mixed}`, detail };
   }

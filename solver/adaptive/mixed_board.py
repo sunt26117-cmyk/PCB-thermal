@@ -382,24 +382,49 @@ def _injections(heat, rows, parts, ports):
     return base, unit
 
 
-def _smooth_controls(mesh, fill, pitch, levels, excluded, fast=False):
+def _trace_edges(mesh, fill, locked, guard_gaps):
+    """Find material traces and lock the perimeter of each triangle fan."""
+    xy, tri = mesh.xy, mesh.tri
+    n = len(xy)
+    a, b = tri.ravel(), np.roll(tri, 1, axis=1).ravel()
+    key = np.minimum(a, b).astype(np.int64)*n + np.maximum(a, b)
+    order = key.argsort()
+    start = np.flatnonzero(np.r_[True, np.diff(key[order]) != 0])
+    shared = np.diff(np.r_[start, len(key)]) == 2
+    boundary = order[start[~shared]]
+    locked[a[boundary]] = locked[b[boundary]] = True
+    pair = start[shared]
+    left, right = order[pair], order[pair+1]
+    a, b = a[left], b[left]
+    traces = fill[:, left//3] != fill[:, right//3]
+    borders = None
+    if guard_gaps:
+        # A chord skipping one or more samples on the *same* arc can be
+        # orders of magnitude shorter than a real clearance. Lock opposite
+        # outlines, not every chord with two endpoints on the copper rim.
+        close = np.square(xy[a]-xy[b]).sum(axis=1) < .05**2
+        borders = np.zeros((len(fill), n), bool)
+        for on, trace in zip(borders, traces):
+            on[a[trace]] = on[b[trace]] = True
+            links = sp.csr_matrix((np.ones(trace.sum(), bool), (a[trace], b[trace])), shape=(n, n))
+            _, component = sp.csgraph.connected_components(links, directed=False)
+            across = close & on[a] & on[b] & (component[a] != component[b])
+            locked[a[across]] = locked[b[across]] = True
+    interface = np.any(traces, axis=0)
+    return (a[interface], b[interface]), borders
+
+
+def _smooth_controls(mesh, a, b, pitch, levels, excluded, fast=False):
     """Interior samples of a single smooth material trace, outside loaded regions.
 
     All other vertices (including junctions, neck corners and near but
     independent traces on the same foil) keep their temperature unknowns.
     This changes no material area, DC edge or barrel conductance.
     """
-    xy, t = mesh.xy, mesh.tri
+    xy = mesh.xy
     n = len(xy)
-    a, b = t.ravel(), np.roll(t, 1, axis=1).ravel()
-    key = np.minimum(a,b).astype(np.int64)*n + np.maximum(a,b)
-    order = key.argsort()
-    pair = np.flatnonzero(np.diff(key[order]) == 0)
-    left, right = order[pair], order[pair+1]
-    interface = np.any(fill[:, left//3] != fill[:, right//3], axis=0)
-    idx = left[interface]
-    u = np.r_[a[idx], b[idx]]
-    v = np.r_[b[idx], a[idx]]
+    u = np.r_[a, b]
+    v = np.r_[b, a]
     degree = np.bincount(u, minlength=n)
     mid = np.flatnonzero(degree == 2)
     links = v[u.argsort(kind='stable')]
@@ -427,7 +452,22 @@ def _smooth_controls(mesh, fill, pitch, levels, excluded, fast=False):
     return mid
 
 
-def _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources):
+def _sliver_edges(tri, ids, square, threshold):
+    """Return each apex with its nearer corner, and flag actual short edges."""
+    size = square[ids]
+    # Each squared edge length is indexed by the opposite vertex. The
+    # remaining index (0 + 1 + 2 - apex - opposite) closes the short edge.
+    apex = size.argmax(axis=1)
+    opposite = size.argmin(axis=1)
+    u = tri[ids, apex]
+    v = tri[ids, 3-apex-opposite]
+    # A low altitude alone need not imply a close pair (flat obtuse fan).
+    close = size.min(axis=1) <= np.minimum(threshold**2, 1.e-4*size.max(axis=1))
+    return u, v, close
+
+
+def _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources,
+                        *, borders=None, diagnostics=None):
     """Preserve one trace when both ends of a sliver would be eliminated.
 
     Overlaying nearly coincident foils can nominate *both* vertices of a
@@ -440,19 +480,11 @@ def _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources):
     for k, region, watts in sources:
         if watts > 0:
             active.setdefault(k, []).append(region)
-    if not active or not len(ids):
+    if (not active and borders is None) or not len(ids):
         return np.empty((0, 2), int)
     xy, tri = mesh.xy, mesh.tri
     n = len(xy)
-    size = square[ids]
-    # Each squared edge length is indexed by the opposite vertex. The
-    # remaining index (0 + 1 + 2 - apex - opposite) closes the short edge.
-    apex = size.argmax(axis=1)
-    opposite = size.argmin(axis=1)
-    u = tri[ids, apex]
-    v = tri[ids, 3-apex-opposite]
-    # A low altitude alone need not imply a close pair (flat obtuse fan).
-    close = size.min(axis=1) <= np.minimum(threshold**2, 1.e-4*size.max(axis=1))
+    u, v, close = _sliver_edges(tri, ids, square, threshold)
     partner = np.full(n, -1, int)
     partner[u] = v
     partner[u[~close | (partner[u] != v)]] = -1
@@ -480,12 +512,25 @@ def _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources):
             idx = np.flatnonzero(side)
             inside = s.STRtree(regions).query(s.points(xy[pairs.ravel()[idx]]), predicate='within')[0]
             retain.ravel()[idx[inside]] = True
+    if diagnostics is not None:
+        diagnostics['heated_trace_pairs'] = int(retain.any(axis=1).sum())
+    if borders is not None:
+        # On a k(T) board keep one trace even away from a heater, but only
+        # for reciprocal pairs on distinct foils. In a cluster of round-off
+        # vertices, locking one end of *every* edge leaves very stiff fans.
+        a, b = pairs.T
+        overlay = (borders[:, a].any(axis=0) & borders[:, b].any(axis=0)
+                   & ~(borders[:, a] & borders[:, b]).any(axis=0) & ~retain.any(axis=1))
+        if diagnostics is not None:
+            diagnostics['overlay_trace_pairs'] = int(overlay.sum())
+        # Constrain the apex with the smaller height / length ratio.
+        retain[overlay, (priority[a[overlay]] < priority[b[overlay]]).astype(int)] = True
     # In case of overlapping heaters on both foils, keep a single trace.
     return np.vstack((pairs[retain[:, 0]], pairs[~retain[:, 0] & retain[:, 1], ::-1]))
 
 
 def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
-                  sources=(), diagnostics=None):
+                  sources=(), diagnostics=None, guard_gaps=False):
     """Constrain very low triangle altitudes without moving any CAD vertex.
 
     Almost coincident foils produce thin triangles even with long sides.
@@ -498,15 +543,13 @@ def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
     n = len(xy)
     if diagnostics is not None:
         diagnostics['heated_trace_pairs'] = 0
+        if guard_gaps:
+            diagnostics['overlay_trace_pairs'] = 0
     if not len(tri):
         return mesh, None
-    edges = np.roll(tri, 1, axis=1)
-    lo = np.minimum(tri, edges).astype(np.int64)
-    code, count = np.unique(lo*n+np.maximum(tri, edges), return_counts=True)
-    boundary = code[count != 2]
     locked = np.zeros(n, bool)
-    locked[boundary//n] = locked[boundary % n] = True
     locked[mesh.quad] = True
+    traces, borders = _trace_edges(mesh, fill, locked, guard_gaps)
     # Priority is smallest height relative to the longest side. Only target
     # sub-micron features and leave well-shaped elements intact.
     a, b, c = xy[tri].transpose(1, 0, 2)
@@ -522,10 +565,11 @@ def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
     if remote is not None:
         # Keep slivers first. Restrict extra removals to short, low-turn
         # chains, and cap the number of successive independent passes.
-        extra = _smooth_controls(mesh, fill, *remote)
+        extra = _smooth_controls(mesh, *traces, *remote)
         priority[extra] = np.minimum(priority[extra], 1.)
     priority[locked] = np.inf
-    pairs = _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources)
+    pairs = _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources,
+                                borders=borders, diagnostics=diagnostics)
     priority[pairs[:, 0]] = np.inf
     rank = np.full(n, n)
     candidates = np.flatnonzero(priority < np.inf)
@@ -580,12 +624,10 @@ def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
         rank[drop] = n
         if remote is not None and iteration == 2:
             rank[priority == 1.] = n
-    if len(pairs) and keep[pairs[:, 1]].any():
+    if not guard_gaps and len(pairs) and keep[pairs[:, 1]].any():
         # If the independent passes stalled, keep the original sliver
         # treatment instead of leaving both ends of a stiff edge free.
         return _control_mesh(mesh, fill, threshold, gradient, remote=remote, diagnostics=diagnostics)
-    if diagnostics is not None:
-        diagnostics['heated_trace_pairs'] = len(pairs)
     if keep.all():
         return mesh, None
     index = np.cumsum(keep)-1
@@ -601,7 +643,7 @@ def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
     return macro, prolong
 
 
-def _probe_matrix(heat, rows, ports=None):
+def _probe_matrix(heat, rows, ports=None, *, integration=False):
     """Exact area average for each rectangular probe, excluding drilled holes.
 
     The intersection centroid integrates linear triangles exactly. A clipped
@@ -609,7 +651,11 @@ def _probe_matrix(heat, rows, ports=None):
     """
     if not rows:
         return sp.csr_matrix((0, heat.C.size))
-    tree = s.STRtree(element_geometry(heat.mesh))
+    # On a constrained k(T) board, integrate on the same physical cells as
+    # the source and material laws. Retriangulating a fan can change its
+    # interpolation inside a probe even though all CAD points are fixed.
+    mesh = heat.integration_mesh if integration else heat.mesh
+    tree = s.STRtree(element_geometry(mesh))
     xy, weights, layers = [], [], []
     for i, (name, layer, x, y, w, h, *_) in enumerate(rows):
         region = _rect(x, y, w, h)
@@ -625,7 +671,10 @@ def _probe_matrix(heat, rows, ports=None):
         layers.append(int(layer)-1)
     index = np.repeat(np.arange(len(rows)), list(map(len, weights)))
     reduce = sp.csr_matrix((np.concatenate(weights), (index, np.arange(len(index)))))
-    out = (reduce @ sampling(heat.mesh, np.vstack(xy))).tocoo()
+    out = reduce @ sampling(mesh, np.vstack(xy))
+    if integration and heat.prolong_xy is not None:
+        out = out @ heat.prolong_xy
+    out = out.tocoo()
     col = out.col + np.asarray(layers)[out.row]*len(heat.mesh.xy)
     return sp.csr_matrix((out.data, (out.row, col)), shape=(len(rows), heat.C.size))
 
@@ -644,11 +693,12 @@ class MixedBoard:
     outline: object
     _display: object = None
     detail: object = None
+    integration_probes: bool = False
 
     def sample(self, T, rows):
         """Probe averages from (..., layers, xy) nodal fields."""
         T = np.asarray(T)
-        matrix = _probe_matrix(self.heat, rows)
+        matrix = _probe_matrix(self.heat, rows, integration=self.integration_probes)
         result = matrix @ T.reshape(-1, self.heat.C.size).T
         return result.T.reshape((*T.shape[:-2], len(rows)))
 
@@ -796,19 +846,23 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
                       monitor_vias=monitor, slot_rims=case.slot_rims,
                       contacts=case.contacts, interfaces=interfaces, backend=backend)
     nl = d.get('nonlinear') or {}
+    variable_k = bool(nl.get('enabled') and (nl.get('copperK') or {}).get('enabled'))
+    # Use the stricter aspect-ratio test for k(T) even on a small board.
+    # The opt-out preserves all the original thermal DOFs for comparison.
+    controls = len(heat.mesh.xy) > 40000 or variable_k
     threshold = min(.16*pitch, .04)
-    if len(heat.mesh.xy) > 40000:
+    if controls:
         threshold = min(threshold, .001)
-    if nl.get('enabled') and (nl.get('copperK') or {}).get('enabled'):
+    if variable_k and not d.get('mixed_copper_reduction', True):
         threshold = 0.
-    # On large overlays it is the aspect ratio, not edge length alone,
-    # that controls stiffness. Keep the ordinary reducer for small boards.
+    # Small fixed-conductivity boards keep their ordinary edge reducer.
     reducer = None
-    if len(heat.mesh.xy) > 40000:
+    if controls and threshold:
         from functools import partial
         excluded = [*case.driven, *interfaces, *(_rect(*p[2:6]) for p in d.get('probes') or ())]
         remote = None if preset == 'fine' else (pitch, levels, excluded, preset == 'fast')
-        reducer = partial(_control_mesh, remote=remote, sources=case.sources, diagnostics=geometry)
+        reducer = partial(_control_mesh, remote=remote, sources=case.sources, diagnostics=geometry,
+                          guard_gaps=variable_k)
     removed = heat.reduce_slivers(threshold, reducer=reducer) if threshold else 0
     if removed:
         # A sliver can have a conductance above 1e6 W/K. Congruence can
@@ -821,7 +875,7 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
                     integration_xy=len(heat.integration_mesh.xy),
                     thermal_edge_target_mm=threshold)
     base, unit = _injections(heat, d['sources'], parts, ports)
-    probes = _probe_matrix(heat, d.get('probes') or [], ports[len(parts):])
+    probes = _probe_matrix(heat, d.get('probes') or [], ports[len(parts):], integration=variable_k)
     warnings = [p['name']+' '+msg for p in ports for msg in p['warnings']]
     if thermal['budget_limited']:
         warnings.append(f'受整板网格预算限制，目标步长从 {nominal:g} 调整为 {pitch:g} mm')
@@ -844,4 +898,5 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
                  feedback=public_feedback, via_relax=dict(enabled=d.get('mixed_relax_vias') is True,
                      omitted_halos=len(case.relaxed_vias), via_indices=sorted(case.relaxed_vias)),
                  import_s=imported-start, build_s=perf_counter()-start)
-    return MixedBoard(case, heat, base, unit, probes, ports, pitch, levels, stats, outline, detail=detail)
+    return MixedBoard(case, heat, base, unit, probes, ports, pitch, levels, stats, outline,
+                      detail=detail, integration_probes=variable_k)

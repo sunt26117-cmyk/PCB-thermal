@@ -65,6 +65,8 @@ def _mesh_bytes(system):
                   for a in (wall.a, wall.b, wall.cell, wall.side, wall.length_m, wall.area_m2))
     if h.prolong is not None:
         traces += csr(h.prolong)
+    if h.prolong_xy is not None:
+        traces += csr(h.prolong_xy)
     return 1280*h.C.size + system.unit.nbytes + (32 << 20) + traces
 
 
@@ -104,11 +106,15 @@ class Boundary:
         self.law = (cfg.get('copperK') or {}) if (cfg.get('copperK') or {}).get('enabled') else None
         if self.variable and (d.get('pads') or d.get('heatsinkBlocks')):
             raise ValueError('非线性换热与导热垫遮挡需原边界模型')
-        if self.law and h.mesh is not h.integration_mesh:
-            raise ValueError('温变铜热导需要完整积分网格')
+        if self.law:
+            from .mixed_conductivity import CopperIncrement
+            self.local_copper = int(self.law.get('level', 1)) == 2
+            self.copper = CopperIncrement(h, b, self.local_copper)
         if self.variable:
             from .hybrid_heat import _full_board_edges
-            _, length = _full_board_edges(h.mesh, system.case.vias)
+            _, length = _full_board_edges(h.integration_mesh, system.case.vias)
+            if h.prolong_xy is not None:
+                length = h.prolong_xy.T @ length
             self.side = b.slab_thicknesses()[:, None]*length
         self.fixed = np.array((b.h_top, b.h_bottom, b.h_side, 0., 0., 0.))
 
@@ -133,27 +139,22 @@ class Boundary:
         sig, face, side = self._films(t)
         top, bottom, edge = sig[:3]+sig[3:]
         eff = dict(h_top_eff=float(top), h_bot_eff=float(bottom), h_side_eff=float(edge))
+        change = None
         if self.variable:
             change = side-h.side_g
             change[0] += face[0]-h.face_g[0]
             change[-1] += face[-1]-h.face_g[-1]
             g = np.zeros_like(ground)
             g[:h.C.size] = change.ravel()
-            matrix = matrix+sp.diags(g)
+            if not self.law:
+                matrix = matrix+sp.diags(g)
             ground = ground+g
         if self.law:
             law = self.law
-            temps = (h.mean @ t.T).T if int(law.get('level', 1)) == 2 else (t @ self.lump)[:,None]
+            # mean = original element mean @ P on a constrained mesh.
+            temps = (h.mean @ t.T).T if self.local_copper else (t @ self.lump)[:, None]
             kv = copper_k_at_temp(temps+b.ambient, law.get('kRef',398.), law.get('aK',-.13), law.get('tRef',25.))
-            delta = kv-b.materials.k_copper
-            blocks = []
-            for k, thickness in enumerate(b.copper_thickness):
-                s = delta[k]*h.fill[k]*thickness
-                blocks.append(h.op.stiffness(np.maximum(s,0.))-h.op.stiffness(np.maximum(-s,0.)))
-            if len(ground) > h.C.size:
-                n = len(ground)-h.C.size
-                blocks.append(sp.csr_matrix((n,n)))
-            matrix = matrix+sp.block_diag(blocks, format='csr')
+            matrix = self.copper.apply(matrix, kv, change)
             sig = np.r_[sig, kv.ravel()]
         return matrix, ground, eff, None, sig
 

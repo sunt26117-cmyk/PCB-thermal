@@ -342,6 +342,7 @@ class HeatNetwork:
         self.fill, self.K, self.C, self.g = fill, K, C, g
         self.mean, self.integration_mesh = op.mean, mesh
         self.barrel_strips, self.slot_edges, self.prolong = [], (), None
+        self.prolong_xy = None
         self.cut_C = cut_C
         self._free = np.isnan(cut_C).ravel()
         self._offset = np.where(self._free, 0., cut_C.ravel()-board.ambient)
@@ -394,6 +395,9 @@ class HeatNetwork:
         original = self.mesh
         self.integration_mesh = original
         self.mesh = macro
+        # A foil's k(T) is integrated on the original cells even on boards
+        # without barrels. Keep the single-plane map for those updates.
+        self.prolong_xy = prolong
         p = sp.kron(sp.eye(self.board.layers), prolong, format='csr')
         if self.barrel_strips or self.slot_edges:
             self.prolong = p

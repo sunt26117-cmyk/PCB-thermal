@@ -94,6 +94,16 @@ test('mixed progress separates mesh counts and measured PCG teams from configura
   assert.doesNotMatch(report.detail[2], /CG|线程/);
 });
 
+test('copper defect corrections are separate from accepted heat solves', () => {
+  const thermal = { actual:'pardiso', calls:30, factors:5, reuses:25, frozen_reuses:25,
+    frozen_corrections:44, frozen_rejections:1 };
+  const details = (run: object) => completedSolverReport({mixed_mesh:{active:true,backend:{thermal:run}}})!.detail;
+  assert.match(details(thermal)[0], /线性求解共 30 次.*分解 5 次.*复用 25 次/);
+  assert.match(details(thermal)[1], /冻结分解复用 25 次.*残差修正 44 次.*放弃复用 1 次/);
+  assert.equal(details({...thermal,frozen_reuses:0,frozen_corrections:0,frozen_rejections:0}).length,1);
+  assert.equal(details({...thermal,frozen_rejections:undefined}).length,1);
+});
+
 test('direct, GPU and older solver snapshots do not acquire unmeasured transient work', () => {
   const electrical = { thermal_mesh:'quadtree', cg_iterations:0, cg_max_residual_W:0 };
   const direct = completedSolverReport({electrical:{ ...electrical, adaptive_mesh:{solver:'direct'} }})!;
