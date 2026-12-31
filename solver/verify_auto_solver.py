@@ -157,7 +157,11 @@ if __name__ == '__main__':
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, PCB_THERMAL_NATIVE_64BIT='1',
                                       PCB_THERMAL_DISABLE_GPU='0', CUDA_VISIBLE_DEVICES='0'))
-        stack.enter_context(patch.object(transient_backend.sys, 'platform', 'win32'))
+        # Only simulate Windows in the routing code. threadpoolctl must see the host OS.
+        windows = NS(platform='win32', maxsize=2**63-1)
+        for module in (transient_backend, auto_solver, engine):
+            stack.enter_context(patch.object(module, 'sys', windows))
+        assert auto_solver.requested(request())
         stack.enter_context(patch.object(native_amg, 'cpu_profile', return_value=dict(native_threads=8)))
         stack.enter_context(patch.object(cpu_policy, 'cpu_profile', return_value=dict(native_threads=8)))
         stack.enter_context(patch.object(auto_solver, 'large_board_threads', return_value=8))

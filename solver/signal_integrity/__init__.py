@@ -88,6 +88,23 @@ def _cross_sections(d, board, cfg):
     return measured
 
 
+def patch_geometry(d):
+    """Share the desktop's single board cache with local electrothermal reviews.
+
+    The local window and load are not part of immutable board geometry.
+    """
+    from . import geometry
+    global _recent
+    payload = {k: v for k, v in d.items() if k != 'local_hybrid'}
+    key = _geometry_key(payload)
+    if key is not None and _recent is not None and _recent[0] == key:
+        return _recent[1], True
+    board = geometry.build(payload)
+    if key is not None and _fits_cache(key, board):
+        _recent = key, board, {}
+    return board, False
+
+
 def run(d):
     global _recent
     cfg = d.get("signal_integrity")

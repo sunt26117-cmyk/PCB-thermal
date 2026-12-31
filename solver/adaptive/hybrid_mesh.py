@@ -1,0 +1,337 @@
+"""Conforming planar P1/Q1 meshes of board-local geometry in millimetres."""
+from dataclasses import dataclass
+import math
+
+import numpy as np
+import shapely as s
+
+from pcbthermal import memory
+
+
+# GEOS snap rounding removes round-off slivers at coincident CAD edges. Do
+# not round connectivity keys afterwards: noding has to precede polygonizing.
+_GRID = 1.e-8  # mm
+_MAX_NODES = 460_000
+_MAX_TARGET_CELLS = 4_000_000
+_MAX_LEVEL = 4
+_BUDGET_ERROR = '局部混合网格超出预算，请增大网格间距或缩小窗口'
+
+
+@dataclass(frozen=True)
+class Mesh:
+    """Counterclockwise connectivity. Rectangles start at the lower left."""
+    xy: np.ndarray
+    tri: np.ndarray
+    quad: np.ndarray
+
+
+def element_geometry(mesh):
+    """One polygon per element, triangles first, then quadrilaterals."""
+    return np.concatenate([s.polygons(mesh.xy[c]) for c in (mesh.tri, mesh.quad)])
+
+
+def triangulated(mesh):
+    """Split each Q1 cell into two P1 cells without changing any nodes."""
+    q = mesh.quad
+    return Mesh(mesh.xy, np.vstack((mesh.tri, q[:, [0, 1, 2]], q[:, [0, 2, 3]])), q[:0])
+
+
+def _grid_lines(bounds, origin, pitch):
+    lo, hi = np.reshape(bounds, (2, 2))
+    for axis in (0, 1):
+        start = math.floor((lo[axis] - origin[axis]) / pitch) + 1
+        end = math.ceil((hi[axis] - origin[axis]) / pitch)
+        if end <= start:
+            continue
+        lines = np.empty((end-start, 2, 2))
+        lines[:, :, axis] = (origin[axis] + np.arange(start, end)*pitch)[:, None]
+        lines[:, :, 1-axis] = lo[1-axis], hi[1-axis]
+        yield s.multilinestrings(s.linestrings(lines))
+
+
+def _balanced_steps(target, level=0):
+    """Side of each cell's covering leaf in fine steps, sharing a dyadic origin.
+
+    A parent may merge only if its children *and* the neighbouring children
+    across its four sides reached the previous level. Apply this restriction
+    bottom up before reducing each 2x2 block. A missing child beyond the
+    window never vetoes a merge: the actual perimeter will clip that leaf.
+    """
+    h, w = target.shape
+    if target.max() <= level:
+        return np.full((h, w), 1 << level, dtype=np.uint8)
+    if level:
+        ready = target >= level
+        safe = ready.copy()
+        safe[1:] &= ready[:-1]
+        safe[:-1] &= ready[1:]
+        safe[:, 1:] &= ready[:, :-1]
+        safe[:, :-1] &= ready[:, 1:]
+        target[~safe] = np.minimum(target[~safe], level)
+    padded = np.pad(target, ((0, h % 2), (0, w % 2)), constant_values=_MAX_LEVEL)
+    parent = padded.reshape((h+1)//2, 2, (w+1)//2, 2).min(axis=(1, 3))
+    sizes = _balanced_steps(parent, level+1)
+    sizes[parent <= level] = 1 << level
+    return sizes.repeat(2, axis=0)[:h].repeat(2, axis=1)[:, :w]
+
+
+def _window(bounds, origin, pitch, steps):
+    lo, hi = np.reshape(bounds, (2, 2))
+    start = np.maximum(0, np.floor((lo-origin)/pitch).astype(int))
+    end = np.minimum(steps.shape[::-1], np.ceil((hi-origin)/pitch).astype(int))
+    x, y = start
+    return start, steps[y:end[1], x:end[0]]
+
+
+def _leaf_bound(bounds, origin, pitch, steps):
+    # Count lower-left corners, including leaves straddling this island's
+    # bounding box. Charge for perimeter nodes as in the uniform estimate.
+    (x, y), side = _window(bounds, origin, pitch, steps)
+    h, w = side.shape
+    columns = np.arange(x, x+w, dtype=np.int32) % side == 0
+    rows = np.arange(y, y+h, dtype=np.int32)[:, None] % side == 0
+    columns[:, 0] = rows[0, :] = True
+    return np.count_nonzero(columns & rows) + 2*(columns[0].sum()+rows[:, 0].sum()+2)
+
+
+def _graded_lines(bounds, origin, pitch, steps):
+    """Emit maximal straight runs. Joint noding adds the hanging midpoints."""
+    start, side = _window(bounds, origin, pitch, steps)
+    lo, hi = np.reshape(bounds, (2, 2))
+    for axis, lengths in enumerate((side.T, side)):
+        # On either axis a leaf starts exactly at a multiple of its side.
+        indices = np.arange(1, len(lengths), dtype=np.int32) + start[axis]
+        cut = indices[:, None] % lengths[1:] == 0
+        rows, ends = np.nonzero(np.diff(cut, axis=1, prepend=False, append=False))
+        if not len(rows):
+            continue
+        lines = np.empty((len(rows)//2, 2, 2))
+        lines[:, :, axis] = (origin[axis] + indices[rows[::2]]*pitch)[:, None]
+        other = 1-axis
+        along = origin[other] + (start[other]+ends.reshape(-1, 2))*pitch
+        lines[:, :, other] = np.clip(along, lo[other], hi[other])
+        yield s.multilinestrings(s.linestrings(lines))
+
+
+def _local_pitch(xy, origin, pitch, steps):
+    # At an interface use the smaller of the incident leaf sizes. In
+    # particular a fine-side T may fall halfway along a coarse side.
+    lower, upper = [np.clip(np.floor((xy-origin+d)/pitch).astype(int),
+                            0, np.array(steps.shape[::-1])-1).T for d in (-_GRID, _GRID)]
+    return pitch*np.minimum.reduce([steps[y, x] for x in (lower[0], upper[0])
+                                   for y in (lower[1], upper[1])])
+
+
+def _release_grid(grid, features, origin, pitch, steps):
+    """Release synthetic cuts that would create very short edges.
+
+    A CAD vertex just off a grid line, or a crossing just off a grid corner,
+    can leave a stiff sliver. Open a small break in the grid at each of these
+    sites. Polygonize ignores the dangling ends. No physical boundary moves.
+    """
+    if not len(grid):
+        return grid
+    hits = s.intersection(grid, features, grid_size=_GRID)
+    xy = np.vstack((s.get_coordinates(features), s.get_coordinates(hits)))
+    if steps is not None:
+        xy = np.unique(xy, axis=0)
+    local = pitch if steps is None else _local_pitch(xy, origin, pitch, steps)[:, None]
+    delta = abs(xy-origin - local*np.rint((xy-origin)/local))
+    tolerance = (.025 if steps is None else .20)*local
+    near = np.any((delta > _GRID) & (delta < tolerance), axis=1)
+    if steps is not None:
+        # A crossing can also lie close to another cut or CAD vertex in
+        # the middle of a long cell side. Only the synthetic cuts may move.
+        from scipy.spatial import cKDTree
+        distance, _ = cKDTree(xy).query(xy, k=2)
+        near |= distance[:, 1] < tolerance[:, 0]
+    if not near.any():
+        return grid
+    points = np.unique(xy[near], axis=0) if steps is None else xy[near]
+    radius = .05*pitch if steps is None else tolerance[near]
+    breaks = s.union_all(s.box(*(points-radius).T, *(points+radius).T))
+    return s.difference(grid, breaks)
+
+
+def _graded_parts(graph, origin, pitch, steps, capacity):
+    """Restore local resolution on long runs of released CAD intersections.
+
+    A single 45-degree edge can run all the way from the finest zone into
+    the coarsest. Bisect its long segments adaptively, sampling both halves
+    again after each split. Process the noded graph once for both faces.
+    """
+    parts = s.get_parts(graph)
+    long = s.length(parts) > 1.5*pitch
+    xy, ids = s.get_coordinates(parts[long], return_index=True)
+    changed = False
+    while True:
+        length = np.hypot(*np.diff(xy, axis=0).T)
+        i = np.flatnonzero((ids[1:] == ids[:-1]) & (length > 1.5*pitch))
+        mid = (xy[i] + xy[i+1])*.5
+        split = length[i] > 1.5*_local_pitch(mid, origin, pitch, steps)
+        if not split.any():
+            break
+        if len(ids) + split.sum() > 5*capacity:
+            raise ValueError(_BUDGET_ERROR)
+        changed = True
+        i = i[split]
+        xy = np.insert(xy, i+1, mid[split], axis=0)
+        ids = np.insert(ids, i+1, ids[i])
+    if changed:
+        parts[long] = s.linestrings(xy, indices=ids)
+    return parts
+
+
+def _snap(regions):
+    # A collapsed island, slot, hole or narrow neck must not silently
+    # disappear from either a conductor or the material map.
+    rounded = s.set_precision(regions, _GRID)
+    if (np.any(s.is_empty(rounded)) or
+            np.any(s.get_num_geometries(rounded) != s.get_num_geometries(regions)) or
+            s.get_num_interior_rings(s.get_parts(rounded)).sum() !=
+            s.get_num_interior_rings(s.get_parts(regions)).sum()):
+        raise ValueError('局部轮廓或间隙低于混合网格几何精度')
+    return rounded
+
+
+def _partition(island, interfaces, origin, pitch, capacity, steps):
+    # As in signal_integrity.ground, node all lines *together*. Clipping cells
+    # individually would duplicate intersections and can leave hanging nodes.
+    snapped = _snap(island)
+    # Round both operands before noding. An aperture can have the same
+    # drill rim on several layers, and must produce exactly one chain.
+    cuts = s.intersection(s.boundary(interfaces), snapped, grid_size=_GRID)
+    features = s.union_all([snapped.boundary, *cuts], grid_size=_GRID)
+    # Long serpentine routes can cross a lattice many more times than
+    # suggested by the number of original artwork vertices.
+    if s.get_num_coordinates(features) + 2*features.length/pitch > capacity:
+        raise ValueError(_BUDGET_ERROR)
+    lines = (_grid_lines(island.bounds, origin, pitch) if steps is None else
+             _graded_lines(island.bounds, origin, pitch, steps))
+    grid = np.asarray(list(lines), dtype=object)
+    grid = _release_grid(grid, features, origin, pitch, steps)
+    graph = s.union_all([features, *grid], grid_size=_GRID)
+    # Long, nearly aligned interfaces can lose a run of grid cuts. Restore
+    # resolution along those edges exactly once, before creating either face.
+    if s.get_num_coordinates(graph) > 5*capacity:
+        raise ValueError(_BUDGET_ERROR)
+    if steps is None:
+        parts = [s.segmentize(graph, 1.5*pitch)]
+    else:
+        parts = _graded_parts(graph, origin, pitch, steps, capacity)
+    if s.get_num_coordinates(parts).sum() > 5*capacity:
+        raise ValueError(_BUDGET_ERROR)
+    faces = s.get_parts(s.polygonize(parts))
+    s.prepare(snapped)
+    return faces[s.contains(snapped, s.point_on_surface(faces))]
+
+
+def _elements(faces, origin, pitch, steps):
+    # Four corners alone are insufficient: a clipped cell can be a trapezoid.
+    # A rectangle with any extra side vertex also belongs to the transition
+    # band, so the adjacent triangle has an entire matching edge.
+    ids = np.flatnonzero(s.get_num_coordinates(faces) == 5)
+    corners = s.get_coordinates(faces[ids]).reshape(-1, 5, 2)[:, :4]
+    low, high = corners.min(axis=1), corners.max(axis=1)
+    side = pitch if steps is None else _local_pitch((low+high)*.5, origin, pitch, steps)[:, None]
+    regular = (np.all((corners == low[:, None]) | (corners == high[:, None]), axis=(1, 2))
+               & np.all(abs(high-low-side) <= 2*_GRID, axis=1))
+    cut = np.ones(len(faces), dtype=bool)
+    cut[ids[regular]] = False
+    lo, hi = low[regular], high[regular]
+    quad = np.stack((lo, np.c_[hi[:, 0], lo[:, 1]], hi, np.c_[lo[:, 0], hi[:, 1]]), axis=1)
+    triangles = s.get_parts(s.constrained_delaunay_triangles(faces[cut]))
+    tri = s.get_coordinates(triangles).reshape(-1, 4, 2)[:, :3]
+    # GEOS triangular rings may have either winding.
+    a, b = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    twice = a[:, 0]*b[:, 1] - a[:, 1]*b[:, 0]
+    # A tiny, well-shaped triangle at the intersection of almost coincident
+    # foils can be perfectly valid. Test degeneration relative to edge scale.
+    scale = (a*a + b*b).sum(axis=1)
+    if np.any(abs(twice) <= 1.e-12*scale):
+        raise ValueError('局部三角形退化，请检查轮廓和微小间隙')
+    tri[twice < 0] = tri[twice < 0, ::-1]
+    area = .5*abs(twice).sum() + (hi-lo).prod(axis=1).sum()
+    points = np.vstack((tri.reshape(-1, 2), quad.reshape(-1, 2)))
+    xy, idx = np.unique(points, axis=0, return_inverse=True)
+    idx = idx.ravel()
+    return Mesh(xy, idx[:3*len(tri)].reshape(-1, 3), idx[3*len(tri):].reshape(-1, 4)), area
+
+
+def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None):
+    """Mesh a polygon or multipolygon with optional polygonal material cuts.
+
+    All distances are mm. The Cartesian lattice passes through origin (default
+    (0, 0)). An interface may extend outside the board or cross other cuts.
+    Separate islands have independent node numbers even at a shared point.
+    Optional levels[y, x] gives the maximum coarsening exponent (0..4)
+    per pitch cell, from origin towards positive X and Y. The array may
+    cover more than the domain, e.g. an island inside a larger patch.
+    """
+    if not hasattr(s, 'constrained_delaunay_triangles') or s.geos_version < (3, 10, 0):
+        raise ValueError('混合网格需要 Shapely 2.1 及 GEOS 3.10 或更高版本')
+    origin = np.asarray((0., 0.) if origin is None else origin, dtype=float)
+    pitch = float(pitch)
+    if (origin.shape != (2,) or not np.isfinite(origin).all() or
+            not math.isfinite(pitch) or pitch <= 2*_GRID):
+        raise ValueError('局部网格原点或间距无效')
+    regions = []
+    for region in (domain, *interfaces):
+        if not isinstance(region, (s.Polygon, s.MultiPolygon)) or not region.is_valid:
+            raise ValueError('局部网格需要有效的多边形轮廓')
+        if not region.is_empty:
+            regions.append(region)
+    steps = None
+    if levels is not None:
+        levels = np.asarray(levels)
+        if levels.size > _MAX_TARGET_CELLS:
+            raise ValueError(_BUDGET_ERROR)
+        if (levels.ndim != 2 or not levels.size or levels.dtype.kind not in 'iu'
+                or levels.min() < 0 or levels.max() > _MAX_LEVEL):
+            raise ValueError('分级目标需要 0–4 的二维整数数组')
+        lo, hi = np.reshape(domain.bounds, (2, 2))
+        if np.any(lo < origin-_GRID) or np.any(hi > origin+pitch*np.array(levels.shape[::-1])+_GRID):
+            raise ValueError('分级网格目标未覆盖局部轮廓')
+        steps = _balanced_steps(levels.astype(np.uint8, copy=False))
+    if domain.is_empty:
+        return Mesh(np.empty((0, 2)), np.empty((0, 3), int), np.empty((0, 4), int))
+
+    islands = s.get_parts(domain)
+    # Polygonization builds the entire Cartesian arrangement inside each
+    # bounding box, even for tiny copper fill. Check before allocating lines.
+    extent = s.bounds(islands)
+    if steps is None:
+        bound = np.prod(np.ceil((extent[:, 2:]-extent[:, :2]) / pitch) + 2, axis=1).sum()
+    else:
+        bound = 0
+        for bounds in extent:
+            bound += _leaf_bound(bounds, origin, pitch, steps)
+            if bound > _MAX_NODES:
+                raise ValueError(_BUDGET_ERROR)
+    bound += s.get_num_coordinates(regions).sum()
+    if not np.isfinite(bound) or bound > _MAX_NODES:
+        raise ValueError(_BUDGET_ERROR)
+    ok, budget = memory.check_desktop_budget('hybrid_mesh', bound * 4800)
+    if not ok:
+        raise ValueError(_BUDGET_ERROR)
+    capacity = min(_MAX_NODES, budget['budget_bytes']//4800)
+
+    coords, tris, quads = [], [], []
+    offset = 0
+    try:
+        tree = s.STRtree(_snap(regions[1:]))
+        for island in islands:
+            cuts = tree.geometries[tree.query(island)]
+            faces = _partition(island, cuts, origin, pitch, capacity-offset, steps)
+            local, area = _elements(faces, origin, pitch, steps)
+            if not area or abs(area-island.area) > max(1.e-12, 2*_GRID*island.length):
+                raise ValueError('局部混合网格面积不守恒，请检查轮廓和微小间隙')
+            if offset + len(local.xy) > capacity:
+                raise ValueError(_BUDGET_ERROR)
+            coords.append(local.xy)
+            tris.append(local.tri + offset)
+            quads.append(local.quad + offset)
+            offset += len(local.xy)
+    except s.errors.GEOSException as exc:
+        raise ValueError('局部混合网格剖分失败，请检查轮廓或调整网格间距') from exc
+    return Mesh(np.vstack(coords), np.vstack(tris), np.vstack(quads))

@@ -17,7 +17,8 @@ import numpy as np
 
 import engine
 from adaptive import quadtree
-from adaptive.load_focus import _include_disk_halo, _hot_fraction, _indices, focus_ratio, high_loss_targets, plan
+from adaptive.load_focus import (_include_disk_halo, _hot_fraction, _indices, _loaded_core,
+                                 focus_ratio, high_loss_targets, plan)
 from pcbthermal.model import Problem
 from verify_submodel import _base_payload, _gerber_rect, _make_outline_gerber, _wrap_gerber
 
@@ -344,6 +345,89 @@ def test_projection_buffers():
     ref[mask] = density[member.pixel_node]
     ref = ref.sum(axis=0)
     np.testing.assert_array_equal(high, ref >= np.quantile(ref[ref > 0], .9))
+
+
+def test_load_ranking():
+    # Two nets at the same XY but on opposite faces. At 2 A the first
+    # net contributes 8 W/mm², below 10 on its own and above it with 3 added.
+    mask = np.zeros((2, 1, 10), bool)
+    mask[0, 0, :] = mask[1, 0, -1] = True
+    top, bottom = mask.copy(), mask.copy()
+    top[1] = bottom[0] = False
+    a = SimpleNamespace(mask=top, pixel_node=np.arange(10), cfg=dict(current_A=2.))
+    b = SimpleNamespace(mask=bottom, pixel_node=np.array([0]), cfg=dict(current_A=1.))
+    power = [(a, np.array([2.5]*9 + [2.])), (b, np.array([3.]))]
+    selected = mask.any(0)
+    status = {}
+    core = _loaded_core(power, selected, status)
+    np.testing.assert_array_equal(core, bottom.any(0))
+    np.testing.assert_allclose(status['loss_p90_W_mm2'], 10.1)
+    del b.cfg['current_A']
+    status = {}
+    np.testing.assert_array_equal(_loaded_core(power, selected, status), selected)
+    assert status['loss_ranking'] == 'all_selected' and status['loss_warning']
+
+
+def test_swap_loads():
+    from electrical.coupling import probe_solver
+    from verify_focus_limits import decode
+
+    # Remove device and probe halos so the two identical rails differ
+    # only in current. Compare the XY meshes from the full coupled solve.
+    def project(lower, upper):
+        d = fixture(True)
+        d.update(sources=[], probes=[], packages={})
+        cfg = d['electrical']
+        cfg['adaptive_mesh']['protect_high_loss'] = True
+        cfg['current_A'] = lower
+        cfg['additional_networks'][0]['current_A'] = upper
+        return d
+
+    def half_counts(mesh):
+        # Overlay units are 0.15 mm, and the board is 14.4 mm tall.
+        return np.bincount(decode(mesh['overlay'])[:, 1] // 48)
+
+    meshes = []
+    for currents in ([4., 1.5], [1.5, 4.]):
+        mesh = engine.run(project(*currents))['electrical']['adaptive_mesh']
+        report = mesh['load_focus']
+        assert report['active'] and report['loss_ranking'] == 'board_p90'
+        assert report['peak_currents_A'] == currents
+        meshes.append(mesh)
+    first, second = meshes
+    assert first['protect_high_loss']['active']
+    assert first['protect_high_loss'] == second['protect_high_loss']
+    counts = [half_counts(mesh) for mesh in meshes]
+    assert counts[0][0] > counts[1][0] and counts[0][1] < counts[1][1]
+
+    delayed = project(4., 8.)
+    delayed['electrical']['additional_networks'][0]['current_profile'] = [
+        dict(time_s=0., scale=0.), dict(time_s=.1, scale=1.5/8.)]
+    preview = probe_solver(delayed)
+    assert preview['load_focus'] == first['load_focus'] and preview['overlay'] == first['overlay']
+
+    # With a central feed, the right-hand outlet is nearest the first slit.
+    # More current in that branch keeps more of the slit halo at full detail.
+    split = []
+    for right in (.1, .9):
+        d = project(4., 1.5)
+        cfg = d['electrical']
+        a, b = cfg['ports']
+        cfg.update(return_mode='split', ports=[dict(a, x_mm=5.1), dict(a, share=1.-right),
+                                               dict(b, share=right)])
+        split.append(half_counts(probe_solver(d)))
+    assert split[1][0] > split[0][0] and split[1][1] == split[0][1]
+
+    # Hold both rail currents and pad footprints fixed, moving the stronger
+    # heat load between two otherwise equivalent contacts on the backplane.
+    pads = []
+    for watts in ((.4, .04), (.04, .4)):
+        d = project(4., 4.)
+        d['sources'] = [[f'Q{i}', 2, 18., y, 1.2, 1.2, w]
+                        for i, (y, w) in enumerate(zip((3., 11.4), watts), 1)]
+        pads.append(half_counts(probe_solver(d)))
+    assert pads[0][0] > pads[1][0] and pads[0][1] < pads[1][1]
+    print('PASS swapped loads, return shares, independent protection and delayed pulse', counts, split, pads)
 
 
 def test_high_loss_projection():
@@ -701,6 +785,8 @@ def test_load_focus():
 
 if __name__ == '__main__':
     test_projection_buffers()
+    test_load_ranking()
+    test_swap_loads()
     test_high_loss_projection()
     test_high_loss_mesh()
     test_steady_focus()

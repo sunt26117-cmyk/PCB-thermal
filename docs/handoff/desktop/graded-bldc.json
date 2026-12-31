@@ -1,0 +1,1699 @@
+{
+  "base": {
+    "config": {
+      "bounds_mm": [
+        14,
+        27,
+        28,
+        34
+      ],
+      "net": "U",
+      "source": "Q1_3",
+      "sink": "Q2_4",
+      "current_A": 8.0,
+      "contact_mm": 0.8,
+      "pitch_mm": 0.25,
+      "h": 10.0,
+      "cut_C": 25.0,
+      "heaters": [
+        {
+          "layer": 0,
+          "bounds_mm": [
+            15.5,
+            30,
+            18,
+            32.5
+          ],
+          "power_W": 1.0
+        }
+      ]
+    },
+    "cu": [
+      70,
+      35,
+      35,
+      70
+    ],
+    "gaps": [
+      0.1968,
+      0.9964,
+      0.1968
+    ],
+    "plate": 20,
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "python": "3.12.14",
+    "numpy": "2.3.5",
+    "scipy": "1.17.0",
+    "shapely": "2.2.0",
+    "import_s": 4.813495513999442,
+    "vias": [
+      [
+        24.20001,
+        28.00002,
+        0.3048000000000002
+      ]
+    ],
+    "probes_per_layer": 6314,
+    "rim_per_layer": 48,
+    "rows": [
+      {
+        "peak_C": 32.90392321330323,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 108664,
+        "electric_nodes": 20269,
+        "thermal_xy_tri": 53540,
+        "thermal_xy_quad": 0,
+        "electric_tri": 39757,
+        "electric_quad": 0,
+        "cut_W": 1.0396579530620145,
+        "convection_W": 0.0013180549465410224,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.29614524125123964,
+        "balance_W": 1.1901872716546524e-13,
+        "residual_W": 4.059498961184742e-15,
+        "drop_V": 0.00512200100108439,
+        "joule_W": 0.04097600800867443,
+        "heater_W": 1.0,
+        "projection_error_W": 6.938893903907228e-18,
+        "iv_error_W": 6.74059049476312e-16,
+        "kcl_error_A": 1.4674063234829943e-13,
+        "iterations": 4,
+        "delta_K": 1.0203038414147159e-10,
+        "mesh_s": 3.043279894999614,
+        "build_s": 5.6962054759997045,
+        "solve_s": 4.193377726999643,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 53540,
+          "short_triangles": 679
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.0016298231132540965,
+          "triangles": 39757,
+          "short_triangles": 63
+        },
+        "mode": "P1",
+        "pitch_mm": 0.0625,
+        "electric_pitch_mm": 0.0625,
+        "rss_MiB": 397.3125,
+        "total_s": 9.889583202999347,
+        "runs_s": [
+          9.889583202999347
+        ],
+        "max_K": 0.0,
+        "p95_K": 0.0,
+        "rim_K": 0.0,
+        "hotspot_K": 0.0,
+        "drop_pct": 0.0,
+        "loss_pct": 0.0
+      },
+      {
+        "peak_C": 32.88219000328384,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          17.0,
+          31.25
+        ],
+        "thermal_nodes": 9640,
+        "electric_nodes": 1562,
+        "thermal_xy_tri": 2108,
+        "thermal_xy_quad": 1217,
+        "electric_tri": 527,
+        "electric_quad": 1165,
+        "cut_W": 1.0395203552509547,
+        "convection_W": 0.0013167793470209726,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412510287,
+        "balance_W": 1.758207295032843e-14,
+        "residual_W": 3.145548435066266e-15,
+        "drop_V": 0.00510464182474912,
+        "joule_W": 0.0408371345979934,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 4.384322082306366e-16,
+        "kcl_error_A": 1.2897847290679374e-13,
+        "iterations": 4,
+        "delta_K": 1.000266536266281e-10,
+        "mesh_s": 0.2877711350001846,
+        "build_s": 0.3849942849992658,
+        "solve_s": 0.194637006999983,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 2108,
+          "short_triangles": 740
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.008055399618272997,
+          "triangles": 527,
+          "short_triangles": 130
+        },
+        "mode": "mixed",
+        "pitch_mm": 0.25,
+        "electric_pitch_mm": 0.25,
+        "rss_MiB": 88.96875,
+        "total_s": 0.5796312919992488,
+        "runs_s": [
+          0.5718591129998458,
+          0.5796312919992488,
+          0.6403803180000978
+        ],
+        "max_K": 0.22860336948605564,
+        "p95_K": 0.0026583497571506243,
+        "rim_K": 0.0032943676562311452,
+        "hotspot_K": 0.021733210019391436,
+        "drop_pct": 0.3389139582673839,
+        "loss_pct": 0.33891395826463055
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.03846580896106435,
+          "max_loss_W_mm2": 0.0014995770332700904,
+          "max_gradient_K_mm": 3.3585780689032685,
+          "pilot_pitch_mm": 1.4,
+          "pilot_s": 0.17214171799969336,
+          "electric": {
+            "min_mm": 0.25,
+            "max_mm": 2.0,
+            "core_pct": 5.676020408163265,
+            "target_pct": [
+              5.676020408163265,
+              20.918367346938776,
+              57.46173469387755,
+              15.943877551020408
+            ]
+          },
+          "geometry": {
+            "rim_vertices_before": 96,
+            "rim_vertices_after": 12,
+            "max_rim_shift_mm": 0.0035809173416963824,
+            "constrained_xy": 231,
+            "min_edge_mm": 0.019584999999999297,
+            "short_triangles": 5
+          },
+          "thermal": {
+            "min_mm": 0.25,
+            "max_mm": 2.0,
+            "core_pct": 15.880102040816327,
+            "target_pct": [
+              15.880102040816327,
+              36.734693877551024,
+              36.54336734693877,
+              10.841836734693878
+            ]
+          }
+        },
+        "peak_C": 32.85430877472388,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          17.0,
+          31.25
+        ],
+        "thermal_nodes": 3100,
+        "electric_nodes": 478,
+        "thermal_xy_tri": 810,
+        "thermal_xy_quad": 325,
+        "electric_tri": 539,
+        "electric_quad": 172,
+        "cut_W": 1.0392880385298366,
+        "convection_W": 0.001311099256451573,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.29614524125740765,
+        "balance_W": 5.505860524446238e-14,
+        "residual_W": 4.0766001685454967e-16,
+        "drop_V": 0.005074892223292905,
+        "joule_W": 0.04059913778634337,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 1.3468575498220446e-16,
+        "kcl_error_A": 3.000131932949797e-14,
+        "iterations": 4,
+        "delta_K": 9.326583949587075e-11,
+        "mesh_s": 0.14231740099967283,
+        "build_s": 0.5227623430000676,
+        "solve_s": 0.058469767999667965,
+        "heat_quality": {
+          "min_edge_mm": 0.019584999999999297,
+          "triangles": 810,
+          "short_triangles": 5
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.03925413474262606,
+          "triangles": 539,
+          "short_triangles": 0
+        },
+        "mode": "graded",
+        "pitch_mm": 0.25,
+        "electric_pitch_mm": 0.25,
+        "rss_MiB": 72.703125,
+        "total_s": 0.5812321109997356,
+        "runs_s": [
+          0.5812321109997356,
+          0.5272480310004539,
+          0.5914296009996178
+        ],
+        "max_K": 0.379664545839848,
+        "p95_K": 0.01949510699600676,
+        "rim_K": 0.0041041426499326406,
+        "hotspot_K": 0.04961443857934711,
+        "drop_pct": 0.919733865368455,
+        "loss_pct": 0.9197338653664788
+      },
+      {
+        "peak_C": 32.90643492976535,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 30060,
+        "electric_nodes": 5344,
+        "thermal_xy_tri": 3544,
+        "thermal_xy_quad": 5520,
+        "electric_tri": 711,
+        "electric_quad": 4771,
+        "cut_W": 1.0396369734545363,
+        "convection_W": 0.0013178521333847793,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412509544,
+        "balance_W": 9.63439397705379e-14,
+        "residual_W": 3.3426199146678397e-15,
+        "drop_V": 0.005119353198502229,
+        "joule_W": 0.040954825588017434,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 3.9925022757825105e-16,
+        "kcl_error_A": 2.933295504641505e-13,
+        "iterations": 4,
+        "delta_K": 1.0165379649151873e-10,
+        "mesh_s": 1.1058028079996802,
+        "build_s": 1.3659670940005526,
+        "solve_s": 2.0979439149996324,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 3544,
+          "short_triangles": 647
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.003916648739485152,
+          "triangles": 711,
+          "short_triangles": 128
+        },
+        "mode": "mixed",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 167.51171875,
+        "total_s": 3.463911009000185,
+        "runs_s": [
+          3.463911009000185,
+          2.6241287900002135,
+          4.670494506000068
+        ],
+        "max_K": 0.05381289991845506,
+        "p95_K": 0.0008652012011731713,
+        "rim_K": 0.002449291883515059,
+        "hotspot_K": 0.0025117164621164534,
+        "drop_pct": 0.051694690836656676,
+        "loss_pct": 0.05169469083594613
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.03938763834120114,
+          "max_loss_W_mm2": 0.0017697950791653733,
+          "max_gradient_K_mm": 3.9687537502806336,
+          "pilot_pitch_mm": 1.0,
+          "pilot_s": 0.20293115899949044,
+          "electric": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 4.464285714285714,
+            "target_pct": [
+              4.464285714285714,
+              17.1875,
+              61.25637755102041,
+              17.091836734693878
+            ]
+          },
+          "geometry": {
+            "rim_vertices_before": 96,
+            "rim_vertices_after": 12,
+            "max_rim_shift_mm": 0.0035809173416963824,
+            "constrained_xy": 180,
+            "min_edge_mm": 0.013022182340364893,
+            "short_triangles": 0
+          },
+          "thermal": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 14.572704081632653,
+            "target_pct": [
+              14.572704081632653,
+              29.017857142857142,
+              39.71619897959184,
+              16.693239795918366
+            ]
+          }
+        },
+        "peak_C": 32.899156559347645,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 8448,
+        "electric_nodes": 1112,
+        "thermal_xy_tri": 1460,
+        "thermal_xy_quad": 1317,
+        "electric_tri": 826,
+        "electric_quad": 646,
+        "cut_W": 1.0395407195975783,
+        "convection_W": 0.0013163943695714722,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412574077,
+        "balance_W": 1.2041452904232308e-13,
+        "residual_W": 1.1234502911294797e-15,
+        "drop_V": 0.005107139245908752,
+        "joule_W": 0.04085711396727004,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 1.7791674925161773e-17,
+        "kcl_error_A": 3.3675641618936837e-14,
+        "iterations": 4,
+        "delta_K": 9.895728680930915e-11,
+        "mesh_s": 0.2803723089991763,
+        "build_s": 0.6881019889997333,
+        "solve_s": 0.14707196300059877,
+        "heat_quality": {
+          "min_edge_mm": 0.013022182340364893,
+          "triangles": 1460,
+          "short_triangles": 0
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.027758005947793974,
+          "triangles": 826,
+          "short_triangles": 0
+        },
+        "mode": "graded",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 89.12890625,
+        "total_s": 0.8351739520003321,
+        "runs_s": [
+          0.8351739520003321,
+          1.1427340720001666,
+          0.8255568260001382
+        ],
+        "max_K": 0.30758050530265635,
+        "p95_K": 0.006148581014264742,
+        "rim_K": 0.0046572943965372815,
+        "hotspot_K": 0.004766653955584843,
+        "drop_pct": 0.2901552571444532,
+        "loss_pct": 0.2901552571427102
+      },
+      {
+        "peak_C": 32.90533478210622,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 108664,
+        "electric_nodes": 20269,
+        "thermal_xy_tri": 6456,
+        "thermal_xy_quad": 23542,
+        "electric_tri": 1129,
+        "electric_quad": 19314,
+        "cut_W": 1.0396710649924694,
+        "convection_W": 0.0013181707965846951,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412512397,
+        "balance_W": 1.7530356506700873e-13,
+        "residual_W": 4.949248662674188e-15,
+        "drop_V": 0.005123654473653806,
+        "joule_W": 0.040989235789229486,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 9.669741522870052e-16,
+        "kcl_error_A": 1.036835892944484e-12,
+        "iterations": 4,
+        "delta_K": 1.021582818339084e-10,
+        "mesh_s": 3.448707531999389,
+        "build_s": 3.7343596369992156,
+        "solve_s": 7.234805068000242,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 6456,
+          "short_triangles": 679
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.0016298231132540965,
+          "triangles": 1129,
+          "short_triangles": 63
+        },
+        "mode": "mixed",
+        "pitch_mm": 0.0625,
+        "electric_pitch_mm": 0.0625,
+        "rss_MiB": 543.30078125,
+        "total_s": 10.969164704999457,
+        "runs_s": [
+          12.136226760999307,
+          10.969164704999457,
+          9.329965124999944
+        ],
+        "max_K": 0.006122690133111064,
+        "p95_K": 0.00025925330219145337,
+        "rim_K": 0.00047302421702610786,
+        "hotspot_K": 0.0014115688029932016,
+        "drop_pct": 0.03228176974323649,
+        "loss_pct": 0.032281769742570354
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.04023249931882225,
+          "max_loss_W_mm2": 0.0025873519251330573,
+          "max_gradient_K_mm": 6.403410115144803,
+          "pilot_pitch_mm": 0.5,
+          "pilot_s": 0.5441745049993187,
+          "electric": {
+            "min_mm": 0.0625,
+            "max_mm": 0.5,
+            "core_pct": 4.09359056122449,
+            "target_pct": [
+              4.09359056122449,
+              13.121811224489797,
+              60.86973852040816,
+              21.914859693877553
+            ]
+          },
+          "geometry": {
+            "rim_vertices_before": 96,
+            "rim_vertices_after": 16,
+            "max_rim_shift_mm": 0.0020079259208406197,
+            "constrained_xy": 87,
+            "min_edge_mm": 0.010249059191828188,
+            "short_triangles": 0
+          },
+          "thermal": {
+            "min_mm": 0.0625,
+            "max_mm": 0.5,
+            "core_pct": 13.915019132653061,
+            "target_pct": [
+              13.915019132653061,
+              28.515625,
+              39.32955994897959,
+              18.239795918367346
+            ]
+          }
+        },
+        "peak_C": 32.90370021850556,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 28768,
+        "electric_nodes": 3343,
+        "thermal_xy_tri": 3241,
+        "thermal_xy_quad": 5458,
+        "electric_tri": 1352,
+        "electric_quad": 2573,
+        "cut_W": 1.0396390626702885,
+        "convection_W": 0.001317728901996391,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412513276,
+        "balance_W": 9.164240546977176e-14,
+        "residual_W": 7.726024681131705e-16,
+        "drop_V": 0.0051195989465470755,
+        "joule_W": 0.04095679157237644,
+        "heater_W": 1.0,
+        "projection_error_W": 6.938893903907228e-18,
+        "iv_error_W": 1.6686686068569677e-16,
+        "kcl_error_A": 4.027654621280108e-13,
+        "iterations": 4,
+        "delta_K": 1.0135536854249949e-10,
+        "mesh_s": 0.9746261400005096,
+        "build_s": 1.8217521579999811,
+        "solve_s": 1.1228804390002551,
+        "heat_quality": {
+          "min_edge_mm": 0.010249059191828188,
+          "triangles": 3241,
+          "short_triangles": 0
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.012531434742587468,
+          "triangles": 1352,
+          "short_triangles": 0
+        },
+        "mode": "graded",
+        "pitch_mm": 0.0625,
+        "electric_pitch_mm": 0.0625,
+        "rss_MiB": 167.671875,
+        "total_s": 2.9446325970002363,
+        "runs_s": [
+          2.9446325970002363,
+          3.617892316000507,
+          2.3052126170005067
+        ],
+        "max_K": 0.07749111376517703,
+        "p95_K": 0.001193820219246966,
+        "rim_K": 0.001540850036931829,
+        "hotspot_K": 0.00022299479766729746,
+        "drop_pct": 0.046896799450169,
+        "loss_pct": 0.04689679944890335
+      }
+    ]
+  },
+  "amps": {
+    "config": {
+      "bounds_mm": [
+        14,
+        27,
+        28,
+        34
+      ],
+      "net": "U",
+      "source": "Q1_3",
+      "sink": "Q2_4",
+      "current_A": 30.0,
+      "contact_mm": 0.8,
+      "pitch_mm": 0.25,
+      "h": 10.0,
+      "cut_C": 25.0,
+      "heaters": [
+        {
+          "layer": 0,
+          "bounds_mm": [
+            15.5,
+            30,
+            18,
+            32.5
+          ],
+          "power_W": 1.0
+        }
+      ]
+    },
+    "cu": [
+      70,
+      35,
+      35,
+      70
+    ],
+    "gaps": [
+      0.1968,
+      0.9964,
+      0.1968
+    ],
+    "plate": 20,
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "python": "3.12.14",
+    "numpy": "2.3.5",
+    "scipy": "1.17.0",
+    "shapely": "2.2.0",
+    "import_s": 4.250050747000387,
+    "vias": [
+      [
+        24.20001,
+        28.00002,
+        0.3048000000000002
+      ]
+    ],
+    "probes_per_layer": 6314,
+    "rim_per_layer": 48,
+    "rows": [
+      {
+        "peak_C": 33.96480877175953,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          17.0625,
+          31.0625
+        ],
+        "thermal_nodes": 108664,
+        "electric_nodes": 20269,
+        "thermal_xy_tri": 53540,
+        "thermal_xy_quad": 0,
+        "electric_tri": 39757,
+        "electric_quad": 0,
+        "cut_W": 1.577091709253386,
+        "convection_W": 0.0020469808053745968,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.29614524125123964,
+        "balance_W": 2.250218240906765e-13,
+        "residual_W": 3.348062188456067e-14,
+        "drop_V": 0.019304623001966833,
+        "joule_W": 0.5791386900589856,
+        "heater_W": 1.0,
+        "projection_error_W": 1.1102230246251565e-16,
+        "iv_error_W": 1.94890499021893e-14,
+        "kcl_error_A": 4.4464248051082e-12,
+        "iterations": 5,
+        "delta_K": 2.8752644709584274e-09,
+        "mesh_s": 2.735342513999967,
+        "build_s": 4.243688073999692,
+        "solve_s": 5.238272302000041,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 53540,
+          "short_triangles": 679
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.0016298231132540965,
+          "triangles": 39757,
+          "short_triangles": 63
+        },
+        "mode": "P1",
+        "pitch_mm": 0.0625,
+        "electric_pitch_mm": 0.0625,
+        "rss_MiB": 382.5234375,
+        "total_s": 9.481960375999734,
+        "runs_s": [
+          9.481960375999734
+        ],
+        "max_K": 0.0,
+        "p95_K": 0.0,
+        "rim_K": 0.0,
+        "hotspot_K": 0.0,
+        "drop_pct": 0.0,
+        "loss_pct": 0.0
+      },
+      {
+        "peak_C": 33.95449127917989,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          17.0,
+          31.125
+        ],
+        "thermal_nodes": 30060,
+        "electric_nodes": 5344,
+        "thermal_xy_tri": 3544,
+        "thermal_xy_quad": 5520,
+        "electric_tri": 711,
+        "electric_quad": 4771,
+        "cut_W": 1.576788903831541,
+        "convection_W": 0.0020459894930065317,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412509544,
+        "balance_W": 1.5783685122783275e-13,
+        "residual_W": 1.94146089949769e-14,
+        "drop_V": 0.019294496444156744,
+        "joule_W": 0.5788348933247055,
+        "heater_W": 1.0,
+        "projection_error_W": 1.1102230246251565e-16,
+        "iv_error_W": 3.3011988599149646e-15,
+        "kcl_error_A": 1.570567684895676e-12,
+        "iterations": 5,
+        "delta_K": 2.8602542556654953e-09,
+        "mesh_s": 1.0702454380007111,
+        "build_s": 1.1958348139996815,
+        "solve_s": 0.9141836119997606,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 3544,
+          "short_triangles": 647
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.003916648739485152,
+          "triangles": 711,
+          "short_triangles": 128
+        },
+        "mode": "mixed",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 167.375,
+        "total_s": 2.110018425999442,
+        "runs_s": [
+          1.8233932110006208,
+          2.110018425999442,
+          3.5046493749996444
+        ],
+        "max_K": 0.10098918319149419,
+        "p95_K": 0.00350134048322559,
+        "rim_K": 0.013320999218045415,
+        "hotspot_K": 0.010317492579638099,
+        "drop_pct": 0.052456646312426525,
+        "loss_pct": 0.05245664630851854
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.5538886641731409,
+          "max_loss_W_mm2": 0.024887743300763057,
+          "max_gradient_K_mm": 6.9061741265532905,
+          "pilot_pitch_mm": 1.0,
+          "pilot_s": 0.3342703899998014,
+          "electric": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 54.95854591836735,
+            "target_pct": [
+              54.95854591836735,
+              15.943877551020408,
+              15.162627551020408,
+              13.934948979591837
+            ]
+          },
+          "geometry": {
+            "rim_vertices_before": 96,
+            "rim_vertices_after": 12,
+            "max_rim_shift_mm": 0.0035809173416963824,
+            "constrained_xy": 161,
+            "min_edge_mm": 0.00664852015682595,
+            "short_triangles": 6
+          },
+          "thermal": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 41.26275510204081,
+            "target_pct": [
+              41.26275510204081,
+              42.63392857142857,
+              6.776147959183674,
+              9.327168367346939
+            ]
+          }
+        },
+        "peak_C": 33.94882413717421,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          17.0,
+          31.125
+        ],
+        "thermal_nodes": 16476,
+        "electric_nodes": 3832,
+        "thermal_xy_tri": 2613,
+        "thermal_xy_quad": 2723,
+        "electric_tri": 790,
+        "electric_quad": 3323,
+        "cut_W": 1.5766336986501808,
+        "convection_W": 0.0020443964701020102,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.29614524125735675,
+        "balance_W": 1.5921248694428236e-13,
+        "residual_W": 8.235599702199892e-16,
+        "drop_V": 0.019289269837347876,
+        "joule_W": 0.5786780951204418,
+        "heater_W": 1.0,
+        "projection_error_W": 1.1102230246251565e-16,
+        "iv_error_W": 5.499017676304722e-15,
+        "kcl_error_A": 4.078861126966677e-13,
+        "iterations": 5,
+        "delta_K": 2.8405153784660797e-09,
+        "mesh_s": 0.538765653000155,
+        "build_s": 1.129277744999854,
+        "solve_s": 0.48944660300003306,
+        "heat_quality": {
+          "min_edge_mm": 0.00664852015682595,
+          "triangles": 2613,
+          "short_triangles": 6
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.02613500000000002,
+          "triangles": 790,
+          "short_triangles": 0
+        },
+        "mode": "graded",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 121.6015625,
+        "total_s": 1.618724347999887,
+        "runs_s": [
+          1.618724347999887,
+          1.4699090160002015,
+          2.4197966290003023
+        ],
+        "max_K": 0.1148754971776107,
+        "p95_K": 0.007350663956767534,
+        "rim_K": 0.0207574357564404,
+        "hotspot_K": 0.015984634585315405,
+        "drop_pct": 0.0795310253786985,
+        "loss_pct": 0.07953102537440193
+      }
+    ]
+  },
+  "watts": {
+    "config": {
+      "bounds_mm": [
+        14,
+        27,
+        28,
+        34
+      ],
+      "net": "U",
+      "source": "Q1_3",
+      "sink": "Q2_4",
+      "current_A": 8.0,
+      "contact_mm": 0.8,
+      "pitch_mm": 0.25,
+      "h": 10.0,
+      "cut_C": 25.0,
+      "heaters": [
+        {
+          "layer": 0,
+          "bounds_mm": [
+            15.5,
+            30,
+            18,
+            32.5
+          ],
+          "power_W": 3.0
+        }
+      ]
+    },
+    "cu": [
+      70,
+      35,
+      35,
+      70
+    ],
+    "gaps": [
+      0.1968,
+      0.9964,
+      0.1968
+    ],
+    "plate": 20,
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "python": "3.12.14",
+    "numpy": "2.3.5",
+    "scipy": "1.17.0",
+    "shapely": "2.2.0",
+    "import_s": 4.635746633000053,
+    "vias": [
+      [
+        24.20001,
+        28.00002,
+        0.3048000000000002
+      ]
+    ],
+    "probes_per_layer": 6314,
+    "rim_per_layer": 48,
+    "rows": [
+      {
+        "peak_C": 48.56076490782651,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 108664,
+        "electric_nodes": 20269,
+        "thermal_xy_tri": 53540,
+        "thermal_xy_quad": 0,
+        "electric_tri": 39757,
+        "electric_quad": 0,
+        "cut_W": 3.0376167607346676,
+        "convection_W": 0.0038437004275826974,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.29614524125123964,
+        "balance_W": 3.4122661293767287e-13,
+        "residual_W": 8.350408030178397e-15,
+        "drop_V": 0.005182557645324005,
+        "joule_W": 0.041460461162591146,
+        "heater_W": 3.0000000000000004,
+        "projection_error_W": 0.0,
+        "iv_error_W": 8.977301265132668e-16,
+        "kcl_error_A": 3.3701587348393e-13,
+        "iterations": 4,
+        "delta_K": 2.879154692436714e-10,
+        "mesh_s": 2.7478590669998084,
+        "build_s": 4.211896161999903,
+        "solve_s": 4.073104066999804,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 53540,
+          "short_triangles": 679
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.0016298231132540965,
+          "triangles": 39757,
+          "short_triangles": 63
+        },
+        "mode": "P1",
+        "pitch_mm": 0.0625,
+        "electric_pitch_mm": 0.0625,
+        "rss_MiB": 397.9765625,
+        "total_s": 8.285000228999706,
+        "runs_s": [
+          8.285000228999706
+        ],
+        "max_K": 0.0,
+        "p95_K": 0.0,
+        "rim_K": 0.0,
+        "hotspot_K": 0.0,
+        "drop_pct": 0.0,
+        "loss_pct": 0.0
+      },
+      {
+        "peak_C": 48.568355285159484,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 30060,
+        "electric_nodes": 5344,
+        "thermal_xy_tri": 3544,
+        "thermal_xy_quad": 5520,
+        "electric_tri": 711,
+        "electric_quad": 4771,
+        "cut_W": 3.0375954990300187,
+        "convection_W": 0.0038432105526166856,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412509544,
+        "balance_W": 2.782522476318938e-13,
+        "residual_W": 6.128255050720689e-15,
+        "drop_V": 0.005179838697864221,
+        "joule_W": 0.04143870958291423,
+        "heater_W": 3.0,
+        "projection_error_W": 6.938893903907228e-18,
+        "iv_error_W": 4.575451089731083e-16,
+        "kcl_error_A": 4.3812633421236806e-13,
+        "iterations": 4,
+        "delta_K": 2.8686386599474645e-10,
+        "mesh_s": 0.8857353200000944,
+        "build_s": 1.0199117080001088,
+        "solve_s": 1.100840815999618,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 3544,
+          "short_triangles": 647
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.003916648739485152,
+          "triangles": 711,
+          "short_triangles": 128
+        },
+        "mode": "mixed",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 167.8828125,
+        "total_s": 2.1207525239997267,
+        "runs_s": [
+          2.1207525239997267,
+          1.987149036000119,
+          2.186574379000376
+        ],
+        "max_K": 0.15429110124212286,
+        "p95_K": 0.00253515691319528,
+        "rim_K": 0.00569585056929256,
+        "hotspot_K": 0.007590377332974185,
+        "drop_pct": 0.05246342917646363,
+        "loss_pct": 0.05246342917319957
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.03938763834120114,
+          "max_loss_W_mm2": 0.0017697950791653733,
+          "max_gradient_K_mm": 11.475831968581748,
+          "pilot_pitch_mm": 1.0,
+          "pilot_s": 0.21336336600052164,
+          "electric": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 6.058673469387755,
+            "target_pct": [
+              6.058673469387755,
+              37.02168367346939,
+              41.50191326530612,
+              15.417729591836734
+            ]
+          },
+          "geometry": {
+            "rim_vertices_before": 96,
+            "rim_vertices_after": 12,
+            "max_rim_shift_mm": 0.0035809173416963824,
+            "constrained_xy": 173,
+            "min_edge_mm": 0.00664852015682595,
+            "short_triangles": 6
+          },
+          "thermal": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 38.871173469387756,
+            "target_pct": [
+              38.871173469387756,
+              25.79719387755102,
+              25.7015306122449,
+              9.630102040816327
+            ]
+          }
+        },
+        "peak_C": 48.563931017779645,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 14552,
+        "electric_nodes": 1487,
+        "thermal_xy_tri": 1864,
+        "thermal_xy_quad": 2609,
+        "electric_tri": 843,
+        "electric_quad": 994,
+        "cut_W": 3.0375512503706736,
+        "convection_W": 0.0038414221976412898,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2961452412574047,
+        "balance_W": 3.8767556873042786e-13,
+        "residual_W": 2.3306009899748403e-15,
+        "drop_V": 0.005174084071087913,
+        "joule_W": 0.041392672568703194,
+        "heater_W": 3.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 1.156540232657398e-16,
+        "kcl_error_A": 2.1999624579926598e-13,
+        "iterations": 4,
+        "delta_K": 2.8397195706020284e-10,
+        "mesh_s": 0.38616789800016704,
+        "build_s": 0.8247548620001908,
+        "solve_s": 0.5663877730003151,
+        "heat_quality": {
+          "min_edge_mm": 0.00664852015682595,
+          "triangles": 1864,
+          "short_triangles": 6
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.02613500000000002,
+          "triangles": 843,
+          "short_triangles": 0
+        },
+        "mode": "graded",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 114.69921875,
+        "total_s": 1.3911426350005058,
+        "runs_s": [
+          1.038776610000241,
+          1.673920285999884,
+          1.3911426350005058
+        ],
+        "max_K": 0.17563784542347705,
+        "p95_K": 0.006434890404250382,
+        "rim_K": 0.009240831551540651,
+        "hotspot_K": 0.0031661099531348214,
+        "drop_pct": 0.1635017845626363,
+        "loss_pct": 0.16350178456074893
+      }
+    ]
+  },
+  "steps": {
+    "config": {
+      "bounds_mm": [
+        14,
+        27,
+        28,
+        34
+      ],
+      "net": "U",
+      "source": "Q1_3",
+      "sink": "Q2_4",
+      "current_A": 8.0,
+      "contact_mm": 0.8,
+      "pitch_mm": 0.25,
+      "h": 10.0,
+      "cut_C": 25.0,
+      "heaters": [
+        {
+          "layer": 0,
+          "bounds_mm": [
+            15.5,
+            30,
+            18,
+            32.5
+          ],
+          "power_W": 1.0
+        }
+      ],
+      "dt_s": 0.1,
+      "steps": 20
+    },
+    "cu": [
+      70,
+      35,
+      35,
+      70
+    ],
+    "gaps": [
+      0.1968,
+      0.9964,
+      0.1968
+    ],
+    "plate": 20,
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "python": "3.12.14",
+    "numpy": "2.3.5",
+    "scipy": "1.17.0",
+    "shapely": "2.2.0",
+    "import_s": 5.152235053000368,
+    "vias": [
+      [
+        24.20001,
+        28.00002,
+        0.3048000000000002
+      ]
+    ],
+    "probes_per_layer": 6314,
+    "rim_per_layer": 48,
+    "rows": [
+      {
+        "peak_C": 32.9009587296223,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 30060,
+        "electric_nodes": 5344,
+        "thermal_xy_tri": 14584,
+        "thermal_xy_quad": 0,
+        "electric_tri": 10253,
+        "electric_quad": 0,
+        "cut_W": 1.0393736906146032,
+        "convection_W": 0.001317296246892486,
+        "storage_W": 0.0002253076121551258,
+        "heat_capacity_J_K": 0.2961452412509544,
+        "balance_W": 8.812650045472714e-14,
+        "residual_W": 3.3943333736836644e-15,
+        "drop_V": 0.0051145368092173175,
+        "joule_W": 0.040916294473738866,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 3.271263204865448e-16,
+        "kcl_error_A": 2.4770004992280717e-13,
+        "iterations": 3,
+        "delta_K": 5.091038701721118e-12,
+        "mesh_s": 0.8147914549999768,
+        "build_s": 1.2403136290004113,
+        "solve_s": 2.8067908699995314,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 14584,
+          "short_triangles": 647
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.003916648739485152,
+          "triangles": 10253,
+          "short_triangles": 128
+        },
+        "mode": "P1",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 138.0859375,
+        "total_s": 4.047104498999943,
+        "runs_s": [
+          4.047104498999943
+        ],
+        "max_K": 0.0,
+        "p95_K": 0.0,
+        "rim_K": 0.0,
+        "hotspot_K": 0.0,
+        "drop_pct": 0.0,
+        "loss_pct": 0.0
+      },
+      {
+        "peak_C": 32.9063197105709,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 30060,
+        "electric_nodes": 5344,
+        "thermal_xy_tri": 3544,
+        "thermal_xy_quad": 5520,
+        "electric_tri": 711,
+        "electric_quad": 4771,
+        "cut_W": 1.0394113953392667,
+        "convection_W": 0.0013177306585159165,
+        "storage_W": 0.00022567901942192013,
+        "heat_capacity_J_K": 0.2961452412509544,
+        "balance_W": 1.576831113597743e-13,
+        "residual_W": 4.0701708317367635e-15,
+        "drop_V": 0.005119350627170242,
+        "joule_W": 0.040954805017362136,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 2.0260438957231687e-16,
+        "kcl_error_A": 3.7830180959425173e-13,
+        "iterations": 3,
+        "delta_K": 5.098144129078719e-12,
+        "mesh_s": 0.8587802169995484,
+        "build_s": 0.9614068150003732,
+        "solve_s": 4.198752489000071,
+        "heat_quality": {
+          "min_edge_mm": 1.030730323665232e-05,
+          "triangles": 3544,
+          "short_triangles": 647
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.003916648739485152,
+          "triangles": 711,
+          "short_triangles": 128
+        },
+        "mode": "mixed",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 169.4375,
+        "total_s": 5.1601593040004445,
+        "runs_s": [
+          5.1601593040004445,
+          4.332015753999258,
+          5.251343989000816
+        ],
+        "max_K": 0.10331734161101735,
+        "p95_K": 0.002917215642962212,
+        "rim_K": 9.527511619111806e-05,
+        "hotspot_K": 0.005360980948594829,
+        "drop_pct": 0.09412031103674945,
+        "loss_pct": 0.09412031103643859
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.03938763834120114,
+          "max_loss_W_mm2": 0.0017697950791653733,
+          "max_gradient_K_mm": 3.8210045902844274,
+          "pilot_pitch_mm": 1.0,
+          "pilot_s": 0.270538929000395,
+          "electric": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 4.464285714285714,
+            "target_pct": [
+              4.464285714285714,
+              17.1875,
+              61.25637755102041,
+              17.091836734693878
+            ]
+          },
+          "geometry": {
+            "rim_vertices_before": 96,
+            "rim_vertices_after": 12,
+            "max_rim_shift_mm": 0.0035809173416963824,
+            "constrained_xy": 180,
+            "min_edge_mm": 0.013022182340364893,
+            "short_triangles": 0
+          },
+          "thermal": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 14.572704081632653,
+            "target_pct": [
+              14.572704081632653,
+              29.017857142857142,
+              39.71619897959184,
+              16.693239795918366
+            ]
+          }
+        },
+        "peak_C": 32.8990407436202,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          16.875,
+          31.125
+        ],
+        "thermal_nodes": 8448,
+        "electric_nodes": 1112,
+        "thermal_xy_tri": 1460,
+        "thermal_xy_quad": 1317,
+        "electric_tri": 826,
+        "electric_quad": 646,
+        "cut_W": 1.039314964628399,
+        "convection_W": 0.001316273432052684,
+        "storage_W": 0.00022585534997230652,
+        "heat_capacity_J_K": 0.2961452412574077,
+        "balance_W": 1.3765345200505985e-13,
+        "residual_W": 1.2095320314741217e-15,
+        "drop_V": 0.005107136676320226,
+        "joule_W": 0.040857093410561623,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 1.957082272406983e-16,
+        "kcl_error_A": 2.833397386489503e-13,
+        "iterations": 3,
+        "delta_K": 4.973799150320701e-12,
+        "mesh_s": 0.18060928199975024,
+        "build_s": 0.6681680900001084,
+        "solve_s": 0.9099829929991756,
+        "heat_quality": {
+          "min_edge_mm": 0.013022182340364893,
+          "triangles": 1460,
+          "short_triangles": 0
+        },
+        "electric_quality": {
+          "min_edge_mm": 0.027758005947793974,
+          "triangles": 826,
+          "short_triangles": 0
+        },
+        "mode": "graded",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": 0.125,
+        "rss_MiB": 89.9375,
+        "total_s": 1.578151082999284,
+        "runs_s": [
+          1.8033205799993084,
+          1.2810354809989803,
+          1.578151082999284
+        ],
+        "max_K": 0.392620079966683,
+        "p95_K": 0.0056092143355366275,
+        "rim_K": 0.0035397821123517303,
+        "hotspot_K": 0.001917986002105465,
+        "drop_pct": 0.14468823225115557,
+        "loss_pct": 0.14468823225241012
+      }
+    ]
+  },
+  "paired": {
+    "mixed": [
+      2.2271924590004346,
+      1.5951151889994435,
+      1.6767508749999251
+    ],
+    "graded": [
+      1.1357134199997745,
+      0.9925840639998569,
+      0.596395138999469
+    ],
+    "speedup": 1.6892784559154144
+  },
+  "dense": {
+    "config": {
+      "bounds_mm": [
+        3,
+        43,
+        13,
+        53
+      ],
+      "cut_C": 25.0,
+      "h": 10.0,
+      "heaters": [
+        {
+          "bounds_mm": [
+            6,
+            46,
+            9,
+            49
+          ],
+          "layer": 0,
+          "power_W": 1.0
+        }
+      ]
+    },
+    "vias": 32,
+    "cu": [
+      70,
+      35,
+      35,
+      70
+    ],
+    "gaps": [
+      0.1968,
+      0.9964,
+      0.1968
+    ],
+    "plate": 20,
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "probes_per_layer": 7618,
+    "rim_per_layer": 1536,
+    "excluded_per_layer": 2,
+    "rows": [
+      {
+        "peak_C": 41.32721033425322,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          7.52,
+          47.84
+        ],
+        "thermal_nodes": 101384,
+        "electric_nodes": 0,
+        "thermal_xy_tri": 24239,
+        "thermal_xy_quad": 11344,
+        "electric_tri": 0,
+        "electric_quad": 0,
+        "cut_W": 0.9966590215999043,
+        "convection_W": 0.0033409785436664644,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.28163176750965646,
+        "balance_W": 1.435707355952609e-10,
+        "residual_W": 5.874310098290553e-11,
+        "drop_V": null,
+        "joule_W": 0.0,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 0.0,
+        "kcl_error_A": 0.0,
+        "iterations": 1,
+        "delta_K": 0.0,
+        "mesh_s": 3.068101363999631,
+        "build_s": 3.1886252839994995,
+        "solve_s": 6.355501347000427,
+        "heat_quality": {
+          "min_edge_mm": 1.414213616581953e-08,
+          "triangles": 24239,
+          "short_triangles": 4011
+        },
+        "mode": "mixed",
+        "pitch_mm": 0.08,
+        "electric_pitch_mm": null,
+        "rss_MiB": 462.3203125,
+        "total_s": 9.544126630999926,
+        "runs_s": [
+          9.685291352001514,
+          9.544126630999926,
+          8.508451011999568
+        ],
+        "max_K": 0.0,
+        "p95_K": 0.0,
+        "rim_K": 0.0,
+        "hotspot_K": 0.0
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.0,
+          "max_loss_W_mm2": 0.0,
+          "max_gradient_K_mm": 28.12437008448646,
+          "pilot_pitch_mm": 0.64,
+          "pilot_s": 1.1927462710000327,
+          "electric": null,
+          "geometry": {
+            "rim_vertices_before": 3072,
+            "rim_vertices_after": 616,
+            "max_rim_shift_mm": 0.002852972495899664,
+            "constrained_xy": 610,
+            "min_edge_mm": 1.0000000003174137e-05,
+            "short_triangles": 746
+          },
+          "thermal": {
+            "min_mm": 0.08,
+            "max_mm": 0.64,
+            "core_pct": 40.2752,
+            "target_pct": [
+              40.2752,
+              39.1744,
+              19.552,
+              0.9984
+            ]
+          }
+        },
+        "peak_C": 41.25945893053283,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          7.48,
+          47.88
+        ],
+        "thermal_nodes": 48276,
+        "electric_nodes": 0,
+        "thermal_xy_tri": 13853,
+        "thermal_xy_quad": 4618,
+        "electric_tri": 0,
+        "electric_quad": 0,
+        "cut_W": 0.996663185666937,
+        "convection_W": 0.0033368143604763194,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2816317675481814,
+        "balance_W": 2.7413109976448524e-11,
+        "residual_W": 1.0173933098151717e-12,
+        "drop_V": null,
+        "joule_W": 0.0,
+        "heater_W": 1.0000000000000002,
+        "projection_error_W": 0.0,
+        "iv_error_W": 0.0,
+        "kcl_error_A": 0.0,
+        "iterations": 1,
+        "delta_K": 0.0,
+        "mesh_s": 1.795973387000231,
+        "build_s": 3.610248857999977,
+        "solve_s": 2.019302654999592,
+        "heat_quality": {
+          "min_edge_mm": 1.0000000003174137e-05,
+          "triangles": 13853,
+          "short_triangles": 746
+        },
+        "mode": "graded",
+        "pitch_mm": 0.08,
+        "electric_pitch_mm": null,
+        "rss_MiB": 232.51953125,
+        "total_s": 5.629551512999569,
+        "runs_s": [
+          5.396370614999796,
+          8.959217468999668,
+          5.629551512999569
+        ],
+        "max_K": 0.6779158039986157,
+        "p95_K": 0.009705123895693245,
+        "rim_K": 0.026034970985584494,
+        "hotspot_K": 0.06775140372039345
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.0,
+          "max_loss_W_mm2": 0.0,
+          "max_gradient_K_mm": 24.59239503058694,
+          "pilot_pitch_mm": 0.5,
+          "pilot_s": 1.6618738979996124,
+          "electric": null,
+          "geometry": {
+            "rim_vertices_before": 3072,
+            "rim_vertices_after": 624,
+            "max_rim_shift_mm": 0.0022376966101427254,
+            "constrained_xy": 733,
+            "min_edge_mm": 1.0000000003174137e-05,
+            "short_triangles": 609
+          },
+          "thermal": {
+            "min_mm": 0.0625,
+            "max_mm": 0.5,
+            "core_pct": 39.125,
+            "target_pct": [
+              39.125,
+              39.05078125,
+              20.98046875,
+              0.84375
+            ]
+          }
+        },
+        "peak_C": 41.275293834911764,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          7.25285103,
+          47.937845365
+        ],
+        "thermal_nodes": 68176,
+        "electric_nodes": 0,
+        "thermal_xy_tri": 16246,
+        "thermal_xy_quad": 8351,
+        "electric_tri": 0,
+        "electric_quad": 0,
+        "cut_W": 0.9966591202343758,
+        "convection_W": 0.0033408797103795895,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2816317675596544,
+        "balance_W": 5.524465997511219e-11,
+        "residual_W": 3.727011652666627e-13,
+        "drop_V": null,
+        "joule_W": 0.0,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 0.0,
+        "kcl_error_A": 0.0,
+        "iterations": 1,
+        "delta_K": 0.0,
+        "mesh_s": 2.7103922539999985,
+        "build_s": 5.1549582589996135,
+        "solve_s": 6.659426027000336,
+        "heat_quality": {
+          "min_edge_mm": 1.0000000003174137e-05,
+          "triangles": 16246,
+          "short_triangles": 609
+        },
+        "mode": "graded",
+        "pitch_mm": 0.0625,
+        "electric_pitch_mm": null,
+        "rss_MiB": 365.12890625,
+        "total_s": 11.81438428599995,
+        "runs_s": [
+          11.81438428599995
+        ],
+        "max_K": 0.5399817629476544,
+        "p95_K": 0.00507973650871988,
+        "rim_K": 0.024699972387089986,
+        "hotspot_K": 0.051916499341459144
+      },
+      {
+        "load_adaptive": {
+          "cold_joule_W": 0.0,
+          "max_loss_W_mm2": 0.0,
+          "max_gradient_K_mm": 19.184820108369983,
+          "pilot_pitch_mm": 1.0,
+          "pilot_s": 0.9712622269998974,
+          "electric": null,
+          "geometry": {
+            "rim_vertices_before": 3072,
+            "rim_vertices_after": 492,
+            "max_rim_shift_mm": 0.004389120930292423,
+            "constrained_xy": 1326,
+            "min_edge_mm": 1.0000000003174137e-05,
+            "short_triangles": 775
+          },
+          "thermal": {
+            "min_mm": 0.125,
+            "max_mm": 1.0,
+            "core_pct": 46.421875,
+            "target_pct": [
+              46.421875,
+              39.609375,
+              13.953125,
+              0.015625
+            ]
+          }
+        },
+        "peak_C": 41.41854541953574,
+        "peak_layer": 0,
+        "peak_xy_mm": [
+          7.5,
+          47.875
+        ],
+        "thermal_nodes": 24680,
+        "electric_nodes": 0,
+        "thermal_xy_tri": 7868,
+        "thermal_xy_quad": 1897,
+        "electric_tri": 0,
+        "electric_quad": 0,
+        "cut_W": 0.9966754103295673,
+        "convection_W": 0.0033245897430977307,
+        "storage_W": 0.0,
+        "heat_capacity_J_K": 0.2816317675214642,
+        "balance_W": 7.266503241135092e-11,
+        "residual_W": 1.637547785905197e-13,
+        "drop_V": null,
+        "joule_W": 0.0,
+        "heater_W": 1.0,
+        "projection_error_W": 0.0,
+        "iv_error_W": 0.0,
+        "kcl_error_A": 0.0,
+        "iterations": 1,
+        "delta_K": 0.0,
+        "mesh_s": 1.4120857770003568,
+        "build_s": 3.7408422480002628,
+        "solve_s": 0.6944895239994366,
+        "heat_quality": {
+          "min_edge_mm": 1.0000000003174137e-05,
+          "triangles": 7868,
+          "short_triangles": 775
+        },
+        "mode": "graded",
+        "pitch_mm": 0.125,
+        "electric_pitch_mm": null,
+        "rss_MiB": 140.06640625,
+        "total_s": 4.435331771999699,
+        "runs_s": [
+          4.435331771999699
+        ],
+        "max_K": 1.3503940617617047,
+        "p95_K": 0.050383745696684315,
+        "rim_K": 0.09540608862849353,
+        "hotspot_K": 0.0913350852825161
+      }
+    ]
+  }
+}

@@ -51,10 +51,9 @@ def _include_disk_halo(blocked, seeds, radius):
             del distances
 
 
-def _hot_fraction(member, density, high):
+def _add_density(member, density, total):
     # pixel_node has the C-order of mask[mask]. Sum planes in that same
     # order without allocating a floating-point (layers, ny, nx) volume.
-    total = np.zeros_like(high, dtype=float)
     pos = 0
     for layer in member.mask:
         count = np.count_nonzero(layer)
@@ -63,9 +62,40 @@ def _hot_fraction(member, density, high):
             pos += count
     if pos != len(member.pixel_node):
         raise ValueError('电网像素与功率映射数量不一致')
+
+
+def _hot_fraction(member, density, high):
+    # Independent per-net P90 for protect_high_loss and net_coarsen.
+    total = np.zeros_like(high, dtype=float)
+    _add_density(member, density, total)
     positive = total[total > 0]
     if positive.size:
         high |= total >= np.quantile(positive, .9, overwrite_input=True)
+
+
+def _loaded_core(power, selected, status):
+    """Use one threshold for the summed XY loss density, in W/mm²."""
+    total = np.zeros_like(selected, dtype=float)
+    currents = []
+    for member, density in power:
+        # The cold solve already includes return shares and branch resistance.
+        # Profiles were validated before meshing. Use the envelope of each
+        # drive so a delayed pulse is protected even if off at t=0.
+        cfg = getattr(member, 'cfg', {})
+        amps = float(cfg.get('current_A', 0.)) * max(
+            (point['scale'] for point in cfg.get('current_profile', [])), default=1.)
+        if not math.isfinite(amps) or amps <= 0.:
+            status.update(loss_ranking='all_selected', loss_warning='缺少有效电流，扩大保护至全部所选网络')
+            return selected
+        currents.append(amps)
+        _add_density(member, density * amps**2, total)
+    positive = total[total > 0.]
+    if not positive.size or not np.isfinite(total).all():
+        status.update(loss_ranking='all_selected', loss_warning='无有效冷态铜耗，扩大保护至全部所选网络')
+        return selected
+    cutoff = float(np.quantile(positive, .9, overwrite_input=True))
+    status.update(loss_ranking='board_p90', peak_currents_A=currents, loss_p90_W_mm2=cutoff)
+    return total >= cutoff
 
 
 def high_loss_targets(rt, board, shape, power, status):
@@ -116,7 +146,7 @@ def high_loss_targets(rt, board, shape, power, status):
     return protected
 
 
-def _blocked(rt, net, fine, power, status=None, *, network_pad=0., power_pad=0.):
+def _blocked(rt, net, fine, power, status, *, network_pad=0., power_pad=0., rank_by_load=False):
     blocked = (rt.cut_pixels | rt.unresolved_mask).any(axis=0)
     bx, by = rt.blocked_x.any(axis=0), rt.blocked_y.any(axis=0)
     blocked[:, :-1] |= bx
@@ -128,18 +158,17 @@ def _blocked(rt, net, fine, power, status=None, *, network_pad=0., power_pad=0.)
     # Circular physical buffers, enlarged by both pixel half-diagonals.
     selected = net.any(axis=0)
     _include_disk_halo(blocked, selected, max(network_pad, 2*fine)/rt.pitch + np.sqrt(2.))
-    if status is not None:
-        status['network_pixels'] = int(selected.sum())
+    status['network_pixels'] = int(selected.sum())
+    if rank_by_load:
+        high = _loaded_core(power, selected, status)
+    else:
+        high = np.zeros_like(blocked)
+        for member, density in power:
+            _hot_fraction(member, density, high)
     del selected
-    high = np.zeros_like(blocked)
-    for member, density in power:
-        # Scatter the pre-existing 1 A solve back to its original pixels.
-        # Within each net ranking is independent of its absolute drive.
-        _hot_fraction(member, density, high)
     if high.any():
         _include_disk_halo(blocked, high, max(power_pad, 8*fine)/rt.pitch + np.sqrt(2.))
-    if status is not None:
-        status.update(power_pixels=int(high.sum()), protected_pixels=int(blocked.sum()))
+    status.update(power_pixels=int(high.sum()), protected_pixels=int(blocked.sum()))
     return blocked
 
 
@@ -218,16 +247,15 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
     extra = 64*2**20 + rt.foil.size*16 + rt.nx*rt.ny*64 + targets.size*24
     if not memory.check_desktop_budget('load_focus', memory.process_rss_bytes()+extra)[0]:
         raise ValueError('工况分区内存不足')
+    blocked = _blocked(rt, circuit.mask, fine, power, status, rank_by_load=True)
     if balanced:
         from pcbthermal.viawell import rim_sampling
         # Protect at least two base pitches beyond each drill and the entire
         # copper continuity ray used for its thermal connection.
         via_pad = max(2*fine, rt.pitch*rim_sampling(rt.pitch*.001)[1])
         status['via_halo_mm'] = via_pad
-        blocked = _blocked(rt, circuit.mask, fine, power, status)
         points, boxes = _protect(problem, contacts, hot, fine, data, via_pad=via_pad, protect_span=True)
     else:
-        blocked = _blocked(rt, circuit.mask, fine, power)
         points, boxes = _protect(problem, contacts, hot, fine, data)
     # The outer board, routed openings and manual polygons keep the original
     # criterion. Only the post-balance route can preserve cut cells exactly.

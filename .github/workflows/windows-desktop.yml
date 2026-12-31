@@ -64,6 +64,14 @@ jobs:
       - name: Save and reopen simulations with the Windows desktop backend
         if: success() || failure()
         run: python -B desktop/verify_project_ui.py --out validation
+      - name: Import BLDC in Edge and verify local hybrid meshes
+        if: success() || failure()
+        run: python -B desktop/verify_hybrid_ui.py --out validation/hybrid
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybrid-edge-windows-x64
+          path: validation/hybrid/*.png
       - name: Type check
         if: success() || failure()
         run: npm run lint
@@ -123,7 +131,9 @@ jobs:
           from benchmark_cpu import runtime_environment
           print(platform.platform(), sys.version)
           assert runtime_environment() == 'windows'
-          suites = ['power_table', 'thermal_inputs', 'scheduled_power', 'electrical',
+          suites = ['hybrid_mesh', 'hybrid_electrical', 'hybrid_heat', 'hybrid_patch',
+                    'hybrid_grading', 'hybrid_quality', 'load_focus',
+                    'power_table', 'thermal_inputs', 'scheduled_power', 'electrical',
                     'excellon', 'slot_thermal', 'slot_electrical', 'si_slots', 'raster_tree',
                     'pcb2_cpu_auto', 'source_overlap', 'gray_corner', 'steady_recycle', 'adaptive_memory',
                     'adaptive', 'core', 'submodel']
@@ -143,8 +153,20 @@ jobs:
                   failed.append(suite)
           if failed:
               sys.exit('Failed suites: ' + ', '.join(failed))
+      - name: Compare BLDC meshes at 8 A, 30 A and in a 32-hole window
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force validation | Out-Null
+          foreach ($amps in 8,30) {
+            python -B solver/benchmark_hybrid.py --graded --focus --amps $amps --out "validation/hybrid-${amps}A.json"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python -B solver/benchmark_hybrid.py --dense --out validation/hybrid-dense.json
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: solver-windows-x64
-          path: validation/*.log
+          path: |
+            validation/*.log
+            validation/hybrid-*.json

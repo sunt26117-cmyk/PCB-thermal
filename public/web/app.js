@@ -28,6 +28,7 @@ import { parsePackageLibrary } from './package-library.js';
 import { setupPackageLibrary } from './package-library-ui.js';
 import { initEcu, ecuResults } from './ecu-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
+import { initHybridPatch } from './hybrid-patch.js';
 import { initSignalIntegrity } from './signal-integrity.js';
 import {
   CONVECTION_PRESETS,
@@ -915,7 +916,7 @@ function setBusy(busy, label = '', jobId = '', revision = null) {
   }
   const runBtn = $('btnRunSolve');
   const cancelBtn = $('cancelWork');
-  $('btnSignalIntegrity').disabled = busy;
+  $('btnSignalIntegrity').disabled = $('btnHybridPatch').disabled = busy;
   $('btnEcu').disabled = $('btnEcuBoundary').disabled = busy;
   if (runBtn) {
     runBtn.disabled = busy;
@@ -948,15 +949,52 @@ async function apiJson(path, payload, opts = {}) {
 
 // Send only artwork and stack data. Unrelated thermal inputs (including
 // unfinished device models) must not determine whether a board can be inspected.
-function signalPayload(project, cfg) {
+function artworkPayload(project) {
   if (!project.files?.length) throw Error('请先导入含铜层的 Gerber 工程');
   return {
-    signal_integrity: cfg, width: project.w, height: project.h,
+    width: project.w, height: project.h,
     thick: project.thick, layers: project.layers, cu: project.cu, gaps: project.gaps,
     plate: project.viaWall, ambient: project.ambient, files: project.files, vias: project.vias || [],
     edge: project.edge || null, drill: project.drill || null, pth: project.pth !== false,
     parts: project.parts || {},
   };
+}
+
+function loadRankingLabel(zone) {
+  if (zone.loss_warning) return zone.loss_warning;
+  if (zone.loss_ranking !== 'board_p90') return '';
+  const amps = zone.peak_currents_A.map(a => Number(a.toPrecision(4))).join(' / ');
+  return `按各路峰值 ${amps} A 合计冷态铜耗，前 10% 区域加强保护（阈值 ${Number(zone.loss_p90_W_mm2.toPrecision(4))} W/mm²）`;
+}
+
+function setupHybridPatch() {
+  let job = null;
+  initHybridPatch({
+    button: $('btnHybridPatch'), state: store.state,
+    async request(config) {
+      if (store.state.busy || job) throw Error('请等当前任务结束后再运行');
+      const { project, projectRevision } = store.state;
+      const payload = artworkPayload(project);
+      const key = config ? 'local_hybrid' : 'signal_integrity';
+      payload[key] = config || { action: 'inspect', highlight_nets: [] };
+      job = newJobId();
+      try {
+        setBusy(true, config ? '局部混合网格复核' : '识别铜网与引脚', job, projectRevision);
+        const result = await apiJson('/run', payload, { jobId: job });
+        checkPendingSolve(job, project, projectRevision);
+        if (!result?.[key]) throw Error('未获得复核数据，请检查桌面求解器版本');
+        return result[key];
+      } finally {
+        job = null;
+        setBusy(false);
+      }
+    },
+    cancel() {
+      if (!job || workProgress?.jobId !== job) return;
+      workProgress.cancelled = true;
+      if (window.getActiveSolverJobId?.() === job) window.restartThermalEngine?.();
+    },
+  });
 }
 
 function setupSignalIntegrity() {
@@ -966,7 +1004,7 @@ function setupSignalIntegrity() {
     if (store.state.busy || job) throw Error('请等当前任务结束后再运行信号耦合');
     if (!window.__NATIVE_DESKTOP__) throw Error('信号耦合需要 Windows 桌面版');
     const revision = store.state.projectRevision;
-    const payload = signalPayload(store.state.project, cfg);
+    const payload = { ...artworkPayload(store.state.project), signal_integrity: cfg };
     const labels = { board_pick: '核对所选网络与焊盘', board_transient: '从板图提取并计算串扰',
       inspect: '识别铜网', pair: '分析铜网间距', ground: '计算共地电压',
       board_caps: '提取全板互容', loop: '估算闭合回路互感',
@@ -2375,9 +2413,10 @@ function syncSolverRecommendation() {
     const focusNote = !zone ? '' : zone.active
       ? `已按 ${zone.networks} 路电网、${zone.sources} 个器件分区，${probe.board_nodes.toLocaleString()} 个板内节点。`
       : (zone.reason || '当前工况沿用原网格') + '。';
+    const ranking = zone?.active ? loadRankingLabel(zone) : '';
     const protection = highLossResultLabel(probe.protect_high_loss);
     const lossNote = protection ? `高铜耗保护${protection}。` : '';
-    reason = `${status}${meshNote}${lossNote}${focusNote}${reduction}${plan.reason}${plan.warning}`;
+    reason = `${status}${meshNote}${lossNote}${focusNote}${ranking ? ranking + '。' : ''}${reduction}${plan.reason}${plan.warning}`;
   }
   $('elSolverReason').textContent = reason;
 
@@ -2632,7 +2671,7 @@ function syncElectricalForm() {
     ? '请取消单独指定的过孔细化。GPU 脉冲还需启用四叉树 GPU 扩展。'
     : $('elBalancedFocus').checked
     ? '保留通流铜区、过孔和测点细格，热源外至少保护一个长边距离。基础格为铜图像素的 2.5 倍至不足 3 倍时可尝试合并。局部温度可能变化，也可能更慢。定额评估请关闭合并后复算。'
-    : '保留通流铜区、热源、过孔和测点附近的细格，仅合并远处均匀区域。初算后可在 2D 查看网格。接近限值时用原网格复算。';
+    : '按各路峰值电流和出口分流估算铜耗，保护高损耗区、热源、通流铜区、过孔和测点，仅合并远处均匀热格。初算后可在 2D 查看网格。接近限值时请用原网格复算。';
   const showNetCoarsen = window.__NATIVE_DESKTOP__ && el.enabled && p.files?.length
     && mode === 'smart' && sourcePatchAction === 'coupled' && ['steady', 'pulse'].includes(p.runMode);
   $('elNetCoarsenPanel').hidden = !showNetCoarsen;
@@ -4794,6 +4833,8 @@ function renderElectricalResults() {
         ? `已合并远处均匀格 · 平面叶格 ${el.adaptive_mesh.load_focus.before_leaves.toLocaleString()} → ${el.adaptive_mesh.load_focus.after_leaves.toLocaleString()}`
         : `已启用 · ${el.performance.thermal_nodes.toLocaleString()} 个板内节点`)
       : (el.adaptive_mesh.load_focus.reason || '沿用原网格') } : null,
+    el.adaptive_mesh?.load_focus?.active && loadRankingLabel(el.adaptive_mesh.load_focus)
+      ? { label: '铜耗分区', val: loadRankingLabel(el.adaptive_mesh.load_focus) } : null,
     sourceEdge ? { label: '热源铜边', val: sourceEdge } : null,
     sourcePatch ? { label: '热源局部重采样', val: sourcePatch } : null,
     coarsen ? { label: '远处铜边网格', val: coarsen } : null,
@@ -7852,6 +7893,7 @@ function init() {
     if (event.key.toLowerCase() !== 'f' || event.ctrlKey || event.metaKey) event.stopImmediatePropagation();
   }, { capture: true });
   signalPanel = setupSignalIntegrity();
+  setupHybridPatch();
   setupEcu();
   if ($('btnSpToggle')) {
     $('btnSpToggle').onclick = () => {

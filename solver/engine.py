@@ -739,6 +739,10 @@ def run(d, preview=False):
     if preview:
         with progress.task_scope('preview', '预览板框与铜层'):
             return prepare(d, preview)
+    if 'local_hybrid' in d:
+        from adaptive.hybrid_patch import run as run_hybrid
+        with progress.task_scope('local_hybrid', '局部混合网格复核'):
+            return {'local_hybrid': run_hybrid(d)}
     if 'signal_integrity' in d:
         if not isinstance(d['signal_integrity'], dict):
             raise ValueError('信号耦合请求格式无效')
