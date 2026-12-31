@@ -26,6 +26,35 @@ def model(d, **options):
 
 
 class Board(unittest.TestCase):
+    def test_roundoff_needle_and_real_clearance(self):
+        from adaptive.mixed_board import _local_metal
+        tiny = s.box(2., 1., np.nextafter(2., 3.), 3.)
+        real = s.box(3., 1., 3.000001, 3.)
+        foil = s.Polygon(s.box(0., 0., 4., 4.).exterior, [tiny.exterior, real.exterior])
+        cleaned = _local_metal(foil, 0., 0.)
+        self.assertEqual(len(s.get_parts(cleaned)[0].interiors), 1)
+        self.assertFalse(cleaned.contains(s.Point(3.0000005, 2.)))
+        # An invalid ring with a retraced line has the same material area.
+        spur = s.Polygon([(0,0),(2,0),(2,2),(1,2),(1,3),(1,2),(0,2)])
+        self.assertFalse(spur.is_valid)
+        self.assertTrue(_local_metal(spur, 0., 0.).equals(s.box(0., 0., 2., 2.)))
+        with self.assertRaises(ValueError):
+            _local_metal(s.Polygon([(0,0),(1,1),(0,1),(1,0)]), 0., 0.)
+
+    def test_same_coordinate_convention_as_mesh(self):
+        from adaptive.hybrid_heat import _island_fill
+        parts = np.array([s.box(0., 0., 1.+3.e-9, 1.), s.box(2., 0., 3., 1.)])
+        # The edge is at x=1 in the FEM mesh. A sub-grid sliver on the
+        # resin side must not be reported as its own copper island.
+        centers = s.STRtree(s.points([.5, 1.+1.e-9, 2.5], [.5, .5, .5]))
+        empty = np.array([], int)
+        mask = _island_fill(parts, np.array([1., 1.e-12, 1.]), centers, (empty, empty), 0)
+        self.assertEqual(mask.tolist(), [True, False, True])
+        # The same fallback must still reject a real component break.
+        centers = s.STRtree(s.points([.25, .75, 2.5], [.5, .5, .5]))
+        with self.assertRaisesRegex(ValueError, '连通性'):
+            _island_fill(parts, np.array([.5, .5, 1.]), centers, (empty, empty), 0)
+
     def test_run_clipping_matches_box_union(self):
         rng = np.random.default_rng(19)
         xy = rng.uniform([0., 0.], [14., 10.], size=(1500, 2))

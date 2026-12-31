@@ -449,4 +449,6 @@ def emit_now(**fields):
     if scope is None or scope.emit is None:
         return
     scope.apply_fields(fields)
-    scope.send(force=True)
+    # Omitted hardware fields are merged by the desktop. An explicit None
+    # must invalidate the previous kernel's team on fallback or zero iterations.
+    scope.send(force=True, reset_threads='native_threads' in fields)

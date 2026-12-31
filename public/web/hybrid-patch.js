@@ -9,7 +9,8 @@ const bounds = prefix => '<div class="hp-bounds">' + coords.map(k => number(pref
 
 export function automaticHybridRequest(project, electrical, native) {
   const enabled = electrical
-    ? electrical.action === 'coupled' && electrical.thermal_mode === 'smart'
+    ? ['coupled', 'ampacity', 'dc'].includes(electrical.action)
+      && (electrical.thermal_mode ?? (electrical.action === 'dc' ? project.electrical?.thermal_mode : null)) === 'smart'
     : !project.ecu?.enabled && project.submodel?.enabled && project.submodel.smart_mesh === true;
   return native && enabled ? {
     auto_hybrid: true, hybrid_primary: project.hybrid_primary !== false,
@@ -25,12 +26,18 @@ export function automaticHybridSummary(result) {
   const fallback = mixed?.active === false ? `整板已回退 · ${mixed.reason}` : '';
   if (typeof auto?.active !== 'boolean') return fallback ? { windows: [], text: fallback } : null;
   const windows = auto.active && Array.isArray(auto.windows)
-    ? auto.windows.filter(window => window?.thermal?.temperature_C?.length && window.bounds_mm?.length === 4)
+    ? auto.windows.filter(window => window?.bounds_mm?.length === 4 && (window.thermal?.temperature_C?.length ||
+      (window.scope === 'board' && window.electric?.xy?.length && window.electric.voltage_V?.length)))
     : [];
   if (fallback) return { windows, text: fallback + (windows.length ? ` · 另有 ${windows.length} 个局部窗口` : '') };
   if (auto.scope === 'board' && windows.length) {
     const row = windows[0];
-    return { windows, text: `整板主求解 · ${row.thermal_nodes.toLocaleString()} 热节点 · ${row.backend.thermal.actual}` };
+    if (!row.thermal) {
+      const grid = row.electric;
+      return { windows, text: `冷态直流 · ${grid.xy.length.toLocaleString()} 电节点 · 三角形 ${grid.tri.length} · 四边形 ${grid.quad.length} · ${row.backend.electric.actual}` };
+    }
+    const label = Number.isFinite(row.sample_current_A) ? `载流反推 · 试算 ${Number(row.sample_current_A.toPrecision(6))} A` : '整板主求解';
+    return { windows, text: `${label} · ${row.thermal_nodes.toLocaleString()} 热节点 · ${row.backend.thermal.actual}` };
   }
   if (!windows.length) {
     const reason = typeof auto.reason === 'string' && auto.reason ? ` · ${auto.reason}` : '';
@@ -177,7 +184,29 @@ export function cutProfile(state, [x0,y0,x1,y1]) {
   return {x,y,bottom:side(x,y0,true),top:side(x,y1,true),left:side(y,x0,false),right:side(y,x1,false)};
 }
 
-function draw(canvas, result, layer, lines, showField = true, electricLayer = 0) {
+const fitView = { zoom: 1, x: 0, y: 0 };
+const maxZoom = 128;
+
+// Store the offset in board mm. The layer, field type and screen DPI do not
+// change which point is being inspected. Reserve a fixed strip for the legend.
+function plotScale([left, bottom, right, top], width, height) {
+  return Math.max(1e-9, Math.min((width-24)/(right-left), (height-52)/(top-bottom)));
+}
+
+export function moveHybridView(camera, bounds, width, height, { factor = 1, dx = 0, dy = 0,
+    x = width/2, y = (height-28)/2 } = {}) {
+  const zoom = Math.max(1, Math.min(maxZoom, camera.zoom*factor));
+  if (zoom === 1) return fitView;
+  const scale = plotScale(bounds, width, height);
+  const move = (offset, cursor, delta, span) => {
+    const next = offset + (cursor*(1/zoom-1/camera.zoom) + delta/zoom)/scale;
+    return Math.max(-span/2, Math.min(span/2, next));
+  };
+  return { zoom, x: move(camera.x, x-width/2, dx, bounds[2]-bounds[0]),
+    y: move(camera.y, y-(height-28)/2, dy, bounds[3]-bounds[1]) };
+}
+
+function draw(canvas, result, layer, lines, showField = true, electricLayer = 0, camera = fitView) {
   const { width, height } = canvas.getBoundingClientRect();
   if (!width || !height) return;
   const density = window.devicePixelRatio || 1;
@@ -187,7 +216,9 @@ function draw(canvas, result, layer, lines, showField = true, electricLayer = 0)
   const ctx = canvas.getContext('2d');
   ctx.scale(density, density);
   const [left, bottom, right, top] = result.bounds_mm;
-  const scale = Math.min((width-24)/(right-left), (height-52)/(top-bottom));
+  const scale = plotScale(result.bounds_mm, width, height)*camera.zoom;
+  const cx = (left+right)/2-camera.x, cy = (bottom+top)/2+camera.y;
+  const plotHeight = height-28;
   const mesh = layer === 'electric' ? result.electric : result.thermal;
   const electric = layer === 'electric';
   const values = showField ? electric ? mesh.voltage_V : mesh.temperature_C[layer] : null;
@@ -205,13 +236,33 @@ function draw(canvas, result, layer, lines, showField = true, electricLayer = 0)
     if (filtered && mesh.layer[i] !== electricLayer) continue;
     lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]);
   }
-  const xy = mesh.xy.map(([x,y]) => [width/2 + (x-(left+right)/2)*scale, (height-28)/2 - (y-(bottom+top)/2)*scale]);
+  const xy = mesh.xy;
+  const xMin = cx-width/(2*scale), xMax = cx+width/(2*scale);
+  const yMin = cy-plotHeight/(2*scale), yMax = cy+plotHeight/(2*scale);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, plotHeight);
+  ctx.clip();
+  ctx.translate(width/2, plotHeight/2);
+  ctx.scale(scale, -scale);
+  ctx.translate(-cx, -cy);
   const color = f => `hsl(${219-216*f} 84% 58%)`;
   ctx.strokeStyle = 'rgba(3,15,33,.58)';
-  ctx.lineWidth = .65;
+  ctx.lineWidth = .65/scale;
   for (const cells of [mesh.quad, mesh.tri]) {
     for (const cell of cells) {
       if (filtered && mesh.layer[cell[0]] !== electricLayer) continue;
+      // Skip only cells wholly beyond a shared clip plane. A large cell
+      // crossing the viewport is visible even if all its vertices are outside.
+      if (camera.zoom > 1) {
+        let outside = 15;
+        for (const i of cell) {
+          const p = xy[i];
+          outside &= (p[0] < xMin ? 1 : p[0] > xMax ? 2 : 0) | (p[1] < yMin ? 4 : p[1] > yMax ? 8 : 0);
+          if (!outside) break;
+        }
+        if (outside) continue;
+      }
       ctx.beginPath();
       let total = 0;
       for (const i of cell) {
@@ -225,13 +276,14 @@ function draw(canvas, result, layer, lines, showField = true, electricLayer = 0)
       if (lines) ctx.stroke();
     }
   }
+  ctx.restore();
   ctx.font = '12px sans-serif';
   ctx.fillStyle = '#d9e5fa';
   ctx.textAlign = 'center';
   if (values) {
     const ramp = ctx.createLinearGradient(18,0,width-18,0);
     for (let i=0; i<=20; i++) ramp.addColorStop(i/20, color(hi-lo < minimumSpan ? 0 : i/20));
-    ctx.fillText(`${electric ? '节点电位' : '节点温度'} ${(lo*unitScale).toFixed(3)} – ${(hi*unitScale).toFixed(3)} ${electric ? 'mV' : '°C'}  ·  单元节点均值`, width/2, height-18, width-24);
+    ctx.fillText(`${electric ? '节点电位' : '节点温度'} ${(lo*unitScale).toFixed(3)} – ${(hi*unitScale).toFixed(3)} ${electric ? 'mV' : '°C'}  ·  单元节点均值`, width/2, height-16, width-24);
     ctx.fillStyle = ramp;
     ctx.fillRect(18,height-11,width-36,4);
   } else {
@@ -240,6 +292,15 @@ function draw(canvas, result, layer, lines, showField = true, electricLayer = 0)
 }
 
 export function hybridPatchReport(r, automatic = false) {
+  if (r.scope === 'board' && r.electric && !r.thermal) {
+    const e = r.electric;
+    return [
+      `冷态直流 · ${r.networks} 路电网 · ${e.xy.length} 电节点`,
+      `三角形 ${e.tri.length} · 四边形 ${e.quad.length} · 镀孔 ${r.vias}`,
+      `${HYBRID_QUALITY_LABELS[r.quality.preset]} · 实际目标步长 ${hybridSizeText(r.quality.pitch_mm)} mm · ${r.backend.electric.actual}`,
+      ...(r.backend.electric.fallbacks || []), ...(r.warnings || []),
+    ].join('\n');
+  }
   const end = r.history?.at(-1);
   const position = r.peak_xy_mm.map(v => v.toFixed(3)).join(', ');
   const time = Number.isFinite(r.time_s) ? `${Number(r.time_s.toPrecision(6))} s 工况` : '稳态工况';
@@ -249,6 +310,9 @@ export function hybridPatchReport(r, automatic = false) {
       `${HYBRID_QUALITY_LABELS[r.quality.preset]} · 方格 ${hybridSizeText(r.quality.pitch_mm)} mm · 三角短边目标 ${hybridSizeText(r.quality.triangle_mm)} mm`,
       `热节点 ${r.thermal_nodes} · 三角形 ${r.thermal_xy_tri} · 四边形 ${r.thermal_xy_quad} · 镀孔 ${r.vias}`,
     ];
+    if (Number.isFinite(r.sample_current_A)) {
+      rows.unshift(`载流反推试算场 · 首路 ${Number(r.sample_current_A.toPrecision(6))} A · 允许电流请查看反推区间`);
+    }
     if (Number.isFinite(r.geometry?.min_edge_mm)) {
       rows.push(`热网格实际最短边 ${Number(r.geometry.min_edge_mm.toPrecision(4))} mm · 约束内部节点 ${r.geometry.constrained_xy ?? 0} 个/层`);
     }
@@ -369,10 +433,16 @@ function createAutomaticHybridDialog() {
         <label>视图 <select class="cae-input" name="view"></select></label>
         <label>板层 <select class="cae-input" name="layer"></select></label>
         <label class="check-label"><input type="checkbox" checked> 单元边界</label>
+        <div class="hp-zoom" role="group" aria-label="网格缩放">
+          <button type="button" class="btn btn-xs" data-zoom="out" aria-label="缩小">−</button>
+          <output>100%</output>
+          <button type="button" class="btn btn-xs" data-zoom="in" aria-label="放大">+</button>
+          <button type="button" class="btn btn-xs" data-zoom="fit">复位</button>
+        </div>
       </div>
       <p class="hp-coordinates note-hint"></p>
       <p class="hp-omissions note-hint" hidden></p>
-      <div class="hp-preview"><canvas aria-label="混合网格、温度与电位"></canvas></div>
+      <div class="hp-preview"><canvas tabindex="0" aria-label="混合网格、温度与电位。滚轮或加减键缩放，拖动或方向键平移，双击或按 0 复位"></canvas></div>
       <div class="hp-report"></div>
     </section>`;
   prepareDialog(dialog);
@@ -380,32 +450,84 @@ function createAutomaticHybridDialog() {
   const $ = selector => dialog.querySelector(selector);
   const selectWindow = $('[name=window]'), view = $('[name=view]'), layer = $('[name=layer]');
   const lines = $('input'), canvas = $('canvas');
-  let windows = [], selected;
+  let windows = [], selected, camera = fitView, drag, frame;
+  const plus = $('[data-zoom=in]'), minus = $('[data-zoom=out]'), reset = $('[data-zoom=fit]');
+  function move(change) {
+    if (!selected) return;
+    const bounds = canvas.getBoundingClientRect();
+    camera = change ? moveHybridView(camera, selected.bounds_mm, bounds.width, bounds.height, change) : fitView;
+    if (!frame) frame = requestAnimationFrame(() => { frame = null; paint(); });
+  }
+  plus.onclick = () => move({ factor: 1.5 });
+  minus.onclick = () => move({ factor: 1/1.5 });
+  reset.onclick = canvas.ondblclick = () => move();
+  canvas.addEventListener('wheel', event => {
+    const box = canvas.getBoundingClientRect();
+    const x = event.clientX-box.left, y = event.clientY-box.top;
+    if (y >= box.height-28) return;
+    event.preventDefault();
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? box.height : 1);
+    move({ x, y, factor: Math.exp(-Math.max(-250, Math.min(250, delta))*.0025) });
+  }, { passive: false });
+  canvas.onpointerdown = event => {
+    if (event.button !== 0 || camera.zoom === 1 || drag || event.offsetY >= canvas.clientHeight-28) return;
+    canvas.setPointerCapture(event.pointerId);
+    drag = event;
+    canvas.classList.add('panning');
+  };
+  canvas.onpointermove = event => {
+    if (event.pointerId !== drag?.pointerId) return;
+    move({ dx: event.clientX-drag.clientX, dy: event.clientY-drag.clientY });
+    drag = event;
+  };
+  canvas.onlostpointercapture = canvas.onpointercancel = canvas.onpointerup = event => {
+    if (event.pointerId !== drag?.pointerId) return;
+    drag = null;
+    canvas.classList.remove('panning');
+  };
+  canvas.onkeydown = event => {
+    const change = { '+': {factor:1.5}, '=': {factor:1.5}, '-': {factor:1/1.5}, '0': null, Home: null,
+      ArrowLeft: {dx:48}, ArrowRight: {dx:-48}, ArrowUp: {dy:48}, ArrowDown: {dy:-48} };
+    if (!Object.hasOwn(change, event.key)) return;
+    event.preventDefault();
+    move(change[event.key]);
+  };
 
   function paint() {
     if (!dialog.open || !selected) return;
     const electric = view.value === 'voltage' || view.value === 'electricMesh';
     layer.disabled = electric && !selected.electric.layer;
+    $('.hp-zoom output').value = Math.round(camera.zoom*100)+'%';
+    minus.disabled = reset.disabled = camera.zoom === 1;
+    plus.disabled = camera.zoom === maxZoom;
+    canvas.classList.toggle('zoomed', camera.zoom > 1);
     draw(canvas, selected, electric ? 'electric' : layer.value, lines.checked,
-      view.value === 'temperature' || view.value === 'voltage', Number(layer.value));
+      view.value === 'temperature' || view.value === 'voltage', Number(layer.value), camera);
   }
 
   function displayWindow() {
     const currentView = view.value;
+    camera = fitView;
     selected = windows[Number(selectWindow.value)];
     const board = selected.scope === 'board';
     selectWindow.parentElement.hidden = board;
-    view.replaceChildren(new Option(board ? '整板温度' : '窗内温度', 'temperature'), new Option('热网格', 'thermalMesh'));
+    view.replaceChildren();
+    if (selected.thermal) {
+      view.add(new Option(board ? '整板温度' : '窗内温度', 'temperature'));
+      view.add(new Option('热网格', 'thermalMesh'));
+    }
     if (selected.electric) {
       view.add(new Option(board ? '电位' : `窗内电位 · L${selected.layer+1}`, 'voltage'));
       view.add(new Option(board ? '电网格' : `电网格 · L${selected.layer+1}`, 'electricMesh'));
     }
     if ([...view.options].some(option => option.value === currentView)) view.value = currentView;
-    layer.replaceChildren(...selected.thermal.temperature_C.map((_, i) => new Option(`L${i+1}`, i)));
+    const indices = selected.thermal ? selected.thermal.temperature_C.map((_, i) => i)
+      : [...new Set(selected.electric.layer || [0])].sort((a, b) => a-b);
+    layer.replaceChildren(...indices.map(i => new Option(`L${i+1}`, i)));
     layer.value = String(selected.peak_layer ?? 0);
     if (!layer.value) layer.selectedIndex = 0;
     const [xmin, ymin, xmax, ymax] = selected.bounds_mm.map(value => Number(value.toFixed(3)));
-    $('.hp-coordinates').textContent = `${board ? "整板" : "窗口"}范围 (${xmin}, ${ymin}) – (${xmax}, ${ymax}) mm · 板框左下角为原点`;
+    $('.hp-coordinates').textContent = `${board ? "整板" : "窗口"}范围 (${xmin}, ${ymin}) – (${xmax}, ${ymax}) mm · 板框左下角为原点 · 滚轮缩放，拖动平移，双击复位`;
     $('.hp-report').textContent = hybridPatchReport(selected, true);
     paint();
   }
@@ -417,7 +539,8 @@ function createAutomaticHybridDialog() {
   dialog.addEventListener('close', () => {
     if (!dialog.open) {
       windows = [];
-      selected = null;
+      drag = selected = null;
+      canvas.classList.remove('panning');
     }
   });
   return {
@@ -435,6 +558,7 @@ function createAutomaticHybridDialog() {
         $('.hp-board-peak').textContent = Number.isFinite(peak)
           ? `本次整板最高温度 ${peak.toFixed(2)} °C · 整板主求解网格` : '整板主求解网格';
       }
+      if (!windows[0].thermal) $('.hp-board-peak').textContent = '冷态直流 · 整板电网格与电位';
       const skipped = result.data.auto_hybrid.reason;
       $('.hp-omissions').hidden = !skipped;
       $('.hp-omissions').textContent = skipped ? `部分窗口未完成 · ${skipped}` : '';
@@ -447,16 +571,28 @@ function createAutomaticHybridDialog() {
 
 export function initAutomaticHybrid({ banner, summary, button, state }) {
   let viewer, snapshot, stale, busy;
+  // A standalone solve never overwrites the temperature maps. Prefer its
+  // own preview (including an explicit fallback or a missing view).
+  const current = () => {
+    const rt = state.electricalRuntime;
+    // Saved standalone runs only contain the summary. Never borrow the
+    // previous thermal solve's windows when the preview was not persisted.
+    if (['dc', 'ampacity'].includes(rt?.action) && rt.data)
+      return rt.stale ? rt : (rt.meshView ?? rt);
+    return rt?.meshView && !rt.stale ? rt.meshView : state.result;
+  };
   button.onclick = () => {
     if (state.busy || viewer?.dialog.open) return;
-    const data = automaticHybridSummary(state.result);
+    const result = current();
+    const data = automaticHybridSummary(result);
     if (!data?.windows.length) return;
     viewer ??= createAutomaticHybridDialog();
-    viewer.show(state.result, data.windows);
+    viewer.show(result, data.windows);
   };
   return () => {
-    if (snapshot === state.result && stale === state.result.stale && busy === state.busy) return;
-    snapshot = state.result;
+    const result = current();
+    if (snapshot === result && stale === result.stale && busy === state.busy) return;
+    snapshot = result;
     stale = snapshot.stale;
     busy = state.busy;
     if (viewer?.dialog.open) viewer.dialog.close();

@@ -2,9 +2,9 @@
 
 Only the physical integration cells are shared. A conductor has its own
 unknowns even when it lies on top of a different layer or touches another
-foil at a vertex. Plated holes have one equipotential rim per layer and a
-temperature-dependent axial resistor per gap. Lengths are mm outside the
-material and barrel calculations, which use SI.
+foil at a vertex. Round vias have one equipotential rim per layer. Plated
+slots retain finite tangential and axial resistances. Lengths are mm outside
+the material and wall calculations, which use SI.
 """
 from bisect import bisect_right
 import math
@@ -19,6 +19,7 @@ from pcbthermal import fvm, memory, viawell
 from pcbthermal.model import Via
 from .barrel import axial_profile
 from .dc import terminal_groups
+from .mixed_slot_dc import SlotWall
 from .multinet import _schedule
 from .topology import encoded, integer, number, rectangle, require
 
@@ -137,7 +138,9 @@ class _Layout:
         via, rim, _, _, _ = self.rims
         a, _, b, _ = self.edges
         count = heat.fill.size
-        size = count + len(case.vias)
+        self.slots = getattr(heat, 'slot_edges', ())
+        slot_start = count + len(case.vias)
+        size = slot_start + len(self.slots)
         rows, cols = [], []
         for k, fill in enumerate(heat.fill):
             shared = fill[a] & fill[b]
@@ -145,12 +148,19 @@ class _Layout:
             base = k*len(fill)
             rows.extend((base+a[shared], base+rim[contact]))
             cols.extend((base+b[shared], count+via[contact]))
+        # One component per continuous slot for connectivity only. The DC
+        # system below resolves all individual edges and layers separately.
+        for i, edge in enumerate(self.slots):
+            k, j = np.nonzero(heat.fill[:, edge.cell])
+            rows.append(k*heat.fill.shape[1]+edge.cell[j])
+            cols.append(np.full(len(j), slot_start+i))
         rows, cols = map(np.concatenate, (rows, cols))
         graph = sp.csr_matrix((np.ones(len(rows), bool), (rows, cols)), shape=(size, size))
         _, labels = sp.csgraph.connected_components(graph, directed=False)
         self.labels = labels[:count].reshape(heat.fill.shape)
         self.labels[~heat.fill] = -1
-        self.wall = labels[count:]
+        self.wall = labels[count:slot_start]
+        self.slot_labels = labels[slot_start:]
 
     def contact(self, port):
         L, n = self.labels.shape
@@ -258,7 +268,20 @@ class _Barrels:
         self.area = np.asarray(area)[:, None]
         gap = np.asarray(board.gap_thicknesses())
         foil = np.asarray(board.copper_thickness)
-        self.r0 = rho*(gap + .5*(foil[:-1]+foil[1:])) / self.area
+        height = gap + .5*(foil[:-1]+foil[1:])
+        self.r0 = rho*height / self.area
+        self.isothermal = getattr(layout.heat, 'isothermal', False)
+        if self.isothermal:
+            # A prescribed DC temperature has no thermal wall model. Split
+            # each gap's display watts between the adjacent contacted levels
+            # by axial distance, including across skipped antipads.
+            z = np.r_[0., np.cumsum(height)]
+            self.P = np.zeros((len(self.ids), layers, layers))
+            contact = self.contact > 0
+            for mask in np.unique(contact, axis=0):
+                interp = np.stack([np.interp(z, z[mask], col[mask]) for col in np.eye(layers)], axis=1)
+                self.P[np.all(contact == mask, axis=1)] = interp
+            return
         thermal_length = viawell.barrel_length(board, gap)
         kA = board.materials.k_copper*self.area
         self.g = kA / thermal_length
@@ -289,6 +312,8 @@ class _Barrels:
         load = np.zeros_like(base)
         load[:, :-1] += .5*loss
         load[:, 1:] += .5*loss
+        if self.isothermal:
+            return load, base, None
         wall = base + (self.H @ load[:, :, None])[:, :, 0]
         return load, wall, axial_profile(wall, loss, self.g)
 
@@ -297,18 +322,82 @@ class _Barrels:
         return self.W.T @ watts
 
     def report(self, temperature, wall, profile, current, loss, name):
-        mid, mean, peak, fraction = profile
         board = self.ring @ temperature.reshape(self.nodes.shape[1], -1).T
         for i, (idx, (x, y, _)) in enumerate(zip(self.ids, self.geometry)):
             amps = float(abs(current[i]).max())
+            details = {}
+            if profile is not None:
+                mid, mean, peak, fraction = profile
+                details = dict(board_layer_C=board[i].tolist(), barrel_layer_C=wall[i].tolist(),
+                               barrel_mid_C=mid[i].tolist(), barrel_mean_C=mean[i].tolist(),
+                               barrel_peak_C=peak[i].tolist(), barrel_peak_fraction=fraction[i].tolist())
             yield dict(via_index=idx, x_mm=float(x), y_mm=float(y), network_name=name,
                        segments_A=current[i].tolist(), peak_A=amps,
                        peak_A_mm2=amps/(float(self.area[i, 0])*1.e6),
                        copper_W=float(loss[i].sum()), segment_W=loss[i].tolist(),
-                       layer_C=board[i].tolist(), board_layer_C=board[i].tolist(),
-                       barrel_layer_C=wall[i].tolist(), barrel_mid_C=mid[i].tolist(),
-                       barrel_mean_C=mean[i].tolist(), barrel_peak_C=peak[i].tolist(),
-                       barrel_peak_fraction=fraction[i].tolist(), rim_contact=self.contact[i].tolist())
+                       layer_C=board[i].tolist(), rim_contact=self.contact[i].tolist(), **details)
+
+
+class _DifferenceBasis:
+    """Keep every voltage DOF on very thin P1/Q1 cells.
+
+    Potentials on the two ends of a stiff edge agree to many digits. Using
+    absolute potentials loses their small difference in both assembly and
+    KCL. Within each stiff component store one potential and all remaining
+    differences from it. This is an invertible change of variables applied
+    *after* the physical contact and terminal constraints.
+    """
+
+    def __init__(self, op, groups, free, S):
+        # A symmetric local sheet stiffness with zero row sums has energy
+        # sum_{i<j} -Kij (vi-vj)^2. Retain signed terms on obtuse triangles.
+        edges, cells, weights = [], [], []
+        offset = 0
+        for nodes, local in op.blocks:
+            i, j = np.triu_indices(nodes.shape[1], 1)
+            edges.append(nodes[:, np.c_[i, j]].reshape(-1, 2))
+            cells.append(np.repeat(np.arange(offset, offset+len(nodes), dtype=np.int32), len(i)))
+            weights.append(-local[:, i, j].ravel())
+            offset += len(nodes)
+        ends = np.vstack(edges)
+        self.cell = np.concatenate(cells)
+        self.weight = np.concatenate(weights)
+        # Local coefficients are dimensionless, order one on regular cells.
+        # Include adjacent high-aspect cells down to one decade below the
+        # trigger. Only edges in this conductor's actual stencil participate.
+        u, v = groups[ends[abs(self.weight) > 1.e3]].T
+        active = free[u] & free[v]
+        size = len(free)
+        graph = sp.csr_matrix((np.ones(active.sum(), bool), (u[active], v[active])),
+                              shape=(size, size))
+        count, label = sp.csgraph.connected_components(graph, directed=False)
+        roots = np.full(count, size)
+        np.minimum.at(roots, label, np.arange(size))
+        ref = roots[label]
+        delta = np.flatnonzero(ref != np.arange(size))
+        self.count = len(delta)
+        extra = sp.csr_matrix((np.ones(len(delta)), (delta, ref[delta])), shape=graph.shape)
+        self.P = (sp.eye(size, format='csr')+extra)[free][:, free]
+        self.trace = sp.csr_matrix((np.tile([1., -1.], len(ends)), ends.ravel(),
+                                    np.arange(0, ends.size+1, 2)), shape=(len(ends), S.shape[0]))
+        # Difference first, then multiply by conductance. The shortcut
+        # P.T @ A @ P would already contain the cancelled large diagonals.
+        self.E = self.trace @ (S @ self.P)
+        self.E.eliminate_zeros()
+        self.row = np.repeat(np.arange(len(ends), dtype=np.int32), np.diff(self.E.indptr))
+
+    def assemble(self, sheet):
+        g = self.weight*sheet[self.cell]
+        E = self.E
+        weighted = sp.csr_matrix((E.data*g[self.row], E.indices, E.indptr), shape=E.shape)
+        return E.T @ weighted, g
+
+    def state(self, coordinates, g):
+        drop = self.E @ coordinates
+        current = g*drop
+        # Evaluate currents back at original foil vertices for the usual
+        # independent KCL and IV checks, including the grounded electrode.
+        return np.bincount(self.cell, current*drop), self.trace.T @ current
 
 
 class _Network:
@@ -324,6 +413,15 @@ class _Network:
         self.n = len(self.mesh.xy)
         ties = np.arange(self.n + local.shape[0]*int((layout.wall == key).sum()))
         self.vias = wall = _Barrels(layout, key, local, op, ties, self.rho)
+        self.slots = []
+        first = len(ties)
+        for idx in np.flatnonzero(layout.slot_labels == key):
+            slot = SlotWall(layout.slots[idx], layout.heat, local, op, first, ties, self.rho)
+            self.slots.append(slot)
+            first += slot.ids.size
+        if self.slots:
+            ties = np.r_[ties, np.arange(len(ties), first)]
+        self.slot_states = []
         terminals = []
         for contact in contacts:
             if isinstance(contact, tuple):
@@ -363,9 +461,18 @@ class _Network:
         self.S = sp.csr_matrix((np.ones(self.n), (np.arange(self.n), self.groups[:self.n])),
                                shape=(self.n, len(self.free)))[:, self.free]
         a, b = wall.nodes[:, :-1].ravel(), wall.nodes[:, 1:].ravel()
+        if self.slots:
+            a = np.concatenate([a, *(slot.u for slot in self.slots)])
+            b = np.concatenate([b, *(slot.v for slot in self.slots)])
         self.B = sp.csr_matrix((np.repeat([1., -1.], len(a)),
                                 (np.tile(np.arange(len(a)), 2), self.groups[np.r_[a, b]])),
                                shape=(len(a), len(self.free)))[:, self.free]
+        self.basis = None
+        self.rhs = self.injection[self.free]
+        if any(np.max(np.diagonal(K, axis1=1, axis2=2)) > 1.e4 for _, K in op.blocks):
+            self.basis = _DifferenceBasis(op, self.groups, self.free, self.S)
+            self.B = self.B @ self.basis.P
+            self.rhs = self.basis.P.T @ self.rhs
         self.factor = None
         self.fixed = None
         self.static_row = None
@@ -377,7 +484,7 @@ class _Network:
 
     def _voltage(self, sheet_matrix, resistance, amps):
         if not amps:
-            return np.zeros(len(self.groups))
+            return np.zeros_like(self.rhs)
         if self.fixed is not None:
             return self.fixed*amps
         A = sheet_matrix
@@ -387,9 +494,7 @@ class _Network:
             self.factor = fvm.lu_factor(A)
         else:
             self.factor = self.backend.factor(A.tocsr(), kind='electric', reuse=self.factor)
-        solution = np.zeros(len(self.injection))
-        solution[self.free] = self.factor.solve(self.injection[self.free])
-        unit = solution[self.groups]
+        unit = self.factor.solve(self.rhs)
         if not self.alpha:
             self.fixed = unit
         return unit*amps
@@ -403,28 +508,43 @@ class _Network:
         temp = temperature[self.rows]
         rho = self.rho*(1. + self.alpha*(temp-self.ref))
         require(np.all(np.isfinite(rho) & (rho > 0.)), '温度或铜电阻率无效')
-        foil_matrix = self.op.stiffness(self.foil/rho)
-        sheet = self.S.T @ foil_matrix @ self.S
+        if self.basis is None:
+            foil_matrix = self.op.stiffness(self.foil/rho)
+            sheet = self.S.T @ foil_matrix @ self.S
+        else:
+            sheet, conductance = self.basis.assemble(self.foil/rho)
         via = self.vias
         base = via.sample(temp)
+        slot_temperature = [slot.sample @ temperature[slot.rows] for slot in self.slots]
+        slot_resistance = [slot.r0*(1. + self.alpha*(t-self.ref))
+                           for slot, t in zip(self.slots, slot_temperature)]
         previous = self.wall_loss if amps else np.zeros_like(self.wall_loss)
         _, _, profile = via.state(base, previous)
+        solution = np.zeros_like(self.injection)
         for _ in range(20):
-            mean = profile[1]
+            mean = base[:, :-1] if via.isothermal else profile[1]
             resistance = via.r0*(1. + self.alpha*(mean-self.ref))
-            require(np.all(np.isfinite(resistance) & (resistance > 0)), '孔壁温度或电阻率无效')
-            v = self._voltage(sheet, resistance, amps)
+            branches = np.concatenate([resistance.ravel(), *slot_resistance]) if self.slots else resistance
+            require(np.all(np.isfinite(branches) & (branches > 0)), '孔壁温度或电阻率无效')
+            coordinates = self._voltage(sheet, branches, amps)
+            solution[self.free] = coordinates if self.basis is None else self.basis.P @ coordinates
+            v = solution[self.groups]
             dv = -np.diff(v[via.nodes], axis=1)
             axial = dv/resistance
             wall_loss = dv*axial
             load, wall, profile = via.state(base, wall_loss)
-            if not self.alpha or np.max(abs(profile[1]-mean), initial=0.) <= 1.e-7:
+            if via.isothermal or not self.alpha or np.max(abs(profile[1]-mean), initial=0.) <= 1.e-7:
                 break
         else:
             raise ValueError('过孔电热反馈未收敛，请检查过孔接触及电流')
         self.wall_loss = wall_loss
         self.voltage = v[:self.n]
-        foil_loss = self.op.energy(self.voltage, self.foil/rho)
+        reaction = np.zeros_like(v)
+        if self.basis is None:
+            foil_loss = self.op.energy(self.voltage, self.foil/rho)
+            reaction[:self.n] = foil_matrix @ self.voltage
+        else:
+            foil_loss, reaction[:self.n] = self.basis.state(coordinates, conductance)
         require(np.all(foil_loss >= -1.e-15), '电网格局部焦耳功率无效')
         foil_loss = np.maximum(foil_loss, 0.)
         # Keep the accepted element law and foil watts separate from the
@@ -432,16 +552,23 @@ class _Network:
         self.foil_loss, self.foil_rho, self.amps = foil_loss, rho, amps
         self.density = 1.e-3*np.sqrt(foil_loss/(rho*self.foil*self.op.areas))
         self.power = foil_loss + via.deposit(load)
-        watts = float(foil_loss.sum()+wall_loss.sum())
-        projected = float(self.power.sum())
-        dual = abs(float(temp @ self.power - (temp @ foil_loss + np.sum(base*load))))
-        require(abs(watts-projected) <= max(1.e-12, watts*1.e-10)
-                and dual <= max(1.e-10, watts*np.max(abs(temp))*1.e-10), '电热双向映射未守恒')
-
-        reaction = np.zeros_like(v)
-        reaction[:self.n] = foil_matrix @ self.voltage
         reaction[via.nodes[:, :-1]] += axial
         reaction[via.nodes[:, 1:]] -= axial
+        projected = float(self.power.sum())
+        dual = abs(float(temp @ self.power - (temp @ foil_loss + np.sum(base*load))))
+        max_temp = np.max(abs(temp))
+        slots, self.slot_states = [], []
+        for slot, R, t in zip(self.slots, slot_resistance, slot_temperature):
+            state, result, loss = slot.solve(v, R, reaction, self.cfg['name'])
+            self.slot_states.append(state)
+            slots.append(result)
+            projected += float(state.power.sum())
+            dual += abs(float(temperature[slot.rows] @ state.power - t @ loss))
+            max_temp = max(max_temp, np.max(abs(t)))
+        slot_watts = sum((r['copper_W'] for r in slots), 0.)
+        watts = float(foil_loss.sum()+wall_loss.sum()+slot_watts)
+        require(abs(watts-projected) <= max(1.e-12, watts*1.e-10)
+                and dual <= max(1.e-10, watts*max_temp*1.e-10), '电热双向映射未守恒')
         error = float(np.max(abs(np.bincount(self.groups, reaction)-amps*self.injection)))
         require(error <= max(1.e-10, amps*1.e-7), '混合电网节点电流未守恒，请检查电极、铜面与网格')
         port_i = self.port_current @ np.bincount(self.physical, reaction)
@@ -462,7 +589,11 @@ class _Network:
                    nodes=len(self.free), electric_nodes=self.n, branches=self.branches,
                    electric_tri=len(self.mesh.tri), electric_quad=len(self.mesh.quad),
                    resistance_ohm=watts/amps**2 if amps else None,
-                   via_W=float(wall_loss.sum()), foil_W=float(foil_loss.sum()))
+                   via_W=float(wall_loss.sum()), foil_W=float(foil_loss.sum()), slot_W=slot_watts)
+        if slots:
+            row['plated_slots'] = slots
+        if self.basis is not None:
+            row['voltage_difference_dofs'] = self.basis.count
         if amps:
             row['effective_mOhm'] = 1.e3*row['resistance_ohm']
         if len(ports) == 2 or self.cfg['return_mode'] == 'shared':
@@ -496,7 +627,8 @@ class MixedDC:
         self.switches, profiles = _schedule(project, cfg, self.names, raw)
         self.profiles = profiles or [([0.], [1.])]*len(configs)
         self.members = []
-        estimate = 320*heat.fill.shape[1] + 48*heat.fill.size
+        slot_nodes = sum(len(s.cell) for s in getattr(heat, 'slot_edges', ()))*heat.board.layers
+        estimate = 320*heat.fill.shape[1] + 48*(heat.fill.size+slot_nodes)
         require(memory.check_desktop_budget('mixed_dc_graph', estimate)[0],
                 '混合电网连通图超出内存预算，请增大网格间距')
         layout = _Layout(case, heat)
@@ -509,6 +641,8 @@ class MixedDC:
                     raise ConnectivityError(f'与{seen[key]}属于同一连通网络，请合并端口以免重复计算')
                 seen[key] = c['name']
                 count += int((layout.labels == key).sum())
+                count += heat.board.layers*sum(len(layout.slots[i].cell)
+                                               for i in np.flatnonzero(layout.slot_labels == key))
                 require(memory.check_desktop_budget('mixed_dc', 2600*count)[0],
                         '混合电网络超出内存预算，请增大网格间距')
                 self.members.append(_Network(layout, key, c, contacts, materials, backend))
@@ -525,7 +659,7 @@ class MixedDC:
         Backend factors are caches, revalidated against every new matrix.
         """
         fields = ('wall_loss', 'voltage', 'source_V', 'density', 'power', 'fixed', 'static_row',
-                  'foil_loss', 'foil_rho', 'amps')
+                  'foil_loss', 'foil_rho', 'amps', 'slot_states')
         saved = [[getattr(m, key) for key in fields] for m in self.members]
         vias = self.vias
 
@@ -543,12 +677,16 @@ class MixedDC:
         caller supplies a time within the active, piecewise-constant interval.
         """
         field = np.asarray(temperature_C, dtype=float)
-        if field.ndim == 0:
-            field = np.broadcast_to(field, self.heat.C.shape)
-        require(field.shape == self.heat.C.shape and np.isfinite(field).all(),
-                '混合电网需要有效的逐层热节点温度')
+        if getattr(self.heat, 'isothermal', False):
+            require(field.ndim == 0 and np.isfinite(field), '冷态直流需要指定统一铜温')
+            temperature = np.broadcast_to(field, self.heat.fill.size)
+        else:
+            if field.ndim == 0:
+                field = np.broadcast_to(field, self.heat.C.shape)
+            require(field.shape == self.heat.C.shape and np.isfinite(field).all(),
+                    '混合电网需要有效的逐层热节点温度')
+            temperature = (self.heat.mean @ field.T).T.ravel()
         require(time_s is None or np.isfinite(time_s), '电流采样时间无效')
-        temperature = (self.heat.mean @ field.T).T.ravel()
         power = np.zeros(self.heat.fill.size)
         networks, vias = [], []
         for net, (times, scales) in zip(self.members, self.profiles):
@@ -562,6 +700,11 @@ class MixedDC:
             power[net.rows] = net.power
             networks.append(row)
             vias.extend(walls)
+        for net in self.members:
+            for slot, state in zip(net.slots, net.slot_states):
+                # The same cell may border several segments. Even a layer
+                # without a foil contact receives its share of liner heat.
+                np.add.at(power, slot.rows, state.power)
         self.vias = sorted(vias, key=lambda v: -v['peak_A'])
         main = networks[0]
         report = dict(main) if len(networks) == 1 else dict(ports=main['ports'],
@@ -569,8 +712,11 @@ class MixedDC:
         report.update(networks=networks, vias=self.vias, via_top10=self.vias[:10],
                       topology_warnings=[], transfer='shared_integration_cells_and_rim_transpose')
         for key in ('nodes', 'electric_nodes', 'electric_tri', 'electric_quad', 'branches',
-                    'foil_W', 'via_W', 'copper_W', 'power_error_W', 'transfer_error_W_C'):
+                    'foil_W', 'via_W', 'slot_W', 'copper_W', 'power_error_W', 'transfer_error_W_C'):
             report[key] = sum(r[key] for r in networks)
+        slots = [s for r in networks for s in r.get('plated_slots', ())]
+        if slots:
+            report['plated_slots'] = sorted(slots, key=lambda s: s['slot_index'])
         for key in ('kcl_error_A', 'max_drop_mV', 'drop_V'):
             report[key] = max(r[key] for r in networks)
         report['projected_W'] = float(power.sum())
@@ -579,15 +725,19 @@ class MixedDC:
                 '多网混合电热投影未守恒')
         return power.reshape(self.heat.fill.shape), report
 
-    def view(self):
-        """Node layer and network IDs are zero-based. Via currents run top to bottom."""
-        require(all(n.voltage is not None for n in self.members), '请先求解混合电网')
+    def mesh_geometry(self):
+        """The same zero-based foil numbering before and after the solve."""
         offsets = np.cumsum([0, *(m.n for m in self.members[:-1])])
         def elements(key):
             return np.vstack([getattr(m.mesh, key)+start for m, start in zip(self.members, offsets)]).tolist()
         return dict(xy=np.vstack([m.mesh.xy for m in self.members]).tolist(),
                     tri=elements('tri'), quad=elements('quad'),
-                    layer=np.concatenate([m.layer for m in self.members]).tolist(),
+                    layer=np.concatenate([m.layer for m in self.members]).tolist())
+
+    def view(self):
+        """Node layer and network IDs are zero-based. Via currents run top to bottom."""
+        require(all(n.voltage is not None for n in self.members), '请先求解混合电网')
+        return dict(**self.mesh_geometry(),
                     network=np.repeat(np.arange(len(self.members)), [m.n for m in self.members]).tolist(),
                     voltage_V=np.concatenate([m.voltage for m in self.members]).tolist(),
                     vias=[dict(via_index=v['via_index'], x_mm=v['x_mm'], y_mm=v['y_mm'],
@@ -595,26 +745,46 @@ class MixedDC:
                                layers=np.flatnonzero(v['rim_contact']).tolist(), segments_A=v['segments_A'])
                           for v in self.vias])
 
-    def add_fields(self, report):
+    def add_fields(self, report, *, maps=True, diagnose=None):
         """Attach the legacy bottom-to-top sparse display raster, never used by DC."""
         width, height = self.bounds[2:]
         pitch = self.pixel
         nx, ny = [math.ceil(v/pitch-1.e-8) for v in (width, height)]
         shape = (self.heat.board.layers, ny, nx)
         size = math.prod(shape)
-        require(0 < size <= 50_000_000 and memory.check_desktop_budget('mixed_dc_view', size*88)[0],
+        estimate = size*(160 if diagnose else 88)
+        require(0 < size <= 50_000_000 and memory.check_desktop_budget('mixed_dc_view', estimate)[0],
                 '混合电场显示超出内存预算，请增大铜图像素')
         origin = np.array([0., height-ny*pitch])
-        accum = np.zeros((4, size))
-        for net in self.members:
+        accum = np.zeros((4, size)) if maps else None
+        for index, net in enumerate(self.members):
             require(net.voltage is not None, '请先求解混合电网')
-            _raster(net, accum, origin, pitch, nx, ny)
+            if diagnose:
+                # Keep different nets and the through-wall current out of
+                # each other's in-plane width and current-crowding checks.
+                local = np.zeros((7, size))
+                _raster(net, local, origin, pitch, nx, ny)
+                diagnose(index, local.reshape(7, *shape), origin)
+                if maps:
+                    accum += local[:4]
+                del local
+            else:
+                _raster(net, accum, origin, pitch, nx, ny)
+            if not maps:
+                continue
+            for slot, state in zip(net.slots, net.slot_states):
+                slot.raster(state, net.source_V, accum, origin, pitch, nx, ny)
+        if not maps:
+            return report
         mask = accum[0] > 0
         weight, density, drop, watts = accum[:, mask]
         report['network'] = dict(shape=list(shape), pitch_mm=pitch, origin_mm=origin.tolist(),
                                  via_indices=sorted(v['via_index'] for v in self.vias),
                                  pixel_count=int(mask.sum()),
                                  mask_bits_le=encoded(np.packbits(mask, bitorder='little'), 'u1'))
+        slots = [int(s.edge.index) for net in self.members for s in net.slots]
+        if slots:
+            report['network']['slot_indices'] = sorted(slots)
         report['fields'] = dict(J_A_mm2=encoded(density/weight, '<f4'),
                                 drop_mV=encoded(drop/weight, '<f4'), copper_W=encoded(watts, '<f4'))
         return report
@@ -638,6 +808,9 @@ def _samples(n, triangle):
 def _raster(net, accum, origin, pitch, nx, ny):
     """Deposit equal-area samples per element. Even subpixel cells retain their watts."""
     start = 0
+    if len(accum) > 4:
+        from adaptive.current_sections import _flow
+        electrode = np.isin(net.groups[:net.n], net.terminals)
     for part in (net.mesh.tri, net.mesh.quad):
         if not len(part):
             continue
@@ -660,6 +833,15 @@ def _raster(net, accum, origin, pitch, nx, ny):
                     for channel, values in zip(accum, (area, area*net.density[start+ids, None],
                                                        area*drop, net.power[start+ids, None]/(n*n))):
                         np.add.at(channel, pixels, values)
+                    if len(accum) > 4:
+                        # Recover the P1/Q1 voltage gradient at each sample.
+                        # Coordinates are mm, resistivity is ohm m, J is A/mm².
+                        vertices = net.mesh.xy[nodes]
+                        a, b = _flow(vertices, net.voltage[nodes], 1.e-3/net.foil_rho[start+ids])
+                        j = a[:, None]+b[:, None, None]*(xy-vertices[:, :1])[:, :, ::-1]
+                        np.add.at(accum[4], pixels, area*j[:, :, 0])
+                        np.add.at(accum[5], pixels, area*j[:, :, 1])
+                        np.add.at(accum[6], pixels, electrode[nodes].any(axis=1)[:, None])
         start += len(part)
 
 

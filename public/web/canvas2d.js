@@ -13,7 +13,7 @@ import {
 import { copperPath, paintCopper } from './copper-artwork.js';
 import { nearbyVias } from './via-inspector.js';
 import { drawThermalMesh } from './thermal-mesh.js';
-import { activeNetwork, refinementRegion, sampleElectricalAtMM } from './electrical-utils.js';
+import { activeNetwork, refinementRegion, sampleElectricalAtMM, standaloneElectricalView } from './electrical-utils.js';
 
 import { cursors, gridValue, handles, hitMarker, labelBox, markerRect, moveRect, resizeRect } from './canvas-geometry.js';
 
@@ -631,7 +631,7 @@ export class PCBEditor2D {
           let cellTempC = null;
           let cellMm = null;
           let source = null;
-          const res = this.stateRef.result;
+          const res = standaloneElectricalView(this.stateRef) ? null : this.stateRef.result;
           if (res?.fieldData && res?.data?.fields_meta) {
             const s = sampleActiveThermalAtMM(
               res.fieldData,
@@ -706,7 +706,7 @@ export class PCBEditor2D {
           this.onSelectComponent(comp);
         } else {
           if (this.onSelect) this.onSelect(null);
-          if (this.stateRef.result?.fieldData) {
+          if (this.stateRef.result?.fieldData && !standaloneElectricalView(this.stateRef)) {
             this._emitPick(ds.xMm, ds.yMm);
           }
         }
@@ -760,7 +760,7 @@ export class PCBEditor2D {
     const w = st.board?.w || st.project.w;
     const h = st.board?.h || st.project.h;
     if (xMm < 0 || xMm > w || yMm < 0 || yMm > h) return;
-    const res = st.result;
+    const res = standaloneElectricalView(st) ? {} : st.result;
     let sample = null;
     if (res?.fieldData && res?.data?.fields_meta) {
       sample = sampleActiveThermalAtMM(
@@ -911,7 +911,7 @@ export class PCBEditor2D {
     }
 
     // 2. Active Physical Field Overlay: Temperature OR Current Density (J_A_mm2) OR Voltage Drop (drop_mV)
-    const res = st.result;
+    const res = standaloneElectricalView(st) ? {} : st.result;
     const localFields = localFieldMetadata(res?.data);
     const overlayMode = st.view.fieldOverlayMode || 'temperature';
     const elMaps = st.electricalRuntime?.decodedMaps;

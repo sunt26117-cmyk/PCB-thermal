@@ -1,0 +1,131 @@
+# 桌面热求解与网格 · 当前状态
+
+**先看这页判定当前功能和证据，再按需查[算法与架构](solver-algorithms.md)。** 本页覆盖 64 位桌面端。基线为 `main` 的 `027e4fd`，含其后的本地开发改动，尚未以独立提交或 Windows EXE 验收。旧版 [HANDOFF](HANDOFF.md) 与 [mixed-primary](mixed-primary.md) 中关于整板槽壁、冷态直流及载流反推的限制以本页的状态为准。历史包不能证明包含这些修改。
+
+[模块索引、主图操作与非线性实测](desktop-index.md) · [几何与加密](solver-algorithms.md#grade) · [热与电的离散](solver-algorithms.md#physics) · [重算与回退](solver-algorithms.md#reuse)
+
+## 一分钟查运行路径
+
+| 用户任务 | 触发条件与入口 | 当前状态与验收边界 |
+| --- | --- | --- |
+| 纯热稳态或脉冲 | 局部热子模型开启智能加密，`submodel.smart_mesh`，由 `submodel.run_submodel_ui` 分派 | 可请求整板三角形与四边形热网，遇不支持的工况可退回原有热子模型。金属化槽壁已通过小板热学验证。 |
+| 电热耦合 | `electrical.action=coupled`，`thermal_mode=smart`，非独立细窗，由 `electrical.coupling.run_electrical` 分派 | 整板热网与载流铜面共用物理积分单元。三层板含反焊盘、槽壁、变电流的自动步长验证已通过。 |
+| 冷态直流 | `action=dc`，桌面沿用智能加密设置，按给定温度求电位、压降、焦耳热 | 独立混合电网已通过小板与 PCB2 冷态验证。直流不建热网络，查看器只显示电场。 |
+| 载流反推 | `action=ampacity` 且 `thermal_mode=smart`，温限、压降限值及固定比例多网由原有搜索器判断 | 小板入口和保护已验，PCB2 仅核验了反推前的几何冲突检查。一次建网，按试算电流重算电热响应。可视场对应最后可用试算点，允许电流单独读取。 |
+| 选网、初算与校核 | `pick`、`auditOnly`、`checkOnly` | 不能据此判断正式求解是否使用混合网格。 |
+
+**核对三个字段即可区分整板、局部和回退。**
+
+1. `hybrid_primary=true` 是请求整板主求解的开关。生产入口 `adaptive.mixed_primary.dispatch` 可退回原路径。纯热、电热和反推严格验收用 `adaptive.mixed_primary.run`，冷态直流用 `electrical.mixed_cold.run`，让错误直接暴露。
+2. `mixed_mesh.active=true` 代表本次整板实际采用混合网格。看 `thermal_xy_tri`、`thermal_xy_quad` 和电网的 `electric_tri`、`electric_quad` 判断数量。`active=false` 时看 `reason`。字段缺失可能表示没有请求该路径。查看器打开或图上有三角形都不足以判定主求解路径。
+3. `auto_hybrid` 用于查看场和附加复核。整板场标记 `scope=board`。整板回退后仍可能出现「另有 1 个局部窗口」，这只表示额外计算了局部复核。关闭场输出时可以没有窗口。
+
+### 2D 主图在哪里看
+
+桌面端勾选智能加密和整板混合网格主求解。纯热、耦合、冷态和反推在正式网格准备好后向 2D 主图推送实际单元，主图的「求解网格」可隐藏或重开。均衡或精细档会先完成预测分级。短任务可能赶在首次轮询前结束，此时采用这次正式结果里的几何。只有电热耦合可以通过取消「网格生成后自动继续」暂停检查。
+
+冷态直流显示当前层的实际载流网格，反推显示试算共用的热网格。独立电学运行不会读取上一次的温度云图和热判定。额外复核窗口只在「查看混合网格」中展示，避免让人以为局部网格参与了整板主求解。主图点数或单元总数任一超过 100 万时停止绘制并提示，不改变求解网格。
+
+## 已实现及保护条件
+
+- **槽壁**。整板按铣削轨迹与刀径对应真实开口，热学计入轴向、周向导热、热容和侧壁散热，电学按各层的实际共边接触导通。槽壁与圆孔各自编号。独立局部复核窗与金属化槽壁相交仍不支持。轨迹不能一一对应或槽壁解析不全时报告原因。CAD 已确认的断路、短路或同网误选直接报错，禁止换粗网掩盖。
+- **小缝与性能**。快速档放宽远离负载的近直线热节点约束，保留物理积分与电连通。实际小缝不能直接填平。平移导致的机器精度重合边仅在几何检查通过时修正。快速档跳过短时预测与反馈重建，均衡、精细至多重建一次。三角短边为目标值。临界温升、窄桥或负载集中的设计应复核更细一档。
+- **热边界限制**。整板混合热解限裸板同时加载、稳态或脉冲。密闭箱体、动态散热块、多热路封装、非线性换热同时有导热垫或散热块、指定孔历史等可能退回原网格。纯热 ECU 不能经局部子模型截断外壳热路，应从整板路径启动。
+- **提速与诊断**。稳态迭代初值、瞬态同轮增量预测、固定算子及预条件复用分别受保护。自动时间步以误差与事件为准，不能保证减少步数。混合网格看 `mixed_mesh.backend.thermal` 与 `mixed_mesh.backend.electric` 的 `actual`、`fallbacks`、`calls_by_backend`。原四叉树要分开看前置稳态、瞬态主步、越限探测的迭代与线程。初始「准备中」和直解内存估算均不能作为实际后端或实测 RSS。
+
+## 验证台账
+
+下表记录本轮 Linux x64 开发环境已取得的证据。不同测试板、不同步长和有并行争用的耗时不能直接相除。
+
+| 测项 | 证据 | 结论 |
+| --- | --- | --- |
+| 整板槽壁 | `verify_mixed_slot_thermal.py` 2 项、`verify_mixed_slot_dc.py` 6 项 | 通过。含直槽、转弯、圆孔并联及多槽。三层工况内层留 10 µm 间隙，接触为 [1,0,1]，两段轴向各 4 A，0.013 s 切换点命中。映射误差小于 10⁻¹⁰ W，瞬态收支误差小于 10⁻⁷ W。 |
+| CPU 脉冲合成回归 | `verify_large_pulse_cpu.py`，Linux OpenMP 原生库，869,664 行，6,013,702 非零元 | 通过。5 次调用、2 次建立、3 次复用，观测 2 线程。短步对照为 452 与 61 次迭代。这是合成测试，不能推算用户整板墙钟收益。 |
+| 电气回归 | `verify_electrical.py` | 10 项通过，含越限时间 V01–V03、自动诊断 D01–D04。 |
+| 原混合链路 | `verify_mixed_{board,primary,backend,dc,reuse,optimization,arcs,resin}.py`，`verify_hybrid_heat.py`，`verify_{progress,amgcl_progress,auto_hybrid}.py` | 通过。接入独立直流和反推后复跑了受影响的原有主求解、建网、后端、电网络及槽壁测试。 |
+| PCB2 真板 | 四层、3 个金属化槽。纯热快速档稳态与电热均衡档 8 A、6 颗各 1 W、2 s 脉冲，假设工况 | 纯热、冷态和稳态电热已验。修复极短边电位问题后，2 s 脉冲用预构网和指定直接法复测通过。未完成同板冷启动自动后端复跑。5 s 脉冲耗时 258.28 s 的截图是另一工况，无法直接对照。 |
+| 自适应与非线性 | `verify_adaptive.py`、`verify_nonlinear_reuse.py` | 通过。V08 热收支相对误差 9.86 × 10⁻¹⁴，V09 最大误差 3.16 × 10⁻¹³ K。非线性复用见[小板对照](desktop-index.md)。 |
+| 独立冷态与反推 | `verify_mixed_cold.py`、`verify_mixed_ampacity.py` | 小板覆盖温漂、接触、电极、极短边、多网比例、反推保护、非收敛和冲突拒绝。反推试算场仅用于查看。 |
+| 2D 主图与缩放 | `desktop/verify_mesh_ipc.py`、`desktop/verify_auto_hybrid_ui.py`、`scripts/smoke-hybrid-zoom.py`、`npm run test:web` | Linux 桌面服务与 Chromium 小板通过。纯热、电热、冷态直流、反推分别显示 470、2,563、1,105、1,577 个单元。前端 298 项通过，含重开工程隔离旧结果。Windows 原生与 EXE 未验证。 |
+
+### PCB2 真板复核口径
+
+- 板面 60 × 80 mm，假定厚 1.6 mm，成品铜厚由上至下 70/35/35/70 µm，孔铜 20 µm。环境 25 °C，上、下、侧面换热系数各 8、5、6 W/(m²·K)。Q2 至 Q7 顶层各 1 W，4.5 × 4 mm，启用铜面注热。电热增加 P2 至 Q2 的 VCC_IN 单路 8 A。这些工况来自 `verify_pcb2_large.payload`，不代表实测负载。
+- **纯热稳态快速档**实际步长 0.16 mm，导入 3 个金属化槽共 339 段。原积分 XY 节点 124,329 个，约束 39,205 个，热未知数 340,496 个。显示网格每层三角形 156,343 个、四边形 3,655 个。SuperLU 求解收支误差 1.90 × 10⁻¹⁰ W，峰值 RSS 1,125.3 MiB。真相对残差 2.17 × 10⁻⁹，经逐行舍入检查通过，`roundoff_limited=1`。
+- 板温峰值 270.25 °C 属于以上固定功率、固定散热系数的稳态计算值。尚未做网格收敛或实际散热标定。能量守恒不能证明峰温精度。并发测试的耗时不列为性能结论。
+
+- **冷态直流快速档**。正式 `engine.run`，0.16 mm，8 A，铜温 25 °C，CPU 自动选 SuperLU。18,180 个电节点、25,494 个三角形、769 个四边形。压降 19.6471 mV，铜耗 0.157177 W，KCL 最大误差 2.84 × 10⁻¹¹ A，功率误差 4.70 × 10⁻¹³ W。板上 3 个金属化槽中只有 1 个在所选网络内，槽壁本身几乎不载流。强制过槽导通由独立小板验证。
+- **极短边**。均衡档板图出现约 10⁻⁸ mm 共边，直接用绝对电位相减曾导致残差失败。保持全部未知数，用[可逆电位差换基](solver-algorithms.md#physics)后，初始网和反馈网在 8 A 下共 30 次电求解均未回退，最大相对残差 1.07 × 10⁻¹¹。
+- **原四叉树自动步对照**。关闭整板混合网与额外窗口，比较基线与本地工作树。869,664 热节点，Linux 原生 AMGCL 两线程，2 s 加热，无冷却。两次均为 162 个内部步、324 轮瞬态 Picard、稳态 CG 583 次、瞬态 CG 3,064 次。峰温 52.748752 °C。接受步序列、六个探针、全部 869,664 个末态温度及 22 帧显示场的最大差均为零。该例每步最多两轮，第三轮预测没有触发。并发负载不同，墙钟 499.0 s 和 1,150.7 s 无法做同机加速比较，未证明提速。
+
+- **恒流段为何没有减轮**。这次四叉树测试从 0 至 2 s 使用 8 A 恒流。启动两个半步共用一个输出间隔。0.117647 s 附近还有一个约 6.81 × 10⁻¹⁵ s 的浮点阶段尾步。排除上述三步后，159 个内部步中每步取六测点温度改变量的绝对最大值，最小一项约 0.05877 K。第二轮全场修正最多 0.01321 K。以旧温度为初猜时，首轮温差仍大于 0.02 K，单独跨步复用功率无法让这些步通过温度判据。
+- **离线温度预测检查**。以六测点上个输出间隔的温度斜率乘本步时长，外推下一时刻。剔除缺少历史、极短尾步及其后一步，158 个可比间隔的最大绝对偏差为 0.00938 K。该统计只用于判断下一轮优化方向，未验证全节点残差或局部功率误差，也未启用单轮接受。本轮决定保留原有收敛规则和容差，不引入跨步功率判停或单轮接受。
+
+- **电热稳态快速档**。正式 `engine.run`，CPU 自动，0.16 mm，349,016 个热节点，160,025 个三角形和 3,942 个四边形。整板混合求解收敛，3 个金属化槽未触发网格回退。8 A 下铜耗 0.282558 W，最大压降 35.3197 mV，映射误差 1.11 × 10⁻¹⁶ W，KCL 误差 1.04 × 10⁻¹⁰ A。长期稳态峰值 279.50 °C，超过本测试的 175 °C 限值。网格测试通过与热设计达标须分开判断。
+
+### PCB2 整板混合电热 2 s 复测
+
+初次均衡档整板求解在极短边附近的电线性系统上失败。换基修复后复用同一输入预先生成的反馈网格，重建电路并走严格 `mixed_primary.run` 入口。自动时间步开启，线性后端指定直接法。Linux 实际用 SuperLU，测量不包含首次网格构建。以下数据用于检查求解链路与守恒。
+
+| 项目 | 混合网格均衡档 |
+| --- | --- |
+| 几何 | 0.125 mm，411,360 热节点，每层 176,795 个三角形和 10,856 个四边形。3 个金属化槽共 339 段，未发生网格或线性求解回退。 |
+| 时间推进 | 155 个自动区间，首个区间两个启动半步，共 156 个内部步、312 轮 Picard。最大曲率指标 0.00732 K，目标 0.01 K。瞬态矩阵构建 21 次、复用 291 次。 |
+| 瞬态输出 | 峰温 51.87862 °C，铜耗 0.164353 W，最大压降 20.5441 mV。最大映射误差 5.55 × 10⁻¹⁷ W，电功率误差 6.25 × 10⁻¹⁴ W，KCL 误差 3.45 × 10⁻¹¹ A，瞬态热收支误差 1.95 × 10⁻¹² W。 |
+| 本次运行开销 | 总计 1,293.47 s，包含加载预构网。求解 1,283.29 s，进程峰值 RSS 2,402.9 MiB。热侧调用 327 次，分解 22 次，复用 305 次，15 次经舍入检查通过。电侧调用及分解各 737 次。 |
+
+与同一假设工况四叉树结果比，峰温低 0.87013 K。末态 Q2–Q7 六个测点的混合网格读数分别低 1.248、0.952、0.809、0.948、1.496、0.943 K。Q6 差值最大。两种网格都未作为网格无关的真值，不能据此判定全场温差小于 1 K。两者均为每步两轮，312 与 324 的差异来自 6 个内部步。网格、后端、并发负载和建网计时范围不同，未证明提速。
+
+### 后续优先级
+
+| 优先级 | 待验证内容 | 完成标准 |
+| --- | --- | --- |
+| P0 | PCB2 精度与冷启动 | 重点复核 Q6、Q2 的铜面注热、探针面积权重及局部网格收敛。在整板冷启动与自动后端下核对实测结果。 |
+| P1 | 自动步与非线性性能 | 同机、相同工况分别比较首次与复算。记录矩阵、预条件、真实线程、额外探测和接受步分布。现有 PCB2 算例没有第三轮。 |
+| P1 | 真板反推 | 固定相同电极、负载、限值与边界，比较不同网格的上下界、允许电流和耗时。不能把小板验证写成 PCB2 已验。 |
+| P1 | Windows x64 | 原生回归、依赖清单和完整包启动均核对提交号。当前改动未发布。 |
+
+## 复测与更新
+
+在仓库根目录使用桌面依赖及支持约束三角化的 Shapely。设置环境变量 `PCB_THERMAL_NATIVE_64BIT=1`。下列命令中 `PCB2.zip` 由测试者单独提供，原生库参数换成本机编译路径。
+
+```sh
+python -B solver/verify_mixed_slot_thermal.py
+python -B solver/verify_mixed_slot_dc.py
+python -B solver/verify_mixed_cold.py
+python -B solver/verify_mixed_ampacity.py
+python -B solver/verify_mixed_primary.py
+python -B solver/verify_mixed_backend.py
+python -B solver/verify_nonlinear_reuse.py
+python -B solver/verify_large_pulse_cpu.py --dll "$AMGCL_LIBRARY"
+python -B solver/verify_adaptive.py
+python -B solver/verify_electrical.py
+npm run test:web
+python -B solver/verify_mixed_pcb2.py --board PCB2.zip --backend direct --out pcb2.json --mesh pcb2.npz
+python -B solver/verify_mixed_pcb2.py --board PCB2.zip --check-dc --backend direct --out dc-scan.json
+python -B desktop/verify_mesh_ipc.py
+python -B desktop/verify_auto_hybrid_ui.py --browser /usr/bin/chromium --out output
+python -B scripts/smoke-hybrid-zoom.py --browser /usr/bin/chromium --screenshots output
+```
+
+上述脉冲命令从头构网，复测时请单独记录建网时间。改为 `--backend auto` 可另测自动后端选择。
+
+纯热真板复测使用同一 ZIP，在 `solver/` 目录的 Python 中运行。下例走严格整板入口，独立于前端分派。
+
+```python
+from pathlib import Path
+from adaptive.mixed_primary import run
+from verify_pcb2_large import payload
+
+d = payload(Path("PCB2.zip"), route="multicore", heat_s=2., cool_s=0.,
+            current_A=8., mos_W=1., steps=12, auto_time_step=True, load_focus=False)
+d.pop("electrical")
+d.update(runMode="steady", hybrid_primary=True, auto_hybrid=True, hybrid_quality="fast")
+r = run(d)
+m = r["mixed_mesh"]
+assert m["active"] and m["geometry"]["plated_slots"] == 3 and r["balance"] < 1e-7
+print(m["thermal_nodes"], m["thermal_xy_tri"], m["thermal_xy_quad"], r["balance"],
+      r["auto_hybrid"]["windows"][0]["peak_C"])
+```
+
+**每轮维护**。先用 `git status -sb` 与 `git log -1 --oneline` 核对基线。接口、默认值或回退条件改变时同步更新本页和[算法说明](solver-algorithms.md)。实测写清工程、边界、后端、线程、节点数、误差、计时范围及首次或复算。只有复测通过的入口才改为已验收，源码、Windows 构建和下载包分别确认。

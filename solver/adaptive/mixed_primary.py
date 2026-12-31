@@ -61,6 +61,8 @@ def _mesh_bytes(system):
         return a.data.nbytes + a.indices.nbytes + a.indptr.nbytes
     traces = sum(ids.nbytes + root.nbytes + csr(trace)
                  for _,_,ids,root,trace in h.barrel_strips)
+    traces += sum(a.nbytes for wall in getattr(h, 'slot_edges', ())
+                  for a in (wall.a, wall.b, wall.cell, wall.side, wall.length_m, wall.area_m2))
     if h.prolong is not None:
         traces += csr(h.prolong)
     return 1280*h.C.size + system.unit.nbytes + (32 << 20) + traces
@@ -286,6 +288,8 @@ def _check(d, el):
     if el:
         from electrical.topology import number
         number(el.get('current_A',0), 1.e-9, 1.e6, '入口电流')
+        if el.get('transient_backend', 'cpu') not in ('auto', 'cpu', 'gpu'):
+            raise ValueError('未知瞬态求解后端')
         if d.get('files') and (el.get('rects') or el.get('via_arrays')):
             raise ValueError('手动画铜与阵列仅适用于无 Gerber 模式')
     from engine import vals
@@ -407,7 +411,8 @@ def _view(result, net, load, d, timings):
     info = system.stats
     mesh = net.mesh
     state = net.view
-    view_time = result['moment_times_s'][-1]
+    report = result.get('electrical', {})
+    view_time = report['sample_s'] if 'ampacity' in report else result['moment_times_s'][-1]
     if load is not None:
         state = load.powered_state[:net.board_size].reshape(net.C.shape)
         view_time = load.powered_time
@@ -435,6 +440,8 @@ def _view(result, net, load, d, timings):
     row['heated_sources'] = [dict(name=p['name'], copper_W=p['source_copper_W'],
                                   resin_W=p['source_resin_W'])
                              for p in system.ports if 'source_resin_W' in p]
+    if 'ampacity' in report:
+        row['sample_current_A'] = report['sample_current_A']
     if load is not None:
         row['electric'] = load.circuit.dc.view()
         row['mapping_max_error_W'] = load.circuit.error_W
@@ -455,7 +462,17 @@ def _run(d, el, backend):
     progress.enter_phase('mesh','thermal_mesh',message='识别板框、钻孔和铜面，生成整板混合网格')
     key = _mesh_key(d)
     system, cached_factor = _take_mesh(key)
-    problem, notes = engine.board(d)
+    searching = el and el.get('action') == 'ampacity'
+    artwork = {} if searching else None
+    problem, notes = engine.board(d, artwork=artwork)
+    if searching:
+        # Once per request, before trials and also on a geometry cache hit.
+        # A confirmed conflict must never be retried on a coarser grid.
+        from electrical import mixed_cold, mixed_dc
+        from electrical.topology import number
+        pixel = number(el.get('pixel_mm', min(.05, d['cell']/10)), .005, .2, '铜图像素')
+        mixed_cold._conflicts(problem, artwork, dict(el, pixel_mm=pixel), mixed_dc._configs(el))
+        del artwork
     hit = system is not None
     stages = dict(initial_build_s=0., predictor_s=0., rebuild_s=0.,
                   feedback_rebuilt=False, cached_circuit_s=0.)
@@ -484,12 +501,14 @@ def _run(d, el, backend):
                    W_board=system.probes, w=net.w,h=net.h,nx=net.nx,ny=net.ny,
                    notes=notes, estimate=estimate, base_state=None)
     load = None
-    if el:
+    if el and not searching:
         c = Circuit(dc,net,el)
         load = context['joule'] = JouleLoad(c, context, d, el['current_A'])
     wait = 0.
-    if el and (el.get('pause_after_mesh') is True or progress.mesh_active()):
-        pause = el.get('pause_after_mesh') is True
+    # Publish the accepted mesh once, after grading and before any trials.
+    # A stored coupled pause preference does not apply to ampacity searches.
+    pause = load is not None and el.get('pause_after_mesh') is True
+    if pause or progress.mesh_active():
         shape = dict(xy=net.mesh.xy.tolist(), tri=net.mesh.tri.tolist(), quad=net.mesh.quad.tolist())
         overlay = dict(encoding='mixed_xy', pitch=system.pitch, geometry=shape,
                        count=len(shape['tri'])+len(shape['quad']))
@@ -500,7 +519,11 @@ def _run(d, el, backend):
         del shape, overlay
     prepared = perf_counter()
     try:
-        result = engine.solve_prepared(d, context)
+        if searching:
+            from .mixed_ampacity import solve
+            result = solve(d, context, dc)
+        else:
+            result = engine.solve_prepared(d, context)
         cached_factor = backend.take_steady_cache()
     finally:
         if context.get('thermal_factor') is not None:
@@ -508,6 +531,9 @@ def _run(d, el, backend):
     if load is not None:
         _report(result, load, net, el, d, started, prepared)
         result['electrical']['performance']['mesh_wait_s'] = wait
+    elif searching:
+        result['electrical']['performance'].update(total_s=perf_counter()-started-wait, mesh_wait_s=wait,
+                                                    setup_s=prepared-started-wait, solve_s=perf_counter()-prepared)
     final_sections = None
     if load is not None and result['electrical']['resolved']:
         from .current_sections import analyze
@@ -558,6 +584,10 @@ def dispatch(d, previous):
         from shapely.errors import ShapelyError
         from electrical.mixed_dc import ConnectivityError
         try:
+            el = d.get('electrical') or {}
+            if el.get('enabled') and el.get('action') == 'dc':
+                from electrical.mixed_cold import run as cold
+                return cold(d)
             return run(d)
         except ShapelyError as exc:
             raise ValueError('整板 CAD 几何处理失败。'+str(exc)) from exc
@@ -570,10 +600,17 @@ def dispatch(d, previous):
             raise
         reason = str(exc) or '内存不足'
     engine.LAST_FIELD_BYTES = None
-    progress.emit_now(message='整板混合网格回退 · '+reason)
+    message = '整板混合网格回退 · '+reason
+    # Invalidate a previously published preview before starting the legacy
+    # solve. A later publication can replace it with the actual fallback mesh.
+    if progress.mesh_active():
+        progress.publish_mesh(dict(mesh='fallback', reason=message))
+    progress.emit_now(message=message)
     import gc
     gc.collect()  # discard the JouleLoad/ExceedanceTracker cycle before rebuilding
     result = previous()
     result['mixed_mesh'] = dict(active=False, mode='fallback', reason=reason)
+    if 'electrical' in result:
+        result['electrical']['mixed_mesh'] = result['mixed_mesh']
     result.setdefault('notes',[]).append('整板混合网格未启用，沿用原网格。'+reason)
     return result

@@ -3,12 +3,14 @@ from base64 import b64decode
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 import engine
 import progress
 from adaptive import mixed_primary
+from adaptive.mixed_backend import Backend
 from electrical.mixed_dc import ConnectivityError
 from verify_electrical import fixture
 from verify_multinet import rails
@@ -88,6 +90,50 @@ class MixedPrimary(unittest.TestCase):
             self.assertEqual(data['overlay']['geometry'][key], field[key])
         self.assertLess(result['balance'], 1.e-10)
         self.assertTrue(result['electrical']['resolved'])
+
+    def test_prepared_board_preview_before_solving(self):
+        for action in ('thermal', 'ampacity', 'dc'):
+            with self.subTest(action=action):
+                # The fast preset has no pilot solve. No factor should be
+                # needed to publish its accepted mesh on any of these paths.
+                d, el = _project(electric=action != 'thermal', multinet=action == 'dc')
+                d['submodel'] = dict(enabled=True, smart_mesh=True, reuse_cache=False)
+                if action == 'ampacity':
+                    el.update(action='ampacity', pause_after_mesh=True, drop_limit_mV=30.,
+                              search=dict(max_A=10., tolerance_A=.5, max_trials=8))
+                if action == 'dc':
+                    el.update(action='dc', pause_after_mesh=True, diagnostics=False)
+                    el['rects'][1]['layer'] = 2
+                    for port in el['additional_networks'][0]['ports']:
+                        port['layer'] = 2
+                published = []
+                def capture(payload, pause):
+                    self.assertFalse(pause)
+                    self.assertFalse(factor.called)
+                    published.append(payload)
+                with patch.object(Backend, 'factor', autospec=True, side_effect=Backend.factor) as factor, \
+                        progress.mesh_scope(capture):
+                    result = engine.run(d)
+                    self.assertTrue(factor.called)
+                payload, = published
+                self.assertEqual(payload['mesh'], 'mixed')
+                overlay = payload['overlay']
+                self.assertEqual(overlay['encoding'], 'mixed_xy')
+                geometry = overlay['geometry']
+                self.assertEqual(overlay['count'], len(geometry['tri'])+len(geometry['quad']))
+                window, = result['auto_hybrid']['windows']
+                if action == 'dc':
+                    self.assertEqual(payload['physics'], 'dc')
+                    self.assertEqual(payload['nodes'], len(geometry['xy']))
+                    self.assertEqual(set(geometry), {'xy', 'tri', 'quad', 'layer'})
+                    self.assertEqual(set(geometry['layer']), {0, 1})
+                    field = window['electric']
+                else:
+                    self.assertEqual(payload['nodes'], result['mixed_mesh']['thermal_nodes'])
+                    self.assertEqual(set(geometry), {'xy', 'tri', 'quad'})
+                    field = window['thermal']
+                for key in geometry:
+                    self.assertEqual(geometry[key], field[key])
 
     def test_mos_table_uses_the_accepted_junction(self):
         from verify_power_table import model
@@ -222,6 +268,23 @@ class MixedPrimary(unittest.TestCase):
         self.assertTrue(result['legacy'])
         self.assertFalse(result['mixed_mesh']['active'])
         self.assertIn(result['mixed_mesh']['reason'], result['notes'][-1])
+
+    def test_fallback_clears_live_preview_before_rebuilding(self):
+        d, _ = _project(electric=False)
+        events = []
+
+        def failed_solve(data):
+            progress.publish_mesh(dict(mesh='mixed'))
+            raise RuntimeError('failed after preview')
+
+        def legacy():
+            self.assertEqual(events, [('mixed', False), ('fallback', False)])
+            return {}
+
+        with patch.object(mixed_primary, 'run', failed_solve), progress.mesh_scope(
+                lambda data, pause: events.append((data['mesh'], pause))):
+            result = mixed_primary.dispatch(d, legacy)
+        self.assertEqual(result['mixed_mesh']['reason'], 'failed after preview')
 
     def test_invalid_topology_cannot_fall_back_to_raster(self):
         d, el = _project(multinet=True)

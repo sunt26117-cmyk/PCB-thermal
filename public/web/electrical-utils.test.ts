@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  createDefaultElectrical,
+  createDefaultElectrical, standaloneElectricalView,
   refinementRegion,
   normalizeElectrical,
   serializeElectricalConfig,
@@ -1010,4 +1010,15 @@ test('buildElectricalCsv exports ports, vias, history, ampacity trials, and diag
   assert.match(csv, /\[AmpacityTrials\]/);
   assert.match(csv, /\[Diagnostics\]/);
   assert.match(csv, /"D1","铜线缩颈","critical"/);
+});
+
+
+test('standalone electrical analyses cannot sample the previous thermal raster', () => {
+  for (const action of ['dc','ampacity','coupled']) {
+    const state = { project: { electrical: { enabled:true, action } },
+      electricalRuntime:{action, data:{}}, result:{fieldData:new Float32Array([40])} };
+    assert.equal(standaloneElectricalView(state), action !== 'coupled');
+    state.project.electrical.enabled = false;
+    assert.equal(standaloneElectricalView(state), false);
+  }
 });

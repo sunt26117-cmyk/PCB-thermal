@@ -3,6 +3,7 @@ import test from 'node:test';
 import { migrateProjectV061 } from './physics-utils.js';
 import { buildElectricalPayload, createDefaultElectrical, serializeElectricalConfig, setCpuOption, sourceEdgeResultLabel } from './electrical-utils.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actualAmgRoute, actualAmgSmoother, autoTimeStepLabel,
+  completedSolverReport, directBudgetLabel, mixedRoute, picardStepLabel, progressCgLabel,
   actualTransientBackend, amgxHint, desktopHardwareLabel, effectiveSolverProject, gpuEnclosureHint, largeCpuHint,
   formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings,
@@ -23,6 +24,91 @@ test('actual AMGCL smoothing uses hierarchy results, not the requested option', 
 });
 
 const caps = { amgcl: true, cudss: true, cpus: 8 };
+
+test('only a pending quadtree CG solve can report a preconditioner in preparation', () => {
+  const initial = { thermal_mesh:'quadtree', adaptive_solver:'cg', phase_id:'pre_steady' };
+  assert.match(adaptiveSolverLabel(initial), /准备中/);
+  const archived = { ...initial, phase_id:'report', status:'done', cg_iterations:1339,
+    cg_residual_W:1e-13, direct_est_mb:5412.8, direct_budget_mb:3465.8 };
+  for (const adaptive_solver of ['cg', 'superlu', 'pardiso', 'amgcl', 'unrecognized']) {
+    assert.doesNotMatch(adaptiveSolverLabel({...archived, adaptive_solver}), /准备中|SuperLU|PARDISO|AMGCL/);
+  }
+  assert.equal(directBudgetLabel(archived), '直接法估算 5412.8 MiB / 预算 3465.8 MiB');
+  assert.match(progressCgLabel(archived), /末次记录.*1339 次.*最近残差 1.00e-13 W/);
+  assert.equal(progressCgLabel({...archived, adaptive_solver:'direct'}), '');
+  assert.equal(progressCgLabel({...archived, thermal_mesh:'mixed'}), '');
+  assert.equal(directBudgetLabel({...archived, thermal_mesh:'mixed'}), '');
+});
+
+test('completed board diagnostics use phase totals and measured threads without adding probes or local reviews', () => {
+  const native_amg = { calls:328, steady_calls:28, steady_team_samples:28, steady_min_observed_threads:4,
+    main_team_samples:300, main_min_observed_threads:2, main_amg_threads:2, threads:8 };
+  const acceleration = { cpu_calls:300, cpu_probe_native_calls:5, cpu_probe_min_threads:8, cpu_probe_team_samples:5 };
+  const transient = { native_amg, acceleration, cg_iterations:5892, cg_max_residual_W:2e-12, cpu_linear_s:152.3 };
+  const result = {
+    electrical:{ thermal_mesh:'quadtree', cg_iterations:808, cg_max_residual_W:3e-11, native_amg,
+      performance:{ trials:[{native_amg, acceleration, load_s:31.12, load_calls:350}] } },
+    nonlinear_log:{ transient },
+    mixed_mesh:{ active:false, reason:'金属化槽壁' },
+    auto_hybrid:{ windows:[{ backend:{thermal:{actual:'superlu'}} }] },
+  };
+  const report = completedSolverReport(result)!;
+  assert.match(report.backend, /四叉树.*CPU.*越限探测原生求解 5 次.*最低 8 线程/);
+  assert.match(report.detail[0], /稳态参考 AMGCL 28 次.*最低 4 线程.*主瞬态.*最低 2 线程.*AMGCL 2 线程.*300 次/);
+  assert.equal(report.detail[1], '稳态参考 CG 累计 808 次，最大残差 3.00e-11 W');
+  assert.equal(report.detail[2], '瞬态主步 CG 累计 5892 次，最大残差 2.00e-12 W');
+  assert.match(report.detail[3], /31.12 s.*350 次/);
+  assert.match(report.detail[4], /主步 CPU 线性求解 152.30 s/);
+  assert.doesNotMatch(JSON.stringify(report), /准备中|SuperLU|328 次|183.42 s/);
+  assert.equal((report.detail.join().match(/AMGCL 28 次/g) || []).length, 1);
+  // No aliasing between a completed report and a subsequent run.
+  transient.cg_iterations = 22;
+  assert.match(report.detail[2], /5892 次/);
+});
+
+test('mixed board diagnostics report heat and electrical methods without a quadtree label', () => {
+  const thermal = { actual:'pardiso', calls_by_backend:{amgx:2,pardiso:5} };
+  const board = { mixed_mesh:{active:true, backend:{thermal, electric:{actual:'superlu'}}} };
+  const report = completedSolverReport(board)!;
+  assert.match(report.backend, /整板混合网格.*热 · NVIDIA AMGX FP64 2 次、MKL PARDISO 5 次.*电 · SuperLU/);
+  assert.deepEqual(report.detail, []);
+  assert.equal(mixedRoute({ mixed_mesh:{...board.mixed_mesh,active:false} }), '');
+  assert.equal(completedSolverReport({auto_hybrid:{windows:[board]}}), null);
+  const mixed = { thermal_mesh:'mixed', actual_backend:'gpu', adaptive_solver:'amgx' };
+  assert.equal(progressGpuSolverLabel(mixed), 'NVIDIA AMGX FP64');
+  for (const adaptive_solver of ['superlu', 'pardiso', 'cg', 'pyamg', 'amgcl', 'cudss', 'amgx']) {
+    const label = adaptiveSolverLabel({...mixed, adaptive_solver});
+    assert.ok(label);
+    assert.doesNotMatch(label, /准备中|四叉树/);
+  }
+});
+
+test('mixed progress separates mesh counts and measured PCG teams from configuration', () => {
+  const run = {actual:'amgcl', calls:10, iterations:50, warm_starts:4,
+    amgcl:{team_source:'preconditioner', min_observed_threads:2, threads:8, team_samples:7}};
+  const report = completedSolverReport({mixed_mesh:{active:true, thermal_xy_tri:380, thermal_xy_quad:162,
+    geometry:{plated_slots:3}, backend:{thermal:run, electric:{actual:'superlu',calls:5}}}})!;
+  assert.match(report.detail[0], /三角形 380.*四边形 162.*槽壁 3/);
+  assert.match(report.detail[1], /CG 累计 50.*热启动 4.*最少 2 线程.*7 次采样/);
+  assert.doesNotMatch(report.detail.join(''), /8 线程/);
+  assert.doesNotMatch(report.detail[2], /CG|线程/);
+});
+
+test('direct, GPU and older solver snapshots do not acquire unmeasured transient work', () => {
+  const electrical = { thermal_mesh:'quadtree', cg_iterations:0, cg_max_residual_W:0 };
+  const direct = completedSolverReport({electrical:{ ...electrical, adaptive_mesh:{solver:'direct'} }})!;
+  assert.deepEqual(direct.detail, ['直接法']);
+  const gpu = completedSolverReport({electrical:{ ...electrical,
+    performance:{trials:[{acceleration:{gpu_calls:2,gpu_solver:'amgx'}}]} }})!;
+  assert.match(gpu.backend, /GPU.*NVIDIA AMGX/);
+  assert.deepEqual(gpu.detail, []);
+  assert.deepEqual(completedSolverReport({ electrical,
+    nonlinear_log:{transient:{acceleration:{gpu_calls:2,gpu_solver:'amgx'}}} }), gpu);
+  assert.equal(completedSolverReport({ electrical:{thermal_mesh:'quadtree'} }), null);
+  const old = completedSolverReport({ electrical:{thermal_mesh:'quadtree', cg_preconditioner:{method:'amg'}} })!;
+  assert.deepEqual(old.detail, ['CG + AMG（单线程）']);
+  assert.equal(completedSolverReport(null), null);
+});
 const quadtree = {
   mesh: 'quadtree', solver: 'cg', nodes: 655_627, nnz: 4_565_857,
   fixed_boundary: true, bordered: false, copper_variable: false,
@@ -1111,4 +1197,24 @@ test('GPU labels report the accepted solver and preserve CPU fallback', () => {
   assert.equal(result({ gpu_solver:'amgx', gpu_calls:1 }, { cpu_calls:1 }), 'GPU（NVIDIA AMGX FP64）+ CPU');
   assert.equal(result({ gpu_solver:'amgx', cpu_calls:1 }, { gpu_calls:1 }), 'GPU（cuDSS）+ CPU');
   assert.equal(result({ gpu_solver:'amgx', gpu_calls:1 }, { gpu_calls:1 }), 'GPU · NVIDIA AMGX FP64、cuDSS');
+});
+
+test('standalone cold diagnostics label actual electric cells without a thermal solve', () => {
+  const result = {mixed_mesh:{active:true,physics:'dc',electric_tri:226,electric_quad:144,
+    backend:{electric:{actual:'superlu',calls:1},thermal:{calls:0}}}};
+  const report = completedSolverReport(result);
+  assert.match(report.backend,/电 · SuperLU/i);
+  assert.doesNotMatch(report.backend,/热 ·/);
+  assert.match(report.detail.join(' '),/三角形 226.*四边形 144/);
+});
+
+test('Picard counts refer to accepted steps, never imputed from old totals', () => {
+  const old = { steps:109, iterations:300, max_iterations:3 };
+  assert.equal(picardStepLabel(old), '');
+  assert.equal(picardStepLabel({...old, picard_step_counts:{2:2,3:5}}), '');
+  assert.equal(picardStepLabel({steps:9, picard_step_counts:{2:2, 3:5, 4:1, 6:1}}),
+    '2 轮 2 步 · 3 轮 5 步 · 4 轮及以上 2 步');
+  const mixed = completedSolverReport({mixed_mesh:{active:true, backend:{
+    thermal:{actual:'superlu', factors:4, reuses:26, calls:30}}}});
+  assert.match(mixed.detail[0],/分解 4 次、复用 26 次/);
 });

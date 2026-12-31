@@ -3242,7 +3242,7 @@ dialog.cae-modal::backdrop {
 #electricalFields:has(#elNetwork option:only-child) #elNetInfo,
 #electricalFields:has(#elThermalMode option[value="board"]:checked) #elMeshHint,
 #electricalFields:not(:has(#selElAction option[value="ampacity"]:checked)) #elFixedRatioBox,
-#electricalFields:has(#selElAction option[value="dc"]:checked) :is(.el-thermal-mesh, #wrapElEventMode, #elFinePanel, #elRegionPanel, #elMeshHint, #elSolverRecommendation, #elSolverAdvanced),
+#electricalFields:has(#selElAction option[value="dc"]:checked) :is(.el-thermal-mesh:not(.dc-enabled), #wrapElEventMode, #elFinePanel, #elRegionPanel, #elMeshHint, #elSolverRecommendation, #elSolverAdvanced),
 .el-ports:not(:has(.el-pt-in)) #btnRunElPick,
 .el-ports:not(:has(.el-pt-in, #elPortHint:not(:empty))) #btnElClearPorts {
   display: none !important; /* App also sets visibility inline when restoring a project. */

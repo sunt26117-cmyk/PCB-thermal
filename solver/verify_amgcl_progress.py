@@ -234,6 +234,7 @@ def check_probe_scope():
         assert PicardStepper.probe_step(NS(_probe_step_inner=probe), None, 0., .01, 1.) == 'probe'
         check(main)
         progress.emit_now(**fallback)
+        check(fallback)  # an explicit null must reach the desktop without waiting for another probe
         try:
             PicardStepper.probe_step(NS(_probe_step_inner=failed), None, 0., .01, 1.)
         except RuntimeError as exc:

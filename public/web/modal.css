@@ -180,6 +180,13 @@ dialog#dlgProjectConfirm { width: min(430px, 94vw); }
 #dlgAutoHybrid .hp-controls label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 #dlgAutoHybrid .hp-controls select { width: auto; max-width: min(54vw, 32em); }
 #dlgAutoHybrid :is(.hp-coordinates, .hp-omissions) { margin: 0; }
+#dlgAutoHybrid .hp-zoom { display: flex; align-items: center; gap: 5px; margin-left: auto; }
+#dlgAutoHybrid .hp-zoom output { min-width: 7ch; text-align: center; font-variant-numeric: tabular-nums; }
+#dlgAutoHybrid .hp-zoom button { min-width: 28px; min-height: 26px; }
+#dlgAutoHybrid canvas { touch-action: none; cursor: default; user-select: none; }
+#dlgAutoHybrid canvas.zoomed { cursor: grab; }
+#dlgAutoHybrid canvas.panning { cursor: grabbing; }
+#dlgAutoHybrid canvas:focus-visible { outline: 2px solid #37d3bf; outline-offset: -2px; }
 @media (max-width: 800px) { #dlgHybrid .modal-content { grid-template-columns: minmax(0,1fr); } }
 @media (max-width: 420px) {
   #dlgHybrid .hp-bounds, #dlgHybrid .form-grid-3 { grid-template-columns: repeat(2,minmax(0,1fr)); }

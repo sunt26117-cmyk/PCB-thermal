@@ -9,9 +9,10 @@ import { bindDeviceGeometryEditor, powerModelLabel } from './device-geometry.js'
 import { boardThumbnail, createProjectLibrary } from './project-library.js';
 import { createProjectLibraryUI } from './project-library-ui.js';
 import { confirmAction, setupDialogs, selectPowerTab, renderCauerDiagram } from './modal.js';
-import { createMeshReview, decodeThermalMesh, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
+import { createMeshReview, decodeThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 import './electrical-panel.js';
-import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, autoTimeStepLabel, fmtResidualW,
+import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, autoTimeStepLabel,
+  completedSolverReport, directBudgetLabel, mixedRoute, picardStepLabel, progressCgLabel,
   actualTransientBackend, amgxHint, desktopHardwareLabel, effectiveSolverProject, gpuEnclosureHint, largeCpuHint,
   supportsSolverPolicy, solverRouteLabel,
   formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver, selectTransientBackend,
@@ -99,7 +100,7 @@ import {
   netCoarsenResultLabel,
   highLossCandidate,
   highLossResultLabel,
-  configureMeshReview,
+  configureMeshReview, standaloneElectricalView,
   bindStageArchiveOption,
   renderStageArchive,
   decodeElectricalMaps,
@@ -181,6 +182,16 @@ const BACKEND_REQ_LABELS = {
   cpu: '仅 CPU',
   gpu: '优先 NVIDIA GPU',
 };
+
+function requestedBackendLabel(prog) {
+  const key = prog?.requested_backend;
+  if (!key) return '';
+  if (prog.thermal_mesh === 'mixed') return ({
+    auto: 'CPU 自动', direct: '直接法', cg: '迭代法', amgcl: 'AMGCL',
+    mkl: 'MKL PARDISO', amgx: 'NVIDIA AMGX', cudss: 'cuDSS',
+  })[key] || key;
+  return BACKEND_REQ_LABELS[key] || key;
+}
 
 const MESH_SHORT_LABELS = {
   mixed: '整板混合网格 · ',
@@ -279,19 +290,21 @@ function buildHardwareText(prog, info, meshPhase) {
     if (prog.adaptive_solver === 'direct') {
       return `实际后端：CPU · 四叉树直接法 · ${cpuName}${cpuFallback} · ${memPart}${fb}`;
     }
-    const cg = prog.cg_iterations != null ? ` · CG ${prog.cg_iterations} 次` : '';
-    const residual = prog.cg_residual_W != null ? ` · 残差 ${fmtResidualW(prog.cg_residual_W)}` : '';
-    return `实际后端：CPU · 四叉树 ${solverTxt}${cpuFallback}${fb}${cg}${residual} · 实测 ${coresText} · ${memPart}`;
+    return [`实际后端：CPU · ${meshPrefix}${solverTxt}${cpuFallback}${fb}`,
+      progressCgLabel(prog), `实测 ${coresText}`, memPart].filter(Boolean).join(' · ');
   }
 
+  if (prog?.thermal_mesh === 'mixed' && !actual) return `整板混合网格 · 后端待确认 · ${memPart}`;
   return `实际后端：CPU · ${meshPrefix}${cpuName}${cpuFallback} · 配置 ${threads} 线程 · 实测 ${coresText} · ${memPart}`;
 }
 
 function detailedBackendLabel(prog, cpuName) {
   const gpu = progressGpuSolverLabel(prog);
-  if (gpu) return prog.actual_backend === 'mixed' ? `GPU（${gpu}）+ CPU` : `GPU · ${gpu}`;
+  const mesh = MESH_SHORT_LABELS[prog?.thermal_mesh] || '';
+  if (gpu) return mesh + (prog.actual_backend === 'mixed' ? `GPU（${gpu}）+ CPU` : `GPU · ${gpu}`);
   const adaptive = adaptiveSolverLabel(prog);
-  if (adaptive) return `CPU · 四叉树 ${adaptive}`;
+  if (adaptive) return `CPU · ${mesh}${adaptive}`;
+  if (prog?.thermal_mesh === 'mixed') return mesh + (prog.status ? '未记录后端' : '后端待确认');
   return prog?.actual_backend === 'cpu' ? `CPU · ${cpuName || '常规 CPU'}` : cpuName || '—';
 }
 
@@ -451,11 +464,8 @@ function renderSolveProgressPanel() {
         const tel = info?.telemetry;
         const cpu = tel?.cpu || {};
         const gpu = tel?.gpu || {};
-        const reqLabel = prog?.requested_backend
-          ? (BACKEND_REQ_LABELS[prog.requested_backend] || prog.requested_backend)
-          : '—';
+        const reqLabel = requestedBackendLabel(prog) || '—';
         const actLabel = meshPhase ? '尚未开始热求解' : detailedBackendLabel(prog, prog?.cpu_backend_label || info?.backend);
-        const adaptive = adaptiveSolverLabel(prog);
         const gpuDetail = gpu.available
           ? `${gpu.name}（整卡 ${gpu.util_pct ?? '—'}% · 显存 ${fmtGiBFromMiB(gpu.mem_used_mb)}/${fmtGiBFromMiB(gpu.mem_total_mb)} GB${gpu.temp_c != null ? ` · ${gpu.temp_c}°C` : ''}）`
           : `不可用（${gpu.reason || '无可用 NVIDIA NVML'}）`;
@@ -463,7 +473,9 @@ function renderSolveProgressPanel() {
           `请求后端：${reqLabel} · 实际后端：${actLabel}`,
           prog?.fallback_label ? `回退原因：${prog.fallback_label}` : null,
           prog?.amgcl_reason,
-          adaptive ? `自适应求解：${adaptive}${prog.adaptive_fallback ? ` · ${adaptiveFallbackLabel(prog)}` : ''} · CG 迭代 ${prog.cg_iterations ?? '—'} 次 · 残差 ${prog.cg_residual_W != null ? fmtResidualW(prog.cg_residual_W) : '待完成'} · 直接法估算 ${prog.direct_est_mb != null ? `${Number(prog.direct_est_mb).toFixed(1)} MB` : '—'} / 预算 ${prog.direct_budget_mb != null ? `${Number(prog.direct_budget_mb).toFixed(1)} MB` : '—'}` : null,
+          adaptiveFallbackLabel(prog),
+          progressCgLabel(prog),
+          directBudgetLabel(prog),
           `CPU：配置 ${cpu.configured_threads ?? '—'} 线程（上限） · 实测占用 ${cpu.cores_used == null ? '采样中' : `${Number(cpu.cores_used).toFixed(2)} 核`}`,
           `GPU 整卡遥测：${gpuDetail}`,
           `内存：求解进程 ${fmtMiB(info?.solver?.current)}（峰值 ${fmtMiB(info?.solver?.peak)}） · 主进程 ${fmtMiB(info?.launcher?.current)}`,
@@ -599,6 +611,7 @@ async function finalizeAndArchiveProgress(jobId, status, errorMsg = '') {
     const p = wp.latestProgress;
     const finalStatus = wp.cancelled ? 'cancelled' : status;
     archived = {
+      ...p,
       job_id: jobId,
       status: finalStatus,
       error: errorMsg || (finalStatus === 'cancelled' ? '用户已取消' : null),
@@ -615,7 +628,9 @@ async function finalizeAndArchiveProgress(jobId, status, errorMsg = '') {
       telemetry: wp.latestInfo?.telemetry || null,
     };
   }
-  if (archived) {
+  if (archived && wp === workProgress && wp?.jobId === jobId) {
+    if (status === 'done' && archived.status === 'done' && !wp.cancelled
+        && wp.revision === store.state.projectRevision) archived.solverReport = wp.solverReport;
     lastRunDiagnostics = archived;
     renderResultTabs();
   }
@@ -636,16 +651,15 @@ function renderRunArchiveCard() {
         return `<li class="sp-timeline-item ${cls}"><span>${icon} ${escapeHtml(ph.label || ph.id || '')}</span><span>${escapeHtml(dur)}</span></li>`;
       }).join('')}</ul>`
     : '';
-  const actTxt = detailedBackendLabel(arc, arc.cpu_backend_label);
-  const reqTxt = arc.requested_backend ? (BACKEND_REQ_LABELS[arc.requested_backend] || arc.requested_backend) : null;
+  const actTxt = arc.solverReport?.backend || detailedBackendLabel(arc, arc.cpu_backend_label);
+  const reqTxt = requestedBackendLabel(arc);
   const memTxt = window.__NATIVE_DESKTOP__ ? ` · 求解峰值 ${fmtMiB(arc.peak_solver_bytes)}` : '';
   const errTxt = arc.error ? `<div class="note-hint" style="color:var(--danger-text);margin-top:4px;">原因：${escapeHtml(arc.error)}</div>` : '';
   const fbTxt = (arc.fallback_label ? ` · 回退：${escapeHtml(arc.fallback_label)}` : '')
     + (arc.amgcl_reason ? ` · ${escapeHtml(arc.amgcl_reason)}` : '');
-  const adaptive = adaptiveSolverLabel(arc);
-  const adaptiveTxt = adaptive
-    ? `<br>自适应求解：${escapeHtml(adaptive)}${arc.adaptive_fallback ? ` · ${escapeHtml(adaptiveFallbackLabel(arc))}` : ''} · CG 迭代 ${arc.cg_iterations ?? '—'} 次 · 残差 ${escapeHtml(arc.cg_residual_W != null ? fmtResidualW(arc.cg_residual_W) : '待完成')} · 直接法估算 ${arc.direct_est_mb != null ? `${Number(arc.direct_est_mb).toFixed(1)} MB` : '—'} / 预算 ${arc.direct_budget_mb != null ? `${Number(arc.direct_budget_mb).toFixed(1)} MB` : '—'}`
-    : '';
+  const detail = arc.solverReport?.detail ?? [adaptiveFallbackLabel(arc), progressCgLabel(arc)];
+  const adaptiveTxt = [...detail, directBudgetLabel(arc)].filter(Boolean)
+    .map(line => `<br>${escapeHtml(line)}`).join('');
   return `
     <div class="sub-box sp-archive-box">
       <div class="sub-box-title">
@@ -983,7 +997,7 @@ function setupHybridPatch() {
     const native = !!window.__NATIVE_DESKTOP__;
     qualityControls[0].panel.hidden = !native || el?.enabled || project.ecu?.enabled ||
       !project.submodel?.enabled || project.submodel.smart_mesh !== true;
-    qualityControls[1].panel.hidden = !native || !(el?.enabled && el.action === 'coupled' && el.thermal_mode === 'smart');
+    qualityControls[1].panel.hidden = !native || !(el?.enabled && ['coupled', 'dc', 'ampacity'].includes(el.action) && el.thermal_mode === 'smart');
     const preview = board?.hybrid_sizes ?? board?.info?.hybrid_sizes;
     const submitted = hybridPreviewInputs.get(board);
     const current = submitted?.projectRevision === projectRevision && submitted.peak === hybridPeakCurrent(el);
@@ -1549,7 +1563,10 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     };
     await waitForSolveEngine(checkPending);
     if (coldStart) elPayload = buildElectricalPayload(p, action, portsOverride, selectedIndex);
-    const payload = buildSolverPayload({ electrical: elPayload });
+    const payload = buildSolverPayload({
+      electrical: elPayload,
+      ...automaticHybridRequest(p, elPayload, window.__NATIVE_DESKTOP__),
+    });
 
     // Ensure board preview exists and matches current geometry
     if (!store.state.board) {
@@ -1558,6 +1575,9 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
       store.setBoardPreview(prevData);
     }
 
+    if (payload.hybrid_primary && ['dc', 'ampacity'].includes(action)) {
+      startMeshReview(workProgress, p, elPayload);
+    }
     setWorkStage(labelMap[action] || '电学求解中');
     const res = await apiJson('/run', payload, { jobId });
     if (workProgress?.jobId !== jobId || workProgress.cancelled) throw Error('已取消');
@@ -1573,9 +1593,14 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     if (Array.isArray(res.notes) && res.notes.length && !elRes.notes) {
       elRes.notes = res.notes;
     }
+    if (action !== 'pick') {
+      workProgress.solverReport = completedSolverReport(res);
+      workProgress.solvedMixed = res.mixed_mesh?.active === true;
+      if (res.mixed_mesh) elRes.mixed_mesh = res.mixed_mesh;
+    }
     const decoded = decodeElectricalMaps(elRes);
     if (action === 'pick' && !decoded?.pixel_count) throw Error('未选中连通铜皮，请重新点选铜皮或过孔');
-    store.setElectricalRuntime(action, elRes, decoded);
+    store.setElectricalRuntime(action, elRes, decoded, res.auto_hybrid);
     renderElectricalPortsTable();
 
     if (action === 'pick') {
@@ -1731,7 +1756,7 @@ async function runSimulation() {
     const prevData = await previewSolverBoard();
     checkPendingSolve(jobId, p, revision);
     store.setBoardPreview(prevData);
-    if (reviewMesh) startMeshReview(workProgress, p, elPayload);
+    if (reviewMesh || (!elPayload && payload.hybrid_primary)) startMeshReview(workProgress, p, elPayload);
     workProgress.variableCopper = elPayload?.variable_copper_amg === true;
 
     setWorkStage(
@@ -1758,6 +1783,8 @@ async function runSimulation() {
     }
     if (ecu) modelInputs.ecu = ecuSummary(ecu);
     const artifacts = { copper: files.map((file) => file.name), outline: edge?.name, drill: drill?.name };
+    workProgress.solverReport = completedSolverReport(res);
+    workProgress.solvedMixed = res.mixed_mesh?.active === true;
     store.setResult(res, fieldData, summary, structuredClone({ ...modelInputs, artifacts }));
     if (res.electrical) {
       const elWithNotes = Array.isArray(res.notes) && res.notes.length && !res.electrical.notes
@@ -2296,6 +2323,7 @@ function cancelChangedMesh(wp) {
 
 function startMeshReview(wp, project, electrical) {
   const st = store.state;
+  wp.reviewAction = electrical?.action ?? 'thermal';
   const request = JSON.stringify(electrical);
   const current = () => wp === workProgress && !!wp.meshReview && !wp.cancelled
     && project === st.project && wp.revision === st.projectRevision;
@@ -2303,6 +2331,7 @@ function startMeshReview(wp, project, electrical) {
   // projectRevision. Rebuild the electrical request before resume and commit.
   wp.matchesRequest = () => {
     if (!current()) return false;
+    if (wp.reviewAction !== 'coupled') return true;
     try {
       const rebuilt = coupledElectricalPayload(project);
       configureMeshReview(project, rebuilt, true, stageArchiveOption.selected());
@@ -2317,24 +2346,26 @@ function startMeshReview(wp, project, electrical) {
     if (payload && !wp.liveOverlay) wp.liveOverlay = preparedMeshOverlay(payload);
     syncThermalMesh(st);
     const mesh = st.thermalMeshOverlay;
-    if (version.paused && mesh && !version.shown) {
+    const cold = payload?.physics === 'dc';
+    if ((version.paused || payload?.mesh === 'mixed') && mesh && !version.shown && !wp.meshToggled) {
       version.shown = true;
-      st.showThermalMesh = true;
+      wp.showMesh = st.showThermalMesh = true;
       $('chkThermalMesh').checked = true;
     }
-    const label = { mixed: '整板混合网格', quadtree: '四叉树', full_fine: '整板精算', board: '规则整板' }[payload?.mesh];
+    const label = { mixed: cold ? '整板混合电网格' : '整板混合网格', quadtree: '四叉树', full_fine: '整板精算', board: '规则整板' }[payload?.mesh];
     const protection = highLossResultLabel(payload?.protect_high_loss);
     const info = $('meshReviewInfo');
     info.hidden = false;
     info.textContent = [
       version.error,
       label && `本次网格 · ${label}`,
-      Number.isInteger(payload?.nodes) && `${payload.nodes.toLocaleString()} 个热节点`,
+      Number.isInteger(payload?.nodes) && `${payload.nodes.toLocaleString()} 个${cold ? '电' : '热'}节点`,
       protection && `高铜耗保护${protection}`,
       version.reading ? '正在读取网格…' : mesh
-        ? `${mesh.count.toLocaleString()} 个平面格 · 滚轮缩放，拖动平移`
+        ? `${mesh.count.toLocaleString()} 个${cold ? '电单元（各层合计）' : '平面格'} · 滚轮缩放，拖动平移`
+        : mixedOverlayTooLarge(wp.liveOverlay) ? $('thermalMeshToggle').title
         : payload?.reason || '网格预览暂不可用，请检查网格规模与可用内存。',
-      version.paused ? '检查后可继续或停止' : mesh ? '在 2D 勾选「显示求解网格」查看' : '',
+      version.paused ? '检查后可继续或停止' : mesh ? '可在 2D 用「求解网格」切换显示' : '',
     ].filter(Boolean).join(' · ');
     const button = $('continueThermalSolve');
     button.hidden = !version.paused;
@@ -2361,7 +2392,7 @@ function startMeshReview(wp, project, electrical) {
 
 function endMeshReview(wp) {
   wp.meshReview = null;
-  stageArchiveOption.clear();
+  if (wp.reviewAction === 'coupled') stageArchiveOption.clear();
   const st = store.state;
   st.meshInspecting = false;
   for (const el of wp.locked) el.inert = false;
@@ -2371,6 +2402,12 @@ function endMeshReview(wp) {
   $('continueThermalSolve').hidden = true;
   syncElectricalForm();
   syncThermalMesh(st);
+  // Very short DC jobs may finish before the first desktop status poll.
+  // Use only the matching accepted result. Never redisplay a rejected mesh.
+  if (wp.solvedMixed && !wp.cancelled && wp.revision === st.projectRevision
+      && st.thermalMeshOverlay?.encoding === 'mixed_xy') {
+    st.showThermalMesh = $('chkThermalMesh').checked = !wp.meshToggled || wp.showMesh;
+  }
   editor2d.render(st);
 }
 
@@ -2397,7 +2434,9 @@ function syncThermalMesh(st) {
   toggle.checked = st.showThermalMesh;
   const availability = solverProbeAvailability(st.project, window.__NATIVE_DESKTOP__);
   toggle.dataset.generate = String(!live && !st.busy && !raw && !reason && !availability);
-  const hint = raw ? '网格数据与当前板框不匹配，请重新计算。' : reason ||
+  const hint = mixedOverlayTooLarge(raw)
+    ? '主图预览的节点或单元总数超过 100 万显示上限。此限制只影响绘图，求解状态请看诊断。'
+    : raw ? '网格数据与当前板框不匹配，请重新计算。' : reason ||
     (st.busy ? '正在计算，请稍候。' : availability || '点击生成本次电热网格预览，保留当前求解设置。');
   $('thermalMeshToggle').title = mesh
     ? label + ' · ' + mesh.count.toLocaleString() + ' 个平面格，放大查看边界' : hint;
@@ -2501,21 +2540,16 @@ function syncSolverRecommendation() {
 
   const result = rt.data;
   const thermal = result && ['coupled', 'ampacity'].includes(rt.action);
-  const backend = thermal ? mixedRoute(result) || actualTransientBackend(result) : '';
-  const adaptive = thermal && result.thermal_mesh === 'quadtree' && !backend.startsWith('GPU · ') ? adaptiveResultSolver(result) : '';
+  const transient = rt.action === 'coupled' && !rt.stale ? store.state.result.data?.nonlinear_log?.transient : null;
+  const backend = thermal ? mixedRoute(result) || actualTransientBackend(result, transient) : '';
+  const adaptive = thermal && result.thermal_mesh === 'quadtree' && !backend.startsWith('GPU · ')
+    ? adaptiveResultSolver(result, transient) : '';
   const route = [backend || (adaptive ? 'CPU' : ''), adaptive].filter(Boolean).join(' · ');
   const actual = $('elSolverActual');
   actual.title = thermal ? solverRouteLabel(result.adaptive_mesh?.auto_plan) : '';
   actual.textContent = route ? `${rt.stale ? '上次求解（已过期）' : '实际求解'} · ${route}` :
     thermal && result.thermal_mesh && project.runMode === 'steady' && !rt.stale ? '实际求解 · CPU 稳态热求解' : '';
   actual.hidden = !actual.textContent;
-}
-
-function mixedRoute(result) {
-  const stats = result?.mixed_mesh?.backend;
-  if (!stats?.thermal?.actual) return '';
-  return [`热 · ${stats.thermal.actual}`, stats.electric?.actual && `电 · ${stats.electric.actual}`]
-    .filter(Boolean).join(' / ');
 }
 
 function applySolverRecommendation(suggestion) {
@@ -2677,7 +2711,13 @@ function syncElectricalForm() {
     option.disabled = true;
     meshSelect.prepend(option);
   } else if (mode !== 'legacy') legacy?.remove();
-  meshSelect.value = mode;
+  const cold = el.action === 'dc' && !!window.__NATIVE_DESKTOP__;
+  meshSelect.parentElement.classList.toggle('dc-enabled', cold);
+  meshSelect.labels[0].textContent = cold ? '直流电网格' : '电热网格';
+  for (const option of meshSelect.options) {
+    option.hidden = cold && !['smart', 'board'].includes(option.value);
+  }
+  meshSelect.value = cold && mode !== 'smart' ? 'board' : mode;
   $('elMeshReviewPanel').hidden = !window.__NATIVE_DESKTOP__ || !['smart', 'region'].includes(mode)
     || !['pulse', 'steady'].includes(p.runMode) || el.action !== 'coupled';
   $('elAutoContinueMesh').checked = el.pause_after_mesh !== true;
@@ -4051,7 +4091,17 @@ function renderAllViews(options) {
   const elMaps = st.electricalRuntime.decodedMaps;
   const hasJ = Boolean(elMaps?.J_A_mm2);
   const hasDrop = Boolean(elMaps?.drop_mV);
+  const standalone = standaloneElectricalView(st);
+  const noField = standalone && !hasJ && !hasDrop;
+  $('chkShowHeat2D').disabled = noField;
+  $('chkShowHeat2D').checked = !noField && st.view.showThermalOverlay;
+  $('chkShowHeat2D').parentElement.title = noField ? '本次没有主图云图。试算温度可在「查看混合网格」中核对。' : '';
   if (overlaySel) {
+    overlaySel.disabled = noField;
+    overlaySel.querySelector('option[value="temperature"]').disabled = standalone;
+    if (standalone && !noField && !elMaps?.[st.view.fieldOverlayMode]) {
+      st.view.fieldOverlayMode = hasJ ? 'J_A_mm2' : 'drop_mV';
+    }
     const optJ = overlaySel.querySelector('option[value="J_A_mm2"]');
     const optD = overlaySel.querySelector('option[value="drop_mV"]');
     if (optJ) optJ.disabled = !hasJ;
@@ -4059,13 +4109,14 @@ function renderAllViews(options) {
     if ((st.view.fieldOverlayMode === 'J_A_mm2' && !hasJ) || (st.view.fieldOverlayMode === 'drop_mV' && !hasDrop)) {
       st.view.fieldOverlayMode = 'temperature';
     }
-    overlaySel.value = st.view.fieldOverlayMode || 'temperature';
+    overlaySel.value = noField ? '' : st.view.fieldOverlayMode || 'temperature';
   }
   if ($('btnExportElCsv')) {
     $('btnExportElCsv').style.display = st.electricalRuntime.data && !st.electricalRuntime.stale ? 'inline-flex' : 'none';
   }
 
   const activeMode = st.view.fieldOverlayMode || 'temperature';
+  $('colorbarUnit').closest('.colorbar-rail').style.visibility = noField ? 'hidden' : '';
   syncLockedColorbar(st, activeMode);
   const width = st.board?.w ?? st.project.w;
   const height = st.board?.h ?? st.project.h;
@@ -4086,7 +4137,7 @@ function renderAllViews(options) {
   } else if (st.view.scaleMode === 'locked') {
     minVal = st.view.lockMinC;
     maxVal = st.view.lockMaxC;
-  } else if (res.fieldData && res.data?.fields_meta) {
+  } else if (!standalone && res.fieldData && res.data?.fields_meta) {
       const scope = st.view.scaleMode === 'layer' ? st.view.activeLayer : 'all';
       const momentArg = st.view.scaleMode === 'timeline' ? 'timeline' : st.view.momentIdx;
       const b = computeFieldBounds(
@@ -4146,20 +4197,32 @@ function renderKpiStrip() {
   const dotEl = $('kpiStatusDot');
   const boardDeltaEl = $('kpiMaxBoardDelta');
   const tjDeltaEl = $('kpiMaxTjDelta');
-  if (!res.data) {
-    $('kpiMaxBoard').textContent = '—';
-    $('kpiMaxTj').textContent = '—';
-    $('kpiTotalP').textContent = `${st.project.sources.reduce((s, r) => s + Number(r[6] || 0), 0).toFixed(2)} W`;
-    $('kpiMargin').textContent = '—';
+  const standalone = standaloneElectricalView(st);
+  if (!res.data || standalone) {
+    // The last thermal solve remains available for comparison. Do not give
+    // an independent DC or search result its temperatures or pass verdict.
+    for (const id of ['kpiMaxBoard', 'kpiMaxTj', 'kpiMargin', 'kpiBalance', 'kpiStatus']) {
+      $(id).textContent = '—';
+      $(id).title = '';
+    }
     $('kpiMargin').className = 'kpi-val';
-    $('kpiBalance').textContent = '—';
-    $('kpiStatus').textContent = '待仿真';
+    const rt = st.electricalRuntime;
+    const watts = standalone ? (rt.action === 'dc' ? rt.data.copper_W : null)
+      : st.project.sources.reduce((s, r) => s + Number(r[6] || 0), 0);
+    $('kpiTotalP').textContent = Number.isFinite(watts) ? `${watts.toFixed(standalone ? 4 : 2)} W` : '—';
+    $('kpiTotalP').title = standalone && rt.action === 'dc' ? '当前冷态直流铜耗' : '';
+    const amp = rt.data?.ampacity;
+    const current = amp?.status === 'bracketed' && Number.isFinite(amp.allowable_A)
+      ? ` · ${amp.fixed_ratio ? '首路 ' : ''}${amp.allowable_A.toFixed(2)} A` : '';
+    const label = rt.action === 'dc' ? '冷态直流' : `载流反推${current}`;
+    $('kpiStatus').textContent = standalone ? label + (rt.stale ? ' · 已过期' : '') : '待仿真';
     $('kpiStatus').className = '';
     if (dotEl) dotEl.className = 'kpi-status-dot';
     if (boardDeltaEl) boardDeltaEl.hidden = true;
     if (tjDeltaEl) tjDeltaEl.hidden = true;
     return;
   }
+  $('kpiTotalP').title = '';
 
   const amb = res.snapshotAmbient;
   const meta = res.data.fields_meta;
@@ -4474,8 +4537,10 @@ function renderResultTabs() {
     function transientRow(label, log) {
       if (!log) return '';
       const clock = autoTimeStepLabel(log);
+      const distribution = picardStepLabel(log);
       return `<div class="mono" style="font-size:11.5px;line-height:1.7;">
         ${label}瞬态 Picard · ${log.steps} 个内部步 · 共 ${log.iterations} 轮 · 单步最多 ${log.max_iterations} 轮<br>
+        ${distribution ? `已接受步 · ${escapeHtml(distribution)}<br>` : ''}
         ${clock ? `自动时间步 · ${escapeHtml(clock)}<br>` : ''}
         最大末轮 ΔT ${log.max_dT_K.toPrecision(4)} K · ΔP ${log.max_dP_pct.toPrecision(4)}% · 收支误差 ${log.max_balance_W.toExponential(2)} W<br>
         峰值 ${log.peak_C.toFixed(2)} °C（${log.peak_time_s.toPrecision(5)} s）· 二分重试 ${log.subdivisions} 次 · 矩阵分解 ${log.factorizations} 次
@@ -4886,9 +4951,9 @@ function renderElectricalResults() {
   const { current: peakViaCurrent, density: peakViaDensity } = viaPeaks(sortedVias);
   const slots = platedSlotTable(el);
   const peakVia = peakViaCurrent || el.via_top10?.[0];
-  const actualBackend = mixedRoute(el) || actualTransientBackend(el);
-  const clock = rt.action === 'coupled' && !st.result.stale
-    ? autoTimeStepLabel(st.result.data?.nonlinear_log?.transient) : '';
+  const transient = rt.action === 'coupled' && !st.result.stale ? st.result.data?.nonlinear_log?.transient : null;
+  const actualBackend = mixedRoute(el) || actualTransientBackend(el, transient);
+  const clock = autoTimeStepLabel(transient);
   const sourceEdge = sourceEdgeResultLabel(el.adaptive_mesh?.source_edge_detail);
   const sourcePatch = sourcePatchResultLabel(el.adaptive_mesh?.source_patch_detail);
   const coarsen = netCoarsenResultLabel(el.adaptive_mesh?.net_coarsen);
@@ -4927,7 +4992,7 @@ function renderElectricalResults() {
     sourcePatch ? { label: '热源局部重采样', val: sourcePatch } : null,
     coarsen ? { label: '远处铜边网格', val: coarsen } : null,
     el.thermal_mesh === 'quadtree' && !actualBackend.startsWith('GPU · ')
-      ? { label: '自适应线性求解', val: adaptiveResultSolver(el) }
+      ? { label: '自适应线性求解', val: adaptiveResultSolver(el, transient) }
       : null,
     el.peak_C != null
       ? {
@@ -7449,7 +7514,10 @@ function bindEvents() {
       return;
     }
     store.state.showThermalMesh = event.target.checked = requested;
-    if (workProgress?.meshReview) workProgress.showMesh = store.state.showThermalMesh;
+    if (workProgress?.meshReview) {
+      workProgress.meshToggled = true;
+      workProgress.showMesh = requested;
+    }
     editor2d.render(store.state);
     if (requested) showToast($('thermalMeshToggle').title);
   };
@@ -8017,8 +8085,10 @@ function init() {
         $('dlgHeatsink').showModal();
       } else heatsinkDraft = null;
     }
-    if (channel === 'project-loaded') stageArchiveOption.clear();
-    else if (channel === 'geometry') stageArchiveOption.selected();
+    if (channel === 'project-loaded') {
+      lastRunDiagnostics = null;
+      stageArchiveOption.clear();
+    } else if (channel === 'geometry') stageArchiveOption.selected();
     if (channel === 'board' || channel === 'result-cleared') renderLayerStrip();
     if (channel === 'board' || (channel === 'result-cleared' && !state.board)) syncViaDiameters(state);
     if (workProgress?.meshReview && workProgress.revision !== state.projectRevision) cancelChangedMesh(workProgress);

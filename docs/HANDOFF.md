@@ -1,6 +1,8 @@
 # PCB Thermal 桌面版 · 本地开发交接清单
 
-## 最新源码交接清单
+> 接手先看 [最新工程清单](solver-current-status.md)、[算法与架构](solver-algorithms.md) 和 [模块索引与验收记录](desktop-index.md)。下文保留历次交付记录，版本以各条标注为准。
+
+## 历次源码交接
 
 接手时先核对 `git status -sb` 和 `git log -3 --oneline`，以当时的工作区和当前提交为准。
 

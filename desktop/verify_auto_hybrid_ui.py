@@ -1,4 +1,4 @@
-"""Exercise automatic thermal and electrothermal hybrid meshes in the native desktop UI."""
+"""Exercise thermal, coupled, cold DC and ampacity hybrid meshes in the native desktop UI."""
 import argparse
 import json
 import os
@@ -33,36 +33,39 @@ def project(coupled):
                 probes=[], pads=[], vias=[], packages=[], runMode='steady', mode='load',
                 submodel=dict(enabled=True, smart_mesh=True, fine_cell_mm=.4),
                 electrical=dict(enabled=coupled, action='coupled', thermal_mode='smart', current_A=4,
+                                search=dict(max_A=6, tolerance_A=.5, max_trials=6),
                                 pixel_mm=.1, cell_mm=.2, ports=ports))
+
+
+def reveal(page, mode, section):
+    page.locator(f'[data-solve-mode={mode}]').click()
+    page.locator(f'[data-rail={section}]').click()
+    details = page.locator(f'details[data-nav-group={section}]')
+    if details.get_attribute('open') is None:
+        details.locator('summary').first.click()
 
 
 def select_quality(page, coupled):
     thermal = page.locator('#selSubHybridQuality')
     electrical = page.locator('#selElHybridQuality')
 
-    def reveal(mode, section):
-        page.locator(f'[data-solve-mode={mode}]').click()
-        page.locator(f'[data-rail={section}]').click()
-        details = page.locator(f'details[data-nav-group={section}]')
-        if details.get_attribute('open') is None:
-            details.locator('summary').first.click()
-
-    reveal('thermal', 'solve')
+    reveal(page, 'thermal', 'solve')
     assert thermal.input_value() == 'balanced'
     assert '最小方格步长 / 三角短边目标' in page.locator('#subHybridQualityHint').inner_text()
     assert all(' / ' in option for option in thermal.locator('option').all_text_contents())
     thermal.select_option('fast')
     page.locator('#selSubMixedBackend').select_option('direct')
-    reveal('coupled', 'electrical')
+    reveal(page, 'coupled', 'electrical')
+    page.locator('#elThermalMode').select_option('smart')
     assert electrical.input_value() == 'fast'
     assert page.locator('#selElMixedBackend').input_value() == 'direct'
     if coupled:
         electrical.select_option('fine')
-        reveal('thermal', 'solve')
+        reveal(page, 'thermal', 'solve')
         assert thermal.input_value() == 'fine'
-        reveal('coupled', 'electrical')
+        reveal(page, 'coupled', 'electrical')
     else:
-        reveal('thermal', 'solve')
+        reveal(page, 'thermal', 'solve')
 
     preset = 'fine' if coupled else 'fast'
     page.locator('#btnProjectMenu').click()
@@ -72,6 +75,102 @@ def select_quality(page, coupled):
     assert saved['hybrid_quality'] == preset
     assert saved['mixed_backend'] == 'direct' and saved['hybrid_primary']
     return preset
+
+
+def check_board_mesh(page, out, action, window):
+    """Check the completed solve's own geometry and its visible 2D strokes."""
+    mesh = window['electric' if action == 'dc' else 'thermal']
+    count = len(mesh['tri']) + len(mesh['quad'])
+    assert mesh['tri'] and mesh['quad']
+    label = {'dc': '冷态直流', 'ampacity': '载流反推'}.get(action, '整板混合网格')
+    title = page.locator('#thermalMeshToggle').get_attribute('title')
+    assert label in title and f'{count} 个平面格' in title.replace(',', ''), (title, count)
+    toggle, canvas = page.locator('#chkThermalMesh'), page.locator('#canvas2d')
+    assert toggle.is_checked(), f'{action}: mesh was not shown on completion'
+    assert canvas.is_visible()
+    toggle.uncheck()
+    hidden = canvas.evaluate('el => el.toDataURL()')
+    toggle.check()
+    assert canvas.evaluate('el => el.toDataURL()') != hidden, f'{action}: mesh has no visible edges'
+    page.screenshot(path=out / f'{action}-board.png')
+
+
+def standalone(page, out, action, preset, previous):
+    """Run from the electrical sidebar without reopening or editing the coupled project."""
+    cold = action == 'dc'
+    reveal(page, action, 'electrical')
+    assert page.locator('#selElAction').input_value() == action
+    mesh = page.locator('#elThermalMode')
+    assert mesh.is_visible() and mesh.input_value() == 'smart'
+    quality = page.locator('#selElHybridQuality')
+    assert quality.is_visible() and quality.input_value() == preset
+    with page.expect_response('**/api/solve/run') as pending:
+        page.locator('#btnRunElDc' if cold else '#btnRunElAmpacity').click()
+    response = pending.value
+    assert response.ok, response.text()
+    payload = response.request.post_data_json
+    assert payload['electrical']['action'] == action
+    assert payload['hybrid_primary'] and payload['auto_hybrid'] and payload['hybrid_quality'] == preset
+    frame = response.body()
+    end = 4 + int.from_bytes(frame[:4], 'little')
+    assert end == len(frame), 'Standalone electrical solve leaked a packed board temperature field'
+    result = json.loads(frame[4:end])
+    mixed = result['mixed_mesh']
+    assert mixed['active'] and mixed['backend']['requested'] == 'direct', mixed
+    assert result['electrical']['mixed_mesh'] == mixed
+    automatic = result['auto_hybrid']
+    assert automatic['active'] and automatic['scope'] == 'board'
+    window, = automatic['windows']
+    assert window['scope'] == 'board' and window['quality']['preset'] == preset
+
+    label = '冷态直流' if cold else '载流反推'
+    page.locator('#autoHybridSummary').filter(has_text=label).wait_for(state='visible')
+    assert label in page.locator('#kpiStatus').inner_text()
+    for metric in ('MaxBoard', 'MaxTj', 'Margin', 'Balance'):
+        assert page.locator(f'#kpi{metric}').inner_text() == '—'
+    watts = f"{result['electrical']['copper_W']:.4f} W" if cold else '—'
+    assert page.locator('#kpiTotalP').inner_text() == watts
+    overlay = page.locator('#selFieldOverlayMode')
+    assert overlay.locator('option[value="temperature"]').is_disabled()
+    if cold:
+        assert overlay.input_value() == 'J_A_mm2'
+    else:
+        heat = page.locator('#chkShowHeat2D')
+        assert heat.is_disabled() and not heat.is_checked()
+        assert overlay.is_disabled() and page.locator('#colorbarUnit').is_hidden()
+    page.locator('#canvas2d').hover()
+    readout = page.locator('#hoverBadge2D').inner_text()
+    assert ' mm' in readout and '°C' not in readout, readout
+    assert ('J =' in readout) == cold, readout
+    check_board_mesh(page, out, action, window)
+    page.locator('#btnAutoHybrid').click()
+    dialog = page.locator('#dlgAutoHybrid')
+    text = dialog.locator('.hp-report').inner_text()
+    assert '本次整板最高温度' not in dialog.locator('.hp-board-peak').inner_text()
+    if cold:
+        assert 'thermal' not in window and '整板峰温' not in text
+        assert label in text and f"{len(window['electric']['xy'])} 电节点" in text
+        modes = ['voltage', 'electricMesh']
+    else:
+        assert payload['electrical']['thermal_mode'] == 'smart'
+        trials = result['electrical']['ampacity']['trials']
+        last = next(t for t in reversed(trials) if t['resolved'])
+        assert window['sample_current_A'] == last['current_A'] == 6
+        assert 'electric' not in window and '载流反推试算场' in text and '首路 6 A' in text
+        assert window['thermal']['temperature_C'] != previous['thermal']['temperature_C']
+        assert abs(window['peak_C']-last['board_peak_C']) < 1.e-8
+        assert f"{window['peak_C']:.3f} °C" in text
+        modes = ['temperature', 'thermalMesh']
+    view, canvas = dialog.locator('[name=view]'), dialog.locator('canvas')
+    assert view.locator('option').evaluate_all('options => options.map(o => o.value)') == modes
+    assert canvas.evaluate('el => el.width > 100 && el.height > 100')
+    view.select_option(modes[0])
+    field = canvas.evaluate('el => el.toDataURL()')
+    view.select_option(modes[1])
+    assert canvas.evaluate('el => el.toDataURL()') != field
+    dialog.screenshot(path=out / f'{action}.png')
+    dialog.locator('.modal-dismiss').click()
+    print(f'PASS automatic {action} hybrid mesh', flush=True)
 
 
 def exercise(page, out, coupled):
@@ -98,12 +197,13 @@ def exercise(page, out, coupled):
     assert result['mixed_mesh']['active'], result['mixed_mesh']
     assert result['mixed_mesh']['heat_flow']['phase'] == 'steady'
     assert result['mixed_mesh']['backend']['requested'] == 'direct'
-    page.wait_for_function("document.querySelector('#thermalMeshToggle').title.includes('整板混合网格')")
-    page.locator('#chkThermalMesh').evaluate("el => { if (!el.checked) el.click(); }")
+    page.locator('#btnAutoHybrid').wait_for(state='visible')
     automatic = result['auto_hybrid']
     assert automatic['scope'] == 'board'
     assert automatic['active'], automatic.get('reason')
     assert all(window['quality']['preset'] == preset for window in automatic['windows'])
+    assert '°C' in page.locator('#kpiMaxBoard').inner_text()
+    check_board_mesh(page, out, 'coupled' if coupled else 'thermal', automatic['windows'][0])
 
     page.locator('#btnAutoHybrid').click()
     dialog = page.locator('#dlgAutoHybrid')
@@ -135,6 +235,10 @@ def exercise(page, out, coupled):
     assert len(drawings) == len(modes)
     dialog.screenshot(path=out / ('coupled.png' if coupled else 'thermal.png'))
     dialog.locator('.modal-dismiss').click()
+    if coupled:
+        # Keep the original thermal result alive across both independent solves.
+        for action in ('dc', 'ampacity'):
+            standalone(page, out, action, preset, automatic['windows'][0])
     page.locator('#inCellMm').evaluate("el => { el.value = '1'; el.dispatchEvent(new Event('change', { bubbles:true })); }")
     assert page.locator('#autoHybridResult').is_hidden()
 
@@ -149,12 +253,13 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw, tempfile.TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root):
         options = {'executable_path': args.browser} if args.browser else {'channel': 'msedge'}
-        browser = pw.chromium.launch(headless=True, args=['--enable-unsafe-swiftshader', '--use-angle=swiftshader'],
+        browser = pw.chromium.launch(headless=True, args=['--enable-unsafe-swiftshader', '--use-angle=swiftshader',
+                                                         '--disable-gpu-compositing'],
                                     **options)
         server, port, _ = start_server()
         try:
             for coupled in (False, True):
-                page = browser.new_page(viewport={'width': 1440, 'height': 1000})
+                page = browser.new_page(viewport={'width': 1440, 'height': 1000}, reduced_motion='reduce')
                 page.set_default_timeout(120000)
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))

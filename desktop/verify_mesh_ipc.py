@@ -21,18 +21,22 @@ def worker_protocol():
         return {'done': True}
 
     runtime._engine = SimpleNamespace(run=run)
+    runtime._submodel = SimpleNamespace(run_submodel_ui=lambda data: run(data, False))
     pipe, resume = Mock(), Mock()
     pipe.recv.side_effect = [('a', 'run', b'{"pauses":[false,true,true]}'),
-                             ('b', 'run', b'{"pauses":[]}'), EOFError()]
+                             ('b', 'run', b'{"pauses":[]}'),
+                             ('c', 'submodel', b'{"pauses":[false]}'), EOFError()]
     resume.recv.side_effect = [('a', 'second'), ('a', 'second')]
     with patch.object(app, '_SolverRuntime', return_value=runtime), \
-            patch.object(app.secrets, 'token_hex', side_effect=['first', 'second', 'third']):
+            patch.object(app.secrets, 'token_hex', side_effect=['first', 'second', 'third', 'fourth']):
         app._solver_child(pipe, resume)
     messages = [call.args[0] for call in pipe.send.call_args_list]
-    assert [m[0] for m in messages] == ['mesh', 'mesh', 'mesh', 'error', 'result']
+    assert [m[0] for m in messages] == ['mesh', 'mesh', 'mesh', 'error', 'result', 'mesh', 'result']
     assert [m[2][:2] for m in messages[:3]] == [('first', False), ('second', True), ('third', True)]
     assert resume.recv.call_count == 2
-    assert messages[-1][1] == 'b' and json.loads(messages[-1][2][0]) == {'done': True}
+    assert messages[4][1] == 'b' and json.loads(messages[4][2][0]) == {'done': True}
+    assert messages[5] == ('mesh', 'c', ('fourth', False, {'overlay': overlay}))
+    assert messages[6][1] == 'c' and json.loads(messages[6][2][0]) == {'done': True}
     assert not progress.mesh_active()
     pipe.close.assert_called_once()
     resume.close.assert_called_once()
@@ -67,12 +71,24 @@ def parent_protocol():
         runtime._resume_writer.send.assert_called_once_with(('job', 'two'))
         yield 'result', 'job', (b'{}', None)
 
+    def pure_thermal():
+        yield 'mesh', 'thermal', ('board', False, payload)
+        view = runtime.status_snapshot()['progress']
+        assert view['action'] == 'submodel' and view['mesh_ready'] and not view['mesh_paused']
+        assert runtime.take_mesh('thermal', 'board') == dict(
+            job_id='thermal', mesh_id='board', paused=False, payload=payload)
+        assert not runtime.resume_mesh('thermal', 'board')
+        yield 'result', 'thermal', (b'{}', None)
+
     runtime.pipe.recv.side_effect = messages()
     with patch.object(app, 'working_set_bytes', return_value=None):
         assert runtime.dispatch('run', b'{}', 'job') == (b'{}', None)
         assert runtime.take_mesh('job', 'two') is None and not runtime.resume_mesh('job', 'two')
         view = runtime.status_snapshot('job')
         assert view['progress'] is None and 'overlay' not in json.dumps(view['last_run'])
+        runtime.pipe.recv.side_effect = pure_thermal()
+        assert runtime.dispatch('submodel', b'{}', 'thermal') == (b'{}', None)
+        runtime._resume_writer.send.assert_called_once_with(('job', 'two'))
         runtime.active = 'next'
         runtime.jobs['next'] = False
         runtime._active_progress = app._new_active_progress('next', 'run', 'CPU')

@@ -545,13 +545,14 @@ class _SolverRuntime:
                         from electrical.coupling import probe_solver
                         with self._progress.task_scope("recommend", "初算电流与热网格"):
                             value = probe_solver(payload)
-                    elif action == "submodel":
-                        value = self._submodel.run_submodel_ui(payload)
                     elif action == "preview":
                         value = self._engine.run(payload, True)
-                    elif action == "run":
+                    elif action in ("run", "submodel"):
                         with self._progress.mesh_scope(mesh_emit):
-                            value = self._engine.run(payload, False)
+                            if action == "submodel":
+                                value = self._submodel.run_submodel_ui(payload)
+                            else:
+                                value = self._engine.run(payload, False)
                     else:
                         raise ValueError(f"Unsupported solver action: {action}")
 
@@ -802,7 +803,7 @@ class _ProcessRuntime:
                             if os.environ.get("PCB_THERMAL_DEBUG") == "1":
                                 print(f"[progress] ignored stale worker message for {msg_job}: {kind}", file=sys.stderr)
                             continue
-                        if kind == 'mesh' and action == 'run':
+                        if kind == 'mesh' and action in ('run', 'submodel'):
                             with self.state:
                                 active = self._active_progress
                                 if (active is not None and active['job_id'] == job

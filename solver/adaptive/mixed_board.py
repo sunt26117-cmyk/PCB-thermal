@@ -29,12 +29,50 @@ from .hybrid_patch import Patch, _box
 from .hybrid_quality import compact_arcs, compact_rims, triangle_quality
 
 
+def _local_metal(metal, x0, y0):
+    """Undo zero-area retracing introduced by the artwork-origin subtraction."""
+    local = translate(metal, -x0, -y0)
+    if local.is_empty:
+        return local
+    # A dark/clear boundary at x and x+one ULP can leave a spurious
+    # enclosed zero-width rectangle. Never fill a through slit, snap two
+    # islands together or discard an opening just because it is sub-grid.
+    ulp = 8*np.spacing(max(1., *map(abs, metal.bounds)))
+    parts = s.get_parts(local)
+    rings, parent = s.get_rings(parts, return_index=True)
+    xy = s.bounds(rings)
+    narrow = np.min(xy[:, 2:]-xy[:, :2], axis=1) <= ulp
+    narrow[np.unique(parent, return_index=True)[1]] = False  # exteriors
+    if narrow.any():
+        for i in np.unique(parent[narrow]):
+            keep = rings[(parent == i) & ~narrow]
+            parts[i] = s.Polygon(keep[0], keep[1:])
+        local = s.MultiPolygon(parts)
+    if local.is_valid:
+        return local
+    # A translated ring can double back on itself at float precision. Only
+    # accept a repair that preserves each separate island and its cutouts.
+    parts = s.get_parts(local)
+    mask = ~s.is_valid(parts)
+    old = parts[mask]
+    fixed = s.buffer(old, 0.)
+    if (np.any(s.is_empty(fixed)) or np.any(s.get_type_id(fixed) != s.GeometryType.POLYGON)
+            or np.any(s.get_num_interior_rings(old) != s.get_num_interior_rings(fixed))
+            or not np.allclose(s.area(old), s.area(fixed), rtol=1.e-12, atol=1.e-14)):
+        raise ValueError('铜岛自交影响截面，无法安全消除重合边')
+    parts[mask] = fixed
+    result = s.MultiPolygon(parts)
+    if not result.is_valid:
+        raise ValueError('铜岛之间存在未解析的重叠')
+    return result
+
+
 def _outline(d, problem):
     """All SI islands, including unnamed ones. Retain problem.vias numbering."""
     art, reused = _geometry(d, problem)
-    if art['_slot_rims']:
-        raise ValueError('整板混合网格暂不支持金属化槽壁')
+    from .mixed_slots import match_slots
     b = problem.board
+    slot_rims = match_slots(b.plated_slots, art['_slot_rims'])
     x0, y0 = art['origin_mm']
     domain = art['_domain'].difference(art['_drill_cut'])
     frame = (0., 0., b.width*1000, b.height*1000)
@@ -52,7 +90,7 @@ def _outline(d, problem):
         metal = s.MultiPolygon(islands) if len(islands) else s.Polygon()
         if not metal.is_valid:
             metal = s.union_all(islands)
-        copper.append(translate(metal, -x0, -y0))
+        copper.append(_local_metal(metal, x0, y0))
 
     # The SI index includes NPTHs. A plated hole touching fewer than two
     # foils still removes board material but provides no inter-plane link.
@@ -67,7 +105,8 @@ def _outline(d, problem):
             indices.append(i)
             drill_ids.append(int(ids[0]))
     case = Patch(frame, domain, copper, list(d['cu']), list(b.gap_thicknesses()*1000),
-                 d['plate'], d['thick'], vias, [], 0, None, None, None, board_template=b)
+                 d['plate'], d['thick'], vias, [], 0, None, None, None, board_template=b,
+                 slot_rims=slot_rims)
     case.driven, case.driven_vias = _driven_regions(d, art, case, indices, drill_ids)
     return case, outline, indices, reused
 
@@ -240,6 +279,15 @@ def _targets(case, pitch, preset, electric, cfg):
         _halo(levels, origin, area.bounds, pitch, max(.4, 2*pitch))
     connected = {p.get('via_index') for net in [cfg, *(cfg.get('additional_networks') or ())]
                  for p in net.get('ports') or ()} if cfg.get('enabled') else set()
+    # Respect the two long parallel sides, including an antipad on just
+    # one layer. Do not densify the entire bounding box of a curved tool path.
+    for _, rim in case.slot_rims:
+        # Sample along arclength instead of allocating one halo per CAD vertex.
+        count = max(4, math.ceil(rim.length/pitch))
+        points = s.get_coordinates(s.line_interpolate_point(rim, np.arange(count)/count, normalized=True))
+        ij = np.floor((points-origin)/pitch).astype(int)
+        ix, iy = np.clip(ij, 0, np.array(levels.shape[::-1])-1).T
+        levels[iy, ix] = np.minimum(levels[iy, ix], 1 if preset != 'fine' else 0)
     optional = getattr(case, 'relaxed_vias', ())
     for i, (x, y, dia) in zip(case.via_indices, case.vias):
         # The perimeter itself is always resolved. Reserve the finest halo
@@ -334,7 +382,7 @@ def _injections(heat, rows, parts, ports):
     return base, unit
 
 
-def _smooth_controls(mesh, fill, pitch, levels, excluded):
+def _smooth_controls(mesh, fill, pitch, levels, excluded, fast=False):
     """Interior samples of a single smooth material trace, outside loaded regions.
 
     All other vertices (including junctions, neck corners and near but
@@ -362,6 +410,13 @@ def _smooth_controls(mesh, fill, pitch, levels, excluded):
     # Guard turns, and limit the interpolation span along a smooth chain.
     smooth = (e*f).sum(axis=1) < -.95*l1*l2
     near = (l1+l2 < min(.095, .6*pitch)) & (np.minimum(l1,l2) < min(.045,.3*pitch))
+    if fast:
+        # In the fast preset a near-straight, remote trace may span one
+        # nominal step. Collapse temperature DOFs only; both sides of a gap
+        # still integrate with their own material and electrical connectivity.
+        straight = (e*f).sum(axis=1) < -.99*l1*l2
+        near |= (straight & (l1+l2 < min(.2, pitch))
+                 & (np.minimum(l1, l2) < min(.075, .45*pitch)))
     mid = mid[smooth & near]
     ix, iy = np.clip(np.floor(xy[mid]/pitch).astype(int), 0, np.array(levels.shape[::-1])-1).T
     mid = mid[minimum_filter(levels, size=3)[iy, ix] >= 2]
@@ -738,7 +793,7 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
                       ambient_C=problem.board.ambient, origin=case.bounds[:2],
                       cut_C=None, full_board=True, board_template=problem.board,
                       levels=levels, detail=detail, vias=case.vias, plating_um=case.plating, walls=walls,
-                      monitor_vias=monitor,
+                      monitor_vias=monitor, slot_rims=case.slot_rims,
                       contacts=case.contacts, interfaces=interfaces, backend=backend)
     nl = d.get('nonlinear') or {}
     threshold = min(.16*pitch, .04)
@@ -752,7 +807,7 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
     if len(heat.mesh.xy) > 40000:
         from functools import partial
         excluded = [*case.driven, *interfaces, *(_rect(*p[2:6]) for p in d.get('probes') or ())]
-        remote = None if preset == 'fine' else (pitch, levels, excluded)
+        remote = None if preset == 'fine' else (pitch, levels, excluded, preset == 'fast')
         reducer = partial(_control_mesh, remote=remote, sources=case.sources, diagnostics=geometry)
     removed = heat.reduce_slivers(threshold, reducer=reducer) if threshold else 0
     if removed:
@@ -774,6 +829,12 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
         warnings.append('直接注热基材的局部细化受限，请核查热源位置和网格收敛性')
     if thermal['feedback_floor']:
         warnings.append('温度梯度与铜耗反馈的额外加密受整板预算限制，已保留热源与端口分级')
+    if case.slot_rims:
+        geometry.update(plated_slots=len(heat.slot_edges),
+                        slot_segments=sum(len(r.cell) for r in heat.slot_edges),
+                        slot_copper_mm2=sum(float(r.area_m2.sum()) for r in heat.slot_edges)*1.e6)
+        if heat.board.layers == 1:
+            warnings.append('单层混合网格按厚度等温处理槽壁，计入周向导热、热容及侧壁散热')
     if len(indices) < len(problem.vias):
         warnings.append(f'{len(problem.vias)-len(indices)} 个镀孔接触不足两层铜，已扣孔但无层间导热')
     stats = dict(preset=preset, pitch_mm=pitch, nominal_pitch_mm=nominal,

@@ -244,7 +244,11 @@ def run_electrical(project, fine=False):
     else:
         task_type = 'et_steady' if run_mode == 'steady' else 'et_transient'
     with progress.task_scope(task_type):
-        if (not fine and action == 'coupled' and cfg.get('thermal_mode') == 'smart'
+        # DC has no thermal discretization. Direct API callers can opt into
+        # the CAD electric mesh with hybrid_primary alone, unless a different
+        # mesh mode was explicitly selected. Never divert pick or fine reruns.
+        smart = cfg.get('thermal_mode', 'smart' if action == 'dc' else None) == 'smart'
+        if (not fine and smart and action in ('dc', 'coupled', 'ampacity')
                 and project.get('hybrid_primary') is True):
             from adaptive.mixed_primary import dispatch
             return dispatch(project, lambda: _run_with_review(project, cfg, action, fine))
@@ -539,7 +543,9 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
             # All barrel and source mappings are complete. A fixed board
             # needs only the hanging-face terms during subsequent solves.
             net = ctx['net']
-            compact = (cfg.get('auto_time_step') is True and large_requested(d, net.K)
+            # Reusing the fixed board and pad weights does not require
+            # reusing a preconditioner across different time steps.
+            compact = (large_requested(d, net.K)
                        and not net.boundary.variable and net.boundary.law is None
                        and net.K.format == 'csr' and net.K.has_canonical_format
                        and d.get('mode') == 'load' and not cfg.get('save_stage_data')

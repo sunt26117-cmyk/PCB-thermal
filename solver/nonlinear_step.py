@@ -271,16 +271,18 @@ def _copper_stage(K, C, dt, weight):
 
 
 def _increment_prediction(history, iteration, initial):
-    """Extrapolate the first increment and the second Picard correction separately."""
-    first, final = history[-1]
+    """Use the same Picard round of each accepted step for extrapolation."""
+    latest = history[-1]
     if iteration == 1:
         if len(history) < 2:
             return None
-        return 2.*first - history[0][0]
-    correction = final - first
-    if len(history) == 2:
-        older, accepted = history[0]
-        correction += correction - (accepted - older)
+        return 2.*latest[0] - history[0][0]
+    if len(latest) < iteration:
+        return None
+    correction = latest[iteration-1] - latest[iteration-2]
+    if len(history) == 2 and len(history[0]) >= iteration:
+        older = history[0]
+        correction += correction - (older[iteration-1] - older[iteration-2])
     return initial + correction
 
 
@@ -367,6 +369,10 @@ class PicardStepper:
         self.system = None
         # Only the RHS changes with Joule heating on a fixed regular network.
         # Adaptive boundary.system may change K even when fixed_matrix is true.
+        # Fixed conforming FEM has no deferred flux and owns a separate
+        # backend. Cache the exact stage only, never a probe or variable K.
+        self._cache_mixed = (hasattr(net, 'mixed_backend') and interior is None
+                             and not net.boundary.variable and net.boundary.law is None)
         self._cache_stage = joule is not None and self.fixed_matrix and not hasattr(net, 'mesh')
         # A local P(T) table changes only the load when the heat-transfer
         # coefficients are fixed. The Dirichlet boundary is sampled anew
@@ -736,7 +742,14 @@ class PicardStepper:
                          and factor.native_stats is stats and getattr(factor.native, 'changing', False)
                          and reference > 0 and reference*.5 <= scale <= reference*2.
                          and not stats.get('fallback'))
-                if reuse:
+                mixed_reuse = (getattr(self, '_cache_mixed', False) and not self._probing and factor is not None
+                               and reference > 0 and reference*.5 <= scale <= reference*2.
+                               and getattr(factor.factor, 'route', None) in ('amgcl', 'pyamg'))
+                if mixed_reuse:
+                    # Keep a hierarchy, never a numerical system. Invalidate
+                    # the signature to force a current-matrix update below.
+                    factor.reference = None
+                elif reuse:
                     if short:
                         stats['short_amg_reuses'] = stats.get('short_amg_reuses', 0) + 1
                     stats['reused_time_steps'] = stats.get('reused_time_steps', 0) + 1
@@ -868,6 +881,7 @@ class PicardStepper:
             options = {}
             if (self._probe_cpu is not None and midpoint_end is not None and weight == .5
                     and boundary_at is None and forced is None
+                    and saved_log['native_amg'].get('step_reuse')
                     and saved_log['native_amg'].get('predict_increment')
                     and memory.check_desktop_budget('probe_prediction',
                                                     memory.process_rss_bytes()+5*before.nbytes)[0]):
@@ -1002,13 +1016,18 @@ class PicardStepper:
         eligible = main and depth == 0 and weight == .5 and forced is None and boundary_at is None
         seed = self._take_seed(start, dt, scale, weight, eligible) if main else None
         history = ()
+        increments = ()
         predict = (eligible and self._tree_probe_cache and self._pending_accept is None
                    and stats is not None and stats.get('predict_increment')
-                   and stats.get('step_reuse') and not stats.get('fallback')
-                   and not stats.get('krylov_history'))
+                   and not stats.get('fallback') and not stats.get('krylov_history')
+                   and not stats.get('fixed_block') and not stats.get('memory_pauses'))
         if main:
-            if predict and seed is not None:
-                history = self._fixed_history
+            if predict and seed is not None and self._fixed_history:
+                # Current RSS already includes the two retained steps. Ensure
+                # there is still room to form guesses and test both residuals.
+                required = memory.process_rss_bytes() + 6*before.nbytes
+                if memory.check_desktop_budget('increment_prediction', required)[0]:
+                    history = self._fixed_history
             # A change of dt, operator, load or time origin breaks the chain.
             self._fixed_history = ()
         if main and self._warm_copper:
@@ -1030,7 +1049,7 @@ class PicardStepper:
             # The old temperature and conductances do not change during
             # this Picard loop. Never carry their product to another step,
             # rollback, event probe or temperature-dependent assembly.
-            if ((self._cache_adaptive_matrix or self._cache_local)
+            if ((self._cache_adaptive_matrix or self._cache_local or self._cache_mixed)
                     and self.system is not None and K is self.system[0]):
                 if fixed_flux is None:
                     fixed_flux = K @ before[idx]
@@ -1096,7 +1115,7 @@ class PicardStepper:
                     else:
                         matrix = sp.diags(C / dt) + weight * K
                         matrix = matrix.tocsr() if adaptive_cache or current_csr else matrix.tocsc()
-                if self._cache_stage or self._cache_local or adaptive_cache:
+                if self._cache_stage or self._cache_local or adaptive_cache or self._cache_mixed:
                     self._stage = key, matrix
                 self.log['matrix_builds'] = self.log.get('matrix_builds', 0) + 1
             self._refine_stage = None
@@ -1126,12 +1145,12 @@ class PicardStepper:
                 # This hint is local to a single midpoint, never a Brent trial.
                 # It does not replace the intermediate Picard solve or state.
                 seed = _midpoint_seed(matrix, rhs, before, midpoint_end)
-            elif predict and history and iteration <= 2 and (not border or stats.get('fixed_block')):
+            elif predict and history and iteration <= 3 and not border:
                 initial = seed if iteration == 1 else guess[idx]-before[idx]
                 proposed = _fixed_seed(matrix, rhs, initial, history, iteration)
                 if proposed is not None:
                     seed = proposed
-                    key_stat = 'predicted_increments' if iteration == 1 else 'predicted_corrections'
+                    key_stat = ('predicted_increments', 'predicted_corrections', 'predicted_third')[iteration-1]
                     stats[key_stat] = stats.get(key_stat, 0) + 1
                 del proposed, initial
             elif iteration == 1 and seed is not None and self._warm_copper:
@@ -1163,9 +1182,18 @@ class PicardStepper:
                     increment = self._solve(matrix, rhs, border, key, signature, fallback)
             else:
                 seed = None
-                initial = guess[idx]-before[idx] if getattr(self.net, 'iterative', False) else None
+                initial = (guess[idx]-before[idx] if getattr(self.net, 'iterative', False)
+                           or (iteration > 1 and self._cache_mixed and not self._probing
+                               and getattr(self.factor.factor, 'route', None) in ('amgcl', 'cg', 'pyamg')) else None)
                 increment = self._solve(matrix, rhs, border, key, signature, initial)
-            if iteration == 1 and eligible and (self._warm_copper or predict):
+            if predict:
+                if iteration > 3 or stats.get('fallback') or getattr(self.factor, 'native', None) is None:
+                    # A short Jacobi step or a fallback breaks this native sequence.
+                    predict = False
+                    history = increments = ()
+                else:
+                    increments += (increment,)
+            if iteration == 1 and eligible and self._warm_copper:
                 first = increment
             candidate = before[idx] + increment
             peak = float(candidate.max()) + self.ambient
@@ -1191,6 +1219,12 @@ class PicardStepper:
                     meter = _energy_meter(ground, idx, self.boundary, cross, self.unit.shape[0])
                     budget = meter(source, average, film_state[self.boundary], storage)
                 log = self.log
+                # New dict for each accepted step. The automatic clock snapshots
+                # the trial log shallowly and can discard a rejected attempt.
+                if not self._probing:
+                    counts = log.get('picard_step_counts', {})
+                    key = str(iteration)
+                    log['picard_step_counts'] = {**counts, key: counts.get(key, 0) + 1}
                 log['steps'] += 1
                 if self._table_models and not self._probing and np.any(scale):
                     # Keep O(devices) data. Replacing the dict also lets the
@@ -1241,11 +1275,14 @@ class PicardStepper:
                         and not self.factor.short_step and (self.factor.preconditioner is not None
                                                            or self.factor.native is not None)):
                     self._warm = (start + dt, scale, stamp, increment)
-                    if (predict and iteration == 2 and not border and self.factor.native is not None
+                    if (predict and iteration in (2, 3) and not border and self.factor.native is not None
                             and not stats.get('fallback') and not stats.get('memory_pauses')):
-                        required = memory.process_rss_bytes() + 10*increment.nbytes
+                        # Two accepted steps plus projection and residual scratch.
+                        required = memory.process_rss_bytes() + 12*increment.nbytes
                         if memory.check_desktop_budget('increment_history', required)[0]:
-                            self._fixed_history = history[-1:] + ((first, increment),)
+                            self._fixed_history = history[-1:] + (increments,)
+                            if iteration == 3:
+                                stats['three_round_steps'] = stats.get('three_round_steps', 0) + 1
                     # Only the Python AMG path retains two accepted pairs. Bound
                     # the vectors and projection scratch independently of setup.
                     if self._warm_copper and iteration == 2 and self.factor.preconditioner is not None:

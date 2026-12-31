@@ -837,13 +837,17 @@ def _large_pulse_stats(d, context, observer):
         if (border and cfg.get('bordered_amg_cpu') is not False and
                 'bordered_amg_cpu' not in (cfg.get('cpu_opt_out') or ())):
             stats['schur_border'] = border
-        elif not border and cfg.get('auto_time_step') is True:
-            stats['step_reuse'] = True
-            # The main step, steady reference and event probes have distinct
-            # factors. A projected initial guess is valid only for a continuous
-            # sequence on one fixed operator. Never carry it through a retry.
+        elif not border:
+            automatic = cfg.get('auto_time_step') is True
+            if automatic:
+                stats['step_reuse'] = True
+            # Same-operator initial guesses do not require reusing a hierarchy
+            # across different dt. In particular the fixed schedule keeps its
+            # original fixed-matrix native solver and its exact mutation guard.
             if (not cfg.get('reject_over_target') and not cfg.get('fast_pulse_reference')
                     and cfg.get('transient_backend', 'cpu') == 'cpu'
+                    and not cfg.get('quadtree_gpu')
+                    and (automatic or cfg.get('krylov_history') is not True)
                     and 'krylov_history' not in (cfg.get('cpu_opt_out') or ())):
                 # The steady reference repeatedly solves exactly the same
                 # operator. Recycle only verified (x, Ax) initial guesses.
@@ -1070,6 +1074,23 @@ def _amgcl_reason(d, net, joule, observer, stats, border):
     return None
 
 
+def _pulse_pad_map(unit):
+    """Keep every contact weight. Skip dense footprints or low-memory jobs."""
+    if not unit.size:
+        return unit
+    nnz = np.count_nonzero(unit)
+    if nnz * 8 > unit.size or not nnz:
+        return unit
+    # Dense -> CSC uses temporary COO coordinates. A declined optimization
+    # leaves the original, already validated source matrix untouched.
+    if not memory.check_desktop_budget('pulse_pads', memory.process_rss_bytes() + 64 * nnz)[0]:
+        return unit
+    try:
+        return sp.csc_matrix(unit)
+    except MemoryError:
+        return unit
+
+
 def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=None):
     global LAST_FIELD_BYTES
     p = context['prob']
@@ -1094,8 +1115,14 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         T0_layers = np.full((b.layers, ny, nx), float(d['ambient']), dtype=float)
         apply_nonlinear_state(net, base_state, T0_layers, d)
 
-    compact_pulse = (context.get('compact_pulse') and native_stats and native_stats.get('step_reuse')
-                     and run_mode == 'pulse' and auto_time and not tree_backend)
+    compact_pulse = (context.get('compact_pulse') and native_stats and native_stats.get('large_board')
+                     and run_mode == 'pulse' and not tree_backend and observer is None)
+    if compact_pulse:
+        # The same matrix injects P and samples T by transpose. Only the
+        # bare-board path may bypass extend(), which modifies package columns.
+        Q_unit_board = _pulse_pad_map(Q_unit_board)
+        if sp.issparse(Q_unit_board):
+            native_stats['pad_weights_nnz'] = int(Q_unit_board.nnz)
 
     def build_system(Q_board_unit, power_vec=None):
         aggregate = getattr(net, 'aggregate_steady', False)
@@ -1121,6 +1148,14 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         return K_sys, C_sys, Q_col, amb_g, aux_idx, bdr, W_sys, Q_sys
 
     K, C, Q, ambient_g, aux, border, W, Q_ext_unit = build_system(Q_unit_board)
+    # The FEM network also has immutable pad columns. Only share the map
+    # when the validated system has no extra package / enclosure rows.
+    mixed_pads = (hasattr(net, 'mixed_backend') and joule is not None
+                  and run_mode == 'pulse' and not border and not aux
+                  and d.get('mode') == 'load' and not d.get('packages')
+                  and not d.get('packagePaths') and Q_ext_unit.shape == Q_unit_board.shape)
+    if mixed_pads:
+        Q_ext_unit = Q_unit_board = _pulse_pad_map(Q_unit_board)
     if getattr(net, 'auto_pending', False) and net.iterative:
         # The direct-factor budget already forced CG. Check the complete
         # enclosure before reporting which native preconditioner can run.
@@ -1727,6 +1762,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         on_accept = joule.attach_tracker(aux_map) if joule is not None else thermal_accepted
         stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept,
                                 tree_backend=tree_backend, allow_warm_start=observer is None)
+        if mixed_pads:
+            stepper.system = base_matrix, C, Q_ext_unit, base_ground, 0, None
         if native_stats is not None:
             # Fast-reference and retry paths can start without a native prelude.
             native_stats.setdefault('steady_team_samples', 0)

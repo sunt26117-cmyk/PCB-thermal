@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { automaticHybridRequest, automaticHybridSummary, cutProfile, hybridPatchReport, initAutomaticHybrid, patchConfig } from './hybrid-patch.js';
+import { moveHybridView, automaticHybridRequest, automaticHybridSummary, cutProfile, hybridPatchReport, initAutomaticHybrid, patchConfig } from './hybrid-patch.js';
 import { StateStore } from './state.js';
 
 test('hybrid patch only sends the load-driven option when checked and preserves independent pitches', () => {
@@ -62,7 +62,13 @@ test('automatic hybrid uses the existing desktop smart settings and leaves saved
   assert.deepEqual(automaticHybridRequest(project, null, false), {});
   assert.deepEqual(automaticHybridRequest(project, project.electrical, true), automatic);
   assert.deepEqual(automaticHybridRequest(project, project.electrical, false), {});
-  for (const electrical of [{action: 'dc', thermal_mode: 'smart'}, {action: 'ampacity', thermal_mode: 'smart'},
+  for (const action of ['dc', 'ampacity']) {
+    assert.deepEqual(automaticHybridRequest(project, {action, thermal_mode: 'smart'}, true), automatic);
+    assert.deepEqual(automaticHybridRequest(project, {action, thermal_mode: 'board'}, true), {});
+    assert.deepEqual(automaticHybridRequest(project, {action, thermal_mode: 'smart'}, false), {});
+  }
+  assert.deepEqual(automaticHybridRequest(project, {action: 'dc'}, true), automatic);
+  for (const electrical of [{action: 'pick', thermal_mode: 'smart'},
     {action: 'coupled', thermal_mode: 'region'}, {action: 'coupled', thermal_mode: 'board'}]) {
     assert.deepEqual(automaticHybridRequest(project, electrical, true), {});
   }
@@ -157,4 +163,67 @@ test('whole-board report distinguishes pilot refinement, measured barrel flow an
   assert.match(text, /Q1 设定注热 · 铜 0.8500 W · 基材 0.1500 W/);
   assert.match(text, /加热结束 0.2 s · 导热垫散热 0.3000 W/);
   assert.match(text, /L2 \/ L3 截面绝对换热 3.000 mW/);
+});
+
+test('mesh zoom preserves the cursor point, pans in screen pixels and resets exactly', () => {
+  const bounds = [10, 20, 20, 25], fit = { zoom: 1, x: 0, y: 0 };
+  const move = (c, change) => moveHybridView(c, bounds, 1024, 552, change);
+  // 100 px/mm, plot centre (512,262) excludes the legend.
+  const zoom = move(fit, {x:712, y:162, factor:2});
+  assert.deepEqual(zoom, {zoom:2, x:-1, y:.5});
+  assert.equal(512 + (2+zoom.x)*200, 712);
+  assert.equal(262 + (-1+zoom.y)*200, 162);
+  assert.deepEqual(move(zoom, {dx:100, dy:-100}), { zoom:2, x:-.5, y:0 });
+  const edge = move(zoom, {factor:1e6, dx:1e9, dy:-1e9});
+  assert.deepEqual(edge, {zoom:128, x:5, y:-2.5});
+  assert.deepEqual(move(edge, {factor:.001}), fit);
+});
+
+test('restored standalone summaries cannot open the previous thermal windows', () => {
+  const store = new StateStore();
+  const banner = {hidden:true}, summary = {textContent:''}, button = {hidden:true};
+  const sync = initAutomaticHybrid({banner, summary, button, state:store.state});
+  const savedSimulation = {data:{auto_hybrid:{active:true,windows:[
+    {bounds_mm:[0,0,1,1], thermal:{temperature_C:[[32]]}, peak_C:32},
+  ]}}};
+  for (const action of ['dc', 'ampacity']) {
+    const savedElectrical = {action, data:{mixed_mesh:{active:true}}};
+    store.loadProject({savedSimulation, savedElectrical});
+    sync();
+    assert.equal(banner.hidden, true);
+    assert.equal(button.hidden, true);
+    const data = {mixed_mesh:{active:false,reason:'本次回退'}};
+    store.loadProject({savedSimulation, savedElectrical:{action, data}});
+    sync();
+    assert.match(summary.textContent, /本次回退/);
+    assert.equal(button.hidden, true);
+    store.loadProject({savedSimulation, savedElectrical:{action, data, stale:true}});
+    sync();
+    assert.equal(banner.hidden,true);
+  }
+});
+
+test('DC preview uses electric cells only. Picks retain it and stale solves hide it', () => {
+  const store = new StateStore();
+  const banner = {hidden:true}, summary = {textContent:''}, button = {hidden:true};
+  const sync = initAutomaticHybrid({banner, summary, button, state:store.state});
+  store.subscribe(sync);
+  const row = {scope:'board', bounds_mm:[0,0,1,1], networks:1, vias:0,
+    quality:{preset:'balanced',pitch_mm:.1}, backend:{electric:{actual:'superlu'}},
+    electric:{xy:[[0,0],[1,0],[0,1]], layer:[1,1,1], voltage_V:[1,0,0], tri:[[0,1,2]], quad:[]}};
+  const auto = {scope:'board',active:true,windows:[row]};
+  store.setElectricalRuntime('dc',{mixed_mesh:{active:true}},null,auto);
+  assert.match(summary.textContent,/冷态直流.*三角形 1.*superlu/);
+  assert.match(hybridPatchReport(row,true),/电节点/);
+  assert.equal(button.hidden,false);
+  store.setElectricalRuntime('pick',{});
+  assert.equal(button.hidden,false);
+  store.setElectricalRuntime('ampacity',{mixed_mesh:{active:false,reason:'测试'}});
+  assert.match(summary.textContent,/回退.*测试/);
+  assert.equal(button.hidden,true);
+  store.setElectricalRuntime('ampacity',{mixed_mesh:{active:true}},null,{...auto,windows:[
+    {...row,thermal:{temperature_C:[[25]]},thermal_nodes:1,backend:{thermal:{actual:'cg'}},sample_current_A:4.25}]});
+  assert.match(summary.textContent,/试算 4.25 A/);
+  store.markProjectDirty();
+  assert.equal(banner.hidden,true);
 });

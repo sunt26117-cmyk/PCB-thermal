@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createMeshReview, decodeThermalMesh, drawThermalMesh, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
+import { createMeshReview, decodeThermalMesh, drawThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 
 function overlay(cells: number[][], pitch = [.5, .25]) {
   const bytes = Buffer.alloc(cells.length * 6);
@@ -49,24 +49,33 @@ class Trace {
   segments: number[][] = [];
   moveTo(x: number, y: number) { this.segments.push([x, y]); }
   lineTo(x: number, y: number) { this.segments.at(-1)!.push(x, y); }
+  closePath() {
+    const last = this.segments.at(-1)!;
+    this.lineTo(last[0], last[1]);
+  }
+  addPath(source: Trace, { a, d, e, f }: {a: number, d: number, e: number, f: number}) {
+    for (const points of source.segments)
+      this.segments.push(points.map((v, i) => i % 2 ? d*v+f : a*v+e));
+  }
 }
 
 function canvas(t: test.TestContext) {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Path2D');
   Object.defineProperty(globalThis, 'Path2D', { value: Trace, configurable: true });
   const drawn: Trace[] = [];
-  let saves = 0;
+  const saves: number[] = [], opacity: number[] = [];
   t.after(() => {
     if (descriptor) Object.defineProperty(globalThis, 'Path2D', descriptor);
     else Reflect.deleteProperty(globalThis, 'Path2D');
-    assert.equal(saves, 0);
+    assert.equal(saves.length, 0);
   });
   const ctx = {
-    save() { saves++; },
-    stroke(path: Trace) { drawn.push(path); },
-    restore() { saves--; },
+    globalAlpha: 1,
+    save() { saves.push(this.globalAlpha); },
+    stroke(path: Trace) { drawn.push(path); opacity.push(this.globalAlpha); },
+    restore() { this.globalAlpha = saves.pop()!; },
   };
-  return { ctx, drawn };
+  return { ctx, drawn, opacity };
 }
 
 const view = { scale: 40, ox: 10, oy: 10, cssW: 100, cssH: 60, w: 2, h: 1 };
@@ -235,4 +244,119 @@ test('whole-board mixed results overlay the exact FEM cells, not the field raste
   assert.equal(preparedMeshOverlay({mesh:'mixed',overlay:raw}), raw);
   state.result.stale = true;
   assert.equal(selectThermalMesh(state, null).raw, null);
+});
+
+test('mixed preview bounds total nodes and total cells independently, leaving regular grids alone', () => {
+  const geometry = {xy:{length:1e6}, tri:{length:9e5}, quad:{length:1e5}};
+  const mesh = {encoding:'mixed_xy', geometry, count:1e6};
+  assert.equal(mixedOverlayTooLarge(mesh), false);
+  assert.equal(mixedOverlayTooLarge({...mesh,count:1e6+1}), true);
+  assert.equal(mixedOverlayTooLarge({...mesh,geometry:{...geometry,xy:{length:1e6+1}}}), true);
+  assert.equal(mixedOverlayTooLarge({...mesh,geometry:{...geometry,tri:{length:9e5+1}}}), true);
+  assert.equal(mixedOverlayTooLarge({encoding:'regular_xy',count:1e6+1}), false);
+});
+
+test('zoom skips distant mixed cells but retains long slivers and restores grid contrast', t => {
+  const { ctx, drawn, opacity } = canvas(t);
+  const n = 96, stride = n+1, count = n*n+1;
+  const xy = Array.from({length:stride*stride}, (_,i) => [i%stride, Math.floor(i/stride)]);
+  const quad = Array.from({length:n*n}, (_,i) => {
+    const p = Math.floor(i/n)*stride + i%n;
+    return [p,p+1,p+stride+1,p+stride];
+  });
+  // All vertices lie offscreen, but one edge intersects the centre of the viewport.
+  const geometry = {xy, quad, tri:[[0,n,n*stride]]};
+  const state = {showThermalMesh:true, thermalMeshOverlay:{encoding:'mixed_xy', pitch:1, count, geometry}};
+  const board = {...view, w:n, h:n};
+  drawThermalMesh(ctx, state, {...board, scale:.5, ox:0, oy:0});
+  assert.equal(drawn[0].segments.length, count);
+  assert.equal(opacity[0], .25);
+  assert.equal(ctx.globalAlpha, 1);
+  drawThermalMesh(ctx, state, {...board, ox:50-48*40, oy:30-48*40});
+  const cells = drawn.at(-1)!.segments;
+  assert.ok(cells.length < count/3);
+  assert.deepEqual(cells.find(p => p.length===8), [-1870,1950,1970,1950,-1870,-1890,-1870,1950]);
+  assert.deepEqual(cells.find(p => p[0]===50 && p[1]===30), [50,30,90,30,90,-10,50,-10,50,30]);
+  assert.equal(opacity.at(-1), 1);
+});
+
+const copper = {
+  // The upper and lower rails touch at (1,0) in projection only. L2 is empty.
+  xy: [[0,0],[1,0],[1,1],[0,1], [1,0],[2,0],[2,1]],
+  quad: [[0,1,2,3]], tri: [[4,5,6]], layer: [0,0,0,0,2,2,2],
+};
+const dcPreview = { physics:'dc', mesh:'mixed',
+  overlay:{ encoding:'mixed_xy', pitch:.2, count:2, geometry:copper } };
+
+function standalone(action: 'dc' | 'ampacity') {
+  const mixed_mesh = {active:true, pitch_mm:.2};
+  const thermal = {xy:copper.xy.slice(0,4), quad:copper.quad, tri:[]};
+  const cells = action === 'dc' ? {electric:copper} : {thermal};
+  const auto_hybrid = {active:true, scope:'board', windows:[{scope:'board', ...cells}]};
+  return {
+    project: {electrical:{enabled:true, action}},
+    result: {stale:false, data:{mixed_mesh, auto_hybrid:{windows:[{thermal:copper}]}}},
+    electricalRuntime: {action, stale:false, data:{mixed_mesh}, meshView:{data:{mixed_mesh, auto_hybrid}}},
+  };
+}
+
+test('live and completed DC mesh paths follow layer switches without reusing a prior foil', t => {
+  const { ctx, drawn } = canvas(t);
+  const job = standalone('dc');
+  const {raw} = selectThermalMesh(job, null);
+  assert.equal(raw.geometry, copper);
+  assert.equal(selectThermalMesh({...job, thermalMeshOverlay:raw}, null).raw, raw);
+  for (const thermalMeshOverlay of [preparedMeshOverlay(dcPreview), raw]) {
+    const state = {...job, thermalMeshOverlay, showThermalMesh:true, view:{activeLayer:0}};
+    drawThermalMesh(ctx, state, view);
+    assert.deepEqual(drawn.at(-1)!.segments, [[10,50,50,50,50,10,10,10,10,50]]);
+    const count = drawn.length;
+    state.view.activeLayer = 1;
+    drawThermalMesh(ctx, state, view);
+    assert.equal(drawn.length, count);
+    state.view.activeLayer = 2;
+    drawThermalMesh(ctx, state, view);
+    assert.deepEqual(drawn.at(-1)!.segments, [[50,50,90,50,90,10,50,50]]);
+    state.view.activeLayer = 0;
+    drawThermalMesh(ctx, state, {...view, ox:0});
+    assert.deepEqual(drawn.at(-1)!.segments, [[0,50,40,50,40,10,0,10,0,50]]);
+  }
+});
+
+test('DC rejects missing, out-of-range and crossing layer assignments', () => {
+  const {overlay} = dcPreview;
+  const missing = {...copper, layer:undefined};
+  assert.equal(preparedMeshOverlay({...dcPreview,overlay:{...overlay,geometry:missing}}), null);
+  for (const layer of [null, [], [0], [0,0,0,0,2,2,3], ...[-1, .5, 12, NaN].map(i => Array(7).fill(i))])
+    assert.equal(decodeThermalMesh({...overlay,geometry:{...copper,layer}}, 2, 1), null);
+});
+
+test('ampacity uses only the trial geometry across all thermal layers', t => {
+  const { ctx, drawn } = canvas(t);
+  const state = standalone('ampacity');
+  state.result.stale = true;
+  const {raw} = selectThermalMesh(state, null);
+  assert.equal(raw.count, 1);
+  for (const activeLayer of [0,2])
+    drawThermalMesh(ctx, {...state,thermalMeshOverlay:raw,showThermalMesh:true,view:{activeLayer}}, view);
+  assert.equal(drawn.length, 4);
+  assert.equal(drawn[0], drawn[2]);
+  assert.deepEqual(drawn[0].segments, [[10,50,50,50,50,10,10,10,10,50]]);
+});
+
+test('stale, missing, local or fallback standalone meshes never borrow the previous thermal solve', () => {
+  for (const action of ['dc', 'ampacity'] as const) {
+    const state = standalone(action);
+    const rt = state.electricalRuntime;
+    const {raw} = selectThermalMesh(state, null);
+    const pick = (overrides: object) => selectThermalMesh({...state,thermalMeshOverlay:raw,
+      electricalRuntime:{...rt,...overrides}}, null).raw;
+    assert.equal(pick({stale:true}), null);
+    assert.equal(pick({action:'coupled'}), null);
+    assert.equal(pick({meshView:null}), null);
+    assert.equal(pick({meshView:{data:{auto_hybrid:{active:true,windows:[{electric:copper,thermal:copper}]}}}}), null);
+    assert.equal(pick({data:{mixed_mesh:{active:false}}}), null);
+    const fallback = {mixed_mesh:{active:false},thermal_mesh:'quadtree',adaptive_mesh:{overlay:overlay([[0,0,1]])}};
+    assert.equal(pick({data:fallback}), action === 'dc' ? null : fallback.adaptive_mesh.overlay);
+  }
 });

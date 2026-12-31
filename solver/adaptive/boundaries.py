@@ -840,7 +840,7 @@ class FrozenFactor:
                 self.factor = self.net.mixed_backend.factor(matrix, reuse=self.factor)
                 self.reference = signature.copy()
                 self.count += 1
-            return self.factor.solve(rhs)
+            return self.factor.solve(rhs, initial=initial)
         if self.net.iterative or self.budget_fallback == 'cg':
             return self._cg(matrix, rhs, initial)
         if not getattr(self.net, 'auto_direct_retry', False):

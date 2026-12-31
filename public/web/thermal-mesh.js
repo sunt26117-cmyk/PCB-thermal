@@ -1,4 +1,4 @@
-// Exact shared XY leaf boundaries, independent of temperature rasters and layer selection.
+// Shared thermal XY cells and per-layer electric cells, independent of display rasters.
 const MAX_LEAVES = 1_000_000;
 const BASE = 65536;
 const decoded = new WeakMap();
@@ -45,6 +45,9 @@ function unpack(data, count, dx, dy, nx, ny) {
 // Full-board fallback supplies actual cell counts, not quadtree leaves.
 // Build one segment per grid line without expanding nx*ny dummy cells.
 export function preparedMeshOverlay(payload, previous = null) {
+  // A missing layer map must not project all the DC conductors onto every foil.
+  if (payload?.physics === 'dc' && (payload.mesh !== 'mixed' ||
+      payload.overlay?.encoding !== 'mixed_xy' || !Array.isArray(payload.overlay.geometry?.layer))) return null;
   if (payload?.mesh === 'quadtree' || payload?.mesh === 'mixed') return payload.overlay ?? null;
   if (!['board', 'full_fine'].includes(payload?.mesh) || !Array.isArray(payload.grid_shape)
       || payload.grid_shape.length !== 2) return null;
@@ -55,18 +58,43 @@ export function preparedMeshOverlay(payload, previous = null) {
   return { encoding: 'regular_xy', nx, ny, count: nx * ny };
 }
 
+function mixedOverlay(geometry, pitch, previous) {
+  if (!geometry) return null;
+  if (previous?.geometry === geometry && previous.pitch === pitch) return previous;
+  return { encoding: 'mixed_xy', geometry, pitch,
+    count: (geometry.tri?.length ?? 0) + (geometry.quad?.length ?? 0) };
+}
+
 // Only use geometry belonging to the current calculation. In particular the
 // output raster of a quadtree solve cannot stand in for its actual XY leaves.
 export function selectThermalMesh(state, probe) {
   const { result, project, electricalRuntime: rt, board, thermalMeshOverlay: previous } = state;
+  const action = project.electrical?.enabled && project.electrical.action;
+  if (action === 'dc' || action === 'ampacity') {
+    // Standalone jobs deliberately leave the previous thermal result intact.
+    // Only the current job's own board geometry can supply the overlay here.
+    const current = rt?.action === action && !rt.stale && !rt.meshView?.stale;
+    const view = current ? rt.meshView?.data : null;
+    const meta = current ? rt.data?.mixed_mesh ?? view?.mixed_mesh : null;
+    if (meta?.active && view?.mixed_mesh?.active !== false) {
+      const auto = view?.auto_hybrid;
+      const window = auto?.windows?.[0];
+      const onBoard = auto?.active !== false && (window?.scope ?? auto?.scope) === 'board';
+      const dc = action === 'dc';
+      const geometry = dc ? window?.electric : window?.thermal;
+      const raw = onBoard && (!dc || Array.isArray(geometry?.layer))
+        ? mixedOverlay(geometry, meta.pitch_mm, previous) : null;
+      return { raw, label: dc ? '冷态直流 · 电网格各层合计' : '载流反推 · 整板混合热网格',
+        reason: '本次未返回整板混合网格，请启用场输出后重新求解。' };
+    }
+    if (action === 'dc') return { raw: null, reason: meta?.reason ||
+      '暂无冷态直流混合电网格，请启用智能加密和整板混合网格主求解后重新求解。' };
+  }
   const data = result.stale ? null : result.data;
   if (data?.mixed_mesh?.active && (!project.electrical?.enabled ||
       (project.electrical.action === 'coupled' && !rt?.stale && rt?.action === 'coupled'))) {
     const geometry = data.auto_hybrid?.windows?.[0]?.thermal;
-    const raw = !geometry ? null : previous?.geometry === geometry ? previous : {
-      encoding: 'mixed_xy', geometry, pitch: data.mixed_mesh.pitch_mm,
-      count: (geometry.tri?.length ?? 0) + (geometry.quad?.length ?? 0),
-    };
+    const raw = mixedOverlay(geometry, data.mixed_mesh.pitch_mm, previous);
     return { raw, label: '正式求解 · 整板混合网格', reason: '缺少整板混合网格，请重新仿真。' };
   }
   if (!project.electrical?.enabled) {
@@ -75,10 +103,7 @@ export function selectThermalMesh(state, probe) {
     return { raw, label: data ? '正式求解 · 整板基础网格' : '整板基础网格预览',
       reason: '当前没有可用的整板网格，请检查板框与网格设置并刷新预览。' };
   }
-  if (project.electrical.action === 'dc') {
-    return { raw: null, reason: '冷态直流只计算电网络。请切换到电热耦合或载流反推后查看热网格。' };
-  }
-  const coupled = rt.action === 'coupled' && !result.stale;
+  const coupled = action !== 'ampacity' && rt.action === 'coupled' && !result.stale;
   const solved = !rt.stale && (coupled || rt.action === 'ampacity') ? rt.data : null;
   const source = solved ? {
     mesh: solved.thermal_mesh, overlay: solved.adaptive_mesh?.overlay,
@@ -99,22 +124,33 @@ function regularLines(count, length) {
   return runs;
 }
 
+// Each limit applies to the complete overlay, including all driven DC layers.
+export function mixedOverlayTooLarge(overlay) {
+  if (overlay?.encoding !== 'mixed_xy') return false;
+  const { xy, tri, quad } = overlay.geometry ?? {};
+  return overlay.count > MAX_LEAVES || xy?.length > MAX_LEAVES ||
+    (tri?.length ?? 0) + (quad?.length ?? 0) > MAX_LEAVES;
+}
+
 export function decodeThermalMesh(overlay, w, h) {
   if (overlay?.encoding === 'mixed_xy') {
     const cached = decoded.get(overlay);
     if (cached?.w === w && cached?.h === h) return cached.mesh;
     const { count, pitch, geometry } = overlay;
-    const { xy, quad, tri } = geometry || {};
-    if (![xy, quad, tri].every(Array.isArray) || !xy.length || xy.length > MAX_LEAVES ||
-        !count || count > MAX_LEAVES || count !== quad.length + tri.length ||
+    const { xy, quad, tri, layer } = geometry || {};
+    if (![xy, quad, tri].every(Array.isArray) || !xy.length || mixedOverlayTooLarge(overlay) ||
+        !count || count !== quad.length + tri.length ||
         ![pitch, w, h].every(x => Number.isFinite(x) && x > 0)) return null;
+    if (layer !== undefined && (!Array.isArray(layer) || layer.length !== xy.length ||
+        !layer.every(k => Number.isInteger(k) && k >= 0 && k < 12))) return null;
     for (const point of xy) {
       if (!Array.isArray(point) || point.length !== 2 || !point.every(Number.isFinite)
           || Math.min(...point) < -1e-5 || point[0] > w+1e-5 || point[1] > h+1e-5) return null;
     }
     for (const [cells, n] of [[tri,3], [quad,4]]) {
       if (!cells.every(c => Array.isArray(c) && c.length === n &&
-            c.every(i => Number.isInteger(i) && i >= 0 && i < xy.length))) return null;
+            c.every(i => Number.isInteger(i) && i >= 0 && i < xy.length &&
+              (!layer || layer[i] === layer[c[0]])))) return null;
     }
     const mesh = { count, pitch_mm: [pitch, pitch], geometry };
     decoded.set(overlay, { mesh, w, h });
@@ -267,29 +303,50 @@ function appendVisible(path, runs, vertical, origin, step, extent) {
   }
 }
 
-function visiblePath(mesh, view) {
+// Keep one copy of each cell in board coordinates. Bucket by the first vertex
+// but cull by the bounds of ALL vertices, including long cells crossing a tile.
+function boardPaths(mesh, w, h) {
+  const { xy, tri, quad, layer } = mesh.geometry;
+  const n = mesh.count > 8192 ? 16 : 1;
+  const paths = [];
+  for (const cells of [tri, quad]) {
+    for (const cell of cells) {
+      const k = cell[0], [x, y] = xy[k];
+      const i = Math.min(n-1, Math.max(0, Math.floor(n*x/w)));
+      const j = Math.min(n-1, Math.max(0, Math.floor(n*y/h)));
+      const plane = paths[layer ? layer[k] : 0] ??= [];
+      const box = plane[i + j*n] ??= { path:new Path2D(), x0:x, y0:y, x1:x, y1:y };
+      for (let p=0; p<cell.length; p++) {
+        const [u, v] = xy[cell[p]];
+        box.x0 = Math.min(box.x0, u); box.x1 = Math.max(box.x1, u);
+        box.y0 = Math.min(box.y0, v); box.y1 = Math.max(box.y1, v);
+        if (p) box.path.lineTo(u, v);
+        else box.path.moveTo(u, v);
+      }
+      box.path.closePath();
+    }
+  }
+  return paths;
+}
+
+function visiblePath(mesh, view, activeLayer) {
   const { ox, oy, scale, h, cssW, cssH } = view;
+  const plane = mesh.geometry?.layer ? activeLayer : 0;
   const last = mesh.viewport;
   if (last && last.ox === ox && last.oy === oy && last.scale === scale &&
-      last.cssW === cssW && last.cssH === cssH && last.h === h) return last.path;
+      last.cssW === cssW && last.cssH === cssH && last.h === h && last.plane === plane) return last.path;
   const path = new Path2D();
   const origin = [ox, oy + h * scale];
   if (mesh.geometry) {
-    const { xy, tri, quad } = mesh.geometry;
-    // Cache the board-space path across pans. Never draw display pixels as FEM edges.
-    if (!mesh.boardPath) {
-      const edges = new Path2D();
-      for (const cells of [tri, quad]) {
-        for (const cell of cells) {
-          edges.moveTo(...xy[cell[0]]);
-          for (let k=1; k<cell.length; k++) edges.lineTo(...xy[cell[k]]);
-          edges.closePath();
-        }
-      }
-      mesh.boardPath = edges;
+    mesh.boardPaths ??= boardPaths(mesh, view.w, h);
+    if (!mesh.boardPaths[plane]) return null;
+    const transform = { a: scale, d: -scale, e: origin[0], f: origin[1] };
+    for (const box of mesh.boardPaths[plane]) {
+      if (!box || ox + box.x1*scale < -1 || ox + box.x0*scale > cssW+1 ||
+          origin[1] - box.y0*scale < -1 || origin[1] - box.y1*scale > cssH+1) continue;
+      path.addPath(box.path, transform);
     }
-    path.addPath(mesh.boardPath, { a: scale, d: -scale, e: origin[0], f: origin[1] });
-    mesh.viewport = { ox, oy, scale, h, cssW, cssH, path };
+    mesh.viewport = { ox, oy, scale, h, cssW, cssH, plane, path };
     return path;
   }
   const step = [mesh.pitch_mm[0] * scale, -mesh.pitch_mm[1] * scale];
@@ -297,7 +354,7 @@ function visiblePath(mesh, view) {
   mesh.horizontal ??= edgeRuns(mesh.leaves, 1);
   appendVisible(path, mesh.vertical, true, origin, step, [cssW, cssH]);
   appendVisible(path, mesh.horizontal, false, origin, step, [cssW, cssH]);
-  mesh.viewport = { ox, oy, scale, h, cssW, cssH, path };
+  mesh.viewport = { ox, oy, scale, h, cssW, cssH, plane, path };
   return path;
 }
 
@@ -311,9 +368,15 @@ export function drawThermalMesh(ctx, state, view) {
       ox + w * scale < 0 || oy + h * scale < 0) return;
   const mesh = decodeThermalMesh(state.thermalMeshOverlay, w, h);
   if (!mesh) return;
-  const path = visiblePath(mesh, view);
+  const path = visiblePath(mesh, view, state.view?.activeLayer ?? 0);
+  if (!path) return;
   const detail = Math.min(1, Math.min(...mesh.pitch_mm) * scale / 4);
   ctx.save();
+  if (mesh.geometry) {
+    // Subpixel grids should not hide the board. Zoom restores full contrast.
+    ctx.globalAlpha *= Math.max(.25, Math.min(1, detail*2));
+    ctx.lineJoin = 'bevel';
+  }
   // Thin two-tone strokes remain readable over both dark copper and hot fields.
   ctx.strokeStyle = `rgba(3, 19, 36, ${.16 + .36 * detail})`;
   ctx.lineWidth = .8 + .75 * detail;

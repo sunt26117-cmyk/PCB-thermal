@@ -382,9 +382,11 @@ def _attach(d, result, problem, circuit, thermal_ctx):
             info['warnings'].append('器件功率取全板已收敛稳态反馈值')
         progress.emit_now(message='自动混合网格 · 局部求解 %d/%d' % (len(windows)+len(errors)+1, len(plans)))
         try:
-            # Count the local pilot and solve separately from the global CPU/GPU backend.
+            # The local pilot and solve own their diagnostics. Keep their mixed
+            # backend out of the board's progress stream and final desktop snapshot.
+            # Mesh review uses a separate callback, independent of progress_scope.
             factors = {}
-            with record_direct_factors(factors):
+            with progress.progress_scope(None), record_direct_factors(factors):
                 row = _window(d, board, problem, cfg, info, result, engine.LAST_FIELD_BYTES, load, horizon)
             row.update(direct_factors=factors, geometry_reused=reused or bool(windows),
                        import_s=0. if windows else import_s)

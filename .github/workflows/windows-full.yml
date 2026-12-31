@@ -123,6 +123,10 @@ jobs:
           contents = {name.replace('\\', '/').lower() for name in CArchiveReader(str(exe)).toc}
           required = {
               'solver/adaptive/mixed_primary.py',
+              'solver/adaptive/mixed_slots.py',
+              'solver/adaptive/mixed_ampacity.py',
+              'solver/electrical/mixed_slot_dc.py',
+              'solver/electrical/mixed_cold.py',
               'solver/adaptive/current_sections.py',
               'solver/adaptive/flow_audit.py',
               'solver/adaptive/hybrid_arcs.py',

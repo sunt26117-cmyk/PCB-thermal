@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 import engine
+import progress
 import submodel
 from adaptive.auto_hybrid import Cut, _pad_sources, _geometry
 from adaptive.hybrid_patch import geometry_patch
@@ -129,10 +130,21 @@ class Integration(unittest.TestCase):
     def test_sheet(self):
         d, e = fixture()
         e.update(action='coupled', thermal_mode='smart', current_A=2., pixel_mm=.1, cell_mm=1.,
-                 adaptive_mesh=dict(max_level=1, max_extra_level=0))
-        d.update(sources=[['H', 1, 8., 5., 1., 1., .01]])
-        result = engine.run(d)
+                 adaptive_mesh=dict(max_level=1, max_extra_level=0, solver='cg'))
+        d.update(sources=[['H', 1, 8., 5., 1., 1., .01]], mixed_backend='direct')
+        events = []
+        with progress.progress_scope(events.append, job_id='auto', min_interval_s=0.):
+            result = engine.run(d)
         w = checked(result)
+        self.assertGreater(sum(w['direct_factors'].get(k, 0) for k in ('pardiso', 'superlu')), 0)
+        report = [ev for ev in events if ev['phase_id'] == 'report']
+        self.assertTrue(any('局部求解' in (ev['message'] or '') for ev in report))
+        self.assertEqual(report[0]['thermal_mesh'], 'quadtree')
+        self.assertEqual(report[0]['adaptive_solver'], 'cg+jacobi')
+        self.assertGreater(report[0]['cg_iterations'], 0)
+        for field in ('thermal_mesh', 'adaptive_solver', 'actual_backend', 'fallback_reason',
+                      'native_threads', 'cg_iterations', 'cg_residual_W'):
+            self.assertTrue(all(ev.get(field) == report[0].get(field) for ev in report), field)
         self.assertEqual(w['electrical_load']['mode'], 'sheet')
         self.assertEqual(w['current_A'], 2.)
         self.assertAlmostEqual(w['heater_W'], .01)

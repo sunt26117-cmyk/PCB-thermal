@@ -2,6 +2,7 @@
 from bisect import bisect_right
 from operator import itemgetter
 import numpy as np
+from scipy.sparse import issparse
 from pcbthermal.geometry import coverage_fraction
 
 SIGMA_SB = 5.670374419e-8  # Stefan-Boltzmann constant W/(m^2*K^4)
@@ -153,6 +154,10 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
     n_src = len(sources)
     powers = np.zeros(n_src, dtype=float)
     fb_temps = np.zeros(n_src, dtype=float)
+    # On large boards a small pad touches only a few hundred thermal rows.
+    # Read its actual temperature at every iterate, even for constant power.
+    pad_temps = (np.asarray(Q_unit.T @ T_vec_C[:Q_unit.shape[0]]).ravel()
+                 if issparse(Q_unit) else None)
     warnings = []
     for j, row in enumerate(sources):
         name = row[0]
@@ -163,6 +168,8 @@ def eval_component_powers(sources, power_models, T_vec_C, Q_unit, aux_name_to_id
         tj_key = 'Tj_' + name
         if node_mode == 'Junction' and tj_key in aux_name_to_idx:
             T_fb = float(T_vec_C[aux_name_to_idx[tj_key]])
+        elif pad_temps is not None:
+            T_fb = float(pad_temps[j])
         else:
             w = Q_unit[:, j]
             T_fb = float(w @ T_vec_C[:len(w)])

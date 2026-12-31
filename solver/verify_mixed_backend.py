@@ -8,6 +8,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import spsolve
 from shapely.geometry import box
 
+import progress
 from adaptive import mixed_backend as mixed
 from adaptive.hybrid_heat import build_heat
 
@@ -51,6 +52,31 @@ class Native:
 
 
 class MixedBackend(unittest.TestCase):
+    def test_failed_routes_identify_physics_and_preserve_first_cause(self):
+        backend = mixed.Backend('direct')
+        a = matrix()
+        for kind, name in [('electric', '电网络'), ('thermal', '热网络')]:
+            factor = backend.factor(a, kind=kind)
+            factor.routes = ['direct', 'cg']
+            with patch.object(factor, '_solve', side_effect=[MemoryError('预算不足'), ValueError('CG 未收敛')]):
+                with self.assertRaisesRegex(ValueError, name+'.*direct.*预算不足.*cg.*未收敛'):
+                    factor.solve(np.ones(a.shape[0]))
+        backend.close()
+
+    def test_confirm_thermal_route_after_predictor(self):
+        events = []
+        backend = mixed.Backend('amgx')
+        a = matrix()
+        with progress.progress_scope(events.append), patch.object(mixed, '_gpu_session', Session):
+            backend.factor(a).solve(np.ones(a.shape[0]))
+            progress.emit_now(actual_backend=None)  # engine enters the steady phase
+            backend.factor(a).solve(np.ones(a.shape[0]))
+        self.assertEqual(events[-1]['thermal_mesh'], 'mixed')
+        self.assertEqual(events[-1]['actual_backend'], 'gpu')
+        self.assertEqual(events[-1]['adaptive_solver'], 'amgx')
+        self.assertEqual(events[-1]['gpu_solver'], 'amgx')
+        backend.close()
+
     def test_cpu_solutions_and_private_snapshot(self):
         a = matrix()
         expected = np.linspace(.2, 2, a.shape[0])
@@ -170,6 +196,21 @@ class MixedBackend(unittest.TestCase):
                 np.testing.assert_allclose(changed.solve(b), spsolve(a*1.5, b), rtol=1.e-9)
             self.assertTrue(original.closed)
             self.assertIn(backend.stats['thermal']['actual'], ('cg', 'pyamg'))
+            backend.close()
+
+    def test_guarded_thermal_warm_start(self):
+        a = matrix()
+        b = a @ np.ones(a.shape[0])
+        with patch.object(mixed, 'FixedAMG', Native):
+            backend = mixed.Backend('amgcl')
+            factor = backend.factor(a)
+            good, bad = np.ones(len(b))*.9, np.ones(len(b))*4
+            factor.solve(b, initial=good)
+            factor.solve(b, initial=bad)
+            changed = backend.factor(a*10., reuse=factor)
+            x = changed.solve(b[:,None], initial=good[:,None])
+            np.testing.assert_allclose(x, .1)
+            self.assertEqual(backend.stats['thermal']['warm_starts'], 1)
             backend.close()
 
     def test_heat_interface_and_dt(self):

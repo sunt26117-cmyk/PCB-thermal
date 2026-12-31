@@ -38,6 +38,7 @@ class Patch:
     layer_k: object = None
     device_count: int = 0
     contacts: tuple = ()
+    slot_rims: tuple = ()  # (SI slot, board-local mm rim), whole board only
 
 
 def _box(bounds):

@@ -182,7 +182,16 @@ def routing():
         assert select(dict(data, electrical=dict(cfg, **change)), ctx, None) is None
     for change in (dict(cpu_opt_out=['cpu_chebyshev']), dict(cpu_chebyshev=False)):
         assert not select(dict(data, electrical=dict(cfg, **change)), ctx, None).get('chebyshev')
-    assert not select(dict(data, electrical=dict(cfg, auto_time_step=False)), ctx, None).get('step_reuse')
+    manual = dict(cfg, auto_time_step=False)
+    fixed = select(dict(data, electrical=manual), ctx, None)
+    assert fixed['steady_history'] and fixed['predict_increment'] and not fixed.get('step_reuse')
+    for opts in (dict(predict_increment=False), dict(cpu_opt_out=['predict_increment'])):
+        selected = select(dict(data, electrical=manual | opts), ctx, None)
+        assert selected['steady_history'] and not selected.get('predict_increment')
+    for opts in (dict(reject_over_target=True), dict(fast_pulse_reference=True), dict(transient_backend='gpu'),
+                 dict(quadtree_gpu=True), dict(cpu_opt_out=['krylov_history'])):
+        selected = select(dict(data, electrical=manual | opts), ctx, None)
+        assert not selected.get('steady_history') and not selected.get('predict_increment')
     enabled = dict(cfg, krylov_history=True)
     steady = select(data, ctx, None)
     assert steady['steady_history'] and 'krylov_history' not in steady
@@ -200,6 +209,7 @@ def routing():
     net.boundary.variable = True
     stats = select(data, ctx, None)
     assert stats['changing_boundary'] and not stats.get('step_reuse')
+    assert not stats.get('steady_history') and not stats.get('predict_increment')
     net.boundary.variable = False
     data.update(environment=dict(mode='metal'))
     stats = select(data, ctx, None)
@@ -775,17 +785,122 @@ def prediction_guards():
     assert _fixed_seed(a, a@(.42*v), .42*v, history, 1) is None
     assert _fixed_seed(a, a@(.6*v), .6*v, history, 2) is None
     assert _fixed_seed(a, rhs, .42*v, history[-1:], 1) is None
+    # A third solve is not a substitute for the second correction. Do not
+    # extrapolate a third correction across a step that stopped at two.
+    first, second = history
+    three = (first + (.22*v,), second + (.45*v,))
+    np.testing.assert_allclose(_fixed_seed(a, a@(.63*v), .6*v, three, 2), .63*v)
+    np.testing.assert_allclose(_fixed_seed(a, a@(.65*v), .6*v, three, 3), .65*v)
+    np.testing.assert_allclose(_fixed_seed(a, a@(.63*v), .6*v, (first, three[1]), 3), .63*v)
+    assert _fixed_seed(a, a@(.63*v), .6*v, (three[0], second), 3) is None
     with patch.object(sparse.csr_matrix, '__matmul__', side_effect=MemoryError):
         assert _fixed_seed(a, rhs, .42*v, history, 1) is None
         assert _midpoint_seed(a, rhs, start, end) is None
 
 
-def compact_equivalence():
+def fixed_schedule_prediction(automatic=False):
+    """Over-limit reference, three Picard rounds and a separate pulse crossing."""
+    from verify_electrical import fixture
+
+    def solve(*, disabled=False, deny_memory=False):
+        data, cfg = fixture()
+        data.update(runMode='pulse', height=20., heat=.1, cool=0., steps=4, fields=True,
+                    probes=[['P', 1, 10., 5., 1., 1.]])
+        data['nonlinear']['tolP'] = 1.e-5
+        cfg.update(action='coupled', thermal_mode='smart', transient_backend='cpu', large_board_cpu=True,
+                   adaptive_mesh=dict(solver='cg', max_level=1), cell_mm=.5, current_A=9., alpha_per_K=.00393,
+                   event_locator='high', rise_limit_K=.5)
+        if automatic:
+            cfg['auto_time_step'] = True
+        if disabled:
+            cfg.update(steady_history=False, predict_increment=False)
+        check_budget = memory.check_desktop_budget
+
+        def budget(stage, *args, **kwargs):
+            if deny_memory and stage in ('pulse_history', 'increment_history'):
+                return False, {}
+            return check_budget(stage, *args, **kwargs)
+
+        with patch.object(native_amg, 'LARGE_MIN_ROWS', 1), patch.object(native_amg, 'FixedAMG', SmallCG), \
+                patch.object(memory, 'check_desktop_budget', budget):
+            result = engine.run(data)
+        log = result['nonlinear_log']
+        pulse = log['transient']
+        native = pulse['native_amg']
+        assert log['steady_reference']['status'] == 'limit_exceeded'
+        assert log['steady_reference']['converged'] and log['steady_reference']['peak_C'] > 175.
+        assert not native.get('reference') and bool(native.get('step_reuse')) == automatic
+        assert ('auto_time_step' in pulse) == automatic
+        assert pulse['max_iterations'] == 3 and not pulse['subdivisions']
+        counts = pulse['picard_step_counts']
+        assert counts['3'] > 0 and sum(counts.values()) == pulse['steps']
+        assert sum(int(k)*n for k, n in counts.items()) == pulse['iterations']
+        assert pulse['max_balance_W'] < 1.e-6 and pulse['cg_max_residual_W'] < 1.e-9
+        assert bool(pulse['acceleration'].get('cpu_probe_predictions')) == (automatic and not disabled)
+        assert pulse['acceleration']['cpu_probe_native_calls'] > 0
+        assert result['electrical']['first_exceeded']['method'] == 'brentq_rollback'
+        if deny_memory:
+            assert native.get('krylov_disabled') == 'budget'
+        for key in ('k_steady_used', 'predicted_increments', 'predicted_corrections',
+                    'three_round_steps', 'predicted_third'):
+            assert bool(native.get(key)) == (not disabled and not deny_memory), key
+        return result
+
+    ref = solve(disabled=True)
+    predicted = solve()
+    assert predicted['cg_iterations'] < ref['cg_iterations']
+    baseline = ref['nonlinear_log']['transient']
+    assert predicted['nonlinear_log']['transient']['cg_iterations'] < baseline['cg_iterations']
+    comparisons = [predicted]
+    if not automatic:
+        comparisons.append(solve(deny_memory=True))
+    for result in comparisons:
+        assert result['t'] == ref['t'] and result['verdict'] == ref['verdict']
+        assert result['nonlinear_log']['iterations'] == ref['nonlinear_log']['iterations']
+        pulse = result['nonlinear_log']['transient']
+        for key in ('steps', 'iterations', 'matrix_builds', 'matrix_reuses'):
+            assert pulse[key] == baseline[key], key
+        for key in ('steady', 'z'):
+            np.testing.assert_allclose(result[key], ref[key], atol=1.e-8, rtol=0.)
+        for key in ('copper_W', 'max_drop_mV', 'peak_C'):
+            np.testing.assert_allclose(result['electrical'][key], ref['electrical'][key], atol=1.e-8, rtol=0.)
+        event = result['electrical']['first_exceeded']
+        assert abs(event['time_s'] - ref['electrical']['first_exceeded']['time_s']) < 1.e-8
+
+
+def compact_pad_feedback():
+    """Overlapping pads, a temperature table and auxiliary temperature priority."""
+    from physics_nonlinear import eval_component_powers
+    unit = np.zeros((512, 2))
+    unit[[3, 5], 0] = [.25, .75]
+    unit[[5, 301], 1] = [.5, .5]
+    sources = [[name, 1, 1., 1., 2., 2., 1.] for name in ('A', 'B')]
+    models = {'A': dict(kind='power_table', tempNode='Pad', powerTable=[[25., 1.], [150., 3.]]),
+              'B': dict(kind='alpha', tempNode='Junction', alpha=.003)}
+    weights = engine._pulse_pad_map(unit)
+    assert sparse.isspmatrix_csc(weights) and weights.nnz == 4
+    for offset in (0., 40.):
+        temperature = np.linspace(25., 110., 513) + offset
+        def evaluate(w):
+            return eval_component_powers(sources, models, temperature, w, {'Tj_B': 512}, 25.)
+        powers, feedback, notes = evaluate(weights)
+        ref, pads, expected = evaluate(unit)
+        np.testing.assert_allclose(feedback, pads, atol=1e-12, rtol=0.)
+        assert notes == expected and feedback[1] == temperature[-1]
+        np.testing.assert_allclose(weights @ powers, unit @ ref, atol=1e-14, rtol=0.)
+        assert abs((weights @ powers).sum()-powers.sum()) < 1e-13
+    with patch.object(memory, 'check_desktop_budget', return_value=(False, {})):
+        assert engine._pulse_pad_map(unit) is unit
+    dense = np.ones((16, 2))/16
+    assert engine._pulse_pad_map(dense) is dense
+
+
+def compact_equivalence(automatic=True):
     from copy import deepcopy
     from adaptive.coupled import CoupledNetwork
     data, cfg = coupled_payload(True, 'pulse')
     data.update(packages={}, heat=.04, cool=0., fields=True)
-    cfg.update(thermal_mode='smart', transient_backend='cpu', auto_time_step=True, large_board_cpu=True)
+    cfg.update(thermal_mode='smart', transient_backend='cpu', auto_time_step=automatic, large_board_cpu=True)
     cfg['adaptive_mesh']['solver'] = 'cg'
     with patch.object(native_amg, 'LARGE_MIN_ROWS', 1), patch.object(native_amg, 'FixedAMG', SmallCG):
         with patch.object(CoupledNetwork, 'finalize_fixed_pulse', return_value=None):
@@ -795,6 +910,8 @@ def compact_equivalence():
     log = out['nonlinear_log']['transient']
     stats = log['native_amg']
     assert stats['compact_pulse'] and stats['shared_graph_stages'] == log['matrix_builds']
+    assert stats['pad_weights_nnz'] > 0
+    assert bool(log.get('auto_time_step')) == automatic
     assert not ref['nonlinear_log']['transient']['native_amg'].get('compact_pulse')
     assert fields and fields == engine.LAST_FIELD_BYTES
     assert out['t'] == ref['t'] and out['electrical']['resolved']
@@ -884,12 +1001,16 @@ if __name__ == '__main__':
         operators(DiagonalLibrary())
         refresh_budget()
         fixed_graph()
+        compact_pad_feedback()
         compact_equivalence()
+        compact_equivalence(automatic=False)
         estimate_selection()
         fallback()
         stage_roundoff()
         projection_safety()
         prediction_guards()
+        fixed_schedule_prediction()
+        fixed_schedule_prediction(automatic=True)
         changing_operators()
         probe_counts()
         event_cache()

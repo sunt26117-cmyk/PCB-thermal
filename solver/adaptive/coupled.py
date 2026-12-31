@@ -44,7 +44,7 @@ class JacobiCG:
         residual = float(np.linalg.norm(rhs-self.matrix @ x))
         self.residual = max(self.residual, residual)
         if status or not np.isfinite(residual) or residual > 1e-10*(1+np.linalg.norm(rhs)):
-            raise CGNotConverged(f'热矩阵 CG 未收敛 ({status})')
+            raise CGNotConverged(f'CG 未收敛（状态 {status}，真残差 {residual:.3g}）')
         return x
 
 

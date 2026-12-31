@@ -1,6 +1,15 @@
 // Pure electrical & electrothermal data helpers (shared by browser UI and unit tests).
 // Coordinates: board bottom-left origin, mm, 1-indexed copper layers.
 
+// A standalone electrical result has no co-registered transient thermal
+// raster. Leave earlier runs available in history, never use them for a pick.
+export function standaloneElectricalView(state) {
+  const cfg = state?.project?.electrical;
+  const rt = state?.electricalRuntime;
+  return !!(cfg?.enabled && rt?.data && rt.action === cfg.action &&
+    (cfg.action === 'dc' || cfg.action === 'ampacity'));
+}
+
 // Snap the two edges before deriving a centre, so odd hundredths are retained.
 export function refinementRegion(x0, y0, x1, y1, width, height) {
   if (![x0, y0, x1, y1, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;

@@ -39,14 +39,22 @@ def _shared_edges(mesh):
     return owners[order[shared]], owners[order[shared+1]]
 
 
-def _island_fill(parts, areas, centers, edges, layer):
+def _island_fill(parts, areas, centers, edges, layer, *, snapped=False):
     """Require one edge-connected set per physical in-plane copper island.
 
     Query the same interior points as the ordinary fill test. Identifying
     their CAD owners also catches a short compensated by a split elsewhere.
     This check precedes laminate, barrel and temperature constraint assembly.
     """
-    island, cell = centers.query(parts, predicate='contains')
+    # A sliver centroid may be less than half a CAD rounding unit from
+    # the interface. Retry with the actual coordinates of the mesh cuts.
+    # _snap rejects collapsed islands / holes; all checks below still use
+    # the original island count and areas, including the common-edge test.
+    regions = parts
+    if snapped:
+        from .hybrid_mesh import _snap
+        regions = _snap(parts)
+    island, cell = centers.query(regions, predicate='contains')
     owner = np.full(len(areas), -1, np.int32)
     owner[cell] = island
     mask = owner >= 0
@@ -62,8 +70,35 @@ def _island_fill(parts, areas, centers, edges, layer):
     size = int(mask.sum())
     graph = sp.csr_matrix((np.ones(len(a), bool), (ids[a], ids[b])), shape=(size, size))
     if sp.csgraph.connected_components(graph, directed=False, return_labels=False) != len(parts):
+        if not snapped:
+            return _island_fill(parts, areas, centers, edges, layer, snapped=True)
         raise ValueError(error)
     return mask
+
+
+def copper_fill(mesh, op, copper, domain, *, check_islands=True):
+    """Classify shared P1/Q1 integration cells before any physical assembly."""
+    # Each interface is a mesh constraint, so the interior point classifies
+    # the whole element. All planes, including bare resin, share the mesh.
+    xy = op.mean @ mesh.xy
+    fill = np.empty((len(copper), len(xy)), bool)
+    centers = edges = None
+    for k, shape in enumerate(copper):
+        region = shape.intersection(domain)
+        parts = ()
+        if check_islands and shapely.get_num_geometries(region) > 1:
+            parts = shapely.get_parts(region)
+            parts = parts[shapely.area(parts) > 0]
+        if len(parts) > 1:
+            if centers is None:
+                centers = shapely.STRtree(shapely.points(xy))
+                edges = _shared_edges(mesh)
+            fill[k] = _island_fill(parts, op.areas, centers, edges, k)
+        else:
+            fill[k] = shapely.contains_xy(shape, *xy.T)
+        if abs(op.areas[fill[k]].sum() - region.area) > 2.e-8*region.length + 1.e-14:
+            raise ValueError('Mixed mesh does not resolve copper area')
+    return fill
 
 
 def _full_board_edges(mesh, vias):
@@ -210,6 +245,40 @@ def _via_links(board, mesh, copper, vias, walls=None, monitor=None):
     return B.T @ B
 
 
+def _slot_links(board, rims, capacity, vertical):
+    """Assemble the liner on the original P1/Q1 traces, before any constraints.
+
+    The opening is already absent from all sheets and face films. Its edge
+    film is already in _full_board_edges. As for via barrels, the wall uses
+    nominal copper conductivity even if the in-plane foil law varies.
+    """
+    mat = board.materials
+    slab = board.slab_thicknesses()
+    a = np.concatenate([rim.a for rim in rims])
+    b = np.concatenate([rim.b for rim in rims])
+    area = np.concatenate([rim.area_m2 for rim in rims])
+    length = np.concatenate([rim.length_m for rim in rims])
+
+    # Lump each strip's axial section equally to its two endpoints. This
+    # conserves both storage and through-board conductance on unequal edges.
+    ids, inverse = np.unique(np.r_[a, b], return_inverse=True)
+    section = np.bincount(inverse, weights=np.tile(.5*area, 2))
+    capacity[:, ids] += (mat.rho_copper * mat.cp_copper) * slab[:, None] * section
+    # The single-sided mixed stack already lumps the entire thickness into
+    # one plane. For multiple planes the liner also crosses bare resin layers.
+    if vertical is not None:
+        distance = viawell.barrel_length(board, board.gap_thicknesses())
+        vertical[:, ids] += mat.k_copper * section / distance[:, None]
+
+    # A segment of length L has effective wall thickness area/L. Its local
+    # energy on layer k is (kCu * slab[k] * area/L²) * (Ta - Tb)².
+    g = mat.k_copper * area / np.square(length)
+    n = capacity.shape[1]
+    ring = sp.coo_matrix((np.r_[g, g, -g, -g], (np.r_[a, b, a, b], np.r_[a, b, b, a])),
+                         shape=(n, n))
+    return sp.kron(sp.diags(slab), ring, format='csr')
+
+
 def axial_heat(heat, temperature, count):
     """Largest absolute heat transfer across any one depth of each barrel.
 
@@ -272,7 +341,7 @@ class HeatNetwork:
         self.board, self.mesh, self.op = board, mesh, op
         self.fill, self.K, self.C, self.g = fill, K, C, g
         self.mean, self.integration_mesh = op.mean, mesh
-        self.barrel_strips, self.prolong = [], None
+        self.barrel_strips, self.slot_edges, self.prolong = [], (), None
         self.cut_C = cut_C
         self._free = np.isnan(cut_C).ravel()
         self._offset = np.where(self._free, 0., cut_C.ravel()-board.ambient)
@@ -326,7 +395,7 @@ class HeatNetwork:
         self.integration_mesh = original
         self.mesh = macro
         p = sp.kron(sp.eye(self.board.layers), prolong, format='csr')
-        if self.barrel_strips:
+        if self.barrel_strips or self.slot_edges:
             self.prolong = p
         k = (p.T @ self.K @ p).tocsr()
         self.K = (k+k.T)*.5
@@ -442,7 +511,7 @@ class HeatNetwork:
 def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient_C,
                origin=None, cut_C='ambient', vias=(), plating_um=25., triangulate=False, thickness_mm=None,
                levels=None, walls=None, board_template=None, layer_k=None, contacts=(), interfaces=(), backend=None,
-               full_board=False, detail=None, monitor_vias=False):
+               full_board=False, detail=None, monitor_vias=False, slot_rims=()):
     """Build a thermal patch from the board region and one copper geometry per layer.
 
     Supply L foil thicknesses and L-1 dielectric gaps. Use thickness_mm
@@ -453,6 +522,8 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
     Optional vias are (x_mm, y_mm, drill_mm) rows. Subtract drilled holes
     from domain to exclude their area from the laminate and films. Via
     links conduct through the plating without added barrel heat capacity.
+    slot_rims pairs each PlatedSlot with its matching opening ring in mm.
+    Each slot liner adds tangential and axial conduction plus copper storage.
     With board_template, physical board sides inherit the board's edge
     convection. layer_k optionally freezes each foil's in-plane k (W/m K).
     Use triangulate=True to split the rectangles for a P1 comparison.
@@ -492,27 +563,7 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         board.materials = board_template.materials
         board.h_top, board.h_bottom = board_template.h_top, board_template.h_bottom
         board.h_side = board_template.h_side
-    # Each interface is a mesh constraint, so the interior point classifies
-    # the whole element. All planes, including bare resin, share the mesh.
-    xy = op.mean @ mesh.xy
-    fill = np.empty((layers, len(xy)), bool)
-    centers = edges = None
-    for k, shape in enumerate(copper):
-        region = shape.intersection(domain)
-        parts = ()
-        if board_template is not None and shapely.get_num_geometries(region) > 1:
-            parts = shapely.get_parts(region)
-            parts = parts[shapely.area(parts) > 0]
-        if len(parts) > 1:
-            if centers is None:
-                centers = shapely.STRtree(shapely.points(xy))
-                edges = _shared_edges(mesh)
-            fill[k] = _island_fill(parts, op.areas, centers, edges, k)
-        else:
-            fill[k] = shapely.contains_xy(shape, *xy.T)
-        if abs(op.areas[fill[k]].sum() - region.area) > 2.e-8*region.length + 1.e-14:
-            raise ValueError('Thermal mesh does not resolve copper area')
-    del centers, edges
+    fill = copper_fill(mesh, op, copper, domain, check_islands=board_template is not None)
     metal = foil[:, None]*fill
     resin = board.slab_thicknesses()[:, None] - metal
     kxy, rho_cp = board.layer_laminate()
@@ -568,11 +619,19 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
 
     K = sp.block_diag([op.stiffness(s) for s in sheet], format='csr')
     diagonal = g.copy()
+    vertical = None
     if layers > 1:
         bare = (foil[:, None]-metal)/2
         kz = board.gap_properties()[0]
         conductance = area*kz[:, None]/(gap[:, None] + bare[:-1] + bare[1:])
         vertical = (op.mean.T @ conductance.T).T
+    rims = ()
+    if slot_rims:
+        from .mixed_slots import slot_edges
+        rims = slot_edges(mesh, slot_rims, board.via_plating)
+        board.plated_slots = tuple(rim.slot for rim in rims)
+        K += _slot_links(board, rims, C, vertical)
+    if vertical is not None:
         diagonal[:-1] += vertical
         diagonal[1:] += vertical
         n = len(mesh.xy)
@@ -585,5 +644,6 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
     heat = HeatNetwork(board, mesh, op, fill, K, C, g, fixed)
     heat.face_g, heat.pad_g, heat.side_g = face_g, pad_g, side_g
     heat.barrel_strips = monitor or []
+    heat.slot_edges = rims
     heat.backend = backend
     return heat

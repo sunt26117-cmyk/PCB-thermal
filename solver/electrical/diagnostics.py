@@ -165,13 +165,7 @@ def _cluster_vias(via_rows, cluster_radius_mm=4.0):
 def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, current, temperatures,
                      thermal_ctx=None):
     """Run full 4-class electrothermal bottleneck diagnosis on a solved Circuit."""
-    topo = circuit.topology
-    board = topo.problem.board
-    pitch = float(topo.pitch)
     mask = circuit.mask
-    layers, ny, nx = mask.shape
-    total_copper_W = float(sol.get('power_W', 0.0))
-    effective_mOhm = (total_copper_W / (current ** 2) * 1000.0) if current else 0.0
 
     # Expand node quantities onto the 3D pixel grid
     jx_grid = np.zeros(mask.shape, dtype=np.float32)
@@ -192,6 +186,18 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
     temp_grid[mask] = temp_arr[circuit.pixel_node]
     port_grid[mask] = circuit.owners[circuit.pixel_node] >= 0
 
+    return diagnose_grid(circuit.topology, circuit.thickness, mask, jx_grid, jy_grid, jmag_grid,
+                         loss_grid, temp_grid, port_grid, via_rows, current, float(sol.get('power_W', 0.0)),
+                         thermal_ctx=thermal_ctx)
+
+
+def diagnose_grid(topo, thickness, mask, jx_grid, jy_grid, jmag_grid, loss_grid, temp_grid,
+                  port_grid, via_rows, current, total_copper_W, thermal_ctx=None):
+    """Apply the same bottleneck checks to a rasterized FVM or P1/Q1 solution."""
+    board = topo.problem.board
+    pitch = float(topo.pitch)
+    layers, ny, nx = mask.shape
+    effective_mOhm = (total_copper_W / (current ** 2) * 1000.0) if current else 0.0
     peak_J = float(np.max(jmag_grid[mask])) if np.any(mask) else 0.0
     active_all = mask & (jmag_grid >= max(0.05 * peak_J, 1e-4))
     median_J = float(np.median(jmag_grid[active_all])) if np.any(active_all) else 0.0
@@ -242,7 +248,7 @@ def diagnose_circuit(circuit, sol, jx_node, jy_node, jmag_node, via_rows, curren
         layer_peak_J = float(np.max(layer_j[mask[k]]))
         layer_med_J = float(np.median(layer_j[active_all[k]]))
         baseline_w = layer_baselines.get(k, global_baseline_w)
-        cu_th_mm = float(circuit.thickness[k])
+        cu_th_mm = float(thickness[k])
 
         if layer_peak_J < 5.0 and (median_J <= 0.0 or layer_peak_J < 1.45 * median_J):
             continue

@@ -392,12 +392,16 @@ export class StateStore {
     this.emit('result');
   }
 
-  setElectricalRuntime(action, data, decodedMaps = null) {
+  setElectricalRuntime(action, data, decodedMaps = null, autoHybrid = null) {
     const prev = this.state.electricalRuntime;
     const isPick = action === 'pick';
     this.state.electricalRuntime = {
       action: isPick && prev.data ? prev.action : action,
       data: isPick ? prev.data : data,
+      // Standalone fields belong to this solve only. Keep large mesh arrays
+      // out of electrical summaries, exports and the prior thermal result.
+      meshView: isPick ? prev.meshView : ['dc', 'ampacity'].includes(action)
+        ? { data: { auto_hybrid: autoHybrid, mixed_mesh: data?.mixed_mesh } } : null,
       decodedMaps: isPick ? prev.decodedMaps : decodedMaps,
       networkHighlight: decodedMaps,
       pickedNetworkIndex: isPick && decodedMaps ? this.state.view.networkIndex : null,

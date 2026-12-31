@@ -532,10 +532,33 @@ function reportedThreads(count) {
   return Number.isInteger(count) && count > 0 ? `${count} 线程` : '未报告线程数';
 }
 
+const mixedMethods = {
+  superlu: 'SuperLU', pardiso: 'MKL PARDISO', pyamg: 'CG + PyAMG', cg: 'CG + Jacobi',
+  amgcl: 'CG + AMGCL', amgx: 'NVIDIA AMGX FP64', cudss: 'cuDSS FP64',
+};
+
+function mixedMethod(method) {
+  return Object.hasOwn(mixedMethods, method) ? mixedMethods[method] : '';
+}
+
+export function mixedRoute(result) {
+  const stats = result?.mixed_mesh?.backend;
+  if (result?.mixed_mesh?.active === false ||
+      !(stats?.thermal?.actual || (result?.mixed_mesh?.physics === 'dc' && stats?.electric?.actual))) return '';
+  const method = run => {
+    const calls = Object.entries(run?.calls_by_backend || {}).filter(([, count]) => Number.isSafeInteger(count) && count > 0);
+    if (calls.length > 1) return calls.map(([name, count]) => `${mixedMethod(name) || '未知后端'} ${count} 次`).join('、');
+    return mixedMethod(run.actual) || '未知后端';
+  };
+  return [stats.thermal?.actual && `热 · ${method(stats.thermal)}`, stats.electric?.actual && `电 · ${method(stats.electric)}`]
+    .filter(Boolean).join(' / ');
+}
+
 export function adaptiveSolverLabel(prog) {
   const solver = prog?.adaptive_solver;
   if (solver === 'gpu') return progressGpuSolverLabel(prog);
   if (!solver) return '';
+  if (prog.thermal_mesh === 'mixed') return mixedMethod(solver);
   if (solver === 'direct') return '直接法';
   if (solver === 'cg+amg') return 'CG + AMG（单线程）';
   const threads = reportedThreads(prog.native_threads);
@@ -547,10 +570,18 @@ export function adaptiveSolverLabel(prog) {
   }
   if (solver === 'cg+short_omp') return `短步 Jacobi PCG（${threads}）`;
   if (solver === 'cg+jacobi') return 'CG + Jacobi（单线程）';
-  return 'CG（预条件器准备中）';
+  // A bare mixed backend on a quadtree snapshot came from an older local
+  // review. It is not evidence of the board's preconditioner.
+  if (solver === 'cg') return !prog.status && prog.cg_iterations == null && prog.phase_id !== 'report'
+    ? 'CG（预条件器准备中）' : 'CG 迭代法';
+  if (prog.thermal_mesh === 'quadtree') return prog.cg_iterations > 0 ? 'CG（未记录预条件器）' : '';
+  return mixedMethod(solver);
 }
 
 export function progressGpuSolverLabel(prog) {
+  if (prog?.thermal_mesh === 'mixed') {
+    return ['amgx', 'cudss'].includes(prog.adaptive_solver) ? mixedMethod(prog.adaptive_solver) : '';
+  }
   const actual = prog?.actual_backend;
   if (actual === 'gpu' || actual === 'mixed' || (!actual && prog?.adaptive_solver === 'gpu')) {
     return prog.gpu_solver === 'amgx' ? 'NVIDIA AMGX FP64' : 'cuDSS FP64';
@@ -572,9 +603,17 @@ export function autoTimeStepLabel(transient) {
   return `曲率目标 ${clock.target_K} K · ${clock.steps} 步 · 超目标 ${clock.over_target} 步`;
 }
 
-export function adaptiveResultSolver(el) {
-  const native = (el.performance?.trials || []).map(trial => trial.native_amg).filter(Boolean);
-  if (!native.length && el.native_amg) native.push(el.native_amg);
+function trialMetrics(el, transient, field) {
+  const trials = el?.performance?.trials;
+  const runs = Array.isArray(trials) ? trials.map(trial => trial?.[field]).filter(Boolean) : [];
+  // The transient log and trial often reference the same counters.
+  const saved = transient?.[field] || el?.[field];
+  if (!runs.length && saved) runs.push(saved);
+  return runs;
+}
+
+function adaptiveRoute(el, transient) {
+  const native = trialMetrics(el, transient, 'native_amg');
   const route = actualAmgRoute(native);
   if (native.some(run => run.calls > 0 || run.diagonal_calls > 0 || run.short_calls > 0)) return route;
   if (el?.adaptive_mesh?.solver === 'direct') {
@@ -582,13 +621,106 @@ export function adaptiveResultSolver(el) {
     return reason ? `自动选择直接法 · ${reason}` : '直接法';
   }
   const preconditioner = el?.cg_preconditioner;
+  if (!preconditioner?.method && !el.cg_iterations && el.adaptive_mesh?.solver !== 'cg') return route;
   const prog = { adaptive_solver: `cg+${preconditioner?.method}`, adaptive_fallback: preconditioner?.fallback,
     native_threads: preconditioner?.threads };
   const method = ['diagonal_omp', 'amg', 'jacobi', 'amgcl', 'amgcl+schur', 'amgcl+block'].includes(preconditioner?.method)
     ? adaptiveSolverLabel(prog) : 'CG 迭代法';
-  const it = el?.cg_iterations != null ? ` · CG ${el.cg_iterations} 次` : '';
-  const residual = el?.cg_max_residual_W != null ? ` · 残差 ${fmtResidualW(el.cg_max_residual_W)}` : '';
-  return [method, adaptiveFallbackLabel(prog), route].filter(Boolean).join(' · ') + it + residual;
+  // cg_preconditioner is captured before the steady factor is released.
+  return [transient ? `稳态参考 ${method}` : method, adaptiveFallbackLabel(prog), route].filter(Boolean).join(' · ');
+}
+
+// A histogram of accepted steps only. Older results cannot reconstruct
+// this distribution from a maximum and total (especially after retries).
+export function picardStepLabel(log) {
+  const entries = Object.entries(log?.picard_step_counts || {});
+  if (!entries.length || entries.some(([n, count]) => !/^[1-9]\d*$/.test(n)
+    || !Number.isSafeInteger(Number(n)) || !Number.isSafeInteger(count) || count < 1)) return '';
+  if (entries.reduce((n, [,count]) => n + count, 0) !== log.steps) return '';
+  const buckets = [0, 0, 0, 0];
+  for (const [n, count] of entries) buckets[Math.min(4, Number(n))-1] += count;
+  return buckets.map((count, i) => count ? `${i === 3 ? '4 轮及以上' : (i+1)+' 轮'} ${count} 步` : '').filter(Boolean).join(' · ');
+}
+
+function cgSummary(stage, stats) {
+  const count = stats?.cg_iterations;
+  if (!Number.isSafeInteger(count) || count < 0) return '';
+  const residual = stats.cg_max_residual_W;
+  return `${stage} CG 累计 ${count} 次` + (Number.isFinite(residual) && count > 0
+    ? `，最大残差 ${fmtResidualW(residual)}` : '');
+}
+
+function adaptiveDetails(el, transient) {
+  const route = adaptiveRoute(el, transient);
+  if (el.adaptive_mesh?.solver === 'direct') return [route];
+  const retry = transient?.auto_time_step?.rejected > 0;
+  return [route, cgSummary(transient ? '稳态参考' : '稳态', el),
+    cgSummary(retry ? '瞬态主步（含拒步重试）' : '瞬态主步', transient)].filter(Boolean);
+}
+
+export function adaptiveResultSolver(el, transient = null) {
+  return adaptiveDetails(el, transient).join(' · ');
+}
+
+export function directBudgetLabel(prog) {
+  if (prog?.thermal_mesh !== 'quadtree' || !Number.isFinite(prog.direct_est_mb)) return '';
+  // The desktop converts bytes to MiB before publishing these fields.
+  return `直接法估算 ${prog.direct_est_mb.toFixed(1)} MiB`
+    + (Number.isFinite(prog.direct_budget_mb) ? ` / 预算 ${prog.direct_budget_mb.toFixed(1)} MiB` : '');
+}
+
+export function progressCgLabel(prog) {
+  if (prog?.thermal_mesh !== 'quadtree' || typeof prog.adaptive_solver !== 'string' || !prog.adaptive_solver.startsWith('cg')
+      || !Number.isSafeInteger(prog.cg_iterations)) return '';
+  // FrozenFactor counters restart when the solver changes the time-step factor.
+  const scope = prog.status ? '末次记录的求解器实例' : '当前求解器实例';
+  return `${scope} CG ${prog.cg_iterations} 次` + (Number.isFinite(prog.cg_residual_W)
+    ? ` · 最近残差 ${fmtResidualW(prog.cg_residual_W)}` : '');
+}
+
+// Snapshot text from this job's accepted result only. The last IPC event
+// reports one factor, not cumulative work across a pulse or a local window.
+export function completedSolverReport(result) {
+  const el = result?.electrical;
+  const mixed = mixedRoute(result) || mixedRoute(el);
+  if (mixed) {
+    const mesh = mixedRoute(result) ? result.mixed_mesh : el.mixed_mesh;
+    const detail = [];
+    if (Number.isSafeInteger(mesh.thermal_xy_tri) && Number.isSafeInteger(mesh.thermal_xy_quad)) {
+      const slots = mesh.geometry?.plated_slots;
+      detail.push(`整板三角形 ${mesh.thermal_xy_tri} 个，四边形 ${mesh.thermal_xy_quad} 个`
+        + (Number.isSafeInteger(slots) && slots > 0 ? `，金属化槽壁 ${slots} 个` : ''));
+    }
+    if (Number.isSafeInteger(mesh.electric_tri) && Number.isSafeInteger(mesh.electric_quad)) {
+      detail.push(`电网格三角形 ${mesh.electric_tri} 个，四边形 ${mesh.electric_quad} 个`);
+    }
+    for (const [label, run] of [['热网格', mesh.backend.thermal], ['电网络', mesh.backend.electric]]) {
+      if (!Number.isSafeInteger(run?.calls) || run.calls <= 0) continue;
+      const team = run.amgcl;
+      const threads = team?.team_source === 'preconditioner' && team.team_samples > 0 && team.min_observed_threads > 0
+        ? `，AMGCL 实测最少 ${team.min_observed_threads} 线程（${team.team_samples} 次采样）` : '';
+      detail.push(`${label}线性求解共 ${run.calls} 次` + (run.iterations > 0 ? `，CG 累计 ${run.iterations} 次` : '')
+        + (['superlu','pardiso'].includes(run.actual) && Number.isSafeInteger(run.factors)
+          && Number.isSafeInteger(run.reuses) && run.factors + run.reuses === run.calls
+          && Object.keys(run.calls_by_backend || {}).length <= 1
+          ? `，分解 ${run.factors} 次、复用 ${run.reuses} 次` : '')
+        + (run.warm_starts > 0 ? `，热启动 ${run.warm_starts} 次` : '') + threads);
+    }
+    return { backend: `整板混合网格 · ${mixed}`, detail };
+  }
+  if (el?.thermal_mesh !== 'quadtree') return null;
+  const transient = result.nonlinear_log?.transient;
+  const device = actualTransientBackend(el, transient);
+  const detail = device.startsWith('GPU · ') ? [] : adaptiveDetails(el, transient);
+  if (!device && !detail.length) return null;
+  const trials = el.performance?.trials;
+  const trial = trials?.length === 1 ? trials[0] : null;
+  if (trial && Number.isFinite(trial.load_s)) {
+    detail.push(`整板焦耳热计算 ${trial.load_s.toFixed(2)} s`
+      + (Number.isSafeInteger(trial.load_calls) ? `（${trial.load_calls} 次调用，已计入求解时间）` : ''));
+  }
+  if (Number.isFinite(transient?.cpu_linear_s)) detail.push(`瞬态主步 CPU 线性求解 ${transient.cpu_linear_s.toFixed(2)} s`);
+  return { backend: `四叉树 · ${device || 'CPU'}`, detail };
 }
 
 export function actualAmgSmoother(runs) {
@@ -775,8 +907,8 @@ function describeProbeTeams(runs) {
   return parts;
 }
 
-export function actualTransientBackend(electrical) {
-  const runs = (electrical?.performance?.trials || []).map(trial => trial.acceleration).filter(Boolean);
+export function actualTransientBackend(electrical, transient = null) {
+  const runs = trialMetrics(electrical, transient, 'acceleration');
   const gpu = runs.filter(run => run.gpu_calls > 0);
   const cpu = runs.some(run => run.cpu_calls > 0);
   if (!gpu.length && !cpu) return '';

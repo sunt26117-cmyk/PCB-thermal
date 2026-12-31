@@ -138,6 +138,7 @@ jobs:
                     'hybrid_grading', 'hybrid_quality', 'load_focus',
                     'auto_window', 'auto_electric', 'auto_hybrid', 'hybrid_isolation',
                     'mixed_board', 'mixed_dc', 'mixed_backend', 'mixed_primary',
+                    'mixed_slot_thermal', 'mixed_slot_dc', 'mixed_cold', 'mixed_ampacity', 'nonlinear_reuse',
                     'mixed_arcs', 'mixed_resin', 'mixed_optimization', 'mixed_reuse',
                     'current_sections', 'thermal_controls', 'flow_audit', 'preview_copper',
                     'power_table', 'thermal_inputs', 'scheduled_power', 'electrical',

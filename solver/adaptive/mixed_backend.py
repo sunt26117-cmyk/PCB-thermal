@@ -291,7 +291,7 @@ class _Factor:
                 'mixed_cache', memory.process_rss_bytes() + size)[0]):
             self.backend._steady_factor = a, self.solver, size
 
-    def _solve(self, b):
+    def _solve(self, b, initial=None):
         route, a = self.route, self.matrix
         n, nnz = a.shape[0], a.nnz
         self.actual = route
@@ -330,15 +330,15 @@ class _Factor:
             self.actual = 'pardiso' if isinstance(self.solver, fvm._PardisoFactor) else 'superlu'
             return self.solver.solve(b)
         if route == 'amgcl':
-            x, it, _ = self.solver.solve(a, b, None)
+            x, it, _ = self.solver.solve(a, b, initial)
         else:
             before = self.solver.iterations
-            x = self.solver.solve(b)
+            x = self.solver.solve(b, initial=initial)
             it = self.solver.iterations - before
         self.stats['iterations'] += int(it)
         return x
 
-    def solve(self, rhs):
+    def solve(self, rhs, initial=None):
         if self.matrix is None:
             raise ValueError('混合网格因子已关闭')
         b = np.asarray(rhs)
@@ -348,13 +348,22 @@ class _Factor:
         if not np.isfinite(b).all():
             raise ValueError('右端项含非有限值')
         if b.ndim == 2:
-            return np.column_stack([self.solve(col) for col in b.T]) if b.shape[1] else b.copy()
+            return np.column_stack([self.solve(col, None if initial is None else initial[:, i])
+                                    for i, col in enumerate(b.T)]) if b.shape[1] else b.copy()
         norm_b = float(np.linalg.norm(b))
+        first_solve = self.actual is None
+        failures = []
         while self.routes:
             self.route = self.routes[0]
             before = self.stats['factors']
             try:
-                x = self._solve(b)
+                seed = None
+                if (initial is not None and self.kind == 'thermal'
+                        and self.route in ('amgcl', 'cg', 'pyamg') and norm_b):
+                    if np.linalg.norm(b-self.matrix @ initial) < .85*norm_b:
+                        seed = initial
+                        self.stats['warm_starts'] = self.stats.get('warm_starts', 0)+1
+                x = self._solve(b, seed)
                 if not (isinstance(x, np.ndarray) and x.dtype == np.float64 and x.shape == b.shape
                         and np.isfinite(x).all()):
                     raise RuntimeError('后端解向量无效')
@@ -375,9 +384,11 @@ class _Factor:
                 if message not in self.stats['fallbacks'] and len(self.stats['fallbacks']) < 12:
                     self.stats['fallbacks'].append(message)
                 self._release()
+                failures.append(message)
                 self.routes.pop(0)
                 if not self.routes:
-                    raise ValueError(f'混合网格线性求解失败，{message}') from exc
+                    field = '电网络' if self.kind == 'electric' else '热网络'
+                    raise ValueError(f'混合网格{field}求解失败，'+'；'.join(failures)) from exc
                 continue
             if relative > 1.e-9:
                 self.stats['roundoff_limited'] = self.stats.get('roundoff_limited', 0) + 1
@@ -388,11 +399,15 @@ class _Factor:
                 self.from_steady_cache = False
             if self.cache_limit:
                 self._cache_checked_superlu()
-            if self.kind == 'thermal' and self.stats['actual'] != self.actual:
+            # A predictor can have used the same route before the main solver
+            # reset the device status. Confirm it on the new factor's first RHS.
+            if self.kind == 'thermal' and (first_solve or self.stats['actual'] != self.actual):
                 import progress
                 if progress.is_active():
-                    progress.emit_now(actual_backend='gpu' if self.actual in ('amgx', 'cudss') else 'cpu',
-                                      adaptive_solver=self.actual,
+                    gpu = self.actual in ('amgx', 'cudss')
+                    progress.emit_now(thermal_mesh='mixed', requested_backend=self.backend.requested,
+                                      actual_backend='gpu' if gpu else 'cpu', adaptive_solver=self.actual,
+                                      gpu_solver=self.actual if gpu else None,
                                       fallback_reason=next(reversed(self.stats['fallbacks']), None))
             calls = self.stats['calls_by_backend']
             calls[self.actual] = calls.get(self.actual, 0) + 1
