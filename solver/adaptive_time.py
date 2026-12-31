@@ -9,6 +9,8 @@ class RetryStep(Exception):
 
 
 def _dc_snapshot(load):
+    if hasattr(load.circuit, 'snapshot_trial'):
+        return load.circuit.snapshot_trial(load)
     # Circuit.unit_voltage replaces these arrays/factors, never edits them
     # in place. A NetworkGroup shares its members even after a shallow copy.
     circuits = getattr(load.circuit, 'members', (load.circuit,))

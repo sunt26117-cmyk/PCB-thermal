@@ -11,12 +11,16 @@ from pcbthermal import fvm, memory
 
 _worker = threading.local()
 _MIB = 1 << 20
+# The hybrid review runs after packing the original board and fine windows.
+# Its controls cannot change these networks or their direct factors. Restore
+# current request values on a hit, never a previous review's settings.
+_REQUEST_FIELDS = ('ambient', 'heat', 'cool', 'auto_hybrid', 'hybrid_quality', 'hybrid_peak_A')
 
 
 def _geometry_key(d):
     # Keep list and mapping order: auxiliary and source indices are positional.
     case = dict(d)
-    for k in ('ambient', 'heat', 'cool'):
+    for k in _REQUEST_FIELDS:
         case.pop(k, None)
     case['sources'] = [r[:6] for r in d['sources']]
     digest = blake2b(digest_size=24)
@@ -85,7 +89,7 @@ class Cache:
         sub = deepcopy(saved)
         notes.extend(warnings)
         local = sub['d']
-        for field in ('ambient', 'heat', 'cool'):
+        for field in _REQUEST_FIELDS:
             if field in d:
                 local[field] = d[field]
             else:

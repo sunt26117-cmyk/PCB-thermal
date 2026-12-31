@@ -3,7 +3,7 @@
 A two-terminal sheet can exchange Joule heat and temperature with a separately
 meshed multilayer laminate. All planar coordinates in this module are mm.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 
 import numpy as np
@@ -33,6 +33,11 @@ class Patch:
     foil: object
     source: object
     sink: object
+    electric_options: dict = field(default_factory=dict)
+    board_template: object = None
+    layer_k: object = None
+    device_count: int = 0
+    contacts: tuple = ()
 
 
 def _box(bounds):
@@ -161,10 +166,12 @@ class CoupledPatch:
     """One geometry and transfer operator for all nonlinear/time iterations."""
 
     def __init__(self, case, pitch, *, electric_pitch=None, h=10., ambient_C=25.,
-                 cut_C='ambient', triangulate=False, load_current_A=None, horizon_s=None, min_edge_mm=0.):
+                 cut_C='ambient', triangulate=False, load_current_A=None, horizon_s=None, min_edge_mm=0.,
+                 backend=None):
         start = perf_counter()
         ep = pitch if electric_pitch is None else electric_pitch
         args = dict(h=h, ambient_C=ambient_C, cut_C=cut_C, triangulate=triangulate)
+        self.backend = backend
         self.grading = None
         self.layer = case.layer
         self.design_current = load_current_A
@@ -191,6 +198,9 @@ class CoupledPatch:
             info.update(pilot_s=perf_counter()-start, electric=None, geometry=geometry)
             heat_levels, info['thermal'] = targets(case, pitch, coarse, loss, gradient,
                                                     electric=False, current_A=load_current_A)
+            if case.device_count:
+                from .hybrid_grading import loaded_resin
+                pitch, heat_levels, info['thermal'] = loaded_resin(case, pitch, heat_levels, info['thermal'])
             electric_levels = None
             if case.foil is not None:
                 electric_levels, info['electric'] = targets(case, ep, coarse, loss, gradient,
@@ -201,6 +211,7 @@ class CoupledPatch:
             ij = np.floor((self.heat.mesh.xy-case.bounds[:2])/coarse).astype(int)
             i, j = np.clip(ij, 0, np.array(gradient.shape[::-1])-1).T
             threshold = min(.04, .2*pitch, max(.16*pitch, min_edge_mm))
+            geometry['thermal_edge_target_mm'] = threshold
             geometry['constrained_xy'] = self.heat.reduce_slivers(threshold, gradient[j, i])
             quality = [triangle_quality(self.heat.mesh, pitch)]
             if self.electric is not None:
@@ -219,21 +230,24 @@ class CoupledPatch:
         self.heat = build_heat(case.domain, pitch, case.copper, thickness_um=case.cu,
                                dielectric_mm=case.gaps, thickness_mm=case.thickness, h=h,
                                ambient_C=ambient_C, cut_C=cut_C, origin=origin, levels=heat_levels,
-                               vias=case.vias, plating_um=case.plating, walls=walls, triangulate=triangulate)
+                               vias=case.vias, plating_um=case.plating, walls=walls, triangulate=triangulate,
+                               board_template=case.board_template, layer_k=case.layer_k,
+                               contacts=case.contacts, backend=self.backend)
         self.electric = None
         if case.foil is not None:
             self.electric = build_electric(case.foil, ep, case.source, case.sink, origin=origin,
                                            levels=electric_levels, thickness_um=case.cu[case.layer],
-                                           triangulate=triangulate)
+                                           triangulate=triangulate, backend=self.backend, **case.electric_options)
         self.mesh_s = perf_counter() - start
         self.base = heater_power(self.heat, case.sources)
         if self.electric is not None:
             self.M = transfer(self.electric, self.heat, case.layer)
 
-    def solve(self, current_A=0., *, previous_C=None, dt=None):
+    def solve(self, current_A=0., *, previous_C=None, dt=None, within_design=False):
         """Steady or one implicit step. The last accepted state stays frozen."""
         from nonlinear_step import solve_steady_picard
-        if self.grading is not None and abs(current_A) != abs(self.design_current):
+        if (self.grading is not None and abs(current_A) != abs(self.design_current)
+                and not (within_design and dt is not None and abs(current_A) <= abs(self.design_current))):
             raise ValueError('电流已改变，请按实际负载重新生成分级网格')
         net, el = self.heat, self.electric
         amb = net.board.ambient
@@ -270,7 +284,8 @@ class CoupledPatch:
                 or h.balance_W > 1.e-8*max(1., joule + self.base.sum())):
             raise ValueError('局部电热平衡超出容差')
         layer, i = np.unravel_index(np.argmax(T), T.shape)
-        return dict(**({'load_adaptive': self.grading} if self.grading is not None else {}),
+        return dict(**({'backend': self.backend.stats} if self.backend is not None else {}),
+                    **({'load_adaptive': self.grading} if self.grading is not None else {}),
                     peak_C=float(T.max()), peak_layer=int(layer), peak_xy_mm=h.mesh.xy[i].tolist(),
                     thermal_nodes=T.size, electric_nodes=len(e.mesh.xy) if e else 0,
                     thermal_xy_tri=len(h.mesh.tri), thermal_xy_quad=len(h.mesh.quad),
@@ -354,24 +369,32 @@ def run(d):
             raise ValueError('逐层温度切边仅适用于独立的稳态复核，不能同时指定恒温切边')
         cut = mapped_cut(case, cfg['cut_profile'])
     import_s = perf_counter() - start
-    system = CoupledPatch(case, pitch, electric_pitch=ep, ambient_C=ambient, h=h, cut_C=cut,
-                          load_current_A=current if graded else None, min_edge_mm=minimum,
-                          horizon_s=None if dt is None else dt*steps)
-    T = None
-    start = perf_counter()
-    history = []
-    for i in range(steps):
-        T, result = system.solve(current, previous_C=T, dt=dt)
-        if dt is not None:
-            history.append(dict(time_s=(i+1)*dt, **{k: result[k] for k in
-                                ('peak_C', 'joule_W', 'drop_V', 'balance_W', 'iterations')}))
-    result.update(solve_s=perf_counter()-start, import_s=import_s, history=history,
-                  vias=len(case.vias), geometry_reused=reused, warnings=list(board['warnings']), bounds_mm=case.bounds,
-                  layer=case.layer, cut_C=None if from_field else cut, mapped_cut=from_field, current_A=current)
-    if cfg.get('view') is True:
-        def view(mesh):
-            return dict(xy=mesh.xy.tolist(), tri=mesh.tri.tolist(), quad=mesh.quad.tolist())
-        result['thermal'] = dict(view(system.heat.mesh), temperature_C=T.tolist())
-        if system.electric is not None:
-            result['electric'] = dict(view(system.electric.mesh), voltage_V=system.voltage_V.tolist())
-    return result
+    from contextlib import closing
+    from .mixed_backend import Backend
+    with closing(Backend.from_project(d)) as backend:
+        system = CoupledPatch(case, pitch, electric_pitch=ep, ambient_C=ambient, h=h, cut_C=cut,
+                              load_current_A=current if graded else None, min_edge_mm=minimum, backend=backend,
+                              horizon_s=None if dt is None else dt*steps)
+        T = None
+        start = perf_counter()
+        history = []
+        for i in range(steps):
+            T, result = system.solve(current, previous_C=T, dt=dt)
+            if dt is not None:
+                history.append(dict(time_s=(i+1)*dt, **{k: result[k] for k in
+                                    ('peak_C', 'joule_W', 'drop_V', 'balance_W', 'iterations')}))
+        result.update(solve_s=perf_counter()-start, import_s=import_s, history=history,
+                      vias=len(case.vias), geometry_reused=reused, warnings=list(board['warnings']), bounds_mm=case.bounds,
+                      layer=case.layer, cut_C=None if from_field else cut, mapped_cut=from_field, current_A=current)
+        if cfg.get('view') is True:
+            add_view(result, system, T)
+        return result
+
+
+def add_view(result, system, T):
+    """Shared display format for manual and automatically selected patches."""
+    def view(mesh):
+        return dict(xy=mesh.xy.tolist(), tri=mesh.tri.tolist(), quad=mesh.quad.tolist())
+    result['thermal'] = dict(view(system.heat.mesh), temperature_C=T.tolist())
+    if system.electric is not None:
+        result['electric'] = dict(view(system.electric.mesh), voltage_V=system.voltage_V.tolist())

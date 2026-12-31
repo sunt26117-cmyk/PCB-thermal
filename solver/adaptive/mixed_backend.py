@@ -1,0 +1,356 @@
+"""Checked FP64 linear solves for grounded mixed-mesh electric and heat systems."""
+import os
+import sys
+from weakref import WeakSet
+
+import numpy as np
+import scipy.sparse as sp
+
+from pcbthermal import fvm, memory
+from pcbthermal.cpu_policy import cpu_profile
+from .native_amg import FixedAMG
+
+
+def _budget(stage, extra):
+    required = memory.process_rss_bytes() + int(extra)
+    if not memory.check_desktop_budget('mixed_' + stage, required)[0]:
+        raise MemoryError(f'混合网格 {stage} 内存不足（预计 {required/1.e9:.2f} GB）')
+
+
+def _gpu_session(route, stats):
+    if (sys.platform != 'win32' or np.dtype(np.intp).itemsize != 8
+            or os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1'):
+        raise OSError('native Windows x64 required')
+    if (os.getenv('PCB_THERMAL_DISABLE_GPU') == '1'
+            or os.getenv('CUDA_VISIBLE_DEVICES', 'auto').strip() in ('', '-1')):
+        raise OSError('GPU disabled')
+    if route == 'amgx':
+        from electrical.amgx_backend import Session
+    else:
+        from electrical.cudss_backend import Session
+    return Session(stats)
+
+
+def _pyamg(matrix):
+    from pyamg import ruge_stuben_solver
+    from .boundaries import _fixed_v_cycle
+    # A stalled coarsening must never invoke a dense coarse inverse.
+    sweep = ('gauss_seidel', dict(sweep='symmetric', iterations=2))
+    hierarchy = ruge_stuben_solver(matrix, max_levels=12, max_coarse=32, coarse_solver=sweep)
+    if hierarchy.operator_complexity() > 4:
+        raise ValueError('PyAMG operator complexity exceeds 4')
+    return _fixed_v_cycle(hierarchy)
+
+
+def _residual(a, b, x, norm_b, *, roundoff=False):
+    """Check the true FP64 residual, including the componentwise SpMV error floor."""
+    r = b - a @ x
+    absolute = float(np.linalg.norm(r))
+    relative = absolute/max(norm_b, 1.e-300)
+    if np.isfinite(relative) and relative <= 1.e-9:
+        return True, absolute, relative
+    if not roundoff or not np.isfinite(relative) or relative > 1.e-6:
+        return False, absolute, relative
+    # Nearly coincident CAD boundaries can give an otherwise well-anchored
+    # operator 1e6 W/K local coefficients. Test every row against its own
+    # FP64 rounding allowance. An unrelated stiff row cannot hide an error.
+    magnitude = abs(a) @ abs(x)
+    floor = (np.diff(a.indptr)+2)*np.finfo(float).eps*(magnitude+abs(b))
+    excess = np.maximum(abs(r)-floor, 0.)
+    ok = (np.linalg.norm(excess) <= 1.e-9*norm_b
+          and abs(r.sum()) <= 1.e-8 * np.linalg.norm(b, 1))
+    return bool(ok), absolute, relative
+
+
+def _same_graph(a, b):
+    return (a.shape == b.shape and np.array_equal(a.indptr, b.indptr)
+            and np.array_equal(a.indices, b.indices))
+
+
+class Backend:
+    """Own device resources for one run. Pass a previous factor to reuse its graph.
+
+    A factor owns a private immutable operator snapshot. Updating it consumes the
+    old factor. Only a matching *numeric* matrix can keep its direct factors.
+    """
+    def __init__(self, requested='auto', config=None):
+        if requested not in ('auto', 'direct', 'mkl', 'cg', 'amgcl', 'amgx', 'cudss'):
+            raise ValueError(f'未知混合网格求解后端 {requested!r}')
+        self.requested = requested
+        self.config = dict(config or {})
+        self.stats = dict(requested=requested)
+        for kind in ('thermal', 'electric'):
+            self.stats[kind] = dict(actual=None, calls=0, factors=0, reuses=0, iterations=0,
+                                    max_relative_residual=0., max_absolute_residual=0., calls_by_backend={}, fallbacks=[])
+        self._factors = WeakSet()
+        self.unavailable = {}
+        self.session = self.gpu_key = None
+
+    @classmethod
+    def from_project(cls, data):
+        cfg = data.get('electrical') or {}
+        requested = cfg.get('mixed_backend') or data.get('mixed_backend')
+        if requested is None:
+            solver = cfg.get('adaptive_solver') or (cfg.get('adaptive_mesh') or {}).get('solver')
+            device = cfg.get('transient_backend', 'cpu')
+            if device == 'gpu' or (device == 'auto' and cfg.get('auto_cudss') is True):
+                requested = 'amgx' if cfg.get('quadtree_amgx') else 'cudss'
+            elif solver == 'direct':
+                requested = 'direct'
+            elif solver == 'cg':
+                requested = 'amgcl' if cfg.get('fast_pulse_cpu') else 'cg'
+            else:
+                requested = 'auto'
+        return cls(requested, cfg)
+
+    def check_assembly(self, rows):
+        # Sparse local P1/Q1 stencils, mass, index maps and conversion workspace.
+        # The realized nnz determines separate solve/setup budgets after assembly.
+        _budget('assembly', 1536*rows)
+
+    def _routes(self, n, *, layered=False):
+        if self.requested in ('amgx', 'cudss'):
+            routes = [self.requested]
+        else:
+            routes = []
+        if self.requested == 'amgcl' or (
+                self.requested == 'auto' and not layered and n > memory.FEM_DIRECT_MAX and sys.platform == 'win32'
+                and 'fast_pulse_cpu' not in (self.config.get('cpu_opt_out') or ())):
+            routes.append('amgcl')
+        if self.requested in ('direct', 'mkl') or (
+                (layered or n <= memory.FEM_DIRECT_MAX) and self.requested not in ('cg', 'amgcl')):
+            routes.append('direct')
+        routes.extend(['pyamg', 'cg'])
+        if 'direct' not in routes:
+            routes.append('direct')
+        return routes
+
+    def factor(self, A, *, kind='thermal', reuse=None):
+        if kind not in ('electric', 'thermal'):
+            raise ValueError('未知混合网格物理场')
+        if not sp.issparse(A) or A.ndim != 2 or A.shape[0] != A.shape[1] or not A.shape[0]:
+            raise ValueError('需要非空方形稀疏矩阵')
+        if A.dtype.kind not in 'fiu':
+            raise ValueError('需要实系数矩阵')
+        _budget('matrix', 32*A.nnz + 64*A.shape[0])
+        a = sp.csr_matrix(A, dtype=np.float64, copy=True)
+        a.check_format(full_check=True)
+        a.sum_duplicates()
+        a.sort_indices()
+        if not np.isfinite(a.data).all() or np.any(a.diagonal() <= 0):
+            raise ValueError('混合网格矩阵含无效值或孤立自由度')
+        if reuse is not None:
+            if not isinstance(reuse, _Factor) or reuse.backend is not self or reuse.kind != kind:
+                raise ValueError('混合网格因子不属于当前求解器或物理场')
+            if reuse.matrix is not None and _same_graph(reuse.matrix, a):
+                if np.array_equal(reuse.matrix.data, a.data):
+                    reuse.stats['matrix_matches'] = reuse.stats.get('matrix_matches', 0) + 1
+                else:
+                    reuse.update(a)
+                return reuse
+            reuse.close()
+        result = _Factor(self, kind, a)
+        self._factors.add(result)
+        return result
+
+    def _release_gpu(self):
+        if self.session is not None:
+            session, self.session, self.gpu_key = self.session, None, None
+            session.close()
+
+    def _gpu(self, factor, b):
+        route, a = factor.route, factor.matrix
+        if route in self.unavailable:
+            raise OSError(self.unavailable[route])
+        n, nnz = a.shape[0], a.nnz
+        large = route == 'amgx' and self.config.get('large_board_amgx') is True
+        max_n, max_nnz = (2000000, 16000000) if large else (700000, 6000000)
+        if n > max_n or nnz > max_nnz:
+            raise ValueError('矩阵超出 GPU 后端容量')
+        if self.gpu_key is not factor.gpu_key:
+            # AMGX has process-global state and accepts a single graph per
+            # session. Retire it before switching between thermal/electric.
+            self._release_gpu()
+            _budget('gpu_host', (768 << 20) + 240*(nnz + n))
+            detail = dict(main=dict(factors=0, refactors=0, reuse=0, max_l1_W=0.),
+                          experimental_extended=True, large_board_amgx=large,
+                          amgx_reuse=self.config.get('amgx_reuse', 'resetup'),
+                          cache_gpu_symmetry=self.config.get('cache_gpu_symmetry') is True)
+            factor.stats['gpu'] = detail
+            try:
+                self.session = _gpu_session(route, detail)
+            except (OSError, ImportError) as exc:
+                self.unavailable[route] = str(exc)
+                raise
+            self.gpu_key = factor.gpu_key
+        main = factor.stats['gpu']['main']
+        before = main['factors']
+        x = self.session.solve(a, b, False)
+        factor.stats['factors'] += main['factors'] - before
+        return x
+
+    def close(self):
+        for factor in list(self._factors):
+            factor.close()
+        self._release_gpu()
+
+
+class _Factor:
+    def __init__(self, backend, kind, matrix):
+        self.backend, self.kind, self.matrix = backend, kind, matrix
+        self.stats = backend.stats[kind]
+        n = matrix.shape[0]
+        # The 318,320-DOF four-layer P1/Q1 board used 0.54 GiB with MMD.
+        # Apply the board-specific allowance only to comparable sparse stencils.
+        # Include a quadratic fill surcharge for terminal and package nodes.
+        degree = np.diff(matrix.indptr)
+        sparse_board = n <= 700000 and matrix.nnz <= 16*n
+        self.direct_bytes = memory.FEM_DIRECT_BYTES*n + 32*matrix.nnz
+        if sparse_board:
+            high = np.maximum(degree.astype(np.float64)-24, 0.)
+            self.direct_bytes = (4096*n*max(1., np.sqrt(n/318320)) +
+                                 96*matrix.nnz + 32*np.dot(high, high))
+        self.routes = backend._routes(n, layered=sparse_board and n <= 400000)
+        diagonal = matrix.diagonal()
+        self.stiff = diagonal.max() > 1.e4*np.median(diagonal)
+        self.route = self.routes[0]
+        self.gpu_key = object()
+        self.solver = self.previous_lu = self.preconditioner = None
+        self.actual = None
+
+    def update(self, matrix):
+        # The native hierarchy (step_reuse) or PyAMG V-cycle acts as an inverse
+        # approximation only. CG and residual verification use the new matrix.
+        if self.route == 'direct':
+            if isinstance(self.solver, fvm._PardisoFactor):
+                self.previous_lu = self.solver
+            self.solver = None
+        elif self.route == 'pyamg' and self.solver is not None:
+            self.solver = None
+            self.stats['hierarchy_reuses'] = self.stats.get('hierarchy_reuses', 0) + 1
+        elif self.route == 'cg':
+            self.solver = None
+        elif self.route == 'amgcl' and self.solver is not None and not self.solver.changing:
+            self._release()
+        self.matrix = matrix
+
+    def _release(self):
+        if self.backend.gpu_key is self.gpu_key:
+            self.backend._release_gpu()
+        for handle in (self.solver, self.previous_lu):
+            if hasattr(handle, 'close'):
+                handle.close()
+        self.solver = self.previous_lu = self.preconditioner = None
+
+    def close(self):
+        self._release()
+        self.matrix = None
+
+    def __del__(self):
+        self.close()
+
+    def _solve(self, b):
+        route, a = self.route, self.matrix
+        n, nnz = a.shape[0], a.nnz
+        self.actual = route
+        if route in ('amgx', 'cudss'):
+            return self.backend._gpu(self, b)
+        if self.solver is None:
+            if route == 'direct':
+                _budget('direct', self.direct_bytes)
+                self.solver = fvm.lu_factor(a, reuse=self.previous_lu)
+                if self.solver is self.previous_lu and self.solver._use_phases:
+                    self.stats['symbolic_reuses'] = self.stats.get('symbolic_reuses', 0) + 1
+                self.previous_lu = None
+                if self.backend.requested == 'mkl' and not isinstance(self.solver, fvm._PardisoFactor):
+                    self.stats['mkl_fallback'] = ('MKL unavailable or disabled' if not fvm.USE_PARDISO
+                                                  else 'Pardiso size or numeric admission')
+            elif route == 'amgcl':
+                stats = self.stats.setdefault('amgcl', dict(setups=0))
+                stats.update(threads=cpu_profile()['threads'], step_reuse=True,
+                             large_board=n >= 650000, chebyshev=self.backend.config.get('cpu_chebyshev') is True)
+                if route in self.backend.unavailable:
+                    raise OSError(self.backend.unavailable[route])
+                try:
+                    self.solver = FixedAMG(a, stats)
+                except (OSError, ImportError) as exc:
+                    self.backend.unavailable[route] = str(exc)
+                    raise
+            else:
+                from .coupled import JacobiCG
+                _budget('cg', 144*n + 16*nnz)
+                if route == 'pyamg' and self.preconditioner is None:
+                    _budget('pyamg', 160*nnz + 192*n)
+                    self.preconditioner = _pyamg(a)
+                self.solver = JacobiCG(a, self.preconditioner, maxiter=256 if self.stiff else 5000)
+            self.stats['factors'] += 1
+        if route == 'direct':
+            self.actual = 'pardiso' if isinstance(self.solver, fvm._PardisoFactor) else 'superlu'
+            return self.solver.solve(b)
+        if route == 'amgcl':
+            x, it, _ = self.solver.solve(a, b, None)
+        else:
+            before = self.solver.iterations
+            x = self.solver.solve(b)
+            it = self.solver.iterations - before
+        self.stats['iterations'] += int(it)
+        return x
+
+    def solve(self, rhs):
+        if self.matrix is None:
+            raise ValueError('混合网格因子已关闭')
+        b = np.asarray(rhs)
+        if b.dtype.kind not in 'fiu' or b.ndim not in (1, 2) or b.shape[0] != self.matrix.shape[0]:
+            raise ValueError('右端项维度或类型错误')
+        b = np.ascontiguousarray(b, dtype=np.float64)
+        if not np.isfinite(b).all():
+            raise ValueError('右端项含非有限值')
+        if b.ndim == 2:
+            return np.column_stack([self.solve(col) for col in b.T]) if b.shape[1] else b.copy()
+        norm_b = float(np.linalg.norm(b))
+        while self.routes:
+            self.route = self.routes[0]
+            before = self.stats['factors']
+            try:
+                x = self._solve(b)
+                if not (isinstance(x, np.ndarray) and x.dtype == np.float64 and x.shape == b.shape
+                        and np.isfinite(x).all()):
+                    raise RuntimeError('后端解向量无效')
+                ok, residual, relative = _residual(self.matrix, b, x, norm_b, roundoff=self.stiff)
+                if not ok and self.route == 'direct':
+                    # Reuse the factor to correct the actual requested RHS,
+                    # including any loss of accuracy in a stiff terminal row.
+                    for _ in range(2):
+                        x += self.solver.solve(b-self.matrix @ x)
+                        ok, residual, relative = _residual(self.matrix, b, x, norm_b, roundoff=self.stiff)
+                        if ok:
+                            break
+                if not ok:
+                    raise RuntimeError(f'FP64 真残差未通过（相对残差 {relative:.3g}）')
+            except (ImportError, OSError, MemoryError, RuntimeError, ValueError, AttributeError,
+                    FloatingPointError, np.linalg.LinAlgError) as exc:
+                message = f'{self.route}: {exc}'[:240]
+                if message not in self.stats['fallbacks'] and len(self.stats['fallbacks']) < 12:
+                    self.stats['fallbacks'].append(message)
+                self._release()
+                self.routes.pop(0)
+                if not self.routes:
+                    raise ValueError(f'混合网格线性求解失败，{message}') from exc
+                continue
+            if relative > 1.e-9:
+                self.stats['roundoff_limited'] = self.stats.get('roundoff_limited', 0) + 1
+            if self.stats['factors'] == before:
+                self.stats['reuses'] += 1
+            if self.kind == 'thermal' and self.stats['actual'] != self.actual:
+                import progress
+                if progress.is_active():
+                    progress.emit_now(actual_backend='gpu' if self.actual in ('amgx', 'cudss') else 'cpu',
+                                      adaptive_solver=self.actual,
+                                      fallback_reason=next(reversed(self.stats['fallbacks']), None))
+            calls = self.stats['calls_by_backend']
+            calls[self.actual] = calls.get(self.actual, 0) + 1
+            self.stats.update(actual=self.actual, calls=self.stats['calls']+1,
+                              max_relative_residual=max(self.stats['max_relative_residual'], relative),
+                              max_absolute_residual=max(self.stats['max_absolute_residual'], residual))
+            return x
+        raise ValueError('混合网格后端已耗尽')

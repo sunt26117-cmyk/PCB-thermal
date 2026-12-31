@@ -1241,6 +1241,12 @@ input[type="number"]::-webkit-inner-spin-button { appearance: none; }
   line-height: 1.45;
 }
 
+.hybrid-quality-control:not([hidden]) {
+  display: grid;
+  gap: 3px;
+  margin: 5px 0;
+}
+
 /* Secondary Collapsible Sub-section */
 .sub-details {
   border: 1px solid var(--border-subtle);
@@ -1693,6 +1699,25 @@ input[type="number"]::-webkit-inner-spin-button { appearance: none; }
 .stale-banner.visible {
   display: inline-flex;
 }
+
+.auto-hybrid-result:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  justify-self: start;
+  max-width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--hud-border);
+  border-radius: 7px;
+  background: var(--hud-bg);
+  box-shadow: var(--shadow-hud);
+  color: var(--hud-fg);
+  font-size: 11.5px;
+  pointer-events: auto;
+}
+.auto-hybrid-result span { overflow-wrap: anywhere; }
+.auto-hybrid-result button[hidden] { display: none; }
 
 /* Compact Floating Real-Time Solve Progress Overlay */
 .solve-progress-panel {

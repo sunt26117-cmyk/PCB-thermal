@@ -1,0 +1,479 @@
+"""Whole-board P1/Q1 networks on the existing thermal and electrothermal drivers.
+
+Temperatures at the engine interface are rises. Only the CAD, material and
+mixed DC interfaces take absolute temperatures. The regular image is output
+only: neither the circuit nor the thermal equations ever read it back.
+"""
+from copy import copy, deepcopy
+from hashlib import blake2b
+import json
+import os
+import threading
+from time import perf_counter
+
+import numpy as np
+import scipy.sparse as sp
+
+import progress
+from pcbthermal import memory
+from physics_nonlinear import active_config, copper_k_at_temp, film_coefficients
+
+
+_worker = threading.local()
+
+
+def _mesh_key(d):
+    # Load, stack, electrical ports, material and even control settings enter
+    # the predictor. Do not reuse a grid merely because the CAD is unchanged.
+    if (os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1'
+            or (d.get('submodel') or {}).get('reuse_cache') is False):
+        return None
+    digest = blake2b(digest_size=24)
+    try:
+        for chunk in json.JSONEncoder(separators=(',', ':'), allow_nan=False).iterencode(d):
+            digest.update(chunk.encode())
+    except (ValueError, TypeError):
+        return None
+    return digest.digest()
+
+
+def _take_mesh(key):
+    item = getattr(_worker, 'last', None)
+    _worker.last = None
+    if key is not None and item and key == item[0]:
+        return item[1]
+    return None
+
+
+def _retain_mesh(key, system):
+    if key is None:
+        return
+    # One completed, read-only FEM model per worker, with a conservative
+    # allowance for CAD, sampling buffers, CSR and material quadrature.
+    estimate = 1280*system.heat.C.size + system.unit.nbytes + (32 << 20)
+    if (estimate > 512 << 20 or not memory.check_desktop_budget(
+            'mixed_cache', memory.process_rss_bytes() + estimate)[0]):
+        return
+    saved = copy(system)
+    saved.heat = copy(system.heat)
+    saved.heat.backend = None
+    saved.ports, saved.stats = deepcopy(system.ports), deepcopy(system.stats)
+    _worker.last = key, saved
+
+
+class Boundary:
+    """Whole board geometry. No prescribed cut temperatures or hanging flux."""
+    def __init__(self, system, problem, d):
+        self.board = b = problem.board
+        self.heat = h = system.heat
+        self.cfg = cfg = active_config(d)
+        self.area = h.op.areas*1.e-6
+        self.lump = h.mean.T @ self.area
+        self.lump /= self.lump.sum()
+        self.variable = bool(cfg.get('autoNaturalConv') or (
+            (cfg.get('radiation') or {}).get('enabled') and cfg.get('convectionInputMode') == 'conv_only'))
+        self.law = (cfg.get('copperK') or {}) if (cfg.get('copperK') or {}).get('enabled') else None
+        if self.variable and (d.get('pads') or d.get('heatsinkBlocks')):
+            raise ValueError('非线性换热与导热垫遮挡需原边界模型')
+        if self.law and h.mesh is not h.integration_mesh:
+            raise ValueError('温变铜热导需要完整积分网格')
+        if self.variable:
+            from .hybrid_heat import _full_board_edges
+            _, length = _full_board_edges(h.mesh, system.case.vias)
+            self.side = b.slab_thicknesses()[:, None]*length
+        self.fixed = np.array((b.h_top, b.h_bottom, b.h_side, 0., 0., 0.))
+
+    def _films(self, t):
+        b, h = self.board, self.heat
+        if not self.variable:
+            return self.fixed, h.face_g, h.side_g
+        top, bottom = t[[0,-1]] @ self.lump + b.ambient
+        coeff = np.asarray(film_coefficients(b, self.cfg, top, bottom, b.ambient, b.ambient))
+        up, down, side = coeff[:3]+coeff[3:]
+        surface = np.empty_like(h.face_g)
+        for k, value in ((0,up),(-1,down)):
+            film = b.face_film_h(value, k, h.fill[k])
+            if b.layers == 1 and k == -1:
+                film = film/(1 + film*(b.thickness-b.copper_thickness[0])/b.materials.k_fr4_through)
+            surface[k] = h.mean.T @ (self.area*film)
+        return coeff, surface, self.side*side
+
+    def system(self, matrix, ground, state):
+        h, b = self.heat, self.board
+        t = state[:h.C.size].reshape(h.C.shape)
+        sig, face, side = self._films(t)
+        top, bottom, edge = sig[:3]+sig[3:]
+        eff = dict(h_top_eff=float(top), h_bot_eff=float(bottom), h_side_eff=float(edge))
+        if self.variable:
+            change = side-h.side_g
+            change[0] += face[0]-h.face_g[0]
+            change[-1] += face[-1]-h.face_g[-1]
+            g = np.zeros_like(ground)
+            g[:h.C.size] = change.ravel()
+            matrix = matrix+sp.diags(g)
+            ground = ground+g
+        if self.law:
+            law = self.law
+            temps = (h.mean @ t.T).T if int(law.get('level', 1)) == 2 else (t @ self.lump)[:,None]
+            kv = copper_k_at_temp(temps+b.ambient, law.get('kRef',398.), law.get('aK',-.13), law.get('tRef',25.))
+            delta = kv-b.materials.k_copper
+            blocks = []
+            for k, thickness in enumerate(b.copper_thickness):
+                s = delta[k]*h.fill[k]*thickness
+                blocks.append(h.op.stiffness(np.maximum(s,0.))-h.op.stiffness(np.maximum(-s,0.)))
+            if len(ground) > h.C.size:
+                n = len(ground)-h.C.size
+                blocks.append(sp.csr_matrix((n,n)))
+            matrix = matrix+sp.block_diag(blocks, format='csr')
+            sig = np.r_[sig, kv.ravel()]
+        return matrix, ground, eff, None, sig
+
+    def flux(self, state):
+        h = self.heat
+        t = state[:h.C.size].reshape(h.C.shape)
+        sig, face, side = self._films(t)
+        totals = np.array([face[0]@t[0], face[-1]@t[-1], np.sum(side*t)])
+        fraction = np.divide(sig[3:], sig[:3]+sig[3:], out=np.zeros(3), where=sig[:3]+sig[3:] > 0)
+        radiation = float(fraction @ totals)
+        top, bottom = t[[0,-1]] @ self.lump + self.board.ambient
+        return dict(top_W=float(totals[0]), bottom_W=float(totals[1]), side_W=float(totals[2]),
+                    convection_W=float(totals.sum()-radiation), radiation_W=radiation,
+                    heatsink_W=float(h.pad_g[0]@t[0]+h.pad_g[-1]@t[-1]),
+                    T_top_mean_C=float(top), T_bot_mean_C=float(bottom))
+
+
+class Network:
+    iterative = False  # Factor admission is delegated to the mixed backend.
+    auto_native = False
+
+    def __init__(self, system, problem, d, backend):
+        self.system, self.problem, self.mixed_backend = system, problem, backend
+        h = system.heat
+        self.K, self.C, self.g_amb, self.mesh = h.K, h.C, h.g, h.mesh
+        self.nl, self.board_size = len(h.C), h.C.size
+        self.boundary = Boundary(system, problem, d)
+        self.factor = backend.factor
+        b = problem.board
+        self.w, self.h = b.width*1000, b.height*1000
+        # Output resolution is independent of the solver matrix.
+        step = max(system.pitch, max(self.w,self.h)/512)
+        self.nx, self.ny = [max(2, int(np.ceil(v/step))) for v in (self.w, self.h)]
+        self.zero = np.broadcast_to(0., (self.board_size,))
+        self.view = None
+
+    def correction_rhs(self, state, hanging=None):
+        return self.zero  # conforming mesh with no non-orthogonal FVM defect
+
+    def location(self, idx, barrels=()):
+        k, i = divmod(int(idx), len(self.mesh.xy))
+        x, y = self.mesh.xy[i]
+        ids = [j for j, v in enumerate(self.problem.vias)
+               if np.hypot(v.x*1000-x,v.y*1000-y) <= v.diameter*500+.006]
+        return dict(kind='board', layer=k+1, x_mm=float(x), y_mm=float(y), via_indices_in_cell=ids)
+
+    def display_field(self, state):
+        t = state.T.reshape(-1, *self.C.shape)
+        self.view = t[0].copy()
+        img = self.system.project(t, self.nx, self.ny)
+        return np.asarray(img, dtype='<f4')
+
+
+class Circuit:
+    """Convert element watts to nodal watts by the exact adjoint of the mean."""
+    def __init__(self, dc, net, cfg):
+        self.dc, self.net, self.cfg = dc, net, cfg
+        self.profile_times = tuple(sorted(set(t for t in dc.switches if t > 0.)))
+        self.time = 0. if self.profile_times else None
+        self.barrels = ()
+        self.budget_bytes = 256*net.board_size
+        self.calls = 0
+        self.error_W = self.drop = 0.
+
+    def set_profile_time(self, start):
+        self.time = start
+
+    def snapshot_trial(self, load):
+        values = self.drop, getattr(load, 'last_power', 0.), load.last_drop
+        restore_dc = self.dc.snapshot()
+        def restore():
+            restore_dc()
+            self.drop, load.last_power, load.last_drop = values
+        return restore
+
+    def compute(self, theta, ambient):
+        t = theta[:self.net.board_size].reshape(self.net.C.shape)+ambient
+        self.calls += 1
+        return self.dc.solve(t, self.time)
+
+    def load(self, current, theta, ambient):
+        if not current:
+            self.drop = 0.
+            return self.net.zero, 0.
+        if not np.isclose(current, self.cfg['current_A'], rtol=1.e-12):
+            raise ValueError('混合电网电流倍率需通过各路时间曲线定义')
+        q, report = self.compute(theta, ambient)
+        transfer = self.net.system.heat.mean
+        watts = (transfer.T @ q.T).T.ravel()
+        total = float(report['copper_W'])
+        error = abs(float(watts.sum())-total)
+        self.error_W = max(self.error_W,error)
+        if error > 1.e-10*max(total,1.e-6)+1.e-13:
+            raise ValueError('全板电热节点功率投影未守恒')
+        self.drop = float(report['max_drop_mV'])
+        return watts, total
+
+    def drop_mv(self, current):
+        return self.drop if current else 0.
+
+    def probe_drop(self, current, state, ambient):
+        if not current:
+            return 0.
+        restore = self.dc.snapshot()
+        try:
+            return float(self.compute(state,ambient)[1]['max_drop_mV'])
+        finally:
+            restore()
+
+
+def _check(d, el):
+    if (d.get('mode') != 'load' or d.get('runMode') not in ('steady','pulse')
+            or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') != 'bare'
+            or d.get('packagePaths') or any(b.get('dynamic') for b in d.get('heatsinkBlocks',()))):
+        raise ValueError('当前工况需要原热网络的边界或时序处理')
+    if el and (el.get('save_stage_data') or el.get('via_history_indices') or el.get('reject_over_target')):
+        raise ValueError('阶段归档、指定孔历史或拒步保护需要原电热流程')
+    if not ((0 if el else 1) <= len(d.get('sources',())) <= 24 and len(d.get('probes',())) <= 24):
+        raise ValueError('热源或测点数量无效')
+    if el:
+        from electrical.topology import number
+        number(el.get('current_A',0), 1.e-9, 1.e6, '入口电流')
+        if d.get('files') and (el.get('rects') or el.get('via_arrays')):
+            raise ValueError('手动画铜与阵列仅适用于无 Gerber 模式')
+    from engine import vals
+    cfg = d.get('nonlinear') or {}
+    vals([cfg.get('tLimitC',175)],-100,2000)
+    if el or cfg.get('enabled'):
+        vals([cfg.get('tolT',.02),cfg.get('tolP',.001)],1.e-14,100)
+        vals([cfg.get('relax',.5)],1.e-6,1)
+        n = cfg.get('maxIter',50)
+        if n != int(n) or not 1 <= n <= 1000:
+            raise ValueError('迭代上限必须为正整数且不超过 1000')
+
+
+def _inputs(d, el):
+    cfg = dict(d.get('nonlinear') or {})
+    if el and not cfg.get('enabled'):
+        cfg = {k:v for k,v in cfg.items() if k in ('tolT','tolP','relax','maxIter',
+                                                   'tLimitC','runawayTempC','deductTimOcclusion')}
+        cfg['enabled'] = True
+    d = dict(d, focus=0, nonlinear=cfg, sources=d.get('sources') or [], probes=d.get('probes') or [])
+    if el:
+        d['rasterMM'] = min(float(el.get('pixel_mm', .05)), d['cell']/10, d.get('rasterMM') or .2)
+    return d
+
+
+def _circuit(system, d, el, backend):
+    if el is None:
+        return None
+    from electrical import mixed_dc
+    return mixed_dc.build(system.case, system.heat, el, system.pitch, levels=system.levels,
+                          backend=backend, project=d)
+
+
+def _build(d, problem, el, backend):
+    """Predict once on the first physical mesh, never regrid during Picard."""
+    from .mixed_board import build
+    system = build(d, problem, backend=backend)
+    dc = _circuit(system, d, el, backend)
+    if d.get('hybrid_quality') == 'fast':
+        return system, dc
+    cold = dc.solve(d['ambient'])[0] if dc is not None else None
+    q = system.base if cold is None else system.base+cold
+    predictor = None
+    if np.any(q):
+        h = system.heat
+        # A short implicit predictor needs no artificial boundary anchors,
+        # and is much better conditioned than a cold DC steady thermal solve.
+        mass = h.C.ravel()/min(.25, d['heat'] if d['runMode'] == 'pulse' else .25)
+        f = backend.factor(h.K+sp.diags(mass))
+        try:
+            predictor = f.solve((h.mean.T @ q.T).T.ravel()).reshape(h.C.shape)
+        finally:
+            f.close()
+    update = system.feedback(predictor, cold)
+    if update and predictor is not None:
+        # The feedback owns only integer targets, never previous FEM arrays.
+        del h, f, dc, system, q, predictor, cold
+        progress.emit_now(message='按温度梯度和电流拥挤细化整板混合网格')
+        system = build(d, problem, backend=backend, feedback=update)
+        dc = _circuit(system, d, el, backend)
+    return system, dc
+
+
+def _report(result, load, net, el, d, started, prepared):
+    summary = load.summary(result)
+    circuit = load.circuit
+    if load.powered_state is None:
+        raise ValueError('整板混合网格没有有效通电状态')
+    _, rep = circuit.compute(load.powered_state, load.ambient)
+    if el.get('maps',True) and d.get('fields') is not False:
+        circuit.dc.add_fields(rep)
+    rep.update(summary, sample_s=load.powered_time, history=load.power_history,
+               thermal_mesh='mixed', thermal_cell_mm=net.system.pitch,
+               mapping_max_error_W=circuit.error_W, thermal_nodes=net.board_size,
+               performance=dict(total_s=perf_counter()-started, setup_s=prepared-started,
+                                solve_s=perf_counter()-prepared, thermal_mesh='mixed',
+                                requested_mode='smart', thermal_nodes=net.board_size,
+                                load_calls=circuit.calls))
+    result.update(electrical=rep, design_margin_K=load.margin, peak_ref_C=load.peak, t_limit_C=load.limit)
+    if not summary['resolved']:
+        result.update(verdict='undetermined', verdict_label='无法判定')
+    elif summary['exceeded']:
+        result.update(verdict='exceeded', verdict_label='超限')
+    else:
+        result.update(verdict='pass', verdict_label='通过')
+
+
+def _view(result, net, load, d, timings):
+    if net.view is None:
+        return
+    system = net.system
+    info = system.stats
+    mesh = net.mesh
+    state = net.view
+    view_time = result['moment_times_s'][-1]
+    if load is not None:
+        state = load.powered_state[:net.board_size].reshape(net.C.shape)
+        view_time = load.powered_time
+    T = state+float(d['ambient'])
+    k,i = np.unravel_index(np.argmax(T), T.shape)
+    cfg = dict(preset=info['preset'], pitch_mm=system.pitch, triangle_mm=.16*system.pitch,
+               electric_pitch_mm=system.pitch)
+    row = dict(scope='board', label='整板', bounds_mm=list(system.case.bounds), quality=cfg,
+               mesh_reused=result['mixed_mesh']['mesh_reused'],
+               peak_layer=int(k), peak_xy_mm=mesh.xy[i].tolist(), peak_C=float(T[k,i]),
+               backend=net.mixed_backend.stats, feedback=info['feedback'], geometry=info['geometry'],
+               time_s=view_time, thermal_nodes=T.size, thermal_xy_tri=len(mesh.tri),
+               thermal_xy_quad=len(mesh.quad), vias=info['vias'], warnings=info['warnings'],
+               thermal=dict(xy=mesh.xy.tolist(), tri=mesh.tri.tolist(), quad=mesh.quad.tolist(),
+                            temperature_C=T.tolist()), **timings)
+    if load is not None:
+        row['electric'] = load.circuit.dc.view()
+        row['mapping_max_error_W'] = load.circuit.error_W
+        row['networks'] = len(load.circuit.dc.members)
+    result['auto_hybrid'] = dict(scope='board', active=True, preset=info['preset'],
+                                 windows=[row], total_s=timings['total_s'])
+
+
+def _run(d, el, backend):
+    import engine
+    from electrical.coupling import JouleLoad
+
+    started = perf_counter()
+    _check(d, el)
+    d = _inputs(d, el)
+    progress.enter_phase('mesh','thermal_mesh',message='识别板框、钻孔和铜面，生成整板混合网格')
+    problem, notes = engine.board(d)
+    key = _mesh_key(d)
+    system = _take_mesh(key)
+    hit = system is not None
+    if hit:
+        system.heat.backend = backend
+        dc = _circuit(system, d, el, backend)
+    else:
+        system, dc = _build(d, problem, el, backend)
+    net = Network(system, problem, d, backend)
+    notes.extend(system.stats['warnings'])
+    if not np.allclose(system.unit.sum(axis=0), 1., rtol=0., atol=1.e-10):
+        raise ValueError('整板混合网格热源投影未归一化')
+    estimate = memory.process_rss_bytes()
+    info = dict(w=net.w,h=net.h,nx=net.nx,ny=net.ny,layers=net.nl,nodes=net.board_size,
+                ports=system.ports,estimated_bytes=estimate,actual_grid=[net.w/net.nx,net.h/net.ny],
+                stackup_gaps=list(problem.board.gap_thicknesses()*1000),
+                vias=[[v.x*1000,v.y*1000,v.diameter*1000] for v in problem.vias])
+    context = dict(info=info, prob=problem, net=net, Q_unit_board=system.unit,
+                   W_board=system.probes, w=net.w,h=net.h,nx=net.nx,ny=net.ny,
+                   notes=notes, estimate=estimate, base_state=None)
+    load = None
+    if el:
+        c = Circuit(dc,net,el)
+        load = context['joule'] = JouleLoad(c, context, d, el['current_A'])
+    wait = 0.
+    if el and (el.get('pause_after_mesh') is True or progress.mesh_active()):
+        pause = el.get('pause_after_mesh') is True
+        shape = dict(xy=net.mesh.xy.tolist(), tri=net.mesh.tri.tolist(), quad=net.mesh.quad.tolist())
+        overlay = dict(encoding='mixed_xy', pitch=system.pitch, geometry=shape,
+                       count=len(shape['tri'])+len(shape['quad']))
+        before = perf_counter()
+        progress.publish_mesh(dict(mesh='mixed', overlay=overlay, nodes=net.board_size,
+                                   board_nodes=net.board_size, fine_cell_mm=system.pitch), pause)
+        wait = perf_counter()-before if pause else 0.
+        del shape, overlay
+    prepared = perf_counter()
+    try:
+        result = engine.solve_prepared(d, context)
+    finally:
+        if context.get('thermal_factor') is not None:
+            context.pop('thermal_factor').close()
+    if load is not None:
+        _report(result, load, net, el, d, started, prepared)
+        result['electrical']['performance']['mesh_wait_s'] = wait
+    elapsed = perf_counter()-started-wait
+    timings = dict(total_s=elapsed,build_s=prepared-started-wait,solve_s=perf_counter()-prepared)
+    details = dict(system.stats, active=True, mesh_reused=hit, mode='mixed', backend=backend.stats,
+                   capacity_J_K=float(net.C.sum()), **timings)
+    result.update(mixed_mesh=details, refinement_status='mixed')
+    if el:
+        result['electrical']['mixed_mesh'] = details
+    if hit:
+        details.update(import_s=0., geometry_reused=True)
+    _view(result,net,load,d,timings)
+    _retain_mesh(key, system)
+    return result
+
+
+def run(d):
+    """Strict desktop entry, also used for acceptance without silent fallback."""
+    from .mixed_backend import Backend
+    import engine
+    engine.LAST_FIELD_BYTES = None
+    el = d.get('electrical') or {}
+    if not el.get('enabled'):
+        el = None
+    backend = Backend.from_project(d)
+    try:
+        return _run(d, el, backend)
+    finally:
+        backend.close()
+
+
+def dispatch(d, previous):
+    """The old solver stays available for unsupported geometry and board models."""
+    import engine
+    import sys
+    if (d.get('hybrid_primary') is not True or sys.platform=='emscripten'
+            or d.get('auditOnly') or d.get('checkOnly')):
+        return previous()
+    try:
+        from shapely.errors import ShapelyError
+        from electrical.mixed_dc import ConnectivityError
+        try:
+            return run(d)
+        except ShapelyError as exc:
+            raise ValueError('整板 CAD 几何处理失败。'+str(exc)) from exc
+    except ImportError as exc:
+        reason = str(exc)
+    except (ValueError, MemoryError, ArithmeticError, RuntimeError) as exc:
+        # CAD has already proved a disconnection or a short. Rasterizing the
+        # same input more coarsely must never turn it into a valid circuit.
+        if isinstance(exc, ConnectivityError):
+            raise
+        reason = str(exc) or '内存不足'
+    engine.LAST_FIELD_BYTES = None
+    progress.emit_now(message='整板混合网格回退 · '+reason)
+    import gc
+    gc.collect()  # discard the JouleLoad/ExceedanceTracker cycle before rebuilding
+    result = previous()
+    result['mixed_mesh'] = dict(active=False, mode='fallback', reason=reason)
+    result.setdefault('notes',[]).append('整板混合网格未启用，沿用原网格。'+reason)
+    return result

@@ -45,7 +45,7 @@ function unpack(data, count, dx, dy, nx, ny) {
 // Full-board fallback supplies actual cell counts, not quadtree leaves.
 // Build one segment per grid line without expanding nx*ny dummy cells.
 export function preparedMeshOverlay(payload, previous = null) {
-  if (payload?.mesh === 'quadtree') return payload.overlay ?? null;
+  if (payload?.mesh === 'quadtree' || payload?.mesh === 'mixed') return payload.overlay ?? null;
   if (!['board', 'full_fine'].includes(payload?.mesh) || !Array.isArray(payload.grid_shape)
       || payload.grid_shape.length !== 2) return null;
   const [nx, ny] = payload.grid_shape;
@@ -60,6 +60,15 @@ export function preparedMeshOverlay(payload, previous = null) {
 export function selectThermalMesh(state, probe) {
   const { result, project, electricalRuntime: rt, board, thermalMeshOverlay: previous } = state;
   const data = result.stale ? null : result.data;
+  if (data?.mixed_mesh?.active && (!project.electrical?.enabled ||
+      (project.electrical.action === 'coupled' && !rt?.stale && rt?.action === 'coupled'))) {
+    const geometry = data.auto_hybrid?.windows?.[0]?.thermal;
+    const raw = !geometry ? null : previous?.geometry === geometry ? previous : {
+      encoding: 'mixed_xy', geometry, pitch: data.mixed_mesh.pitch_mm,
+      count: (geometry.tri?.length ?? 0) + (geometry.quad?.length ?? 0),
+    };
+    return { raw, label: '正式求解 · 整板混合网格', reason: '缺少整板混合网格，请重新仿真。' };
+  }
   if (!project.electrical?.enabled) {
     const grid = data || (board?.grid_cell_mm === project.cell ? board : null);
     const raw = preparedMeshOverlay({ mesh: 'board', grid_shape: [grid?.nx, grid?.ny] }, previous);
@@ -91,6 +100,26 @@ function regularLines(count, length) {
 }
 
 export function decodeThermalMesh(overlay, w, h) {
+  if (overlay?.encoding === 'mixed_xy') {
+    const cached = decoded.get(overlay);
+    if (cached?.w === w && cached?.h === h) return cached.mesh;
+    const { count, pitch, geometry } = overlay;
+    const { xy, quad, tri } = geometry || {};
+    if (![xy, quad, tri].every(Array.isArray) || !xy.length || xy.length > MAX_LEAVES ||
+        !count || count > MAX_LEAVES || count !== quad.length + tri.length ||
+        ![pitch, w, h].every(x => Number.isFinite(x) && x > 0)) return null;
+    for (const point of xy) {
+      if (!Array.isArray(point) || point.length !== 2 || !point.every(Number.isFinite)
+          || Math.min(...point) < -1e-5 || point[0] > w+1e-5 || point[1] > h+1e-5) return null;
+    }
+    for (const [cells, n] of [[tri,3], [quad,4]]) {
+      if (!cells.every(c => Array.isArray(c) && c.length === n &&
+            c.every(i => Number.isInteger(i) && i >= 0 && i < xy.length))) return null;
+    }
+    const mesh = { count, pitch_mm: [pitch, pitch], geometry };
+    decoded.set(overlay, { mesh, w, h });
+    return mesh;
+  }
   if (overlay?.encoding === 'regular_xy') {
     const { nx, ny, count } = overlay;
     if (![nx, ny].every(n => Number.isInteger(n) && n > 0 && n < BASE)
@@ -245,6 +274,24 @@ function visiblePath(mesh, view) {
       last.cssW === cssW && last.cssH === cssH && last.h === h) return last.path;
   const path = new Path2D();
   const origin = [ox, oy + h * scale];
+  if (mesh.geometry) {
+    const { xy, tri, quad } = mesh.geometry;
+    // Cache the board-space path across pans. Never draw display pixels as FEM edges.
+    if (!mesh.boardPath) {
+      const edges = new Path2D();
+      for (const cells of [tri, quad]) {
+        for (const cell of cells) {
+          edges.moveTo(...xy[cell[0]]);
+          for (let k=1; k<cell.length; k++) edges.lineTo(...xy[cell[k]]);
+          edges.closePath();
+        }
+      }
+      mesh.boardPath = edges;
+    }
+    path.addPath(mesh.boardPath, { a: scale, d: -scale, e: origin[0], f: origin[1] });
+    mesh.viewport = { ox, oy, scale, h, cssW, cssH, path };
+    return path;
+  }
   const step = [mesh.pitch_mm[0] * scale, -mesh.pitch_mm[1] * scale];
   mesh.vertical ??= edgeRuns(mesh.leaves, 0);
   mesh.horizontal ??= edgeRuns(mesh.leaves, 1);

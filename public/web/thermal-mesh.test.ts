@@ -220,3 +220,19 @@ test('a preview requires an explicit toggle and current overlay, never a stale r
   drawThermalMesh(ctx, { ...enabled, thermalMeshOverlay: overlay([[1, 1, 1]]) }, view);
   assert.notDeepEqual(drawn[0].segments, drawn.at(-1)!.segments);
 });
+
+test('whole-board mixed results overlay the exact FEM cells, not the field raster', () => {
+  const geometry = { xy: [[0,0],[1,0],[1,1],[0,1],[2,0]], tri: [[1,4,2]], quad: [[0,1,2,3]] };
+  const data = { mixed_mesh: { active: true, pitch_mm: .25 }, nx: 200, ny: 100,
+    auto_hybrid: { windows: [{ thermal: geometry }] } };
+  const state = { result: { data, stale: false }, project: {}, board: {} };
+  const {raw} = selectThermalMesh(state, null);
+  assert.equal(raw.encoding, 'mixed_xy');
+  assert.equal(decodeThermalMesh(raw, 2, 1).count, 2);
+  assert.equal(decodeThermalMesh(raw, 1, 1), null);
+  assert.equal(decodeThermalMesh({...raw,geometry: {...geometry,tri:[[0,1,5]]}}, 2, 1), null);
+  assert.equal(selectThermalMesh({...state, thermalMeshOverlay: raw}, null).raw, raw);
+  assert.equal(preparedMeshOverlay({mesh:'mixed',overlay:raw}), raw);
+  state.result.stale = true;
+  assert.equal(selectThermalMesh(state, null).raw, null);
+});

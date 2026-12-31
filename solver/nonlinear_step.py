@@ -114,7 +114,7 @@ def _energy_meter(ground, idx_I, idx_B, K_IB, board_size):
     return measure
 
 
-def solve_steady_picard(initial_theta, base_power, nl_cfg, amb, step_fn, check_conv_fn=None):
+def solve_steady_picard(initial_theta, base_power, nl_cfg, amb, step_fn, check_conv_fn=None, *, accept_candidate=False):
     """Shared steady-state Picard solver loop for both global board and local submodels.
 
     `step_fn(theta, iteration)` must return a dict with:
@@ -173,6 +173,14 @@ def solve_steady_picard(initial_theta, base_power, nl_cfg, amb, step_fn, check_c
             tol_ok = dT <= tol_T and dP <= tol_P
             extra_ok = True if check_conv_fn is None else bool(check_conv_fn(theta, powers, dT, dP, step_info))
             if tol_ok and extra_ok:
+                # A conforming system has no deferred flux. Its last raw
+                # iterate solves the accepted K and Q to linear tolerance.
+                # Retain damping on every step before convergence.
+                if accept_candidate:
+                    if check_conv_fn is not None and not check_conv_fn(theta_new, powers, dT, dP, step_info):
+                        continue
+                    theta = theta_new
+                    max_T_C = float(np.max(theta) + amb)
                 converged = True
                 status = 'limit_exceeded' if max_T_C > t_limit else 'converged'
                 break
@@ -418,11 +426,12 @@ class PicardStepper:
         self._last_backend_sig = None
         self._refine_stage = None
         self._pattern = None
-        self._try_pattern = (el.get('reuse_thermal_pattern') is True and joule is not None
+        self._try_pattern = (not hasattr(net, 'mixed_backend') and joule is not None
+                             and el.get('reuse_thermal_pattern') is True
                              and interior is None and hasattr(net, 'mesh'))
         if tree_backend is not None:
             self._accelerator = tree_backend
-        elif joule is not None:
+        elif joule is not None and not hasattr(net, 'mixed_backend'):
             from electrical.transient_backend import TransientBackend
             self._accelerator = TransientBackend(data, self._cache_stage and interior is None)
         self._stage = None
@@ -837,7 +846,8 @@ class PicardStepper:
         saved_probe_cpu = self._probe_cpu
         restore_dc = None
         if hasattr(getattr(self.joule, 'circuit', None), 'members') or hasattr(
-                getattr(self.joule, 'circuit', None), '_last_voltage'):
+                getattr(self.joule, 'circuit', None), '_last_voltage') or hasattr(
+                getattr(self.joule, 'circuit', None), 'snapshot_trial'):
             from adaptive_time import _dc_snapshot
             restore_dc = _dc_snapshot(self.joule)
         saved_j_power = getattr(self.joule, 'last_power', None) if self.joule is not None else None

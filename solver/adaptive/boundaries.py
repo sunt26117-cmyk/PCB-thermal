@@ -832,6 +832,15 @@ class FrozenFactor:
             return initial
 
     def solve(self, matrix, rhs, signature, initial=None):
+        if hasattr(self.net, 'mixed_backend'):
+            # Conforming P1/Q1 uses its own direct / iterative admission.
+            # Fixed steps share a numeric factor. A changed film or k(T)
+            # must update the numeric operator even if the graph matches.
+            if self.factor is None or not np.array_equal(signature, self.reference):
+                self.factor = self.net.mixed_backend.factor(matrix, reuse=self.factor)
+                self.reference = signature.copy()
+                self.count += 1
+            return self.factor.solve(rhs)
         if self.net.iterative or self.budget_fallback == 'cg':
             return self._cg(matrix, rhs, initial)
         if not getattr(self.net, 'auto_direct_retry', False):

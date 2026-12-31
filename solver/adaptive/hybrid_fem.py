@@ -89,7 +89,19 @@ def sampling(mesh, xy_mm):
         raise ValueError("Non-finite probe position")
     tree = s.STRtree(element_geometry(mesh))
     points = s.points(xy)
-    idx = tree.nearest(points)
+    if len(points) > 8192:
+        # Interior image pixels have an exact containing element. A nearest
+        # search walks many candidate CAD edges and is only needed on rims
+        # where roundoff can put a point just outside the snapped polygon.
+        idx = np.full(len(points), -1, dtype=np.intp)
+        for start in range(0, len(points), 32768):
+            row, cell = tree.query(points[start:start+32768], predicate='intersects')
+            idx[start+row] = cell
+        missing = idx < 0
+        if missing.any():
+            idx[missing] = tree.nearest(points[missing])
+    else:
+        idx = tree.nearest(points)
     if np.any(s.distance(tree.geometries[idx], points) > 1.e-8):
         raise ValueError("Probe outside the local domain")
     out = sp.csr_matrix((len(xy), len(mesh.xy)))

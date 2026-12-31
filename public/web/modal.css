@@ -163,18 +163,23 @@ dialog#dlgProjectConfirm { width: min(430px, 94vw); }
   .pm-panel .form-grid, #dlgShunt .form-grid-3 { grid-template-columns: minmax(0, 1fr); }
 }
 
-#dlgHybrid { width: min(1030px, 96vw); }
-#dlgHybrid[open] { display: flex; flex-direction: column; overflow: hidden; max-height: 94vh; }
+:is(#dlgHybrid, #dlgAutoHybrid) { width: min(1030px, 96vw); }
+:is(#dlgHybrid, #dlgAutoHybrid)[open] { display: flex; flex-direction: column; overflow: hidden; max-height: 94vh; }
 #dlgHybrid .modal-content { display: grid; grid-template-columns: 340px minmax(0,1fr); gap: 16px; }
 #dlgHybrid fieldset { margin: 0; padding: 0; min-width: 0; border: 0; display: grid; gap: 8px; }
 #dlgHybrid .hp-bounds { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
 #dlgHybrid .form-grid-3 { align-items: end; }
-#dlgHybrid .hp-view { display: flex; flex-direction: column; gap: 10px; }
-#dlgHybrid .hp-preview { position: relative; background: #101c2d; border-radius: 6px; flex: 1; min-height: 220px; }
-#dlgHybrid canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+:is(#dlgHybrid, #dlgAutoHybrid) .hp-view { display: flex; flex-direction: column; gap: 10px; }
+:is(#dlgHybrid, #dlgAutoHybrid) .hp-preview { position: relative; background: #101c2d; border-radius: 6px; flex: 1; min-height: 220px; }
+:is(#dlgHybrid, #dlgAutoHybrid) canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 #dlgHybrid .hp-preview p { position: absolute; inset: 0; display: grid; align-content: center; text-align: center; line-height: 2; color: #b2c7df; }
-#dlgHybrid .hp-report { line-height: 1.8; white-space: pre-line; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+:is(#dlgHybrid, #dlgAutoHybrid) .hp-report { line-height: 1.8; white-space: pre-line; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 #dlgHybrid .modal-status[data-error] { color: var(--danger-text); }
+#dlgAutoHybrid .hp-preview { flex: 0 0 clamp(220px, 47vh, 600px); }
+#dlgAutoHybrid .hp-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; }
+#dlgAutoHybrid .hp-controls label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+#dlgAutoHybrid .hp-controls select { width: auto; max-width: min(54vw, 32em); }
+#dlgAutoHybrid :is(.hp-coordinates, .hp-omissions) { margin: 0; }
 @media (max-width: 800px) { #dlgHybrid .modal-content { grid-template-columns: minmax(0,1fr); } }
 @media (max-width: 420px) {
   #dlgHybrid .hp-bounds, #dlgHybrid .form-grid-3 { grid-template-columns: repeat(2,minmax(0,1fr)); }

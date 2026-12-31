@@ -41,7 +41,8 @@ def _select_island(copper, contacts):
 
 
 class ElectricSheet:
-    def __init__(self, mesh, contacts, domain, sheet, alpha, reference_C):
+    def __init__(self, mesh, contacts, domain, sheet, alpha, reference_C, backend=None):
+        self.backend, self._factor = backend, None
         self.mesh = mesh
         self.op = op = operators(mesh)
         self.sheet = sheet
@@ -64,8 +65,11 @@ class ElectricSheet:
         self.free[self.source] = self.free[self.sink] = False
         # Same planar direct-solve budget as signal_integrity.ground.
         dofs = int(self.free.sum())
-        require(dofs <= 225_000 and dofs * 9600 < memory.limit_bytes(),
-                'Local DC solve exceeds budget, increase pitch or shrink the window')
+        if backend is None:
+            require(dofs <= 225_000 and dofs * 9600 < memory.limit_bytes(),
+                    'Local DC solve exceeds budget, increase pitch or shrink the window')
+        else:
+            backend.check_assembly(dofs)
 
     def solve(self, current_A, temperature_C):
         """Prescribe signed total current. Temperature is scalar or one value per element."""
@@ -85,7 +89,13 @@ class ElectricSheet:
         free = self.free
         if free.any():
             rows = matrix[free]
-            v[free] = fvm.lu_factor(rows[:, free]).solve(-(rows @ v))
+            operator = rows[:, free]
+            if self.backend is None:
+                factor = fvm.lu_factor(operator)
+            else:
+                self._factor = self.backend.factor(operator, kind='electric', reuse=self._factor)
+                factor = self._factor
+            v[free] = factor.solve(-(rows @ v))
         amps = matrix @ v
         conductance = -float(amps[self.sink].sum())
         require(np.isfinite(conductance) and conductance > 0, 'No conducting path between contacts')
@@ -101,7 +111,7 @@ class ElectricSheet:
 
 
 def build_electric(copper, pitch, source, sink, *, thickness_um=35., rho=1.724e-8,
-                   alpha=0.00393, reference_C=20., origin=None, triangulate=False, levels=None):
+                   alpha=0.00393, reference_C=20., origin=None, triangulate=False, levels=None, backend=None):
     """Mesh one connected copper island with two ideal area electrodes.
 
     Copper and electrodes are planar polygons in mm. Other boundaries
@@ -117,4 +127,4 @@ def build_electric(copper, pitch, source, sink, *, thickness_um=35., rho=1.724e-
     mesh = build_mesh(domain, pitch, interfaces=contacts, origin=origin, levels=levels)
     if triangulate:
         mesh = triangulated(mesh)
-    return ElectricSheet(mesh, contacts, domain, thickness_um * 1e-6 / rho, alpha, reference_C)
+    return ElectricSheet(mesh, contacts, domain, thickness_um * 1e-6 / rho, alpha, reference_C, backend)

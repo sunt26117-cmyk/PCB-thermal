@@ -108,8 +108,12 @@ def targets(case, pitch, coarse, loss, gradient, *, electric, current_A):
     for x, y, diameter in case.vias:
         r = diameter*.5
         _halo(levels, origin, (x-r, y-r, x+r, y+r), pitch, .5*pitch)
-    # Report the requested area fractions before 2:1 propagation and CAD cuts.
-    # These are window targets, not fractions of elements in the final mesh.
+    return levels, _stats(case, pitch, levels)
+
+
+def _stats(case, pitch, levels):
+    # Requested area fractions before 2:1 propagation and CAD cuts.
+    shape = levels.shape
     ny, nx = shape
     x0, y0, x1, y1 = case.bounds
     weights = np.ones(shape)
@@ -118,4 +122,53 @@ def targets(case, pitch, coarse, loss, gradient, *, electric, current_A):
     pct = 100*np.bincount(levels.ravel(), weights.ravel(), minlength=4)/weights.sum()
     stats = dict(min_mm=pitch*(2**int(levels.min())), max_mm=pitch*(2**int(levels.max())),
                  core_pct=float(pct[0]), target_pct=pct.tolist())
-    return levels, stats
+    return stats
+
+
+def loaded_resin(case, pitch, levels, stats):
+    """Resolve directly heated resin at the edge of a device's copper land.
+
+    A nominal footprint can straddle very narrow exposed dielectric. When
+    power is assigned to that resin too, a hot strip can be missed even by
+    the graded pilot. Don't magnify the drill raster or the electrical mesh.
+    """
+    import shapely as s
+    from scipy.ndimage import maximum_filter
+    bare = []
+    for k, area, power in case.sources[:case.device_count]:
+        if power < .05*area.area:
+            continue
+        contact = area.intersection(case.domain)
+        resin = contact.difference(case.copper[k])
+        if 1.e-8 < resin.area < contact.area-1.e-8:
+            bare.append(resin)
+    if not bare:
+        return pitch, levels, stats
+    # The two extra levels are confined to the mixed source, with at most
+    # one nominal pitch of halo. The original maximum target size is bounded
+    # by the existing 4-level mesh representation.
+    resin = s.union_all(bare)
+    s.prepare(resin)
+    x0, y0 = case.bounds[:2]
+    # Fine presets below .1 mm must not make this protected strip *coarser*
+    # than .1 / 4. Keep a .025 mm floor, and map grades by physical position
+    # when it is not a dyadic subdivision of the nominal pitch.
+    for extra in (2, 1):
+        step = max(.025, pitch / (1 << extra))
+        ratio = pitch / step
+        if ratio < 2 or levels.size*ratio**2 > 1_000_000:
+            continue
+        ny, nx = grid_shape(case, step)
+        y, x = np.ogrid[:ny,:nx]
+        hits = s.contains_xy(resin, x0+(x+.5)*step, y0+(y+.5)*step)
+        mask = maximum_filter(hits, size=2*math.ceil(ratio)+1)
+        count = int(mask.sum())
+        if not count or count*len(case.cu) > 24000:
+            continue
+        j = np.minimum(((np.arange(ny)+.5)/ratio).astype(int), levels.shape[0]-1)
+        i = np.minimum(((np.arange(nx)+.5)/ratio).astype(int), levels.shape[1]-1)
+        detail = np.minimum(levels[np.ix_(j, i)]+int(math.log2(ratio)), 4)
+        detail[mask] = 0
+        return step, detail, dict(_stats(case, step, detail), resin_steps=extra, resin_cells=count)
+    stats['resin_limited'] = True
+    return pitch, levels, stats

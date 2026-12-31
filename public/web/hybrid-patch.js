@@ -1,10 +1,45 @@
 import { sampleFieldAtMM } from './physics-utils.js';
+import { HYBRID_QUALITY_LABELS, hybridSizeText, normalizeHybridQuality } from './hybrid-quality.js';
 import { prepareDialog } from './modal.js';
 
 const coords = ['xmin', 'ymin', 'xmax', 'ymax'];
 const number = (name, label, value = '', attrs = '') =>
   `<label class="field">${label}<input type="number" name="${name}" value="${value}" required step="any" ${attrs}></label>`;
 const bounds = prefix => '<div class="hp-bounds">' + coords.map(k => number(prefix + k, k)).join('') + '</div>';
+
+export function automaticHybridRequest(project, electrical, native) {
+  const enabled = electrical
+    ? electrical.action === 'coupled' && electrical.thermal_mode === 'smart'
+    : !project.ecu?.enabled && project.submodel?.enabled && project.submodel.smart_mesh === true;
+  return native && enabled ? {
+    auto_hybrid: true, hybrid_primary: project.hybrid_primary !== false,
+    ...(project.mixed_backend ? { mixed_backend: project.mixed_backend } : {}),
+    hybrid_quality: normalizeHybridQuality(project.hybrid_quality),
+  } : {};
+}
+
+export function automaticHybridSummary(result) {
+  const auto = result?.data?.auto_hybrid;
+  if (result?.stale) return null;
+  const mixed = result?.data?.mixed_mesh;
+  const fallback = mixed?.active === false ? `整板已回退 · ${mixed.reason}` : '';
+  if (typeof auto?.active !== 'boolean') return fallback ? { windows: [], text: fallback } : null;
+  const windows = auto.active && Array.isArray(auto.windows)
+    ? auto.windows.filter(window => window?.thermal?.temperature_C?.length && window.bounds_mm?.length === 4)
+    : [];
+  if (fallback) return { windows, text: fallback + (windows.length ? ` · 另有 ${windows.length} 个局部窗口` : '') };
+  if (auto.scope === 'board' && windows.length) {
+    const row = windows[0];
+    return { windows, text: `整板主求解 · ${row.thermal_nodes.toLocaleString()} 热节点 · ${row.backend.thermal.actual}` };
+  }
+  if (!windows.length) {
+    const reason = typeof auto.reason === 'string' && auto.reason ? ` · ${auto.reason}` : '';
+    return { windows, text: `本次未生成局部混合网格${reason}` };
+  }
+  const peaks = windows.map(window => window.peak_C).filter(Number.isFinite);
+  const peak = peaks.length ? ` · 窗内最高 ${Math.max(...peaks).toFixed(2)} °C` : '';
+  return { windows, text: `本次已计算 ${windows.length} 个窗口${peak}` };
+}
 
 function createDialog() {
   const dialog = document.createElement('dialog');
@@ -142,7 +177,7 @@ export function cutProfile(state, [x0,y0,x1,y1]) {
   return {x,y,bottom:side(x,y0,true),top:side(x,y1,true),left:side(y,x0,false),right:side(y,x1,false)};
 }
 
-function draw(canvas, result, layer, lines) {
+function draw(canvas, result, layer, lines, showField = true, electricLayer = 0) {
   const { width, height } = canvas.getBoundingClientRect();
   if (!width || !height) return;
   const density = window.devicePixelRatio || 1;
@@ -155,15 +190,28 @@ function draw(canvas, result, layer, lines) {
   const scale = Math.min((width-24)/(right-left), (height-52)/(top-bottom));
   const mesh = layer === 'electric' ? result.electric : result.thermal;
   const electric = layer === 'electric';
-  const values = electric ? mesh.voltage_V?.map(v => v * 1000) : mesh.temperature_C[layer];
+  const values = showField ? electric ? mesh.voltage_V : mesh.temperature_C[layer] : null;
+  const unitScale = electric ? 1000 : 1;
+  const minimumSpan = 1e-9 / unitScale;
   let lo = Infinity, hi = -Infinity;
-  for (const v of values ?? []) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  const filtered = electric && Array.isArray(mesh.layer);
+  if (filtered && !mesh.layer.includes(electricLayer)) {
+    ctx.fillStyle = '#d9e5fa';
+    ctx.textAlign = 'center';
+    ctx.fillText('该层没有参与求解的电网络', width/2, height/2);
+    return;
+  }
+  for (let i=0; i<(values?.length ?? 0); i++) {
+    if (filtered && mesh.layer[i] !== electricLayer) continue;
+    lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]);
+  }
   const xy = mesh.xy.map(([x,y]) => [width/2 + (x-(left+right)/2)*scale, (height-28)/2 - (y-(bottom+top)/2)*scale]);
   const color = f => `hsl(${219-216*f} 84% 58%)`;
   ctx.strokeStyle = 'rgba(3,15,33,.58)';
   ctx.lineWidth = .65;
   for (const cells of [mesh.quad, mesh.tri]) {
     for (const cell of cells) {
+      if (filtered && mesh.layer[cell[0]] !== electricLayer) continue;
       ctx.beginPath();
       let total = 0;
       for (const i of cell) {
@@ -171,7 +219,7 @@ function draw(canvas, result, layer, lines) {
         if (values) total += values[i];
       }
       ctx.closePath();
-      ctx.fillStyle = values ? color((total/cell.length-lo)/Math.max(1e-9,hi-lo))
+      ctx.fillStyle = values ? color((total/cell.length-lo)/Math.max(minimumSpan,hi-lo))
         : cell.length === 4 ? '#53cad3' : '#ffbc63';
       ctx.fill();
       if (lines) ctx.stroke();
@@ -182,25 +230,79 @@ function draw(canvas, result, layer, lines) {
   ctx.textAlign = 'center';
   if (values) {
     const ramp = ctx.createLinearGradient(18,0,width-18,0);
-    for (let i=0; i<=20; i++) ramp.addColorStop(i/20, color(hi-lo < 1e-9 ? 0 : i/20));
-    ctx.fillText(`${electric ? "节点电位" : "节点温度"} ${lo.toFixed(3)} – ${hi.toFixed(3)} ${electric ? "mV" : "°C"}  ·  单元节点均值`, width/2, height-18, width-24);
+    for (let i=0; i<=20; i++) ramp.addColorStop(i/20, color(hi-lo < minimumSpan ? 0 : i/20));
+    ctx.fillText(`${electric ? '节点电位' : '节点温度'} ${(lo*unitScale).toFixed(3)} – ${(hi*unitScale).toFixed(3)} ${electric ? 'mV' : '°C'}  ·  单元节点均值`, width/2, height-18, width-24);
     ctx.fillStyle = ramp;
     ctx.fillRect(18,height-11,width-36,4);
   } else {
-    ctx.fillText('电网格  ·  橙色三角形 / 青色四边形', width/2, height-12, width-24);
+    ctx.fillText(`${electric ? '电网格' : '热网格'}  ·  橙色三角形 / 青色四边形`, width/2, height-12, width-24);
   }
 }
 
-function report(r) {
-  const end = r.history.at(-1);
-  const rows = [
-    `${r.electric ? "电热耦合 · " + r.current_A + " A" : "纯热"}  ·  ${r.mapped_cut ? '逐层切边' : '切边 '+r.cut_C+' °C'}  ·  板图 ${r.import_s.toFixed(2)} s  ·  建模 ${r.build_s.toFixed(2)} s  ·  求解 ${r.solve_s.toFixed(2)} s`,
-    `${end ? Number(end.time_s.toPrecision(6))+' s 末态' : '稳态'}峰温  ${r.peak_C.toFixed(3)} °C  ·  L${r.peak_layer+1}  (${r.peak_xy_mm.map(v=>v.toFixed(3)).join(', ')}) mm`,
-    `热网格每层  △ ${r.thermal_xy_tri}  □ ${r.thermal_xy_quad}  ·  共 ${r.thermal_nodes} 节点  ·  ${r.vias} 个导热孔`,
-  ];
+export function hybridPatchReport(r, automatic = false) {
+  const end = r.history?.at(-1);
+  const position = r.peak_xy_mm.map(v => v.toFixed(3)).join(', ');
+  const time = Number.isFinite(r.time_s) ? `${Number(r.time_s.toPrecision(6))} s 工况` : '稳态工况';
+  if (r.scope === 'board') {
+    const rows = [
+      `${time}整板峰温 ${r.peak_C.toFixed(3)} °C  ·  L${r.peak_layer+1} (${position}) mm`,
+      `${HYBRID_QUALITY_LABELS[r.quality.preset]} · 方格 ${hybridSizeText(r.quality.pitch_mm)} mm · 三角短边目标 ${hybridSizeText(r.quality.triangle_mm)} mm`,
+      `热节点 ${r.thermal_nodes} · 三角形 ${r.thermal_xy_tri} · 四边形 ${r.thermal_xy_quad} · 镀孔 ${r.vias}`,
+    ];
+    if (Number.isFinite(r.geometry?.min_edge_mm)) {
+      rows.push(`热网格实际最短边 ${Number(r.geometry.min_edge_mm.toPrecision(4))} mm · 约束内部节点 ${r.geometry.constrained_xy ?? 0} 个/层`);
+    }
+    if (r.electric) rows.push(`${r.networks} 路电网 · ${r.electric.xy.length} 电节点 · 功率投影误差 ${r.mapping_max_error_W.toExponential(2)} W`);
+    for (const [key, label] of [['thermal','热'], ['electric','电']]) {
+      const s = r.backend[key];
+      if (s?.mkl_fallback) rows.push(`${label}求解回退 · ${s.mkl_fallback}`);
+      if (s?.actual) rows.push(`${label}求解 · ${r.backend.requested} → ${s.actual}  ·  最大相对残差 ${s.max_relative_residual.toExponential(1)}`,
+        ...s.fallbacks.map(reason => `${label}求解回退 · ${reason}`));
+    }
+    if (r.feedback?.refined_cells) rows.push(`根据初算细化 ${r.feedback.refined_cells} 个区域`);
+    rows.push(`${r.mesh_reused ? '复用网格与准备' : '建网与初算'} ${r.build_s.toFixed(2)} s · 主求解 ${r.solve_s.toFixed(2)} s`, ...r.warnings);
+    return rows.join('\n');
+  }
+  const headline = automatic
+    ? `${time}的窗内峰温 ${r.peak_C.toFixed(3)} °C  ·  L${r.peak_layer+1} (${position}) mm`
+    : `${end ? Number(end.time_s.toPrecision(6))+' s 末态' : '稳态'}峰温  ${r.peak_C.toFixed(3)} °C  ·  L${r.peak_layer+1}  (${position}) mm`;
+  const electricLoad = r.electrical_load;
+  const load = electricLoad?.mode === 'projected' ? '整板铜耗投影' : r.electric ? `电热耦合 · ${r.current_A} A` : '纯热';
+  const cutSource = r.cut_source === 'submodel' ? '热子模型' : '整板';
+  const boundary = r.mapped_cut ? (automatic ? `沿用${cutSource}逐层切边温度` : '逐层切边') : `切边 ${r.cut_C} °C`;
+  const source = `${load}  ·  ${boundary}  ·  板图 ${r.import_s.toFixed(2)} s  ·  建模 ${r.build_s.toFixed(2)} s  ·  求解 ${r.solve_s.toFixed(2)} s`;
+  const rows = automatic ? [headline, source] : [source, headline];
+  const heater = `${r.heater_W.toPrecision(4)} W`;
+  if (automatic) {
+    rows.push(`窗内热源功率 ${heater}`);
+    const factors = r.direct_factors;
+    if (factors?.pardiso || factors?.superlu) {
+      const backends = [factors.pardiso && `MKL PARDISO × ${factors.pardiso}`, factors.superlu && `SuperLU × ${factors.superlu}`];
+      rows.push(`局部矩阵分解（含预解）  ·  ${backends.filter(Boolean).join('  /  ')}`);
+    }
+    const junctions = Object.entries(r.junction_C || {}).filter(([, value]) => Number.isFinite(value))
+      .map(([name, value]) => `${name} ${value.toFixed(3)} °C`);
+    if (junctions.length) rows.push(`窗内封装结温  ${junctions.join('  ·  ')}`);
+    const quality = r.quality;
+    if (quality && Number.isFinite(quality.pitch_mm) && Number.isFinite(quality.triangle_mm)) {
+      const preset = HYBRID_QUALITY_LABELS[normalizeHybridQuality(quality.preset)];
+      const electricPitch = r.electric && Number.isFinite(quality.electric_pitch_mm)
+        ? `  ·  电网格步长 ${hybridSizeText(quality.electric_pitch_mm)} mm` : '';
+      rows.push(`混合网格 · ${preset}  ·  热网格步长 ${hybridSizeText(quality.pitch_mm)} mm  ·  三角短边目标 ${hybridSizeText(quality.triangle_mm)} mm${electricPitch}`);
+    }
+  }
+  rows.push(`热网格每层  △ ${r.thermal_xy_tri}  □ ${r.thermal_xy_quad}  ·  共 ${r.thermal_nodes} 节点  ·  ${r.vias} 个导热孔`);
   if (r.electric) rows.push(
     `电网格 L${r.layer+1}  △ ${r.electric_tri}  □ ${r.electric_quad}  ·  ${r.electric_nodes} 节点  ·  ${r.iterations} 次迭代`,
-    `压降 ${(r.drop_V*1000).toPrecision(5)} mV  ·  焦耳热 ${r.joule_W.toPrecision(5)} W  ·  映射误差 ${r.projection_error_W.toExponential(1)} W`);
+    `${automatic ? '窗内压降' : '压降'} ${(r.drop_V*1000).toPrecision(5)} mV  ·  焦耳热 ${r.joule_W.toPrecision(5)} W  ·  映射误差 ${r.projection_error_W.toExponential(1)} W`);
+  if (electricLoad?.mode === 'projected') {
+    const watts = v => Number.isFinite(v) ? `${v.toPrecision(5)} W` : '—';
+    rows.push(`投影基准铜耗 ${watts(electricLoad.global_W)}（整板） · 末态投影铜耗 ${watts(r.joule_W ?? electricLoad.projected_W)}（窗内）`);
+    const amps = Array.isArray(electricLoad.sample_A) ? electricLoad.sample_A : [electricLoad.sample_A];
+    const sample = amps.filter(Number.isFinite).map(a => Number(a.toPrecision(5)));
+    if (sample.length) rows.push(`整板铜耗采样电流 ${sample.join(' / ')} A`);
+    if (electricLoad.reason && !r.warnings?.includes(electricLoad.reason)) rows.push(electricLoad.reason);
+  }
   if (r.load_adaptive) {
     const { pilot_s, thermal, electric, geometry } = r.load_adaptive;
     const mm = value => Number(value.toPrecision(6));
@@ -210,14 +312,134 @@ function report(r) {
       `热网格目标步长 ${sizes(thermal)}`);
     if (electric) rows.push(`电网格目标步长 ${sizes(electric)}`);
     if (geometry) {
+      if (automatic && Number.isFinite(geometry.thermal_edge_target_mm) &&
+          geometry.thermal_edge_target_mm !== r.quality?.triangle_mm) {
+        rows.push(`局部加密后热网格短边目标 ${mm(geometry.thermal_edge_target_mm)} mm`);
+      }
       const edge = geometry.min_edge_mm == null ? '无三角形' : mm(geometry.min_edge_mm) + ' mm';
       rows.push(`三角形最短边 ${edge}  ·  短边低于各网最小步长 10% 的三角形 ${geometry.short_triangles} 个`,
         `孔边界点 ${geometry.rim_vertices_before} → ${geometry.rim_vertices_after} 个`);
     }
   }
-  rows.push(`热源 ${r.heater_W.toPrecision(4)} W  ·  切边 ${r.cut_W.toPrecision(4)} W  ·  对流 ${r.convection_W.toPrecision(4)} W`,
-    `储热速率 ${r.storage_W.toPrecision(4)} W  ·  热平衡误差 ${r.balance_W.toExponential(1)} W`, ...r.warnings);
+  for (const [key, label] of [['thermal', '热'], ['electric', '电']]) {
+    const stats = r.backend?.[key];
+    if (stats?.actual) rows.push(`${label}求解 · ${stats.actual} · 最大相对残差 ${stats.max_relative_residual.toExponential(1)}`,
+      ...stats.fallbacks.map(reason => `${label}求解回退 · ${reason}`));
+  }
+  const heat = automatic ? '' : `热源 ${heater}  ·  `;
+  rows.push(`${heat}切边 ${r.cut_W.toPrecision(4)} W  ·  对流 ${r.convection_W.toPrecision(4)} W`,
+    `储热速率 ${r.storage_W.toPrecision(4)} W  ·  热平衡误差 ${r.balance_W.toExponential(1)} W`, ...(r.warnings || []));
   return rows.join('\n');
+}
+
+function createAutomaticHybridDialog() {
+  const dialog = document.createElement('dialog');
+  dialog.id = 'dlgAutoHybrid';
+  dialog.className = 'cae-modal';
+  dialog.innerHTML = `
+    <header class="modal-head"><div><h2>自动混合网格</h2><p class="hp-board-peak"></p></div></header>
+    <section class="modal-content hp-view">
+      <div class="hp-controls">
+        <label>窗口 <select class="cae-input" name="window"></select></label>
+        <label>视图 <select class="cae-input" name="view"></select></label>
+        <label>板层 <select class="cae-input" name="layer"></select></label>
+        <label class="check-label"><input type="checkbox" checked> 单元边界</label>
+      </div>
+      <p class="hp-coordinates note-hint"></p>
+      <p class="hp-omissions note-hint" hidden></p>
+      <div class="hp-preview"><canvas aria-label="混合网格、温度与电位"></canvas></div>
+      <div class="hp-report"></div>
+    </section>`;
+  prepareDialog(dialog);
+  document.body.append(dialog);
+  const $ = selector => dialog.querySelector(selector);
+  const selectWindow = $('[name=window]'), view = $('[name=view]'), layer = $('[name=layer]');
+  const lines = $('input'), canvas = $('canvas');
+  let windows = [], selected;
+
+  function paint() {
+    if (!dialog.open || !selected) return;
+    const electric = view.value === 'voltage' || view.value === 'electricMesh';
+    layer.disabled = electric && !selected.electric.layer;
+    draw(canvas, selected, electric ? 'electric' : layer.value, lines.checked,
+      view.value === 'temperature' || view.value === 'voltage', Number(layer.value));
+  }
+
+  function displayWindow() {
+    const currentView = view.value;
+    selected = windows[Number(selectWindow.value)];
+    const board = selected.scope === 'board';
+    selectWindow.parentElement.hidden = board;
+    view.replaceChildren(new Option(board ? '整板温度' : '窗内温度', 'temperature'), new Option('热网格', 'thermalMesh'));
+    if (selected.electric) {
+      view.add(new Option(board ? '电位' : `窗内电位 · L${selected.layer+1}`, 'voltage'));
+      view.add(new Option(board ? '电网格' : `电网格 · L${selected.layer+1}`, 'electricMesh'));
+    }
+    if ([...view.options].some(option => option.value === currentView)) view.value = currentView;
+    layer.replaceChildren(...selected.thermal.temperature_C.map((_, i) => new Option(`L${i+1}`, i)));
+    layer.value = String(selected.peak_layer ?? 0);
+    if (!layer.value) layer.selectedIndex = 0;
+    const [xmin, ymin, xmax, ymax] = selected.bounds_mm.map(value => Number(value.toFixed(3)));
+    $('.hp-coordinates').textContent = `${board ? "整板" : "窗口"}范围 (${xmin}, ${ymin}) – (${xmax}, ${ymax}) mm · 板框左下角为原点`;
+    $('.hp-report').textContent = hybridPatchReport(selected, true);
+    paint();
+  }
+
+  new ResizeObserver(paint).observe(canvas);
+  selectWindow.onchange = displayWindow;
+  view.onchange = layer.onchange = lines.onchange = paint;
+  dialog.onkeydown = event => event.stopPropagation();
+  dialog.addEventListener('close', () => {
+    if (!dialog.open) {
+      windows = [];
+      selected = null;
+    }
+  });
+  return {
+    dialog,
+    show(result, data) {
+      windows = data;
+      selectWindow.replaceChildren(...windows.map((window, index) => new Option(window.label || `窗口 ${index+1}`, index)));
+      selectWindow.selectedIndex = windows.reduce((hottest, window, i) =>
+        window.peak_C > windows[hottest].peak_C ? i : hottest, 0);
+      const peak = result.snapshotSummary?.maxBoardC;
+      $('.hp-board-peak').textContent = Number.isFinite(peak)
+        ? `本次整板最高温度 ${peak.toFixed(2)} °C · 下方为窗内计算结果`
+        : '下方显示所选窗口的局部计算结果';
+      if (windows[0]?.scope === 'board') {
+        $('.hp-board-peak').textContent = Number.isFinite(peak)
+          ? `本次整板最高温度 ${peak.toFixed(2)} °C · 整板主求解网格` : '整板主求解网格';
+      }
+      const skipped = result.data.auto_hybrid.reason;
+      $('.hp-omissions').hidden = !skipped;
+      $('.hp-omissions').textContent = skipped ? `部分窗口未完成 · ${skipped}` : '';
+      displayWindow();
+      dialog.showModal();
+      paint();
+    },
+  };
+}
+
+export function initAutomaticHybrid({ banner, summary, button, state }) {
+  let viewer, snapshot, stale, busy;
+  button.onclick = () => {
+    if (state.busy || viewer?.dialog.open) return;
+    const data = automaticHybridSummary(state.result);
+    if (!data?.windows.length) return;
+    viewer ??= createAutomaticHybridDialog();
+    viewer.show(state.result, data.windows);
+  };
+  return () => {
+    if (snapshot === state.result && stale === state.result.stale && busy === state.busy) return;
+    snapshot = state.result;
+    stale = snapshot.stale;
+    busy = state.busy;
+    if (viewer?.dialog.open) viewer.dialog.close();
+    const data = busy ? null : automaticHybridSummary(snapshot);
+    banner.hidden = !data;
+    button.hidden = !data?.windows.length;
+    summary.textContent = data?.text ?? '';
+  };
 }
 
 export function initHybridPatch({ button, state, request, cancel }) {
@@ -274,7 +496,7 @@ function bind(dialog, state, request, cancel) {
     if (data?.electric) layer.add(new Option('电网格 · 电位 L'+(data.layer+1), 'electric'));
     if (data) layer.value = String(data.peak_layer);
     $('.hp-preview p').hidden = !!data;
-    $('.hp-report').textContent = data ? report(data) : '';
+    $('.hp-report').textContent = data ? hybridPatchReport(data) : '';
     paint();
   }
   function message(text, error = false) {

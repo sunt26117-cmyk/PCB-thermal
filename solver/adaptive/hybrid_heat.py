@@ -4,6 +4,8 @@ Each foil and its two neighbouring half-gaps share a temperature. Capacity,
 face films and through-thickness conductances are lumped onto the XY nodes.
 Lengths in the public geometry are in mm, the stack model uses SI units.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import scipy.sparse as sp
 import shapely
@@ -22,7 +24,110 @@ def _check_budget(size):
         raise ValueError('局部混合热求解超出内存预算，请增大网格间距或缩小窗口')
 
 
-def _cut_values(domain, mesh, layers, ambient, cut_C):
+def _shared_edges(mesh):
+    """Pairs of integration cells sharing an entire side, never just a corner."""
+    keys = []
+    for cells in (mesh.tri, mesh.quad):
+        other = np.roll(cells, 1, axis=1)
+        lo = np.minimum(cells, other).astype(np.int64)
+        keys.append((len(mesh.xy)*lo + np.maximum(cells, other)).ravel())
+    key = np.concatenate(keys)
+    order = key.argsort()
+    shared = np.flatnonzero(np.diff(key[order]) == 0)
+    owners = np.repeat(np.arange(len(mesh.tri)+len(mesh.quad), dtype=np.int32),
+                       np.repeat([3, 4], [len(mesh.tri), len(mesh.quad)]))
+    return owners[order[shared]], owners[order[shared+1]]
+
+
+def _island_fill(parts, areas, centers, edges, layer):
+    """Require one edge-connected set per physical in-plane copper island.
+
+    Query the same interior points as the ordinary fill test. Identifying
+    their CAD owners also catches a short compensated by a split elsewhere.
+    This check precedes laminate, barrel and temperature constraint assembly.
+    """
+    island, cell = centers.query(parts, predicate='contains')
+    owner = np.full(len(areas), -1, np.int32)
+    owner[cell] = island
+    mask = owner >= 0
+    totals = np.bincount(island, areas[cell], minlength=len(parts))
+    a, b = edges
+    shared = mask[a] & mask[b]
+    a, b = a[shared], b[shared]
+    error = f'第 {layer+1} 层局部网格与原始铜岛连通性不一致'
+    if (np.any(totals == 0) or np.any(owner[a] != owner[b]) or
+            np.any(abs(totals-shapely.area(parts)) > 2.e-8*shapely.length(parts)+1.e-14)):
+        raise ValueError(error)
+    ids = np.cumsum(mask, dtype=np.int32)-1
+    size = int(mask.sum())
+    graph = sp.csr_matrix((np.ones(len(a), bool), (ids[a], ids[b])), shape=(size, size))
+    if sp.csgraph.connected_components(graph, directed=False, return_labels=False) != len(parts):
+        raise ValueError(error)
+    return mask
+
+
+def _full_board_edges(mesh, vias):
+    """Lump actual exterior, notch, slot and NPTH edge lengths to their ends.
+
+    The mixed mesh is conforming. Only edges with one incident face see air.
+    Exclude plated barrels by their centers and radii, including compacted
+    equal-area approximations. Input coordinates are mm, return lengths in m.
+    """
+    n = len(mesh.xy)
+    codes = []
+    for cells in (mesh.tri, mesh.quad):
+        nxt = np.roll(cells, -1, axis=1)
+        codes.append((np.minimum(cells, nxt).astype(np.int64)*n + np.maximum(cells, nxt)).ravel())
+    unique, count = np.unique(np.concatenate(codes), return_counts=True)
+    if np.any(count > 2):
+        raise ValueError('整板网格包含非流形边')
+    a, b = np.divmod(unique[count == 1], n)
+    if len(vias):
+        from scipy.spatial import cKDTree
+        data = np.asarray(vias, float)
+        centers, radii = data[:, :2], data[:, 2]*.5
+        mid = (mesh.xy[a]+mesh.xy[b])*.5
+        # Query every candidate rim. The nearest centre need not belong to
+        # the nearest barrel when neighbouring drill diameters differ.
+        pairs = cKDTree(mid).sparse_distance_matrix(cKDTree(centers), float(radii.max())+.006,
+                                                     output_type='ndarray')
+        i, j = pairs['i'], pairs['j']
+        end = np.stack((mesh.xy[a[i]], mesh.xy[b[i]]))
+        delta = np.linalg.norm(end-centers[j], axis=-1)-radii[j]
+        plated = np.zeros(len(a), bool)
+        plated[i[np.max(np.abs(delta), axis=0) <= .00501]] = True
+        a, b = a[~plated], b[~plated]
+    half = np.linalg.norm(mesh.xy[a]-mesh.xy[b], axis=1)*.0005
+    length = np.bincount(a, half, n)+np.bincount(b, half, n)
+    return np.zeros(n, bool), length
+
+
+def _board_edges(domain, mesh, template):
+    """Distinguish physical board edges from artificial cuts of an XY box.
+
+    A corner on a cut retains the prescribed trace. Each physical segment
+    contributes half its length to each endpoint, including these corners.
+    """
+    frame = (0., 0., template.width*1000, template.height*1000)
+    if not isinstance(domain, shapely.Polygon) or not shapely.Polygon(domain.exterior).equals(domain.envelope):
+        raise ValueError('自动混合网格需要避开不规则板边和切孔')
+    cut = np.zeros(len(mesh.xy), bool)
+    length = np.zeros(len(mesh.xy))
+    for i, edge in enumerate(domain.bounds):
+        axis = i % 2
+        side = abs(mesh.xy[:, axis]-edge) <= 1.e-8
+        if abs(edge-frame[i]) > 1.e-7:
+            cut |= side
+            continue
+        ids = np.flatnonzero(side)
+        ids = ids[np.argsort(mesh.xy[ids, 1-axis])]
+        half = np.diff(mesh.xy[ids, 1-axis]) * .5e-3
+        length[ids[:-1]] += half
+        length[ids[1:]] += half
+    return cut, length
+
+
+def _cut_values(domain, mesh, layers, ambient, cut_C, cut=None):
     """NaN denotes a free node. True hole walls are never artificial cuts."""
     values = np.full((layers, len(mesh.xy)), np.nan)
     if cut_C is None:
@@ -31,9 +136,12 @@ def _cut_values(domain, mesh, layers, ambient, cut_C):
         if cut_C != 'ambient':
             raise ValueError('Unknown thermal cut condition')
         cut_C = ambient
-    perimeter = shapely.multilinestrings([p.exterior for p in shapely.get_parts(domain)])
-    shapely.prepare(perimeter)
-    cut = shapely.dwithin(perimeter, shapely.points(mesh.xy), 1.e-8)
+    if cut is None:
+        perimeter = shapely.multilinestrings([p.exterior for p in shapely.get_parts(domain)])
+        shapely.prepare(perimeter)
+        cut = shapely.dwithin(perimeter, shapely.points(mesh.xy), 1.e-8)
+    if not cut.any():
+        return values
     xy = mesh.xy[cut]
     for layer in range(layers):
         values[layer, cut] = cut_C(layer, xy) if callable(cut_C) else cut_C
@@ -99,6 +207,43 @@ def _via_links(board, mesh, copper, vias, walls=None):
     return B.T @ B
 
 
+class _Packages:
+    """Append the same Cauer ladder and parallel terminal contacts as the board."""
+
+    def __init__(self, heat, packages):
+        from thermal_ports import extend
+
+        n = heat.C.size
+        weights = np.empty((n, len(packages)))
+        watts = np.empty(len(packages))
+        models = {}
+        for j, (name, stages, power) in enumerate(packages):
+            q = np.asarray(power, dtype=float)
+            watts[j] = q.sum()
+            if (name in models or q.shape != heat.fill.shape or np.any(q < 0)
+                    or not np.isfinite(watts[j]) or watts[j] <= 0):
+                raise ValueError('局部封装需要唯一位号和正功率热源')
+            models[name] = stages
+            # mean includes the prolongation of any constrained slivers.
+            weights[:, j] = (heat.mean.T @ q.T).T.ravel()/watts[j]
+        self.board_W = weights @ watts
+        adapter = SimpleNamespace(K=heat.K, C=heat.C, g_amb=heat.g, mesh=heat.mesh,
+                                  problem=SimpleNamespace(board=heat.board))
+        data = dict(packages=models, sources=[(name,) for name in models])
+        self.K, self.C, injection, _, outputs, _ = extend(adapter, data, weights, dict(notes=[]))
+        self.junction_W = injection[n:] @ watts
+        self.outputs = {name: i-n for name, i in zip(models, outputs)}
+        self.accepted = np.zeros(len(self.C)-n)
+        self.trial = None
+        self.free = np.r_[heat._free, np.ones(len(self.accepted), bool)]
+        self.update_cut(heat._offset)
+
+    def update_cut(self, offset):
+        self.trial = None
+        self.offset = np.r_[offset, np.zeros_like(self.accepted)]
+        self.shift = self.K @ self.offset
+
+
 class HeatNetwork:
     """A reusable steady or backward Euler solve with prescribed cut temperatures."""
 
@@ -110,10 +255,37 @@ class HeatNetwork:
         self._free = np.isnan(cut_C).ravel()
         self._offset = np.where(self._free, 0., cut_C.ravel()-board.ambient)
         self._shift = K @ self._offset
+        self.backend = self._factor_backend = None
         self._lu = None
         self._dt = None
+        self._packages = None
+        self.package_capacity_J_K = 0.
 
-    def reduce_slivers(self, threshold, gradient=None):
+    def add_packages(self, packages):
+        """Route constant heater watts through Cauer junctions on the final mesh.
+
+        Each entry is (name, stages, element watts). The element watts include
+        all contacts for that device and remain part of every solve's input.
+        """
+        if not packages:
+            return
+        if self._packages is not None:
+            raise ValueError('局部封装已装配')
+        self._packages = _Packages(self, packages)
+        self.package_capacity_J_K = float(self._packages.C[self.C.size:].sum())
+        self._lu = None
+
+    def accept_packages(self):
+        """Advance package history exactly once after a converged board step."""
+        p = self._packages
+        if p is None:
+            return {}
+        if p.trial is None:
+            raise ValueError('局部封装尚无待接受的求解结果')
+        p.accepted, p.trial = p.trial, None
+        return {name: float(self.board.ambient+p.accepted[i]) for name, i in p.outputs.items()}
+
+    def reduce_slivers(self, threshold, gradient=None, *, reducer=None):
         """Constrain tiny interface triangles by linear interpolation.
 
         Use congruence on the *original* material stiffness, row-sum mass
@@ -121,9 +293,11 @@ class HeatNetwork:
         op.areas and fill still index the physical integration elements.
         """
         from .hybrid_quality import macro_mesh
+        if self._packages is not None:
+            raise ValueError('请在最终网格上装配局部封装')
         if self.integration_mesh is not self.mesh:
             return 0
-        macro, prolong = macro_mesh(self.mesh, self.fill, threshold, gradient)
+        macro, prolong = (reducer or macro_mesh)(self.mesh, self.fill, threshold, gradient)
         if prolong is None:
             return 0
         original = self.mesh
@@ -134,6 +308,9 @@ class HeatNetwork:
         self.K = (k+k.T)*.5
         self.C = (prolong.T @ self.C.T).T.copy()
         self.g = (prolong.T @ self.g.T).T.copy()
+        self.face_g = (prolong.T @ self.face_g.T).T
+        self.side_g = (prolong.T @ self.side_g.T).T
+        self.pad_g = (prolong.T @ self.pad_g.T).T
         self.mean = self.op.mean @ prolong
         retained = np.diff(prolong.indptr) == 1
         if not np.all(np.isnan(self.cut_C[:, ~retained])) or retained.sum() != len(macro.xy):
@@ -144,6 +321,20 @@ class HeatNetwork:
         self._shift = self.K @ self._offset
         self._lu = None
         return int(len(original.xy)-len(macro.xy))
+
+    def update_cut(self, profile):
+        """Move prescribed temperatures without changing the free matrix or LU."""
+        for k, row in enumerate(self.cut_C):
+            fixed = np.isfinite(row)
+            if not fixed.any():
+                continue
+            row[fixed] = profile(k, self.mesh.xy[fixed])
+            if not np.isfinite(row[fixed]).all():
+                raise ValueError('切边温度无效')
+        self._offset = np.where(self._free, 0., self.cut_C.ravel()-self.board.ambient)
+        self._shift = self.K @ self._offset
+        if self._packages is not None:
+            self._packages.update_cut(self._offset)
 
     def sample(self, temperature_C, xy_mm):
         """Interpolate nodal temperatures to points, returning (layers, points)."""
@@ -156,6 +347,9 @@ class HeatNetwork:
         temperature is ambient. The last factorization is reused at fixed dt.
         Thermal balance includes reactions on the cut, positive outwards.
         """
+        p = self._packages
+        if p is not None:
+            p.trial = None
         power = np.asarray(power_W, dtype=float)
         if power.shape != self.fill.shape or not np.isfinite(power).all():
             raise ValueError('Expected finite element watts for each layer')
@@ -163,7 +357,16 @@ class HeatNetwork:
             raise ValueError('A previous temperature requires a time step')
         ambient = self.board.ambient
         load = (self.mean.T @ power.T).T.ravel()
-        rhs = load - self._shift
+        if np.any(power > 0) and not np.any(load[self._free] > 0):
+            raise ValueError('发热区仅连接定温切边，请缩小热网格步长或扩大窗口')
+        if p is None:
+            K, C, free, offset, shift = self.K, self.C.ravel(), self._free, self._offset, self._shift
+        else:
+            K, C, free, offset, shift = p.K, p.C, p.free, p.offset, p.shift
+            # Move the device load exactly once. Joule heat and unpackaged
+            # heaters still act on the board in every Picard iteration.
+            load = np.r_[load-p.board_W, p.junction_W]
+        rhs = load - shift
         if dt is not None:
             if not np.isfinite(dt) or dt <= 0:
                 raise ValueError('Time step must be finite and positive')
@@ -171,44 +374,51 @@ class HeatNetwork:
             if old.shape not in ((), self.C.shape) or not np.isfinite(old).all():
                 raise ValueError('Expected finite previous nodal temperatures')
             old = old.ravel() - ambient
-            mass = self.C.ravel() / dt
+            if p is not None:
+                old = np.r_[np.broadcast_to(old, self.C.size), p.accepted]
+            mass = C / dt
             rhs += mass * old
 
-        free = self._free
-        if np.any(power > 0) and not np.any(load[free] > 0):
-            raise ValueError('发热区仅连接定温切边，请缩小热网格步长或扩大窗口')
-        rise = self._offset.copy()
+        rise = offset.copy()
         if free.any():
+            if self._factor_backend is not self.backend:
+                self._lu = None
+                self._factor_backend = self.backend
             if self._lu is None or self._dt != dt:
                 if dt is None and not self.g.any():
-                    count, labels = sp.csgraph.connected_components(self.K, directed=False)
+                    count, labels = sp.csgraph.connected_components(K, directed=False)
                     if np.unique(labels[~free]).size != count:
                         raise ValueError('Steady thermal component has no heat sink')
-                self._lu = None  # Release the previous factor before allocating another.
-                _check_budget(self.C.size)
-                A = self.K[free][:, free]
+                if self.backend is None:
+                    self._lu = None
+                    _check_budget(C.size)
+                A = K[free][:, free]
                 if dt is not None:
                     A = A + sp.diags(mass[free])
-                self._lu = fvm.lu_factor(A)
+                self._lu = (fvm.lu_factor(A) if self.backend is None else
+                            self.backend.factor(A, kind='thermal', reuse=self._lu))
                 self._dt = dt
             rise[free] = self._lu.solve(rhs[free])
 
         storage = mass * (rise - old) if dt is not None else 0.
-        residual = load - self.K @ rise - storage
+        residual = load - K @ rise - storage
         self.cut_W = float(residual[~free].sum())
-        self.convection_W = float(np.sum(self.g.ravel() * rise))
+        self.convection_W = float(np.sum(self.g.ravel() * rise[:self.C.size]))
         self.storage_W = float(np.sum(storage))
         self.balance_W = abs(float(power.sum()) - self.cut_W - self.convection_W - self.storage_W)
         self.residual_W = float(np.max(np.abs(residual[free]), initial=0.))
         scale = max(1.e-3, np.abs(power).sum(), np.abs(rhs).sum())
         if not (self.residual_W <= 1.e-7*scale and self.balance_W <= 1.e-7*scale):
             raise ValueError('Thermal solve failed its nodal or global energy balance')
-        return ambient + rise.reshape(self.C.shape)
+        if p is not None:
+            p.trial = rise[self.C.size:].copy()
+        return ambient + rise[:self.C.size].reshape(self.C.shape)
 
 
 def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient_C,
                origin=None, cut_C='ambient', vias=(), plating_um=25., triangulate=False, thickness_mm=None,
-               levels=None, walls=None):
+               levels=None, walls=None, board_template=None, layer_k=None, contacts=(), interfaces=(), backend=None,
+               full_board=False):
     """Build a thermal patch from the board region and one copper geometry per layer.
 
     Supply L foil thicknesses and L-1 dielectric gaps. Use thickness_mm
@@ -219,6 +429,8 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
     Optional vias are (x_mm, y_mm, drill_mm) rows. Subtract drilled holes
     from domain to exclude their area from the laminate and films. Via
     links conduct through the plating without added barrel heat capacity.
+    With board_template, physical board sides inherit the board's edge
+    convection. layer_k optionally freezes each foil's in-plane k (W/m K).
     Use triangulate=True to split the rectangles for a P1 comparison.
     """
     layers = len(copper)
@@ -228,8 +440,11 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
             or not np.isfinite(np.r_[foil, gap, h, ambient_C, plating_um]).all()
             or np.any(foil <= 0) or np.any(gap <= 0) or h < 0 or plating_um <= 0):
         raise ValueError('Invalid thermal stack or boundary conditions')
-    mesh = build_mesh(domain, pitch, interfaces=copper, origin=origin, levels=levels)
-    _check_budget(layers * len(mesh.xy))
+    mesh = build_mesh(domain, pitch, interfaces=(*copper, *interfaces), origin=origin, levels=levels)
+    if backend is None:
+        _check_budget(layers * len(mesh.xy))
+    else:
+        backend.check_assembly(layers * len(mesh.xy))
     if triangulate:
         mesh = triangulated(mesh)
     op = operators(mesh)
@@ -243,28 +458,88 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
                   layers=layers, copper_thickness=foil.tolist(),
                   dielectrics=[Dielectric(t) for t in gap] or None, via_plating=plating_um*1.e-6,
                   h_top=h, h_bottom=h, h_side=None, ambient=ambient_C)
+    if board_template is not None:
+        # Inherit the solved stack, material and surface coefficients. Never
+        # modify the global board or re-import its outlines for a local slab.
+        if board_template.layers != layers:
+            raise ValueError('局部叠层与全板层数不一致')
+        board.dielectrics = board_template.dielectrics
+        board.materials = board_template.materials
+        board.h_top, board.h_bottom = board_template.h_top, board_template.h_bottom
+        board.h_side = board_template.h_side
     # Each interface is a mesh constraint, so the interior point classifies
     # the whole element. All planes, including bare resin, share the mesh.
     xy = op.mean @ mesh.xy
-    fill = np.stack([shapely.contains_xy(metal, *xy.T) for metal in copper])
-    for mask, shape in zip(fill, copper):
+    fill = np.empty((layers, len(xy)), bool)
+    centers = edges = None
+    for k, shape in enumerate(copper):
         region = shape.intersection(domain)
-        if abs(op.areas[mask].sum() - region.area) > 2.e-8*region.length + 1.e-14:
+        parts = ()
+        if board_template is not None and shapely.get_num_geometries(region) > 1:
+            parts = shapely.get_parts(region)
+            parts = parts[shapely.area(parts) > 0]
+        if len(parts) > 1:
+            if centers is None:
+                centers = shapely.STRtree(shapely.points(xy))
+                edges = _shared_edges(mesh)
+            fill[k] = _island_fill(parts, op.areas, centers, edges, k)
+        else:
+            fill[k] = shapely.contains_xy(shape, *xy.T)
+        if abs(op.areas[fill[k]].sum() - region.area) > 2.e-8*region.length + 1.e-14:
             raise ValueError('Thermal mesh does not resolve copper area')
+    del centers, edges
     metal = foil[:, None]*fill
     resin = board.slab_thicknesses()[:, None] - metal
     kxy, rho_cp = board.layer_laminate()
     mat = board.materials
-    sheet = mat.k_copper*metal + kxy[:, None]*resin
+    kcu = mat.k_copper
+    if layer_k is not None:
+        kcu = np.asarray(layer_k, dtype=float)
+        if kcu.shape != (layers,) or not np.isfinite(kcu).all() or np.any(kcu <= 0):
+            raise ValueError('逐层铜导热率应为有限正数，且与铜层数一致')
+        kcu = kcu[:, None]
+    sheet = kcu*metal + kxy[:, None]*resin
     area = op.areas*1.e-6
     capacity = area*(mat.rho_copper*mat.cp_copper*metal + rho_cp[:, None]*resin)
     C = np.ascontiguousarray((op.mean.T @ capacity.T).T)
     g = np.zeros_like(C)
+    face_g = np.empty((2, C.shape[1]))
+    pad_g = np.zeros_like(face_g)
+    side_g = np.broadcast_to(0., C.shape)
+    if contacts:
+        from .hybrid_mesh import element_geometry
+        elements = element_geometry(mesh)
+        tree = shapely.STRtree(elements)
     for face in (0, -1):
-        film = board.face_film_h(h, face, fill[face])
+        film = board.face_film_h(board.h_top if face == 0 else board.h_bottom, face, fill[face])
         if layers == 1 and face == -1:
             film = film / (1 + film*(thickness-foil[0])/mat.k_fr4_through)
-        g[face] += op.mean.T @ (area*film)
+        surface = area*film
+        pad = np.zeros_like(area) if contacts else None
+        for layer, footprint, coefficient, deduct in contacts:
+            if (0 if layer == 0 else -1) != face:
+                continue
+            # Integrate only the portion on the board inside this window,
+            # excluding actual holes. The opposite surface stays exposed.
+            ids = tree.query(footprint)
+            contact = shapely.area(shapely.intersection(elements[ids], footprint))*1.e-6
+            pad[ids] += coefficient*contact
+            if deduct:
+                surface[ids] -= contact*np.broadcast_to(film, area.shape)[ids]
+        face_g[face] = op.mean.T @ surface
+        if pad is not None:
+            pad_g[face] = op.mean.T @ pad
+        g[face] += face_g[face] + pad_g[face]
+
+    cut = None
+    if board_template is not None:
+        if full_board:
+            cut, length = _full_board_edges(mesh, vias)
+        else:
+            cut, length = _board_edges(domain, mesh, board_template)
+        if board.h_side:
+            side_g = board.h_side * board.slab_thicknesses()[:, None] * length
+            g += side_g
 
     K = sp.block_diag([op.stiffness(s) for s in sheet], format='csr')
     diagonal = g.copy()
@@ -280,5 +555,8 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
     K += sp.diags(diagonal.ravel())
     if len(vias):
         K += _via_links(board, mesh, copper, vias, walls)
-    fixed = _cut_values(domain, mesh, layers, ambient_C, cut_C)
-    return HeatNetwork(board, mesh, op, fill, K, C, g, fixed)
+    fixed = _cut_values(domain, mesh, layers, ambient_C, cut_C, cut)
+    heat = HeatNetwork(board, mesh, op, fill, K, C, g, fixed)
+    heat.face_g, heat.pad_g, heat.side_g = face_g, pad_g, side_g
+    heat.backend = backend
+    return heat

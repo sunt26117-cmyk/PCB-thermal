@@ -122,6 +122,45 @@ def _local_pitch(xy, origin, pitch, steps):
                                    for y in (lower[1], upper[1])])
 
 
+def _clip_runs(grid, low, high):
+    """Subtract break boxes in 1D along each axis-aligned synthetic run.
+
+    Thousands of overlapping CAD neighbourhoods need no polygon union.
+    A box query is exact here because each run has one constant coordinate.
+    Intersect its intervals, then take the complement within the run.
+    """
+    tree = s.STRtree(s.box(*low.T, *high.T))
+    result = []
+    for lines in grid:
+        runs = s.get_parts(lines)
+        xy = s.get_coordinates(runs).reshape(-1, 2, 2)
+        row, j = tree.query(runs)
+        if not len(row):
+            result.append(lines)
+            continue
+        axis = int(np.argmax(xy[0, 1]-xy[0, 0]))
+        lo, hi = xy[:, :, axis].T
+        left = np.maximum(lo[row], low[j, axis])
+        right = np.minimum(hi[row], high[j, axis])
+        order = np.lexsort((left, row))
+        row, left, right = row[order], left[order], right[order]
+        # Prefix maximum of (row, right) resets at a row change. Ranking
+        # avoids adding offsets to coordinates and losing CAD precision.
+        order = np.lexsort((right, row))
+        rank = np.empty_like(order)
+        rank[order] = np.arange(len(row))
+        end = right[order[np.maximum.accumulate(rank)]]
+        first = np.flatnonzero(np.r_[True, (row[1:] != row[:-1]) | (left[1:] > end[:-1])])
+        ids = np.r_[np.arange(len(runs)), row[first]]
+        begin = np.r_[lo, end[np.r_[first[1:]-1, len(row)-1]]]
+        stop = np.r_[hi, left[first]]
+        a, b = np.lexsort((begin, ids)), np.lexsort((stop, ids))
+        out = xy[ids[a]]
+        out[:, 0, axis], out[:, 1, axis] = begin[a], stop[b]
+        result.append(s.multilinestrings(s.linestrings(out[begin[a] < stop[b]])))
+    return np.asarray(result, dtype=object)
+
+
 def _release_grid(grid, features, origin, pitch, steps):
     """Release synthetic cuts that would create very short edges.
 
@@ -149,6 +188,8 @@ def _release_grid(grid, features, origin, pitch, steps):
         return grid
     points = np.unique(xy[near], axis=0) if steps is None else xy[near]
     radius = .05*pitch if steps is None else tolerance[near]
+    if len(points) > 1024:
+        return _clip_runs(grid, points-radius, points+radius)
     breaks = s.union_all(s.box(*(points-radius).T, *(points+radius).T))
     return s.difference(grid, breaks)
 

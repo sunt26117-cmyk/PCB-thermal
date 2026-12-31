@@ -797,17 +797,41 @@
                   </div>
                 </div>
                 <div class="field">
-                  <label for="selSubTarget">加密目标</label>
+                  <label for="selSubTarget">加密目标（可选）</label>
                   <select id="selSubTarget">
-                    <option value="">全部热源</option>
+                    <option value="">自动（全部热源）</option>
                   </select>
                 </div>
                 <div id="subDesktopOptions" hidden>
                   <label class="check-label">
                     <input id="chkSubSmartMesh" type="checkbox" aria-describedby="subSmartHint">
-                    <span>窗内智能加密</span>
+                    <span>智能加密</span>
                   </label>
-                  <p class="note-hint" id="subSmartHint">原生四叉树在热源和截断边附近保留细网格，在均质区合并单元。需要回退时使用细网格投影或均匀细网格，窗口诊断会显示原因。</p>
+                  <p class="note-hint" id="subSmartHint">按热源和散热路径自动加密。整板主求解使用全板边界，关闭后沿用局部子模型与窗口复核。</p>
+                  <div class="hybrid-quality-control" id="subHybridQuality" hidden>
+                    <div class="field">
+                      <label for="selSubHybridQuality">混合网格精度</label>
+                      <select id="selSubHybridQuality" aria-describedby="subHybridQualityHint">
+                        <option value="fast">快速</option>
+                        <option value="balanced" selected>均衡</option>
+                        <option value="fine">精细</option>
+                      </select>
+                    </div>
+                    <p id="subHybridQualityHint" class="note-hint"></p>
+                <label class="check-label"><input type="checkbox" data-primary checked> 整板混合网格主求解</label>
+                <div class="field">
+                  <label for="selSubMixedBackend">混合网格求解器</label>
+                  <select id="selSubMixedBackend" data-mixed-backend>
+                    <option value="">跟随计算设备</option>
+                    <option value="auto">CPU 自动</option>
+                    <option value="direct">CPU 直接法 · 优先 MKL</option>
+                    <option value="amgcl">CPU 多核 · AMGCL</option>
+                    <option value="cg">CPU 迭代 · CG</option>
+                    <option value="amgx">GPU · AMGX</option>
+                    <option value="cudss">GPU · cuDSS</option>
+                  </select>
+                </div>
+                  </div>
                   <div class="form-grid-2">
                     <div class="field">
                       <label for="selSubCpuSolver">局部 CPU 求解器</label>
@@ -998,6 +1022,30 @@
                 <label class="field">高（mm）<input id="elRegionH" type="number" step="any"></label>
               </div>
               <p id="elMeshHint" class="note-hint"></p>
+              <div class="hybrid-quality-control" id="elHybridQuality" hidden>
+                <div class="field">
+                  <label for="selElHybridQuality">混合网格精度</label>
+                  <select id="selElHybridQuality" aria-describedby="elHybridQualityHint">
+                    <option value="fast">快速</option>
+                    <option value="balanced" selected>均衡</option>
+                    <option value="fine">精细</option>
+                  </select>
+                </div>
+                <p id="elHybridQualityHint" class="note-hint"></p>
+                <label class="check-label"><input type="checkbox" data-primary checked> 整板混合网格主求解</label>
+                <div class="field">
+                  <label for="selElMixedBackend">混合网格求解器</label>
+                  <select id="selElMixedBackend" data-mixed-backend>
+                    <option value="">跟随计算设备</option>
+                    <option value="auto">CPU 自动</option>
+                    <option value="direct">CPU 直接法 · 优先 MKL</option>
+                    <option value="amgcl">CPU 多核 · AMGCL</option>
+                    <option value="cg">CPU 迭代 · CG</option>
+                    <option value="amgx">GPU · AMGX</option>
+                    <option value="cudss">GPU · cuDSS</option>
+                  </select>
+                </div>
+              </div>
               <div id="elFixedRatioBox" class="sub-box" style="display:none">
                 <label><input type="checkbox" id="elFixedRatio"> 固定比例联合反推</label>
                 <div class="note-hint">按各路标称电流同比缩放，保留各路曲线。搜索上限与容差均指首路。结果仅适用于该组合。</div>
@@ -1321,6 +1369,11 @@
               <button id="btnReRunStale" type="button" class="btn btn-xs btn-primary">重新仿真</button>
             </div>
           </div>
+          <section id="autoHybridResult" class="auto-hybrid-result" aria-label="自动混合网格结果" hidden>
+            <strong>自动混合网格</strong>
+            <span id="autoHybridSummary" role="status"></span>
+            <button id="btnAutoHybrid" type="button" class="btn btn-xs btn-primary" aria-haspopup="dialog" hidden>查看混合网格</button>
+          </section>
 
           <!-- Compact Floating Real-Time Solve Progress Overlay (Native Desktop P0) -->
           <div id="hudSolveSlot" class="canvas-hud-slot">

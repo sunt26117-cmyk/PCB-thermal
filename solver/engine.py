@@ -553,6 +553,14 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
     if preview:
         info['grid_cell_mm'] = cell
         info['non_plated'] = artwork.get('non_plated', [])
+        if sys.platform != 'emscripten':
+            try:
+                from adaptive.auto_window import recommended_sizes
+            except ImportError:
+                pass  # Legacy installations without the desktop CAD backend.
+            else:
+                info['hybrid_sizes'] = recommended_sizes(dict(
+                    d, vias=info['vias'], non_plated=info['non_plated']))
         src = copper.resolve(None, p)
         cover = b.cover(nx, ny, b.width / nx, b.height / ny)
         if src is None and (d.get('electrical') or {}).get('enabled'):
@@ -760,6 +768,10 @@ def run(d, preview=False):
             from stage_archive import record
             return record(d, lambda: run_electrical(d), lambda: LAST_FIELD_BYTES)
         return run_electrical(d)
+    sub = d.get('submodel') or {}
+    if sub.get('enabled') and sub.get('smart_mesh') is True and sys.platform != 'emscripten':
+        from submodel import run_submodel_ui
+        return run_submodel_ui(d)
     task_type = 'thermal_steady' if d.get('runMode', 'pulse') == 'steady' else 'thermal_transient'
     with progress.task_scope(task_type):
         context = prepare(d, False, isolated_fvm=task_type == 'thermal_steady')
@@ -862,6 +874,12 @@ def solve_prepared(d, context, observer=None):
     # Never share a CUDA session between trials, including failed steady solves.
     net = context['net']
     cfg = d.get('electrical') or {}
+    if hasattr(net, 'mixed_backend'):
+        # Use the same physical integration, event locator and output packer.
+        # The mixed network owns both CPU and GPU sessions.
+        automatic = (context.get('joule') is not None and d.get('runMode') == 'pulse'
+                     and cfg.get('auto_time_step') is True)
+        return _solve_prepared(d, context, observer, None, automatic)
     coupled_tree = (observer is None and context.get('joule') is not None
                     and d.get('runMode') == 'pulse' and cfg.get('action', 'coupled') == 'coupled'
                     and hasattr(net, 'mesh'))
@@ -1221,12 +1239,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     if progress.is_active():
         _req_backend = (d.get('electrical') or {}).get('transient_backend') if joule is not None else None
         progress.emit_now(
-            thermal_mesh='quadtree' if adaptive else 'regular',
-            requested_backend=_req_backend,
-            actual_backend='cpu',
+            thermal_mesh='mixed' if hasattr(net, 'mixed_backend') else 'quadtree' if adaptive else 'regular',
+            requested_backend=net.mixed_backend.requested if hasattr(net, 'mixed_backend') else _req_backend,
+            actual_backend=None if hasattr(net, 'mixed_backend') else 'cpu',
             fallback_reason=tree_backend.stats.get('fallback') if tree_backend else None,
         )
-        if adaptive:
+        if adaptive and not hasattr(net, 'mixed_backend'):
             factor_obj = context.get('thermal_factor')
             iterative = bool(getattr(factor_obj, 'net', net).iterative) if factor_obj is not None else bool(getattr(net, 'iterative', False))
             am = info.get('adaptive_mesh') or {}
@@ -1348,7 +1366,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                     context['thermal_factor'].native_stats = native_stats
                     notes.append('前置稳态加速不适用，已从环境温度按原松弛策略重算。')
         if pic_res is None:
-            pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv)
+            pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv,
+                                           accept_candidate=hasattr(net, 'mixed_backend'))
         steady = pic_res['theta']
         if adaptive:
             info['cg_iterations'] = context['thermal_factor'].cg_iterations
@@ -1452,7 +1471,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         full = P @ state if P is not None else state
         if adaptive:
             from adaptive.recovery import display_field
-            arr = display_field(net, full[:board_size])
+            arr = (net.display_field(full[:board_size]) if hasattr(net, 'display_field')
+                   else display_field(net, full[:board_size]))
             return arr, [net.boundary.flux(column)
                          for column in full.T]
         arr = full[:size].reshape(net.nl, ny, nx, -1)[:b.layers].transpose(3, 0, 1, 2).astype(np.float32)

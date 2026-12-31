@@ -23,6 +23,7 @@ import submodel_mesh
 import gc
 import math
 import os
+import sys
 import time as _time
 import tracemalloc
 import numpy as np
@@ -2684,6 +2685,9 @@ def run_submodel_ui(d):
         from electrical.coupling import run_electrical
         return run_electrical(d, fine=True)
     with progress.task_scope('submodel', '局部子模型 · 求解中'):
+        if sub_cfg.get('smart_mesh') and d.get('hybrid_primary') is True:
+            from adaptive.mixed_primary import dispatch
+            return dispatch(d, lambda: _run_submodel_ui_pure(d, sub_cfg))
         return _run_submodel_ui_pure(d, sub_cfg)
 
 
@@ -2707,9 +2711,17 @@ def _run_submodel_ui_pure(d, sub_cfg):
         bidirectional_power=bidirectional_power,
     )
     others = raw.pop('_additional_windows', [])
+    problem = raw['_global_ctx']['prob']
     main = _pack_window(d, raw)
-    if not others:
+
+    def finish():
+        if sub_cfg.get('smart_mesh') is True and sys.platform != 'emscripten':
+            from adaptive.auto_hybrid import attach
+            attach(d, main, problem)
         return main
+
+    if not others:
+        return finish()
     frames = [_eng.LAST_FIELD_BYTES] if _eng.LAST_FIELD_BYTES else []
     offset = len(frames[0]) // 4 if frames else 0
     main['submodel_windows'] = [raw]
@@ -2764,7 +2776,7 @@ def _run_submodel_ui_pure(d, sub_cfg):
     if frames:
         main['window_fields_meta'] = metas
         _eng.LAST_FIELD_BYTES = b''.join(frames)
-    return main
+    return finish()
 
 
 def _pack_window(d, raw, include_global=True):

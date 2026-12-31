@@ -103,6 +103,34 @@ def _invalidation():
     _compare(refined, _solve(dict(base, submodel=dict(base['submodel'], reuse_cache=False)), fine=0.5))
 
 
+def _hybrid_review():
+    """Changing only postprocessing must reuse the original thermal models."""
+    import engine
+    submodel_cache.clear()
+    d = _case()
+    d['submodel'].update(enabled=True, smart_mesh=True, fine_cell_mm=.5, margin_mm=6.)
+    fast = submodel.run_submodel_ui(dict(d, hybrid_quality='fast'))
+    _miss(fast)
+    original = engine.LAST_FIELD_BYTES
+    assert original and fast['auto_hybrid']['active'], fast['auto_hybrid']['reason']
+    fine = submodel.run_submodel_ui(dict(d, hybrid_quality='fine'))
+    stats = fine['perf']['cache']
+    assert stats['global_hit'] and stats['window_hits'] == 1 and stats['factor_hits'] > 0, stats
+    assert engine.LAST_FIELD_BYTES == original
+    a, b = [result['auto_hybrid']['windows'][0] for result in (fast, fine)]
+    assert a['quality']['preset'] == 'fast' and b['quality']['preset'] == 'fine'
+    assert a['pitch_mm'] > b['pitch_mm'] and a['thermal_nodes'] < b['thermal_nodes']
+    off = submodel.run_submodel_ui(dict(d, auto_hybrid=False, hybrid_peak_A=15.))
+    assert off['perf']['cache']['global_hit'] and off['perf']['cache']['window_hits'] == 1
+    assert 'auto_hybrid' not in off and engine.LAST_FIELD_BYTES == original
+    cold = submodel.run_submodel_ui(dict(d, submodel=dict(d['submodel'], reuse_cache=False),
+                                        hybrid_quality='fine'))
+    _miss(cold, enabled=False)
+    assert engine.LAST_FIELD_BYTES == original
+    np.testing.assert_allclose(cold['auto_hybrid']['windows'][0]['thermal']['temperature_C'],
+                               b['thermal']['temperature_C'], atol=1.e-10, rtol=1.e-11)
+
+
 def _cleanup():
     submodel_cache.clear()
     d = _case()
@@ -143,6 +171,7 @@ def test_submodel_cache():
             _loads('steady')
             _loads('pulse')
             _invalidation()
+            _hybrid_review()
             _cleanup()
         finally:
             submodel_cache.clear()

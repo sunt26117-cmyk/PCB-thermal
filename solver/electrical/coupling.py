@@ -244,51 +244,59 @@ def run_electrical(project, fine=False):
     else:
         task_type = 'et_steady' if run_mode == 'steady' else 'et_transient'
     with progress.task_scope(task_type):
-        try:
-            result = _run_electrical_impl(project, fine=fine)
-        except _RecheckMesh as exc:
-            elapsed, prior_wait = exc.args
-            key, indicator = 'net_coarsen', None
-            reason = '铜边合并求解未收敛，已按原网格重新计算'
-        else:
-            if action != 'coupled' or not _recheck_limits(result['electrical'], cfg, project.get('ambient', 25.)):
-                return result
-            elapsed = result['electrical']['performance']['total_s']
-            prior_wait = result['electrical']['performance'].get('mesh_wait_s', 0.)
-            previous = result['electrical']['adaptive_mesh']
-            key = 'net_coarsen' if previous.get('net_coarsen', {}).get('active') else 'load_focus'
-            indicator = previous[key].get('max_indicator_K')
-            thermal_review = previous[key].get('needs_review')
-            del result, previous
-            reason = ('合并区域温度变化较大，已按原网格重新计算' if thermal_review
-                      else '工况网格接近或超过限值，或未收敛，已按原网格重新计算')
-        request = dict(cfg.get('adaptive_mesh', project.get('adaptive_mesh')) or {})
-        request.update(load_focus=False, balanced_focus=False, net_coarsen=False)
-        cfg['adaptive_mesh'] = request
-        # LAST_FIELD_BYTES and the tracker <-> load cycle otherwise keep
-        # the previous fields and thermal matrix alive during mesh rebuild.
-        import gc
-        import engine
-        engine.LAST_FIELD_BYTES = None
-        gc.collect()
-        if progress.is_active():
-            progress.emit_now(message=reason)
-        retry = dict(project, electrical=cfg)
-        if cfg.get('save_stage_data') is True:
-            from stage_archive import current as active_archive
-            archive = active_archive()
-            if archive is not None:
-                archive.recheck(retry)
-        result = _run_electrical_impl(retry, fine=fine)
-        final = result['electrical']
-        final['performance']['total_s'] += elapsed
-        final['performance']['mesh_wait_s'] += prior_wait
-        review = dict(active=False, reason=reason, review_s=elapsed)
-        if indicator is not None:
-            review['max_indicator_K'] = indicator
-        final.setdefault('adaptive_mesh', {})[key] = review
-        result.setdefault('notes', []).append(reason)
-        return result
+        if (not fine and action == 'coupled' and cfg.get('thermal_mode') == 'smart'
+                and project.get('hybrid_primary') is True):
+            from adaptive.mixed_primary import dispatch
+            return dispatch(project, lambda: _run_with_review(project, cfg, action, fine))
+        return _run_with_review(project, cfg, action, fine)
+
+
+def _run_with_review(project, cfg, action, fine):
+    try:
+        result = _run_electrical_impl(project, fine=fine)
+    except _RecheckMesh as exc:
+        elapsed, prior_wait = exc.args
+        key, indicator = 'net_coarsen', None
+        reason = '铜边合并求解未收敛，已按原网格重新计算'
+    else:
+        if action != 'coupled' or not _recheck_limits(result['electrical'], cfg, project.get('ambient', 25.)):
+            return result
+        elapsed = result['electrical']['performance']['total_s']
+        prior_wait = result['electrical']['performance'].get('mesh_wait_s', 0.)
+        previous = result['electrical']['adaptive_mesh']
+        key = 'net_coarsen' if previous.get('net_coarsen', {}).get('active') else 'load_focus'
+        indicator = previous[key].get('max_indicator_K')
+        thermal_review = previous[key].get('needs_review')
+        del result, previous
+        reason = ('合并区域温度变化较大，已按原网格重新计算' if thermal_review
+                  else '工况网格接近或超过限值，或未收敛，已按原网格重新计算')
+    request = dict(cfg.get('adaptive_mesh', project.get('adaptive_mesh')) or {})
+    request.update(load_focus=False, balanced_focus=False, net_coarsen=False)
+    cfg['adaptive_mesh'] = request
+    # LAST_FIELD_BYTES and the tracker <-> load cycle otherwise keep
+    # the previous fields and thermal matrix alive during mesh rebuild.
+    import gc
+    import engine
+    engine.LAST_FIELD_BYTES = None
+    gc.collect()
+    if progress.is_active():
+        progress.emit_now(message=reason)
+    retry = dict(project, electrical=cfg)
+    if cfg.get('save_stage_data') is True:
+        from stage_archive import current as active_archive
+        archive = active_archive()
+        if archive is not None:
+            archive.recheck(retry)
+    result = _run_electrical_impl(retry, fine=fine)
+    final = result['electrical']
+    final['performance']['total_s'] += elapsed
+    final['performance']['mesh_wait_s'] += prior_wait
+    review = dict(active=False, reason=reason, review_s=elapsed)
+    if indicator is not None:
+        review['max_indicator_K'] = indicator
+    final.setdefault('adaptive_mesh', {})[key] = review
+    result.setdefault('notes', []).append(reason)
+    return result
 
 
 def probe_solver(project):
@@ -622,6 +630,12 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         if summary['resolved']:
             result['stop_reason'] = 'completed'
         result.update(design_margin_K=load.margin, peak_ref_C=load.peak, t_limit_C=load.limit)
+        if (action == 'coupled' and mode == 'smart' and _verification is None and not probe
+                and not _recheck_limits(electrical, cfg, d.get('ambient', 25.))):
+            from adaptive.auto_hybrid import attach
+            attach(project, result, ctx['prob'], circuit, thermal_ctx)
+            if 'auto_hybrid' in result:
+                electrical['performance'] = dict(diagnostics(), auto_hybrid_s=result['auto_hybrid']['total_s'])
         return result
 
     if action == 'ampacity':

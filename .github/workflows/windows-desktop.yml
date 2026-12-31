@@ -67,6 +67,9 @@ jobs:
       - name: Import BLDC in Edge and verify local hybrid meshes
         if: success() || failure()
         run: python -B desktop/verify_hybrid_ui.py --out validation/hybrid
+      - name: Exercise automatic mixed meshes through the two smart solve buttons
+        if: success() || failure()
+        run: python -B desktop/verify_auto_hybrid_ui.py --out validation/hybrid
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -133,10 +136,12 @@ jobs:
           assert runtime_environment() == 'windows'
           suites = ['hybrid_mesh', 'hybrid_electrical', 'hybrid_heat', 'hybrid_patch',
                     'hybrid_grading', 'hybrid_quality', 'load_focus',
+                    'auto_window', 'auto_electric', 'auto_hybrid', 'hybrid_isolation',
+                    'mixed_board', 'mixed_dc', 'mixed_backend', 'mixed_primary',
                     'power_table', 'thermal_inputs', 'scheduled_power', 'electrical',
                     'excellon', 'slot_thermal', 'slot_electrical', 'si_slots', 'raster_tree',
                     'pcb2_cpu_auto', 'source_overlap', 'gray_corner', 'steady_recycle', 'adaptive_memory',
-                    'adaptive', 'core', 'submodel']
+                    'adaptive', 'core', 'submodel', 'submodel_cache']
           failed = []
           for suite in suites:
               start = time.monotonic()
