@@ -94,23 +94,43 @@ def _leaf_bound(bounds, origin, pitch, steps):
     return np.count_nonzero(columns & rows) + 2*(columns[0].sum()+rows[:, 0].sum()+2)
 
 
+def _detail_bound(detail):
+    # An n x n subdivision adds at most (n+1)^2 - 4 nodes. Count shared
+    # edges twice here to reserve room for cuts near the transition.
+    return 5*np.count_nonzero(detail) + 16*np.count_nonzero(detail == 2)
+
+
 def _graded_lines(bounds, origin, pitch, steps):
     """Emit maximal straight runs. Joint noding adds the hanging midpoints."""
     start, side = _window(bounds, origin, pitch, steps)
     lo, hi = np.reshape(bounds, (2, 2))
-    for axis, lengths in enumerate((side.T, side)):
-        # On either axis a leaf starts exactly at a multiple of its side.
-        indices = np.arange(1, len(lengths), dtype=np.int32) + start[axis]
-        cut = indices[:, None] % lengths[1:] == 0
+
+    def runs(axis, cut, indices, offsets):
         rows, ends = np.nonzero(np.diff(cut, axis=1, prepend=False, append=False))
         if not len(rows):
-            continue
+            return
         lines = np.empty((len(rows)//2, 2, 2))
-        lines[:, :, axis] = (origin[axis] + indices[rows[::2]]*pitch)[:, None]
         other = 1-axis
         along = origin[other] + (start[other]+ends.reshape(-1, 2))*pitch
         lines[:, :, other] = np.clip(along, lo[other], hi[other])
-        yield s.multilinestrings(s.linestrings(lines))
+        for offset in offsets:
+            at = origin[axis] + (indices[rows[::2]]+offset)*pitch
+            keep = (lo[axis] < at) & (at < hi[axis])
+            if keep.any():
+                lines[:, :, axis] = at[:, None]
+                yield s.multilinestrings(s.linestrings(lines[keep]))
+
+    for axis, lengths in enumerate((side.T, side)):
+        # On either axis a leaf starts exactly at a multiple of its side.
+        indices = np.arange(len(lengths), dtype=np.int32) + start[axis]
+        size = lengths[1:]
+        if lengths.min() < 1:
+            # Keep the nominal grid. Add only the odd lines within
+            # subdivided cells, never expanding the entire target raster.
+            yield from runs(axis, lengths <= .5, indices, (.5,))
+            yield from runs(axis, lengths == .25, indices, (.25, .75))
+            size = np.maximum(1, size).astype(np.uint8)
+        yield from runs(axis, indices[1:, None] % size == 0, indices[1:], (0.,))
 
 
 def _local_pitch(xy, origin, pitch, steps):
@@ -118,8 +138,11 @@ def _local_pitch(xy, origin, pitch, steps):
     # particular a fine-side T may fall halfway along a coarse side.
     lower, upper = [np.clip(np.floor((xy-origin+d)/pitch).astype(int),
                             0, np.array(steps.shape[::-1])-1).T for d in (-_GRID, _GRID)]
-    return pitch*np.minimum.reduce([steps[y, x] for x in (lower[0], upper[0])
-                                   for y in (lower[1], upper[1])])
+    side = np.minimum.reduce([steps[y, x] for x in (lower[0], upper[0])
+                              for y in (lower[1], upper[1])])
+    # Fractional steps are stored compactly but CAD tolerances require
+    # double precision when converting the leaf size to millimetres.
+    return np.multiply(side, pitch, dtype=float)
 
 
 def _clip_runs(grid, low, high):
@@ -161,6 +184,27 @@ def _clip_runs(grid, low, high):
     return np.asarray(result, dtype=object)
 
 
+def _grid_hits(grid, features):
+    """Locate candidates for releasing synthetic grid lines, not CAD cuts.
+
+    Avoid GEOS re-noding the entire copper artwork once for *each* family
+    of grid runs. Bound memory by querying lines in batches. The final
+    partition still nodes all physical and surviving grid edges together.
+    """
+    if s.get_num_coordinates(features) < 4096:
+        return s.get_coordinates(s.intersection(grid, features, grid_size=_GRID))
+    parts = s.get_parts(features)
+    runs = s.get_parts(grid)
+    tree = s.STRtree(runs)
+    hits = []
+    for start in range(0, len(parts), 4096):
+        lines = parts[start:start+4096]
+        i, j = tree.query(lines, predicate='intersects')
+        if len(i):
+            hits.append(s.get_coordinates(s.intersection(lines[i], runs[j], grid_size=_GRID)))
+    return np.vstack(hits) if hits else np.empty((0, 2))
+
+
 def _release_grid(grid, features, origin, pitch, steps):
     """Release synthetic cuts that would create very short edges.
 
@@ -170,8 +214,7 @@ def _release_grid(grid, features, origin, pitch, steps):
     """
     if not len(grid):
         return grid
-    hits = s.intersection(grid, features, grid_size=_GRID)
-    xy = np.vstack((s.get_coordinates(features), s.get_coordinates(hits)))
+    xy = np.vstack((s.get_coordinates(features), _grid_hits(grid, features)))
     if steps is not None:
         xy = np.unique(xy, axis=0)
     local = pitch if steps is None else _local_pitch(xy, origin, pitch, steps)[:, None]
@@ -202,12 +245,13 @@ def _graded_parts(graph, origin, pitch, steps, capacity):
     again after each split. Process the noded graph once for both faces.
     """
     parts = s.get_parts(graph)
-    long = s.length(parts) > 1.5*pitch
+    threshold = 1.5*pitch*min(1., float(steps.min()))
+    long = s.length(parts) > threshold
     xy, ids = s.get_coordinates(parts[long], return_index=True)
     changed = False
     while True:
         length = np.hypot(*np.diff(xy, axis=0).T)
-        i = np.flatnonzero((ids[1:] == ids[:-1]) & (length > 1.5*pitch))
+        i = np.flatnonzero((ids[1:] == ids[:-1]) & (length > threshold))
         mid = (xy[i] + xy[i+1])*.5
         split = length[i] > 1.5*_local_pitch(mid, origin, pitch, steps)
         if not split.any():
@@ -299,7 +343,7 @@ def _elements(faces, origin, pitch, steps):
     return Mesh(xy, idx[:3*len(tri)].reshape(-1, 3), idx[3*len(tri):].reshape(-1, 4)), area
 
 
-def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None):
+def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None, detail=None):
     """Mesh a polygon or multipolygon with optional polygonal material cuts.
 
     All distances are mm. The Cartesian lattice passes through origin (default
@@ -308,6 +352,8 @@ def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None):
     Optional levels[y, x] gives the maximum coarsening exponent (0..4)
     per pitch cell, from origin towards positive X and Y. The array may
     cover more than the domain, e.g. an island inside a larger patch.
+    Optional detail[y, x] subdivides nominal cells by 2 or 4 (depth 1 or
+    2) with 2:1 transitions. Neither raster changes shape.
     """
     if not hasattr(s, 'constrained_delaunay_triangles') or s.geos_version < (3, 10, 0):
         raise ValueError('混合网格需要 Shapely 2.1 及 GEOS 3.10 或更高版本')
@@ -334,6 +380,19 @@ def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None):
         if np.any(lo < origin-_GRID) or np.any(hi > origin+pitch*np.array(levels.shape[::-1])+_GRID):
             raise ValueError('分级网格目标未覆盖局部轮廓')
         steps = _balanced_steps(levels.astype(np.uint8, copy=False))
+    if detail is not None:
+        detail = np.asarray(detail)
+        if (steps is None or detail.shape != steps.shape or detail.dtype.kind not in 'iu'
+                or detail.min() < 0 or detail.max() > 2):
+            raise ValueError('局部细分需要与分级目标同尺寸的 0–2 二维整数数组')
+        if detail.any():
+            steps = steps.astype(np.float32)
+            steps[detail == 1] = .5
+            steps[detail == 2] = .25
+            for side in (steps, steps.T):
+                a, b = side[:-1], side[1:]
+                if np.any(a > 2*b) or np.any(b > 2*a):
+                    raise ValueError('局部细分缺少 2:1 过渡')
     if domain.is_empty:
         return Mesh(np.empty((0, 2)), np.empty((0, 3), int), np.empty((0, 4), int))
 
@@ -347,6 +406,8 @@ def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None):
         bound = 0
         for bounds in extent:
             bound += _leaf_bound(bounds, origin, pitch, steps)
+            if detail is not None:
+                bound += _detail_bound(_window(bounds, origin, pitch, detail)[1])
             if bound > _MAX_NODES:
                 raise ValueError(_BUDGET_ERROR)
     bound += s.get_num_coordinates(regions).sum()

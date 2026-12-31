@@ -1,9 +1,11 @@
-"""Suppress redundant drill vertices without changing hole area or connections."""
+"""Conservative geometry reduction and mesh quality controls."""
 from dataclasses import replace
 import math
 
 import numpy as np
 import shapely as s
+
+from .hybrid_arcs import compact_arcs
 
 
 def _circle(ring):
@@ -70,7 +72,8 @@ def compact_rims(case, pitch):
         near = tree.query(ring, predicate='dwithin', distance=delta+.0050001)
         # Equal radii and vertex counts do not imply the same chord phase.
         if any(i >= len(keys) or keys[i] != key or
-               s.hausdorff_distance(rings[i], ring) > 1.e-8 for i in near):
+               (not rings[i].equals(ring) and s.hausdorff_distance(rings[i], ring) > 1.e-8)
+               for i in near):
             continue
         changes[key] = new
         info['max_rim_shift_mm'] = max(info['max_rim_shift_mm'], delta)

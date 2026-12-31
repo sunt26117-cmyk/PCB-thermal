@@ -20,13 +20,13 @@ from source_pads import _rectangles
 from .auto_hybrid import _geometry
 from .auto_window import _PITCHES, recommended_sizes
 from .boundaries import contacts
-from .hybrid_fem import operators, sampling
-from .hybrid_grading import _field, _halo, _stats, grid_shape
-from .hybrid_heat import build_heat
+from .hybrid_fem import operators, sampling, display_sampling
+from .hybrid_grading import _field, _halo, _stats, grid_shape, resin_detail, current_detail
+from .hybrid_heat import build_heat, axial_heat
 from .hybrid_mesh import (Mesh, _MAX_NODES, _MAX_TARGET_CELLS, _balanced_steps,
                           _leaf_bound, element_geometry)
 from .hybrid_patch import Patch, _box
-from .hybrid_quality import compact_rims, triangle_quality
+from .hybrid_quality import compact_arcs, compact_rims, triangle_quality
 
 
 def _outline(d, problem):
@@ -56,7 +56,7 @@ def _outline(d, problem):
 
     # The SI index includes NPTHs. A plated hole touching fewer than two
     # foils still removes board material but provides no inter-plane link.
-    vias, indices = [], []
+    vias, indices, drill_ids = [], [], []
     for i, v in enumerate(problem.vias):
         x, y, dia = v.x*1000, v.y*1000, v.diameter*1000
         ids = drills.query(s.Point(x+x0, y+y0), predicate='within')
@@ -65,9 +65,40 @@ def _outline(d, problem):
         if len(art['_drill_layers'].get(ids[0], ())) >= 2:
             vias.append((x, y, dia))
             indices.append(i)
+            drill_ids.append(int(ids[0]))
     case = Patch(frame, domain, copper, list(d['cu']), list(b.gap_thicknesses()*1000),
                  d['plate'], d['thick'], vias, [], 0, None, None, None, board_template=b)
+    case.driven, case.driven_vias = _driven_regions(d, art, case, indices, drill_ids)
     return case, outline, indices, reused
+
+
+def _driven_regions(d, art, case, indices, drill_ids):
+    """Protect complete physical components, including unnamed return paths."""
+    cfg = d.get('electrical') or {}
+    if not cfg.get('enabled'):
+        return [], set()
+    from electrical.mixed_dc import contact_regions
+    # Manual holes can join islands after SI indexing. Their connectivity
+    # is known only when the exact DC mesh has been built.
+    if not art.get('_island_groups') or d.get('vias'):
+        return [case.domain], set(indices)
+    x0, y0 = art['origin_mm']
+    groups = set()
+    for k, pad in contact_regions(cfg, len(case.cu), *case.bounds[2:]):
+        tree, _ = art['_indexes'][k]
+        hit = tree.query(translate(pad, x0, y0), predicate='intersects')
+        groups.update(art['_island_groups'][k][i] for i in hit)
+    holes = {idx:art['_drill_groups'].get(j) for idx, j in zip(indices, drill_ids)}
+    for net in [cfg, *(cfg.get('additional_networks') or ())]:
+        for port in net['ports']:
+            if port.get('via_index') is not None:
+                groups.add(holes.get(port['via_index']))
+    if not groups or None in groups:
+        return [case.domain], set(indices)
+    regions = [translate(tree.geometries[i], -x0, -y0)
+               for (tree, _), ids in zip(art['_indexes'], art['_island_groups'])
+               for i, label in enumerate(ids) if label in groups]
+    return regions, {i for i, group in holes.items() if group in groups}
 
 
 def _rect(x, y, w, h):
@@ -209,11 +240,14 @@ def _targets(case, pitch, preset, electric, cfg):
         _halo(levels, origin, area.bounds, pitch, max(.4, 2*pitch))
     connected = {p.get('via_index') for net in [cfg, *(cfg.get('additional_networks') or ())]
                  for p in net.get('ports') or ()} if cfg.get('enabled') else set()
+    optional = getattr(case, 'relaxed_vias', ())
     for i, (x, y, dia) in zip(case.via_indices, case.vias):
         # The perimeter itself is always resolved. Reserve the finest halo
         # for driven holes and those in an already loaded neighbourhood.
         r = .5*dia
-        core = 0 if i in connected else (1 if preset == 'fine' else 2)
+        core = 0 if i in connected else (1 if i in case.driven_vias or preset == 'fine' else 2)
+        if core == 2 and i in optional:
+            continue  # Only the extra background halo. Geometry and load feedback stay.
         _halo(levels, origin, (x-r, y-r, x+r, y+r), pitch, .5*pitch, core=core)
     return levels
 
@@ -242,11 +276,26 @@ def _plan(case, nominal, preset, electric, interfaces, cfg, backend, feedback):
         for floor in range(1 if feedback is None else 5):
             levels = (initial if feedback is None else
                       np.minimum(initial, np.maximum(feedback['levels'], floor)))
-            leaves = _leaf_bound(case.bounds, np.zeros(2), pitch, _balanced_steps(levels))
-            if vertices + leaves <= limit:
-                return pitch, levels, dict(target_leaves=int(leaves), cad_vertices=vertices,
-                                           feedback_floor=floor, budget_limited=pitch > nominal,
-                                           **_stats(case, pitch, levels))
+            # A source can directly heat a narrow strip of laminate. Subdivide
+            # just those leaves, without changing the rest of the board pitch.
+            for depth in (2, 1, 0):
+                protected, detail, info = resin_detail(case, pitch, levels, depth)
+                leaves = _leaf_bound(case.bounds, np.zeros(2), pitch, _balanced_steps(protected))
+                spare = limit - vertices - leaves - info['resin_extra_nodes']
+                if spare >= 0:
+                    # The old plan has first claim on the entire budget, including
+                    # all source protection and any accepted gradient feedback.
+                    if feedback and feedback.get('regions'):
+                        protected, detail, extra = current_detail(
+                            case, pitch, protected, detail, feedback['regions'],
+                            xy_budget=min(spare, feedback['section_budget_xy']))
+                        info['sections'] = extra
+                        leaves = _leaf_bound(case.bounds, np.zeros(2), pitch, _balanced_steps(protected))
+                    return pitch, protected, detail, dict(
+                        target_leaves=int(leaves), cad_vertices=vertices, feedback_floor=floor,
+                        budget_limited=pitch > nominal, **info, **_stats(case, pitch, protected))
+                if detail is None:
+                    break
     raise ValueError('整板混合网格轮廓或分级规模超过可用内存，请检查板图复杂度与求解后端')
 
 
@@ -260,6 +309,7 @@ def _injections(heat, rows, parts, ports):
     for j, (row, pieces, port) in enumerate(zip(rows, parts, ports)):
         k = int(row[1])-1
         q = np.zeros(len(heat.op.areas))
+        copper_mm2 = resin_mm2 = 0.
         for region, share in pieces:
             ii = tree.query(region)
             if port['copperOnly']:
@@ -267,7 +317,15 @@ def _injections(heat, rows, parts, ports):
             area = s.area(s.intersection(tree.geometries[ii], region))
             if not area.sum() > 0:
                 raise ValueError(f'{row[0]} 热源未覆盖有效板材')
+            metal = heat.fill[k, ii]
+            copper_mm2 += area[metal].sum()
+            resin_mm2 += area[~metal].sum()
             q[ii] += share*area/area.sum()
+        # Report nominal device power using the actual injection weights.
+        # Pad weights can differ from area fractions. Drills have no cells.
+        port.update(heated_copper_mm2=float(copper_mm2), heated_resin_mm2=float(resin_mm2),
+                    source_copper_W=float(row[6]*q[heat.fill[k]].sum()),
+                    source_resin_W=float(row[6]*q[~heat.fill[k]].sum()))
         port['cells'] = int(np.count_nonzero(q))
         base[k] += row[6]*q
         unit[:, j].reshape(heat.C.shape)[k] = heat.mean.T @ q
@@ -276,7 +334,103 @@ def _injections(heat, rows, parts, ports):
     return base, unit
 
 
-def _control_mesh(mesh, fill, threshold, gradient=None):
+def _smooth_controls(mesh, fill, pitch, levels, excluded):
+    """Interior samples of a single smooth material trace, outside loaded regions.
+
+    All other vertices (including junctions, neck corners and near but
+    independent traces on the same foil) keep their temperature unknowns.
+    This changes no material area, DC edge or barrel conductance.
+    """
+    xy, t = mesh.xy, mesh.tri
+    n = len(xy)
+    a, b = t.ravel(), np.roll(t, 1, axis=1).ravel()
+    key = np.minimum(a,b).astype(np.int64)*n + np.maximum(a,b)
+    order = key.argsort()
+    pair = np.flatnonzero(np.diff(key[order]) == 0)
+    left, right = order[pair], order[pair+1]
+    interface = np.any(fill[:, left//3] != fill[:, right//3], axis=0)
+    idx = left[interface]
+    u = np.r_[a[idx], b[idx]]
+    v = np.r_[b[idx], a[idx]]
+    degree = np.bincount(u, minlength=n)
+    mid = np.flatnonzero(degree == 2)
+    links = v[u.argsort(kind='stable')]
+    pos = degree.cumsum()[mid]-2
+    e = xy[links[pos]]-xy[mid]
+    f = xy[links[pos+1]]-xy[mid]
+    l1, l2 = np.hypot(*e.T), np.hypot(*f.T)
+    # Guard turns, and limit the interpolation span along a smooth chain.
+    smooth = (e*f).sum(axis=1) < -.95*l1*l2
+    near = (l1+l2 < min(.095, .6*pitch)) & (np.minimum(l1,l2) < min(.045,.3*pitch))
+    mid = mid[smooth & near]
+    ix, iy = np.clip(np.floor(xy[mid]/pitch).astype(int), 0, np.array(levels.shape[::-1])-1).T
+    mid = mid[minimum_filter(levels, size=3)[iy, ix] >= 2]
+    if len(mid) and excluded:
+        guard = s.STRtree(excluded)
+        blocked = guard.query(s.points(xy[mid]), predicate='dwithin', distance=.05)[0]
+        mid = np.delete(mid, np.unique(blocked))
+    return mid
+
+
+def _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources):
+    """Preserve one trace when both ends of a sliver would be eliminated.
+
+    Overlaying nearly coincident foils can nominate *both* vertices of a
+    very short edge, one from each adjacent triangle. Dropping both erases
+    the copper boundary in the control mesh. Require reciprocal, unambiguous
+    partners, even if a vertex was nominated by several slivers. Neither
+    locked vertices nor lone small-altitude candidates can qualify.
+    """
+    active = {}
+    for k, region, watts in sources:
+        if watts > 0:
+            active.setdefault(k, []).append(region)
+    if not active or not len(ids):
+        return np.empty((0, 2), int)
+    xy, tri = mesh.xy, mesh.tri
+    n = len(xy)
+    size = square[ids]
+    # Each squared edge length is indexed by the opposite vertex. The
+    # remaining index (0 + 1 + 2 - apex - opposite) closes the short edge.
+    apex = size.argmax(axis=1)
+    opposite = size.argmin(axis=1)
+    u = tri[ids, apex]
+    v = tri[ids, 3-apex-opposite]
+    # A low altitude alone need not imply a close pair (flat obtuse fan).
+    close = size.min(axis=1) <= np.minimum(threshold**2, 1.e-4*size.max(axis=1))
+    partner = np.full(n, -1, int)
+    partner[u] = v
+    partner[u[~close | (partner[u] != v)]] = -1
+    u = np.flatnonzero((partner >= 0) & (priority < 1.))
+    v = partner[u]
+    pairs = np.column_stack((u, v))[(u < v) & (partner[v] == u) & (priority[v] < 1.)]
+    if not len(pairs):
+        return pairs
+
+    # Keep the source-layer interface, interpolating only its neighbour
+    # on one side. A point on the perimeter of a copper-only pad is not
+    # evidence of a directly heated dielectric.
+    mask = np.zeros(n, bool)
+    mask[pairs] = True
+    faces = np.flatnonzero(mask[tri].any(axis=1))
+    retain = np.zeros_like(pairs, bool)
+    for k, regions in active.items():
+        copper = fill[k, faces]
+        metal, resin = np.zeros((2, n), bool)
+        metal[tri[faces[copper]]] = True
+        resin[tri[faces[~copper]]] = True
+        at_edge = (metal & resin)[pairs]
+        side = at_edge & ~at_edge[:, ::-1]
+        if side.any():
+            idx = np.flatnonzero(side)
+            inside = s.STRtree(regions).query(s.points(xy[pairs.ravel()[idx]]), predicate='within')[0]
+            retain.ravel()[idx[inside]] = True
+    # In case of overlapping heaters on both foils, keep a single trace.
+    return np.vstack((pairs[retain[:, 0]], pairs[~retain[:, 0] & retain[:, 1], ::-1]))
+
+
+def _control_mesh(mesh, fill, threshold, gradient=None, *, remote=None,
+                  sources=(), diagnostics=None):
     """Constrain very low triangle altitudes without moving any CAD vertex.
 
     Almost coincident foils produce thin triangles even with long sides.
@@ -287,6 +441,8 @@ def _control_mesh(mesh, fill, threshold, gradient=None):
     from scipy.spatial import cKDTree
     xy, tri = mesh.xy, mesh.tri
     n = len(xy)
+    if diagnostics is not None:
+        diagnostics['heated_trace_pairs'] = 0
     if not len(tri):
         return mesh, None
     edges = np.roll(tri, 1, axis=1)
@@ -304,17 +460,29 @@ def _control_mesh(mesh, fill, threshold, gradient=None):
     square = np.square(xy[np.roll(tri, 1, axis=1)]-xy[np.roll(tri, -1, axis=1)]).sum(axis=2)
     side = square.max(axis=1)
     ids = np.flatnonzero((cross < 1.e-3*side) & (cross < threshold*np.sqrt(side)))
-    if not len(ids):
+    if not len(ids) and remote is None:
         return mesh, None
     priority = np.full(n, np.inf)
     np.minimum.at(priority, tri[ids, square[ids].argmax(axis=1)], cross[ids]/side[ids])
+    if remote is not None:
+        # Keep slivers first. Restrict extra removals to short, low-turn
+        # chains, and cap the number of successive independent passes.
+        extra = _smooth_controls(mesh, fill, *remote)
+        priority[extra] = np.minimum(priority[extra], 1.)
     priority[locked] = np.inf
+    pairs = _heated_trace_pairs(mesh, fill, ids, square, priority, threshold, sources)
+    priority[pairs[:, 0]] = np.inf
     rank = np.full(n, n)
     candidates = np.flatnonzero(priority < np.inf)
+    if remote is not None:
+        # CAD vertex numbers follow entire ring traversals. Break ties in
+        # a fixed, dispersed order to avoid peeling a ring from one end.
+        perm = (candidates.astype(np.uint64)*2654435761) & 0xffffffff
+        candidates = candidates[perm.argsort()]
     rank[candidates[priority[candidates].argsort(kind='stable')]] = np.arange(len(candidates))
     tree = cKDTree(xy)
     keep = np.ones(n, bool)
-    for _ in range(10):
+    for iteration in range(10):
         # One independent batch of nonoverlapping fans. Do not change
         # neighbouring face boundaries, including collinear vertices.
         faces = np.flatnonzero(np.any(rank[tri] < n, axis=1))
@@ -355,6 +523,14 @@ def _control_mesh(mesh, fill, threshold, gradient=None):
         tri = np.vstack([np.delete(tri, faces[row], axis=0), replacement])
         keep[drop] = False
         rank[drop] = n
+        if remote is not None and iteration == 2:
+            rank[priority == 1.] = n
+    if len(pairs) and keep[pairs[:, 1]].any():
+        # If the independent passes stalled, keep the original sliver
+        # treatment instead of leaving both ends of a stiff edge free.
+        return _control_mesh(mesh, fill, threshold, gradient, remote=remote, diagnostics=diagnostics)
+    if diagnostics is not None:
+        diagnostics['heated_trace_pairs'] = len(pairs)
     if keep.all():
         return mesh, None
     index = np.cumsum(keep)-1
@@ -412,6 +588,7 @@ class MixedBoard:
     stats: dict
     outline: object
     _display: object = None
+    detail: object = None
 
     def sample(self, T, rows):
         """Probe averages from (..., layers, xy) nodal fields."""
@@ -434,14 +611,15 @@ class MixedBoard:
             if holes.any():
                 lines = s.shortest_line(s.points(xy[holes]), self.case.domain)
                 xy[holes] = s.get_coordinates(s.get_point(lines, -1))
-            self._display = nx, ny, active, sampling(self.heat.mesh, xy[active])
+            matrix = display_sampling(self.heat.mesh, xy, active, nx, ny, w, h)
+            self._display = nx, ny, active, matrix
         _, _, active, matrix = self._display
         fields = T.reshape(-1, self.heat.C.shape[1])
         result = np.full((nx*ny, len(fields)), np.nan)
         result[active] = matrix @ fields.T
         return result.T.reshape((*T.shape[:-1], ny, nx))
 
-    def feedback(self, T=None, element_W=None):
+    def feedback(self, T=None, element_W=None, *, vias=()):
         """Optional one-pass refinement from a cold DC and/or thermal predictor.
 
         Bin the integrated losses and gradient energy, so a single sliver
@@ -472,37 +650,95 @@ class MixedBoard:
         ny, nx = self.levels.shape
         target = tier.astype(np.uint8).repeat(4, axis=0).repeat(4, axis=1)[:ny, :nx]
         levels = np.minimum(self.levels, minimum_filter(target, size=3))
+        # A thermal via need never carry electrical current. Protect it using
+        # the very same strip conductances as the original K, once per depth.
+        count = len(self.case.vias)
+        through = axial_heat(heat, T, count) if T is not None else np.zeros(count)
+        by_id = {row['via_index']:row for row in vias}
+        marked = 0
+        for i, (idx, (x, y, dia)) in enumerate(zip(self.case.via_indices, self.case.vias)):
+            v = by_id.get(idx, {})
+            # Physical units, not percentiles. One or two extra levels at
+            # 1 / 10 mW axial transfer, 0.15 / 1.2 mW Joule heat or 0.5 / 2 A.
+            grade = max(np.searchsorted([.001, .01], through[i], side='right'),
+                        np.searchsorted([.00015, .0012], v.get('copper_W', 0.), side='right'),
+                        np.searchsorted([.5, 2.], v.get('peak_A', 0.), side='right'))
+            if grade:
+                marked += 1
+                r = dia*.5
+                _halo(levels, origin, (x-r, y-r, x+r, y+r), self.pitch, self.pitch, core=2-int(grade))
+        self.stats['thermal'].update(loaded_vias=marked, max_axial_W=float(through.max(initial=0.)))
         changed = int(np.count_nonzero(levels != self.levels))
         if not changed or not ((1 << levels) < _balanced_steps(self.levels)).any():
             return None
         return dict(pitch=self.pitch, levels=levels, refined_cells=changed,
+                    loaded_vias=marked, max_axial_W=float(through.max(initial=0.)),
                     max_gradient_K_mm=float(gradient.max()), max_loss_W_mm2=float(loss.max()))
 
 
-def build(d, problem, *, backend=None, feedback=None):
-    """Construct the full physical laminate. No artificial cut or pilot solve."""
+def build(d, problem, *, backend=None, feedback=None, previous=None):
+    """Reuse immutable artwork for a single grading pass in the same solve."""
     start = perf_counter()
     preset = d.get('hybrid_quality', 'balanced')
-    case, outline, indices, reused = _outline(d, problem)
-    _validate(d, case, outline)
-    sizes = recommended_sizes(dict(d, vias=problem.vias))['profiles']
-    if not isinstance(preset, str) or preset not in sizes:
-        raise ValueError('混合网格档位应为快速、均衡或精细')
-    nominal = sizes[preset]['pitch_mm']
-    electric, interfaces = _footprints(d, case)
-    case.sources = [(0, area, 0.) for area in interfaces]
-    case, walls, geometry = compact_rims(case, nominal)
-    case.via_indices, case.walls = indices, walls
-    case.sources = []
-    ports, parts = _loads(d, case)
-    pitch, levels, thermal = _plan(case, nominal, preset, electric, interfaces,
-                                   d.get('electrical') or {}, backend, feedback)
+    if previous is None:
+        case, outline, indices, reused = _outline(d, problem)
+        _validate(d, case, outline)
+        sizes = recommended_sizes(dict(d, vias=problem.vias))['profiles']
+        if not isinstance(preset, str) or preset not in sizes:
+            raise ValueError('混合网格档位应为快速、均衡或精细')
+        nominal = sizes[preset]['pitch_mm']
+        electric, interfaces = _footprints(d, case)
+        case.sources = [(0, area, 0.) for area in interfaces]
+        driven, driven_vias, original_copper = case.driven, case.driven_vias, case.copper
+        case, walls, geometry = compact_rims(case, nominal)
+        protected = [*driven, *(_rect(*p[2:6]) for p in d.get('probes') or ())]
+        case, arcs = compact_arcs(case, nominal, protected=protected)
+        geometry.update(arcs)
+        case.via_indices, case.walls = indices, walls
+        case.driven, case.driven_vias = driven, driven_vias
+        if driven:
+            case.original_copper = original_copper
+        case.relaxed_vias = set()
+        if d.get('mixed_relax_vias') is True:
+            from .flow_audit import relaxed_vias
+            case.relaxed_vias = relaxed_vias(case, nominal, preset, d.get('electrical') or {},
+                                             [*interfaces, *protected])
+        case.sources = []
+        ports, parts = _loads(d, case)
+        case.mesh_inputs = (electric, interfaces, parts, geometry.copy())
+    else:
+        case, outline, ports = previous.case, previous.outline, previous.ports
+        indices, walls, reused = case.via_indices, case.walls, True
+        nominal = previous.stats['nominal_pitch_mm']
+        electric, interfaces, parts, original = case.mesh_inputs
+        geometry = original.copy()
+    pitch, levels, detail, thermal = _plan(case, nominal, preset, electric, interfaces,
+                                          d.get('electrical') or {}, backend, feedback)
+    if feedback:
+        thermal.update({k:feedback[k] for k in ('loaded_vias', 'max_axial_W') if k in feedback})
     imported = perf_counter()
+    public_feedback = {k:v for k,v in (feedback or {}).items() if k not in ('levels','regions')}
+    if previous is not None:
+        # A moved detail patch and a change to _smooth_controls' guard can
+        # change the operator even with identical balanced background leaves.
+        if (pitch == previous.pitch and np.array_equal(previous.detail, detail)
+                and np.array_equal(_balanced_steps(previous.levels), _balanced_steps(levels))
+                and (preset == 'fine' or np.array_equal(minimum_filter(previous.levels,size=3) >= 2,
+                                                         minimum_filter(levels,size=3) >= 2))):
+            previous.stats['feedback'] = public_feedback
+            previous.stats['thermal']['feedback_floor'] = thermal['feedback_floor']
+            if 'sections' in thermal:
+                previous.stats['thermal']['sections'] = thermal['sections']
+            return previous
+        # The pilot is owned by _build and cannot be used after a regrid.
+        previous.heat = previous.unit = previous.probes = previous.base = previous._display = None
+    monitor = bool(case.vias)
     heat = build_heat(case.domain, pitch, case.copper, thickness_um=case.cu,
                       dielectric_mm=case.gaps, thickness_mm=case.thickness, h=0.,
                       ambient_C=problem.board.ambient, origin=case.bounds[:2],
                       cut_C=None, full_board=True, board_template=problem.board,
-                      levels=levels, vias=case.vias, plating_um=case.plating, walls=walls,
+                      levels=levels, detail=detail, vias=case.vias, plating_um=case.plating, walls=walls,
+                      monitor_vias=monitor,
                       contacts=case.contacts, interfaces=interfaces, backend=backend)
     nl = d.get('nonlinear') or {}
     threshold = min(.16*pitch, .04)
@@ -512,7 +748,12 @@ def build(d, problem, *, backend=None, feedback=None):
         threshold = 0.
     # On large overlays it is the aspect ratio, not edge length alone,
     # that controls stiffness. Keep the ordinary reducer for small boards.
-    reducer = _control_mesh if len(heat.mesh.xy) > 40000 else None
+    reducer = None
+    if len(heat.mesh.xy) > 40000:
+        from functools import partial
+        excluded = [*case.driven, *interfaces, *(_rect(*p[2:6]) for p in d.get('probes') or ())]
+        remote = None if preset == 'fine' else (pitch, levels, excluded)
+        reducer = partial(_control_mesh, remote=remote, sources=case.sources, diagnostics=geometry)
     removed = heat.reduce_slivers(threshold, reducer=reducer) if threshold else 0
     if removed:
         # A sliver can have a conductance above 1e6 W/K. Congruence can
@@ -522,12 +763,15 @@ def build(d, problem, *, backend=None, feedback=None):
         heat.K.setdiag(0.)
         heat.K.setdiag(heat.g.ravel()-heat.K @ np.ones(heat.C.size))
     geometry.update(triangle_quality(heat.mesh, pitch), constrained_xy=removed,
+                    integration_xy=len(heat.integration_mesh.xy),
                     thermal_edge_target_mm=threshold)
     base, unit = _injections(heat, d['sources'], parts, ports)
     probes = _probe_matrix(heat, d.get('probes') or [], ports[len(parts):])
     warnings = [p['name']+' '+msg for p in ports for msg in p['warnings']]
     if thermal['budget_limited']:
         warnings.append(f'受整板网格预算限制，目标步长从 {nominal:g} 调整为 {pitch:g} mm')
+    if thermal.get('resin_limited'):
+        warnings.append('直接注热基材的局部细化受限，请核查热源位置和网格收敛性')
     if thermal['feedback_floor']:
         warnings.append('温度梯度与铜耗反馈的额外加密受整板预算限制，已保留热源与端口分级')
     if len(indices) < len(problem.vias):
@@ -536,6 +780,7 @@ def build(d, problem, *, backend=None, feedback=None):
                  thermal=thermal, geometry=geometry, geometry_reused=reused, vias=len(indices),
                  thermal_nodes=heat.C.size, thermal_xy_tri=len(heat.mesh.tri),
                  thermal_xy_quad=len(heat.mesh.quad), warnings=warnings,
-                 feedback={k: v for k, v in (feedback or {}).items() if k != 'levels'},
+                 feedback=public_feedback, via_relax=dict(enabled=d.get('mixed_relax_vias') is True,
+                     omitted_halos=len(case.relaxed_vias), via_indices=sorted(case.relaxed_vias)),
                  import_s=imported-start, build_s=perf_counter()-start)
-    return MixedBoard(case, heat, base, unit, probes, ports, pitch, levels, stats, outline)
+    return MixedBoard(case, heat, base, unit, probes, ports, pitch, levels, stats, outline, detail=detail)

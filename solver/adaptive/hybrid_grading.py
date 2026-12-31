@@ -172,3 +172,166 @@ def loaded_resin(case, pitch, levels, stats):
         return step, detail, dict(_stats(case, step, detail), resin_steps=extra, resin_cells=count)
     stats['resin_limited'] = True
     return pitch, levels, stats
+
+
+def _resin_hits(case, pitch, shape, footprints):
+    """Mark nominal cells sharing area with directly heated dielectric."""
+    import shapely as s
+    from .hybrid_mesh import _GRID
+    hits = np.zeros(shape, bool)
+    origin = np.asarray(case.bounds[:2])
+    for k, area, power in case.sources[:case.device_count]:
+        if power <= 0 or power < .05*area.area:
+            continue
+        contact = area.intersection(case.domain)
+        resin = contact.difference(case.copper[k])
+        if not 1.e-8 < resin.area < contact.area-1.e-8:
+            continue
+        # Use the same precision as CAD noding. Sharing only a corner or
+        # an edge is insufficient, but even a strip missing every cell
+        # centre can have positive overlap. Never enumerate remote cells.
+        resin = s.set_precision(resin, _GRID)
+        if resin.is_empty:
+            continue
+        footprints.append(contact.bounds)
+        lo, hi = np.reshape(resin.bounds, (2, 2))
+        x, y = np.maximum(0, np.floor((lo-origin)/pitch).astype(int))
+        right, top = np.minimum(shape[::-1], np.ceil((hi-origin)/pitch).astype(int))
+        width = right-x
+        count = width*(top-y)
+        for start in range(0, count, 4096):
+            j, i = np.divmod(np.arange(start, min(start+4096, count)), width)
+            a, b = origin[0]+(x+i)*pitch, origin[1]+(y+j)*pitch
+            cells = s.set_precision(s.box(a, b, a+pitch, b+pitch), _GRID)
+            hits[y+j, x+i] |= s.relate_pattern(resin, cells, '2********')
+    return hits
+
+
+def resin_detail(case, pitch, levels, depth=2):
+    """Refine a mixed heater locally, keeping the board-wide dyadic origin."""
+    from scipy.ndimage import maximum_filter
+    from .hybrid_mesh import _detail_bound
+    footprints = []
+    hits = _resin_hits(case, pitch, levels.shape, footprints)
+    stats = dict(resin_hits=int(hits.sum()), resin_steps=0, resin_cells=0,
+                 resin_extra_nodes=0, resin_min_mm=pitch, resin_limited=False)
+    if not stats['resin_hits']:
+        return levels, None, stats
+    # Protect one full nominal cell around all hits, then drop one level
+    # per ring. Lock the outermost ring at nominal pitch before balancing.
+    core = maximum_filter(hits, size=3)
+    for extra in range(depth, 0, -1):
+        step = pitch/(1 << extra)
+        if step < .025:
+            continue
+        detail = core.astype(np.uint8)*extra
+        if extra == 2:
+            np.maximum(detail, maximum_filter(core, size=3), out=detail)
+        added = int(_detail_bound(detail))
+        if added*len(case.cu) > 24000:
+            continue
+        protected = levels.copy()
+        # Resolve spreading into the surrounding foils as well as the
+        # actual dielectric sliver. Cap the two radii at 20 and 40
+        # nominal cells so a fine tier cannot inflate the spread unboundedly.
+        thickness = min(2., 10*pitch, getattr(case, 'thickness', 0.))
+        if thickness > 0:
+            for bounds in footprints:
+                _halo(protected, case.bounds[:2], bounds, pitch, 2*thickness)
+                _halo(protected, case.bounds[:2], bounds, pitch, 4*thickness, core=1)
+        protected[maximum_filter(detail, size=3) > 0] = 0
+        stats.update(resin_steps=extra, resin_cells=int(np.count_nonzero(detail)),
+                     resin_extra_nodes=added, resin_min_mm=step, resin_limited=extra < 2)
+        return protected, detail, stats
+    stats['resin_limited'] = True
+    return levels, None, stats
+
+
+def current_detail(case, pitch, levels, detail, regions, *, xy_budget):
+    """Merge ranked section requests into a fixed, already affordable plan.
+
+    Costs are incremental XY bounds, including the buffer and 2:1 neighbours.
+    A large request cannot coarsen an electrode or a mixed heater to make room.
+    """
+    from scipy.ndimage import maximum_filter
+    from .hybrid_mesh import _balanced_steps, _detail_bound, _leaf_bound
+    origin = np.asarray(case.bounds[:2])
+    stats = dict(requested=len(regions), accepted=0, extra_xy_estimate=0,
+                 budget_xy=max(0, xy_budget), min_mm=pitch, limited=False)
+    if not regions:
+        return levels, detail, stats
+    if xy_budget < 1:
+        stats['limited'] = True
+        return levels, detail, stats
+    base = _leaf_bound(case.bounds, origin, pitch, _balanced_steps(levels))
+    if detail is not None:
+        base += _detail_bound(detail)
+
+    def plan(n, depth):
+        grid = levels.copy()
+        extra = np.zeros_like(grid)
+        for r in regions[:n]:
+            x, y = r['x_mm'], r['y_mm']
+            radius = r['radius_mm']
+            step = max(.025, r['target_mm'])
+            # Positive grades are coarser than nominal. Negative grades
+            # use the same embedded subdivisions as direct laminate heating.
+            grade = max(-depth, int(math.floor(math.log2(step/pitch)+1.e-10)))
+            while grade < 0 and pitch*2**grade < .025:
+                grade += 1
+            # Limit each disk to its local window. The shared XY topology
+            # pays for an overlapping multi-layer request only once.
+            c = np.array([x, y])-origin
+            lo = np.maximum(0, np.floor((c-radius)/pitch).astype(int))
+            hi = np.minimum(grid.shape[::-1], np.ceil((c+radius)/pitch).astype(int))
+            if np.any(hi <= lo):
+                continue
+            a,b = lo
+            u,v = hi
+            dx = np.maximum(0., abs((np.arange(a,u)+.5)*pitch-c[0])-.5*pitch)
+            dy = np.maximum(0., abs((np.arange(b,v)+.5)*pitch-c[1])-.5*pitch)
+            hit = dx**2+dy[:,None]**2 <= radius**2
+            block = grid[b:v,a:u]
+            np.minimum(block, max(0,grade), out=block, where=hit)
+            if grade < 0:
+                patch = extra[b:v,a:u]
+                np.maximum(patch, -grade, out=patch, where=hit)
+
+        # One equal-grade ring, then one grade per ring down to the base.
+        changed = grid < levels
+        if changed.any():
+            np.minimum(grid, minimum_filter(np.where(changed,grid,4).astype(np.uint8), size=3),
+                       out=grid)
+        if extra.any():
+            extra = maximum_filter(extra, size=3)
+            np.maximum(extra, maximum_filter(extra == 2, size=3), out=extra)
+            grid[maximum_filter(extra, size=3)>0] = 0
+            if detail is not None:
+                np.maximum(extra, detail, out=extra)
+        else:
+            extra = detail
+        cost = _leaf_bound(case.bounds, origin, pitch, _balanced_steps(grid))
+        if extra is not None:
+            cost += _detail_bound(extra)
+        return grid, extra, max(0, int(cost-base))
+
+    # Preserve rank. First trim the tail by bisection. If even the first
+    # region fails, try a shallower local subdivision instead of losing all.
+    for depth in (2, 1, 0):
+        lo, hi = 0, len(regions)
+        best = None
+        while lo < hi:
+            n = hi if hi == len(regions) else (lo+hi+1)//2
+            grid, extra, cost = plan(n, depth)
+            if cost <= xy_budget:
+                lo, best = n, (grid,extra,cost)
+            else:
+                hi = n-1
+        if best is not None:
+            grid, extra, cost = best
+            stats.update(accepted=lo if cost else 0, extra_xy_estimate=cost,
+                         limited=depth < 2 or lo < len(regions),
+                         min_mm=pitch/(1 << int(extra.max())) if extra is not None else pitch)
+            return grid, extra, stats
+    stats['limited'] = True
+    return levels, detail, stats

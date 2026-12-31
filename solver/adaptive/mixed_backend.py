@@ -85,6 +85,19 @@ class Backend:
         self._factors = WeakSet()
         self.unavailable = {}
         self.session = self.gpu_key = None
+        self._steady_cache_limit = 0
+        self._cached_superlu = self._steady_factor = None
+
+    def begin_steady_cache(self, cached, byte_limit):
+        """Scope one optional CPU factor to the final, fixed steady heat solve."""
+        if self.requested in ('auto', 'direct'):
+            self._steady_cache_limit = byte_limit
+            self._cached_superlu = cached if cached is not None and cached[2] <= byte_limit else None
+
+    def take_steady_cache(self):
+        """Transfer ownership of a checked SuperLU and its private CSR snapshot."""
+        cached, self._steady_factor = self._steady_factor, None
+        return cached
 
     @classmethod
     def from_project(cls, data):
@@ -151,6 +164,16 @@ class Backend:
             reuse.close()
         result = _Factor(self, kind, a)
         self._factors.add(result)
+        if kind == 'thermal' and self._steady_cache_limit > 0:
+            limit, self._steady_cache_limit = self._steady_cache_limit, 0
+            cached, self._cached_superlu = self._cached_superlu, None
+            if (result.route == 'direct'
+                    and not (fvm.USE_PARDISO and a.shape[0] >= fvm.PARDISO_MIN_DOF)):
+                result.cache_limit = limit
+                if (cached is not None and _same_graph(cached[0], a)
+                        and np.array_equal(cached[0].data, a.data)):
+                    result.solver = cached[1]
+                    result.from_steady_cache = True
         return result
 
     def _release_gpu(self):
@@ -192,6 +215,7 @@ class Backend:
     def close(self):
         for factor in list(self._factors):
             factor.close()
+        self._steady_factor = self._cached_superlu = None
         self._release_gpu()
 
 
@@ -217,10 +241,13 @@ class _Factor:
         self.gpu_key = object()
         self.solver = self.previous_lu = self.preconditioner = None
         self.actual = None
+        self.from_steady_cache = False
+        self.cache_limit = 0
 
     def update(self, matrix):
         # The native hierarchy (step_reuse) or PyAMG V-cycle acts as an inverse
         # approximation only. CG and residual verification use the new matrix.
+        self.from_steady_cache = False
         if self.route == 'direct':
             if isinstance(self.solver, fvm._PardisoFactor):
                 self.previous_lu = self.solver
@@ -235,6 +262,7 @@ class _Factor:
         self.matrix = matrix
 
     def _release(self):
+        self.from_steady_cache = False
         if self.backend.gpu_key is self.gpu_key:
             self.backend._release_gpu()
         for handle in (self.solver, self.previous_lu):
@@ -248,6 +276,20 @@ class _Factor:
 
     def __del__(self):
         self.close()
+
+    def _cache_checked_superlu(self):
+        limit, self.cache_limit = self.cache_limit, 0
+        if not isinstance(self.solver, sp.linalg.SuperLU):
+            return
+        a = self.matrix
+        # nnz is available without materializing L/U. Allow for supernode
+        # metadata, permutations and the private CSR. A large factor must
+        # fall out of scope before the engine allocates its output frames.
+        size = (24*self.solver.nnz + 128*a.shape[0] + (1 << 20)
+                + a.data.nbytes + a.indices.nbytes + a.indptr.nbytes)
+        if (size <= limit and memory.check_desktop_budget(
+                'mixed_cache', memory.process_rss_bytes() + size)[0]):
+            self.backend._steady_factor = a, self.solver, size
 
     def _solve(self, b):
         route, a = self.route, self.matrix
@@ -341,6 +383,11 @@ class _Factor:
                 self.stats['roundoff_limited'] = self.stats.get('roundoff_limited', 0) + 1
             if self.stats['factors'] == before:
                 self.stats['reuses'] += 1
+            if self.from_steady_cache:
+                self.stats['cross_run_reuses'] = 1
+                self.from_steady_cache = False
+            if self.cache_limit:
+                self._cache_checked_superlu()
             if self.kind == 'thermal' and self.stats['actual'] != self.actual:
                 import progress
                 if progress.is_active():

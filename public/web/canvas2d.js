@@ -10,6 +10,7 @@ import {
   extractFieldSlice,
   sampleActiveThermalAtMM,
 } from './physics-utils.js';
+import { copperPath, paintCopper } from './copper-artwork.js';
 import { nearbyVias } from './via-inspector.js';
 import { drawThermalMesh } from './thermal-mesh.js';
 import { activeNetwork, refinementRegion, sampleElectricalAtMM } from './electrical-utils.js';
@@ -863,61 +864,46 @@ export class PCBEditor2D {
     // 1. Copper fill background
     const fillGrid = st.board?.fill?.[layerIdx];
     const hiEntry = st.board?.hi_fill?.[layerIdx];
-    if (hiEntry && hiEntry.w > 0 && hiEntry.h > 0 && hiEntry.data) {
-      const rw = hiEntry.w;
-      const rh = hiEntry.h;
-      this.copperOffscreen.width = rw;
-      this.copperOffscreen.height = rh;
-      const octx = this.copperOffscreen.getContext('2d');
-      const img = octx.createImageData(rw, rh);
-      const bin = atob(hiEntry.data);
-      const d = img.data;
-      const isOuter = layerIdx === 0 || layerIdx === (st.board?.layers || st.project.layers) - 1;
-      const bg = isOuter ? [18, 52, 46] : [26, 36, 48];
-      const cu = isOuter ? [208, 152, 68] : [188, 126, 62];
-      for (let y = 0; y < rh; y++) {
-        const srcRow = rh - 1 - y; // Canvas y=0 is top (yMm=h)
-        for (let x = 0; x < rw; x++) {
-          const f = bin.charCodeAt(srcRow * rw + x) / 255;
-          const o = (y * rw + x) * 4;
-          d[o] = Math.round(bg[0] + f * (cu[0] - bg[0]));
-          d[o + 1] = Math.round(bg[1] + f * (cu[1] - bg[1]));
-          d[o + 2] = Math.round(bg[2] + f * (cu[2] - bg[2]));
-          d[o + 3] = 255;
-        }
+    const isOuter = layerIdx === 0 || layerIdx === (st.board?.layers || st.project.layers) - 1;
+    const path = copperPath(st.board?.copper_vectors?.[layerIdx]);
+    const high = hiEntry?.w > 0 && hiEntry?.h > 0 && hiEntry?.data;
+    if (path) {
+      const substrate = copperPath(st.board.copper_domain);
+      const base = isOuter ? '#12342e' : '#1a2430';
+      if (substrate) paintCopper(ctx, substrate, ox, oy + h * scale, scale, -scale, base);
+      else {
+        ctx.fillStyle = base;
+        ctx.fillRect(ox, oy, w * scale, h * scale);
       }
-      octx.putImageData(img, 0, 0);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(this.copperOffscreen, ox, oy, w * scale, h * scale);
-    } else if (Array.isArray(fillGrid) && fillGrid.length > 0) {
-      const ny = fillGrid.length;
-      const nx = fillGrid[0].length;
-      this.copperOffscreen.width = nx;
-      this.copperOffscreen.height = ny;
-      const octx = this.copperOffscreen.getContext('2d');
-      const img = octx.createImageData(nx, ny);
-      const d = img.data;
-      const isOuter = layerIdx === 0 || layerIdx === (st.board?.layers || st.project.layers) - 1;
-      const bg = isOuter ? [18, 52, 46] : [26, 36, 48];
-      const cu = isOuter ? [196, 142, 66] : [178, 122, 62];
-      for (let y = 0; y < ny; y++) {
-        const row = fillGrid[ny - 1 - y];
-        for (let x = 0; x < nx; x++) {
-          const v = row[x];
-          const o = (y * nx + x) * 4;
-          if (v < 0) {
-            d[o + 3] = 0;
-          } else {
-            const f = v / 255;
-            d[o] = Math.round(bg[0] + f * (cu[0] - bg[0]));
-            d[o + 1] = Math.round(bg[1] + f * (cu[1] - bg[1]));
-            d[o + 2] = Math.round(bg[2] + f * (cu[2] - bg[2]));
-            d[o + 3] = 255;
+      paintCopper(ctx, path, ox, oy + h * scale, scale, -scale, isOuter ? '#d09844' : '#bc7e3e');
+    } else if (high || fillGrid?.length) {
+      const key = high ? hiEntry : fillGrid;
+      if (this.copperRasterKey !== key || this.copperRasterOuter !== isOuter) {
+        const nx = high ? hiEntry.w : fillGrid[0].length;
+        const ny = high ? hiEntry.h : fillGrid.length;
+        this.copperOffscreen.width = nx;
+        this.copperOffscreen.height = ny;
+        const octx = this.copperOffscreen.getContext('2d');
+        const image = octx.createImageData(nx, ny);
+        const bytes = high ? atob(hiEntry.data) : null;
+        const bg = isOuter ? [18, 52, 46] : [26, 36, 48];
+        const cu = high ? (isOuter ? [208, 152, 68] : [188, 126, 62]) :
+          (isOuter ? [196, 142, 66] : [178, 122, 62]);
+        for (let y = 0; y < ny; y++) {
+          const src = ny - 1 - y;
+          for (let x = 0; x < nx; x++) {
+            const val = high ? bytes.charCodeAt(src * nx + x) : fillGrid[src][x];
+            if (val < 0) continue;
+            const o = (y * nx + x) * 4;
+            for (let c = 0; c < 3; c++) image.data[o + c] = bg[c] + val / 255 * (cu[c] - bg[c]);
+            image.data[o + 3] = 255;
           }
         }
+        octx.putImageData(image, 0, 0);
+        this.copperRasterKey = key;
+        this.copperRasterOuter = isOuter;
       }
-      octx.putImageData(img, 0, 0);
-      ctx.imageSmoothingEnabled = false;
+      ctx.imageSmoothingEnabled = Boolean(high);
       ctx.drawImage(this.copperOffscreen, ox, oy, w * scale, h * scale);
     } else {
       ctx.fillStyle = '#143831';
@@ -1160,7 +1146,7 @@ export class PCBEditor2D {
 
     // 4. Vias (viewport-culled so zooming into any MOS shows 100% of its vias even on dense boards!)
     const vias = st.board?.vias || st.project.vias || [];
-    if (vias.length > 0) {
+    if (!path && vias.length > 0) {
       const marginMm = 2.0 / Math.max(scale, 0.1);
       const visX0 = (0 - ox) / scale - marginMm;
       const visX1 = (cssW - ox) / scale + marginMm;

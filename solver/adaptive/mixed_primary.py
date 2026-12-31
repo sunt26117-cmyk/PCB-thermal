@@ -22,6 +22,12 @@ from physics_nonlinear import active_config, copper_k_at_temp, film_coefficients
 _worker = threading.local()
 
 
+def _cache_limit():
+    # Bound the single most recent model and its factor together. Retain
+    # at most a quarter of the live desktop budget on a memory-limited host.
+    return min(1280 << 20, int(memory.desktop_budget_bytes() // 4))
+
+
 def _mesh_key(d):
     # Load, stack, electrical ports, material and even control settings enter
     # the predictor. Do not reuse a grid merely because the CAD is unchanged.
@@ -34,31 +40,52 @@ def _mesh_key(d):
             digest.update(chunk.encode())
     except (ValueError, TypeError):
         return None
-    return digest.digest()
+    return os.getpid(), digest.digest()
 
 
 def _take_mesh(key):
     item = getattr(_worker, 'last', None)
     _worker.last = None
     if key is not None and item and key == item[0]:
-        return item[1]
-    return None
+        system, cached = item[1:]
+        if cached is not None and not memory.check_desktop_budget(
+                'mixed_cache', memory.process_rss_bytes() + _mesh_bytes(system) + cached[2])[0]:
+            cached = None
+        return system, cached
+    return None, None
 
 
-def _retain_mesh(key, system):
+def _mesh_bytes(system):
+    h = system.heat
+    def csr(a):
+        return a.data.nbytes + a.indices.nbytes + a.indptr.nbytes
+    traces = sum(ids.nbytes + root.nbytes + csr(trace)
+                 for _,_,ids,root,trace in h.barrel_strips)
+    if h.prolong is not None:
+        traces += csr(h.prolong)
+    return 1280*h.C.size + system.unit.nbytes + (32 << 20) + traces
+
+
+def _retain_mesh(key, system, cached_factor):
     if key is None:
-        return
+        return 0
     # One completed, read-only FEM model per worker, with a conservative
     # allowance for CAD, sampling buffers, CSR and material quadrature.
-    estimate = 1280*system.heat.C.size + system.unit.nbytes + (32 << 20)
-    if (estimate > 512 << 20 or not memory.check_desktop_budget(
-            'mixed_cache', memory.process_rss_bytes() + estimate)[0]):
-        return
+    estimate = _mesh_bytes(system)
+    rss = memory.process_rss_bytes()
+    limit = _cache_limit()
+    if (estimate > limit
+            or not memory.check_desktop_budget('mixed_cache', rss + estimate)[0]):
+        return 0
+    if cached_factor is not None and (estimate + cached_factor[2] > limit or
+            not memory.check_desktop_budget('mixed_cache', rss + estimate + cached_factor[2])[0]):
+        cached_factor = None
     saved = copy(system)
     saved.heat = copy(system.heat)
     saved.heat.backend = None
     saved.ports, saved.stats = deepcopy(system.ports), deepcopy(system.stats)
-    _worker.last = key, saved
+    _worker.last = key, saved, cached_factor
+    return cached_factor[2] if cached_factor is not None else 0
 
 
 class Boundary:
@@ -160,6 +187,18 @@ class Network:
         self.nx, self.ny = [max(2, int(np.ceil(v/step))) for v in (self.w, self.h)]
         self.zero = np.broadcast_to(0., (self.board_size,))
         self.view = None
+        self.heat_flow = None
+
+    def audit_heat_flow(self, state, sample_s):
+        """Take a snapshot at steady convergence or the end of heating.
+
+        Never use the steady reference inside a pulse, a rejected time step
+        or an interpolated display frame to report physical barrel transfers.
+        """
+        from .flow_audit import measure
+        theta = state[:self.board_size].reshape(self.C.shape)
+        self.heat_flow = dict(measure(self.system, theta), sample_s=sample_s,
+                              phase='steady' if sample_s is None else 'heat_end')
 
     def correction_rhs(self, state, hanging=None):
         return self.zero  # conforming mesh with no non-orthogonal FVM defect
@@ -280,13 +319,7 @@ def _circuit(system, d, el, backend):
                           backend=backend, project=d)
 
 
-def _build(d, problem, el, backend):
-    """Predict once on the first physical mesh, never regrid during Picard."""
-    from .mixed_board import build
-    system = build(d, problem, backend=backend)
-    dc = _circuit(system, d, el, backend)
-    if d.get('hybrid_quality') == 'fast':
-        return system, dc
+def _predict_feedback(system, dc, d, backend):
     cold = dc.solve(d['ambient'])[0] if dc is not None else None
     q = system.base if cold is None else system.base+cold
     predictor = None
@@ -300,13 +333,46 @@ def _build(d, problem, el, backend):
             predictor = f.solve((h.mean.T @ q.T).T.ravel()).reshape(h.C.shape)
         finally:
             f.close()
-    update = system.feedback(predictor, cold)
-    if update and predictor is not None:
-        # The feedback owns only integer targets, never previous FEM arrays.
-        del h, f, dc, system, q, predictor, cold
+    result = system.feedback(predictor, cold, vias=dc.vias if dc is not None else ())
+    if dc is not None and d.get('mixed_current_refine', True):
+        from .current_sections import analyze
+        preset = system.stats['preset']
+        regions, diagnostics = analyze(dc, system.case, system.pitch, preset)
+        system.stats['current_sections'] = diagnostics
+        if regions:
+            if result is None:
+                result = dict(pitch=system.pitch, levels=system.levels, refined_cells=0)
+            # A shared XY refinement is paid for on *every* thermal layer.
+            limit = .10 if preset == 'fine' else .05
+            result.update(regions=regions, section_budget_xy=int(limit * system.heat.C.shape[1]))
+    return result
+
+
+def _build(d, problem, el, backend, stages):
+    """Predict once on the first physical mesh, never regrid during Picard."""
+    from .mixed_board import build
+    start = perf_counter()
+    system = build(d, problem, backend=backend)
+    dc = _circuit(system, d, el, backend)
+    ready = perf_counter()
+    stages['initial_build_s'] = ready-start
+    if d.get('hybrid_quality') == 'fast':
+        return system, dc
+    update = _predict_feedback(system, dc, d, backend)
+    predicted = perf_counter()
+    stages['predictor_s'] = predicted-ready
+    if update:
+        # DC also owns the predictor's heat mesh. Let build discard that mesh
+        # before assembling the next one if its balanced targets changed.
+        del dc
         progress.emit_now(message='按温度梯度和电流拥挤细化整板混合网格')
-        system = build(d, problem, backend=backend, feedback=update)
+        final = build(d, problem, backend=backend, feedback=update, previous=system)
+        if 'current_sections' in system.stats:
+            final.stats['current_sections'] = system.stats['current_sections']
+        stages['feedback_rebuilt'] = final is not system
+        system = final
         dc = _circuit(system, d, el, backend)
+        stages['rebuild_s'] = perf_counter()-predicted
     return system, dc
 
 
@@ -357,10 +423,24 @@ def _view(result, net, load, d, timings):
                thermal_xy_quad=len(mesh.quad), vias=info['vias'], warnings=info['warnings'],
                thermal=dict(xy=mesh.xy.tolist(), tri=mesh.tri.tolist(), quad=mesh.quad.tolist(),
                             temperature_C=T.tolist()), **timings)
+    audit = net.heat_flow
+    if audit is not None:
+        peaks = []
+        for item in audit['top_vias'][:3]:
+            idx = item['via_index']
+            v = net.problem.vias[idx]
+            peaks.append(dict(item, x_mm=1000*v.x, y_mm=1000*v.y))
+        row['heat_flow'] = dict(phase=audit['phase'], sample_s=audit['sample_s'],
+                                pad_W=audit['pad_W'], top_vias=peaks)
+    row['heated_sources'] = [dict(name=p['name'], copper_W=p['source_copper_W'],
+                                  resin_W=p['source_resin_W'])
+                             for p in system.ports if 'source_resin_W' in p]
     if load is not None:
         row['electric'] = load.circuit.dc.view()
         row['mapping_max_error_W'] = load.circuit.error_W
         row['networks'] = len(load.circuit.dc.members)
+        row['section_grade'] = info['thermal'].get('sections')
+        row['current_sections'] = result['electrical'].get('current_sections')
     result['auto_hybrid'] = dict(scope='board', active=True, preset=info['preset'],
                                  windows=[row], total_s=timings['total_s'])
 
@@ -373,16 +453,25 @@ def _run(d, el, backend):
     _check(d, el)
     d = _inputs(d, el)
     progress.enter_phase('mesh','thermal_mesh',message='识别板框、钻孔和铜面，生成整板混合网格')
-    problem, notes = engine.board(d)
     key = _mesh_key(d)
-    system = _take_mesh(key)
+    system, cached_factor = _take_mesh(key)
+    problem, notes = engine.board(d)
     hit = system is not None
+    stages = dict(initial_build_s=0., predictor_s=0., rebuild_s=0.,
+                  feedback_rebuilt=False, cached_circuit_s=0.)
     if hit:
         system.heat.backend = backend
+        before = perf_counter()
         dc = _circuit(system, d, el, backend)
+        stages['cached_circuit_s'] = perf_counter()-before
     else:
-        system, dc = _build(d, problem, el, backend)
+        system, dc = _build(d, problem, el, backend, stages)
     net = Network(system, problem, d, backend)
+    factor_budget = _cache_limit() - _mesh_bytes(system) if key is not None else 0
+    if (factor_budget > 0 and d['runMode'] == 'steady'
+            and not net.boundary.variable and net.boundary.law is None):
+        backend.begin_steady_cache(cached_factor, factor_budget)
+    del cached_factor
     notes.extend(system.stats['warnings'])
     if not np.allclose(system.unit.sum(axis=0), 1., rtol=0., atol=1.e-10):
         raise ValueError('整板混合网格热源投影未归一化')
@@ -412,23 +501,34 @@ def _run(d, el, backend):
     prepared = perf_counter()
     try:
         result = engine.solve_prepared(d, context)
+        cached_factor = backend.take_steady_cache()
     finally:
         if context.get('thermal_factor') is not None:
             context.pop('thermal_factor').close()
     if load is not None:
         _report(result, load, net, el, d, started, prepared)
         result['electrical']['performance']['mesh_wait_s'] = wait
+    final_sections = None
+    if load is not None and result['electrical']['resolved']:
+        from .current_sections import analyze
+        _, final_sections = analyze(dc, system.case, system.pitch, system.stats['preset'])
+        result['electrical']['current_sections'] = final_sections
     elapsed = perf_counter()-started-wait
-    timings = dict(total_s=elapsed,build_s=prepared-started-wait,solve_s=perf_counter()-prepared)
+    timings = dict(total_s=elapsed, build_s=prepared-started-wait, solve_s=perf_counter()-prepared, **stages)
     details = dict(system.stats, active=True, mesh_reused=hit, mode='mixed', backend=backend.stats,
                    capacity_J_K=float(net.C.sum()), **timings)
+    # Diagnostics belong to this solution, never to the cached geometry.
+    if net.heat_flow is not None:
+        details['heat_flow'] = net.heat_flow
+    if final_sections is not None:
+        details['current_final'] = final_sections
     result.update(mixed_mesh=details, refinement_status='mixed')
     if el:
         result['electrical']['mixed_mesh'] = details
     if hit:
         details.update(import_s=0., geometry_reused=True)
     _view(result,net,load,d,timings)
-    _retain_mesh(key, system)
+    details['cached_factor_estimated_bytes'] = _retain_mesh(key, system, cached_factor)
     return result
 
 

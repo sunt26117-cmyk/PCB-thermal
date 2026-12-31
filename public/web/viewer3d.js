@@ -8,6 +8,7 @@
 // - Raycaster exact Float32Array temperature picking (never RGB reverse-mapped)
 
 import * as THREE from 'three';
+import { copperPath, copperTextureSize, paintCopper } from './copper-artwork.js';
 const hasCad = p => p?.ecu?.enabled || p?.ecu?.show_model;
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { assemblyMesh } from './ecu-view.js';
@@ -47,12 +48,23 @@ function decodeBase64Bytes(b64) {
  * Build a crisp PBR copper + solder-mask CanvasTexture from either high-res Gerber raster
  * (`hi_fill`) or fallback FVM fill grid (`fill`). Uses flipY=false so row 0 maps to yMm=0.
  */
-function buildCopperTexture(hiEntry, fillGrid, isOuter, maxAnisotropy) {
+function buildCopperTexture(hiEntry, fillGrid, isOuter, maxAnisotropy, path, substrate, size, w, h) {
   const canvas = document.createElement('canvas');
   let rw = 128;
   let rh = 128;
 
-  if (hiEntry && hiEntry.w > 0 && hiEntry.h > 0 && hiEntry.data) {
+  if (path) {
+    [canvas.width, canvas.height] = size;
+    const ctx = canvas.getContext('2d');
+    const base = isOuter ? '#10302a' : '#1a2430';
+    if (substrate) paintCopper(ctx, substrate, 0, 0, canvas.width / w, canvas.height / h, base);
+    else {
+      ctx.fillStyle = base;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    // flipY=false maps canvas row zero to the physical bottom of the board.
+    paintCopper(ctx, path, 0, 0, canvas.width / w, canvas.height / h, isOuter ? '#d69e48' : '#c48644');
+  } else if (hiEntry && hiEntry.w > 0 && hiEntry.h > 0 && hiEntry.data) {
     rw = hiEntry.w;
     rh = hiEntry.h;
     canvas.width = rw;
@@ -670,13 +682,15 @@ export class PCBViewer3D {
    * Rebuild the 3D PCB geometry (FR-4, copper planes, vias, MOS/Rs components, TIM/heatsinks, enclosure).
    */
   setBoard(board, project, view) {
+    const reuseCopper = board && board === this.boardMeta && board.layers === this.layerEntries.length
+      ? this.layerEntries.map(e => e.copperTex) : null;
     this.boardMeta = board;
     this.projectRef = project;
     if (view) this.viewRef = view;
 
     // Dispose old layer textures
     for (const e of this.layerEntries) {
-      if (e.copperTex) e.copperTex.dispose();
+      if (!reuseCopper && e.copperTex) e.copperTex.dispose();
       if (e.tempTex) e.tempTex.dispose();
       if (e.localTex) e.localTex.dispose();
     }
@@ -700,6 +714,7 @@ export class PCBViewer3D {
     this.stackInfo = { total, layerY, gapSpecs, w, h, L };
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    const textureSize = copperTextureSize(w, h, L, this.renderer.capabilities.maxTextureSize);
 
     // 1. FR-4 dielectric slabs between copper layers
     const fr4Mat = new THREE.MeshStandardMaterial({
@@ -750,7 +765,8 @@ export class PCBViewer3D {
     for (let k = 0; k < L; k++) {
       const hiEntry = board?.hi_fill?.[k] || null;
       const fillGrid = board?.fill?.[k] || null;
-      const copperTex = buildCopperTexture(hiEntry, fillGrid, k === 0 || k === L - 1, maxAniso);
+      const copperTex = reuseCopper?.[k] || buildCopperTexture(hiEntry, fillGrid, k === 0 || k === L - 1,
+        maxAniso, copperPath(board?.copper_vectors?.[k]), copperPath(board?.copper_domain), textureSize, w, h);
 
       const tempTex = new THREE.DataTexture(dummyTemp, 2, 2, THREE.RedFormat, THREE.FloatType);
       tempTex.minFilter = THREE.LinearFilter;
@@ -805,9 +821,10 @@ export class PCBViewer3D {
       const cap = Math.min(vias.length, 3500);
       const stride = Math.max(1, Math.floor(vias.length / cap));
       const count = Math.ceil(vias.length / stride);
-      const viaGeo = new THREE.CylinderGeometry(0.5, 0.5, 1.0, 10, 1, false);
+      const viaGeo = new THREE.CylinderGeometry(0.5, 0.5, 1.0, 24, 1, true);
       const viaMat = new THREE.MeshStandardMaterial({
         color: 0xd99b43,
+        side: THREE.DoubleSide,
         metalness: 0.82,
         roughness: 0.28,
       });
@@ -816,7 +833,7 @@ export class PCBViewer3D {
       let idx = 0;
       for (let i = 0; i < vias.length && idx < count; i += stride) {
         const [vx, vy, vd] = vias[i];
-        const diam = Math.max(0.25, Number(vd || project.viaD || 0.35));
+        const diam = Number(vd || project.viaD || 0.35);
         dummy.position.set(vx - w / 2, 0, -(vy - h / 2));
         dummy.scale.set(diam, total + 0.08, diam);
         dummy.updateMatrix();

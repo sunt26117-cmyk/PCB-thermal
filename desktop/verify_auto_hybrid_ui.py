@@ -96,6 +96,7 @@ def exercise(page, out, coupled):
     assert start < len(frame) and (len(frame)-start) % 4 == 0, 'Missing packed board field'
     result = json.loads(frame[4:start])
     assert result['mixed_mesh']['active'], result['mixed_mesh']
+    assert result['mixed_mesh']['heat_flow']['phase'] == 'steady'
     assert result['mixed_mesh']['backend']['requested'] == 'direct'
     page.wait_for_function("document.querySelector('#thermalMeshToggle').title.includes('整板混合网格')")
     page.locator('#chkThermalMesh').evaluate("el => { if (!el.checked) el.click(); }")
@@ -118,6 +119,8 @@ def exercise(page, out, coupled):
         index = next(i for i, window in enumerate(automatic['windows']) if window.get('electric'))
         assert index == 0
         assert '功率投影误差' in report.inner_text()
+        assert '铜颈与拥挤' in text
+        assert automatic['windows'][0]['current_sections']['checked'] > 0
         modes = ('temperature', 'thermalMesh', 'voltage', 'electricMesh')
     else:
         layer = dialog.locator('[name=layer]')

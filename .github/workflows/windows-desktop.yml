@@ -138,6 +138,8 @@ jobs:
                     'hybrid_grading', 'hybrid_quality', 'load_focus',
                     'auto_window', 'auto_electric', 'auto_hybrid', 'hybrid_isolation',
                     'mixed_board', 'mixed_dc', 'mixed_backend', 'mixed_primary',
+                    'mixed_arcs', 'mixed_resin', 'mixed_optimization', 'mixed_reuse',
+                    'current_sections', 'thermal_controls', 'flow_audit', 'preview_copper',
                     'power_table', 'thermal_inputs', 'scheduled_power', 'electrical',
                     'excellon', 'slot_thermal', 'slot_electrical', 'si_slots', 'raster_tree',
                     'pcb2_cpu_auto', 'source_overlap', 'gray_corner', 'steady_recycle', 'adaptive_memory',

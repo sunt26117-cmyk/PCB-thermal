@@ -138,3 +138,23 @@ test('mixed backend and local comparison choice follow the project and expose a 
   const data = { mixed_mesh: { active: false, reason: '不支持的几何' } };
   assert.match(automaticHybridSummary({data}).text, /回退.*不支持的几何/);
 });
+
+test('whole-board report distinguishes pilot refinement, measured barrel flow and heater allocation', () => {
+  const text = hybridPatchReport({
+    scope: 'board', peak_xy_mm: [1, 2], peak_C: 50, peak_layer: 0, time_s: .2,
+    quality: { preset: 'balanced', pitch_mm: .2, triangle_mm: .032 },
+    thermal_nodes: 123, thermal_xy_tri: 20, thermal_xy_quad: 35, vias: 3, backend: {},
+    current_sections: { checked: 12, candidates: [{ reason: 'neck', decision: 'resolved',
+      x_mm: 1, y_mm: 1, layer: 2, width_mm: .3, effective_width_mm: .21 }] },
+    section_grade: { accepted: 1, limited: true }, geometry: { heated_trace_pairs: 2 },
+    heat_flow: { phase: 'heat_end', sample_s: .2, pad_W: .3, top_vias: [
+      { x_mm: 2, y_mm: 3, upper_layer: 2, max_absolute_W: .003 }] },
+    heated_sources: [{ name: 'Q1', copper_W: .85, resin_W: .15 }],
+    build_s: .4, solve_s: .1, warnings: [],
+  });
+  assert.match(text, /复核 12 个截面 · 初算追加细化 1 处 · 受网格预算限制/);
+  assert.match(text, /缩颈 · L2 .*铜宽 0.300 mm · 有效载流宽度 0.210 mm/);
+  assert.match(text, /Q1 设定注热 · 铜 0.8500 W · 基材 0.1500 W/);
+  assert.match(text, /加热结束 0.2 s · 导热垫散热 0.3000 W/);
+  assert.match(text, /L2 \/ L3 截面绝对换热 3.000 mW/);
+});

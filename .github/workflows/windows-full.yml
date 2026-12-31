@@ -122,6 +122,12 @@ jobs:
           exe = root / 'release' / 'BLDC_PCB_Thermal_v1.0.exe'
           contents = {name.replace('\\', '/').lower() for name in CArchiveReader(str(exe)).toc}
           required = {
+              'solver/adaptive/mixed_primary.py',
+              'solver/adaptive/current_sections.py',
+              'solver/adaptive/flow_audit.py',
+              'solver/adaptive/hybrid_arcs.py',
+              'solver/preview_copper.py',
+              'public/web/copper-artwork.js',
               'ngspice/ngspice_con.exe',
               'licenses/ngspice/copying',
               'amgcl/amg_cpu.dll',

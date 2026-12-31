@@ -1,3 +1,4 @@
+import { copperPath, paintCopper } from './copper-artwork.js';
 import {
   CHART_SERIES, boardTransform, clamp, finite, formatValue, lowerBound, nearestSample, timeTicks,
 } from './signal-integrity-core.js';
@@ -88,9 +89,20 @@ export function createBoardPainter(canvas) {
       cachedPreview = preview;
       rasters.clear();
     }
-    ctx.fillStyle = '#1a3435';
-    ctx.fillRect(left, top, vw * scale, vh * scale);
-    if (renderPreview) {
+    const copper = renderPreview && copperPath(preview.copper_vectors?.[layer]);
+    if (copper) {
+      const substrate = copperPath(preview.copper_domain);
+      if (substrate) paintCopper(ctx, substrate, left, top + vh * scale, scale, -scale, '#173032');
+      else {
+        ctx.fillStyle = '#173032';
+        ctx.fillRect(left, top, vw * scale, vh * scale);
+      }
+      paintCopper(ctx, copper, left, top + vh * scale, scale, -scale, '#5e482b');
+    } else {
+      ctx.fillStyle = '#1a3435';
+      ctx.fillRect(left, top, vw * scale, vh * scale);
+    }
+    if (!copper && renderPreview) {
       if (!rasters.has(layer)) {
         try {
           rasters.set(layer, layerRaster(preview, layer));

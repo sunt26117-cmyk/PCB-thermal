@@ -260,6 +260,31 @@ export function hybridPatchReport(r, automatic = false) {
         ...s.fallbacks.map(reason => `${label}求解回退 · ${reason}`));
     }
     if (r.feedback?.refined_cells) rows.push(`根据初算细化 ${r.feedback.refined_cells} 个区域`);
+    const sections = r.current_sections;
+    const grade = r.section_grade;
+    if (sections) {
+      const count = grade?.accepted ?? 0;
+      const extra = grade?.limited ? ' · 受网格预算限制' : '';
+      rows.push(`铜颈与拥挤 · 复核 ${sections.checked} 个截面 · 初算追加细化 ${count} 处${extra}`);
+      for (const c of sections.candidates.filter(c => c.reason && Number.isFinite(c.width_mm)).slice(0, 3)) {
+        const kind = c.reason === 'neck' ? '缩颈' : '拥挤';
+        const status = c.decision === 'resolved' ? '已有足够横向分辨率' : c.decision === 'refine' ? '建议复核' : '保留观察';
+        rows.push(`${kind} · L${c.layer} (${c.x_mm.toFixed(3)}, ${c.y_mm.toFixed(3)}) mm · 铜宽 ${c.width_mm.toFixed(3)} mm · 有效载流宽度 ${c.effective_width_mm.toFixed(3)} mm · ${status}`);
+      }
+    }
+    const pairs = r.geometry?.heated_trace_pairs;
+    if (pairs) rows.push(`热源下识别 ${pairs} 对近重合铜边，每对保留一个温度节点`);
+    for (const p of r.heated_sources ?? []) {
+      if (p.resin_W > 1e-9) rows.push(`${p.name} 设定注热 · 铜 ${p.copper_W.toFixed(4)} W · 基材 ${p.resin_W.toFixed(4)} W`);
+    }
+    const flow = r.heat_flow;
+    if (flow?.top_vias?.length || flow?.pad_W) {
+      const phase = flow.phase === 'steady' ? '稳态' : `加热结束 ${flow.sample_s} s`;
+      rows.push(`${phase} · 导热垫散热 ${flow.pad_W.toPrecision(4)} W`);
+      for (const v of flow.top_vias) {
+        rows.push(`过孔 (${v.x_mm.toFixed(2)}, ${v.y_mm.toFixed(2)}) mm · L${v.upper_layer} / L${v.upper_layer+1} 截面绝对换热 ${(v.max_absolute_W * 1000).toPrecision(4)} mW`);
+      }
+    }
     rows.push(`${r.mesh_reused ? '复用网格与准备' : '建网与初算'} ${r.build_s.toFixed(2)} s · 主求解 ${r.solve_s.toFixed(2)} s`, ...r.warnings);
     return rows.join('\n');
   }

@@ -577,6 +577,15 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
                 rw, rh, b64 = _render_hi_fill(src, k, b, max_dim=1024)
                 hi.append(dict(w=rw, h=rh, data=b64))
             info['hi_fill'] = hi
+            if artwork['gerber_layers']:
+                import json
+                from preview_copper import layers_for_preview
+                vectors = layers_for_preview(tuple(artwork['gerber_layers']), tuple(artwork['board_box_mm']),
+                                             (d.get('edge') or {}).get('text'),
+                                             json.dumps(d['drill'], sort_keys=True) if d.get('drill') else '',
+                                             d.get('pth'))
+                if vectors is not None:
+                    info['copper_vectors'], info['copper_domain'] = vectors
         try:
             info['stackup_templates'] = load_stackup_templates()['templates']
         except Exception:
@@ -1441,6 +1450,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         steady = factor(K, border).solve(Q)
 
     check(np.isfinite(steady).all(), '稳态求解失败，存在非有限温度')
+    flow_check = getattr(net, 'audit_heat_flow', None)
+    if flow_check is not None and run_mode == 'steady' and (not is_nl or converged):
+        flow_check(steady[:, 0], None)
     flows = None
     if d.get('packagePaths') and d['mode'] == 'load':
         # Each trial owns its results, including ampacity searches.
@@ -1898,6 +1910,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                         advance_segment(right-left,Q,steps,is_first_seg=True,seg_power_scale=1.)
                 else:
                     advance_segment(heat, Q, steps, is_first_seg=True, seg_power_scale=1.0)
+                if flow_check is not None:
+                    flow_check(x[:, 0], heat)
                 if not snap_targets:
                     arr_h, flux_h = extract_all_layers(x)
                     if arr_h is not None:

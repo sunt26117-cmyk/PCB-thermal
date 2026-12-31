@@ -118,6 +118,10 @@ class MixedPrimary(unittest.TestCase):
         d.update(runMode='pulse', heat=.2, cool=.2, steps=4, packages=dict(Q=[[2.,.05]]))
         result = self.solve(d)
         self.assertEqual(result['moment_times_s'], [None, .2, .4])
+        audit = result['mixed_mesh']['heat_flow']
+        self.assertEqual(audit['phase'], 'heat_end')
+        self.assertEqual(audit['sample_s'], .2)
+        self.assertEqual(result['auto_hybrid']['windows'][0]['heat_flow']['sample_s'], .2)
         self.assertGreater(result['transient_board_peak_C'], d['ambient'])
         self.assertLess(result['peak_ref_C'], d['ambient']+result['aux_steady'][0][0])
         self.assertAlmostEqual(result['t'][-1], .4)
@@ -187,6 +191,8 @@ class MixedPrimary(unittest.TestCase):
         self.assertAlmostEqual(drop.max(), R*8.*1000, delta=1.e-7)
         self.assertAlmostEqual(rep['sample_s'], .35)
         self.assertEqual(rep['copper_W'], 0.)
+        self.assertEqual(rep['current_sections']['checked'], 0)
+        self.assertEqual(result['mixed_mesh']['heat_flow']['sample_s'], .35)
         self.assertTrue(all(n['current_A'] == 0. for n in rep['networks']))
         for payload in rep['fields'].values():
             self.assertFalse(np.frombuffer(b64decode(payload), '<f4').any())

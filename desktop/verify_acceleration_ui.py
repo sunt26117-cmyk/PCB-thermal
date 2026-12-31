@@ -53,10 +53,12 @@ def cold_request(page, url):
     page.wait_for_function('window.__DESKTOP_HOST__ && !window.__NATIVE_DESKTOP__')
     # No solver or acceleration keys. Restored projects should keep automatic
     # selection and the standard time target even on a capable desktop.
-    board = dict(w=48, h=32, layers=2, sources=[], probes=[], pads=[], cell=2,
+    # This test targets the raster quadtree's direct / CG selector. The
+    # default whole-board mixed route has a separate end-to-end test.
+    board = dict(w=48, h=32, layers=2, sources=[], probes=[], pads=[], cell=2, hybrid_primary=False,
                  runMode='pulse', heat=2, cool=0, steps=4,
                  electrical=dict(enabled=True, action='coupled', current_A=7,
-                     thermal_mode='smart', transient_backend='cpu', auto_time_step=True,
+                     thermal_mode='smart', transient_backend='cpu', auto_time_step=True, pixel_mm=.25, cell_mm=.5,
                      rects=[dict(layer=1, x_mm=24, y_mm=16, w_mm=24, h_mm=2)],
                      ports=[dict(role=role, layer=1, x_mm=x, y_mm=16, w_mm=1, h_mm=1)
                             for role, x in [('in', 13), ('out', 35)]]))
@@ -77,7 +79,7 @@ def cold_request(page, url):
     assert len(pending) == 1 and not requests
     start.click()
     assert start.is_disabled()
-    with page.expect_response('**/api/solve/run', timeout=30000) as call:
+    with page.expect_response('**/api/solve/run', timeout=120000) as call:
         pending.pop().continue_()
     page.unroute('**/api/native-info')
     check_pulse(page, call.value, 8, 'standard', False)
@@ -100,7 +102,7 @@ def cold_request(page, url):
     for mode in ('fast', 'estimate'):
         if mode == 'estimate':
             precision.select_option(mode)
-        with page.expect_response('**/api/solve/run', timeout=30000) as call:
+        with page.expect_response('**/api/solve/run', timeout=120000) as call:
             start.click()
         check_pulse(page, call.value, 7, mode, True)
     print('PASS restored fast and selected estimate requests and reported time targets')

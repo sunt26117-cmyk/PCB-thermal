@@ -150,7 +150,7 @@ def _cut_values(domain, mesh, layers, ambient, cut_C, cut=None):
     return values
 
 
-def _via_links(board, mesh, copper, vias, walls=None):
+def _via_links(board, mesh, copper, vias, walls=None, monitor=None):
     """Parallel angular strips of a plated barrel, through contacting foils.
 
     Each strip skips antipads and conducts in series across the intervening
@@ -198,13 +198,34 @@ def _via_links(board, mesh, copper, vias, walls=None):
             g = kA[strip] / (depth[layer] - depth[other])
             row = np.zeros(board.layers)
             row[other], row[layer] = 1., -1.
-            links.append(sp.kron(row[None, :], sp.diags(np.sqrt(g)) @ trace[strip], format='csr'))
+            link = sp.kron(row[None, :], sp.diags(np.sqrt(g)) @ trace[strip], format='csr')
+            links.append(link)
+            if monitor is not None:
+                monitor.append((other, layer, np.flatnonzero(strip)//n, np.sqrt(g), link))
         last[hit] = layer
     missing = np.flatnonzero(~connected.reshape(-1, n).any(axis=1))
     if len(missing):
         raise ValueError(f'Via {missing[0]} has no resolved copper-to-copper rim contact')
     B = sp.vstack(links, format='csr')
     return B.T @ B
+
+
+def axial_heat(heat, temperature, count):
+    """Largest absolute heat transfer across any one depth of each barrel.
+
+    Sum strips at each cut before taking a maximum. A barrel that skips
+    antipads must not be counted repeatedly. Used only for mesh selection.
+    """
+    flow = np.zeros((heat.board.layers-1, count))
+    if not heat.barrel_strips:
+        return np.zeros(count)
+    t = np.asarray(temperature).ravel()
+    if heat.prolong is not None:
+        t = heat.prolong @ t
+    for i, j, ids, root_g, link in heat.barrel_strips:
+        watts = root_g * np.abs(link @ t)
+        flow[i:j] += np.bincount(ids, weights=watts, minlength=count)
+    return flow.max(axis=0, initial=0.)
 
 
 class _Packages:
@@ -251,6 +272,7 @@ class HeatNetwork:
         self.board, self.mesh, self.op = board, mesh, op
         self.fill, self.K, self.C, self.g = fill, K, C, g
         self.mean, self.integration_mesh = op.mean, mesh
+        self.barrel_strips, self.prolong = [], None
         self.cut_C = cut_C
         self._free = np.isnan(cut_C).ravel()
         self._offset = np.where(self._free, 0., cut_C.ravel()-board.ambient)
@@ -304,6 +326,8 @@ class HeatNetwork:
         self.integration_mesh = original
         self.mesh = macro
         p = sp.kron(sp.eye(self.board.layers), prolong, format='csr')
+        if self.barrel_strips:
+            self.prolong = p
         k = (p.T @ self.K @ p).tocsr()
         self.K = (k+k.T)*.5
         self.C = (prolong.T @ self.C.T).T.copy()
@@ -418,7 +442,7 @@ class HeatNetwork:
 def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient_C,
                origin=None, cut_C='ambient', vias=(), plating_um=25., triangulate=False, thickness_mm=None,
                levels=None, walls=None, board_template=None, layer_k=None, contacts=(), interfaces=(), backend=None,
-               full_board=False):
+               full_board=False, detail=None, monitor_vias=False):
     """Build a thermal patch from the board region and one copper geometry per layer.
 
     Supply L foil thicknesses and L-1 dielectric gaps. Use thickness_mm
@@ -440,7 +464,8 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
             or not np.isfinite(np.r_[foil, gap, h, ambient_C, plating_um]).all()
             or np.any(foil <= 0) or np.any(gap <= 0) or h < 0 or plating_um <= 0):
         raise ValueError('Invalid thermal stack or boundary conditions')
-    mesh = build_mesh(domain, pitch, interfaces=(*copper, *interfaces), origin=origin, levels=levels)
+    mesh = build_mesh(domain, pitch, interfaces=(*copper, *interfaces), origin=origin,
+                      levels=levels, detail=detail)
     if backend is None:
         _check_budget(layers * len(mesh.xy))
     else:
@@ -553,10 +578,12 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         n = len(mesh.xy)
         K += sp.diags([-vertical.ravel(), -vertical.ravel()], [-n, n])
     K += sp.diags(diagonal.ravel())
+    monitor = [] if monitor_vias else None
     if len(vias):
-        K += _via_links(board, mesh, copper, vias, walls)
+        K += _via_links(board, mesh, copper, vias, walls, monitor)
     fixed = _cut_values(domain, mesh, layers, ambient_C, cut_C, cut)
     heat = HeatNetwork(board, mesh, op, fill, K, C, g, fixed)
     heat.face_g, heat.pad_g, heat.side_g = face_g, pad_g, side_g
+    heat.barrel_strips = monitor or []
     heat.backend = backend
     return heat

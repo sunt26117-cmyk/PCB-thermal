@@ -42,7 +42,12 @@ def measure(electric, method, mesh=None):
         row.update({key: mixed[key] for key in (
             'pitch_mm', 'thermal_xy_tri', 'thermal_xy_quad', 'thermal_nodes', 'build_s',
             'solve_s', 'geometry', 'backend', 'feedback', 'capacity_J_K', 'vias', 'mesh_reused')})
+        for key in ('initial_build_s', 'predictor_s', 'rebuild_s', 'feedback_rebuilt',
+                    'cached_circuit_s', 'cached_factor_estimated_bytes', 'thermal', 'warnings'):
+            if key in mixed:
+                row[key] = mixed[key]
         window = result['auto_hybrid']['windows'][0]
+        row.update(peak_xy_mm=window['peak_xy_mm'], peak_layer=window['peak_layer'])
         if mesh:
             arrays = {'heat_'+k: np.asarray(v) for k,v in window['thermal'].items()}
             if electric:

@@ -371,6 +371,7 @@ class _Network:
         self.static_row = None
         self.wall_loss = np.zeros_like(wall.r0)
         self.voltage = self.source_V = self.density = self.power = None
+        self.foil_loss = self.foil_rho = self.amps = None
         self.branches = int(sum(len(block)*math.comb(block.shape[1], 2)
                                 for block in (self.mesh.tri, self.mesh.quad)) + len(a))
 
@@ -426,6 +427,9 @@ class _Network:
         foil_loss = self.op.energy(self.voltage, self.foil/rho)
         require(np.all(foil_loss >= -1.e-15), '电网格局部焦耳功率无效')
         foil_loss = np.maximum(foil_loss, 0.)
+        # Keep the accepted element law and foil watts separate from the
+        # subsequent redistribution of barrel power for section diagnostics.
+        self.foil_loss, self.foil_rho, self.amps = foil_loss, rho, amps
         self.density = 1.e-3*np.sqrt(foil_loss/(rho*self.foil*self.op.areas))
         self.power = foil_loss + via.deposit(load)
         watts = float(foil_loss.sum()+wall_loss.sum())
@@ -520,7 +524,8 @@ class MixedDC:
         solve replaces the solution arrays and never edits them in place.
         Backend factors are caches, revalidated against every new matrix.
         """
-        fields = ('wall_loss', 'voltage', 'source_V', 'density', 'power', 'fixed', 'static_row')
+        fields = ('wall_loss', 'voltage', 'source_V', 'density', 'power', 'fixed', 'static_row',
+                  'foil_loss', 'foil_rho', 'amps')
         saved = [[getattr(m, key) for key in fields] for m in self.members]
         vias = self.vias
 

@@ -102,8 +102,21 @@ def _build(d):
         tree = s.STRtree(pieces)
         starts.append(len(parts))
         trees.append(tree)
+        # A complete drilled ring on one island already proves a positive
+        # contact there. Bounds are only an index: require exact topological
+        # equality. A partial arc, tangent or slot takes the original overlay.
+        complete = {}
+        if len(holes) >= 16:
+            for j, piece in enumerate(pieces):
+                for ring in piece.interiors:
+                    complete[ring.bounds] = (j, ring)
         for i, (hole, disc) in enumerate(zip(holes, discs)):
             if hole.plated:
+                hit = complete.get(disc.bounds)
+                if (hit and not hole.is_slot and disc.exterior.length > 1e-6
+                        and hit[1].equals(disc.exterior)):
+                    rims[i].append(len(parts)+hit[0])
+                    continue
                 for j in tree.query(disc):
                     # Require a positive contact arc. A tangent point is not a via.
                     contact = pieces[j].intersection(disc.exterior)
@@ -218,7 +231,13 @@ def _build(d):
     # Keep the spatial index in file coordinates, including unnamed islands.
     indexes = [(tree, [by_group.get(root(starts[k]+j)) for j in range(len(tree.geometries))])
                for k,tree in enumerate(trees)]
+    # Physical component IDs are also needed to guard driven copper during
+    # meshing. Unlike optional net labels, these include unnamed islands.
+    island_groups = [[root(start+j) for j in range(len(tree.geometries))]
+                     for start, tree in zip(starts, trees)]
     return dict(_domain=translate(domain,-x0,-y0), _indexes=indexes, _drill_owners=owners,
+                _island_groups=island_groups,
+                _drill_groups={i:root(ids[0]) for i,ids in rims.items() if ids},
                 _declared_part_pins=declared, _drill_index=drill_tree,
                 _drill_layers={i: {level[j] for j in ids} for i,ids in rims.items()},
                 _slot_rims=[(owners[i],translate(discs[i].exterior,-x0,-y0),h.diameter)

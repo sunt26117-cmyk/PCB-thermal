@@ -104,6 +104,10 @@ def sampling(mesh, xy_mm):
         idx = tree.nearest(points)
     if np.any(s.distance(tree.geometries[idx], points) > 1.e-8):
         raise ValueError("Probe outside the local domain")
+    return _interpolate(mesh, xy, idx)
+
+
+def _interpolate(mesh, xy, idx):
     out = sp.csr_matrix((len(xy), len(mesh.xy)))
     for tri in (True, False):
         i = np.flatnonzero((idx < len(mesh.tri)) == tri)
@@ -120,3 +124,51 @@ def sampling(mesh, xy_mm):
         out += sp.csr_matrix((weights.ravel(), (np.repeat(i, nodes.shape[1]), nodes.ravel())),
                              shape=out.shape)
     return out
+
+
+def display_sampling(mesh, xy, active, nx, ny, width, height):
+    """Sample pixel centres in element batches, using the original FE basis.
+
+    A display grid has known strides. Visiting only pixels in each element's
+    bounding box avoids a second large GEOS point overlay after meshing.
+    Clipped board edges and pixels relocated onto a drill use exact sampling.
+    """
+    step = np.array([width/nx, height/ny])
+    ids = np.full(nx*ny, -1, dtype=np.int32)
+    for cells, offset in ((mesh.tri, 0), (mesh.quad, len(mesh.tri))):
+        if not len(cells):
+            continue
+        corners = mesh.xy[cells]
+        lo = np.maximum(np.ceil(corners.min(axis=1)/step-.5), 0).astype(int)
+        hi = np.minimum(np.floor(corners.max(axis=1)/step-.5), [nx-1,ny-1]).astype(int)
+        sizes = np.maximum(hi-lo+1, 0)
+        count = sizes.prod(axis=1)
+        end = count.cumsum()
+        if end[-1] > 32*len(xy):
+            return sampling(mesh, xy[active])
+        # Even a very long, thin cell cannot inflate a batch beyond this limit.
+        for start in range(0, end[-1], 65536):
+            pos = np.arange(start, min(end[-1], start+65536))
+            face = np.searchsorted(end, pos, side='right')
+            y, x = np.divmod(pos+count[face]-end[face], sizes[face,0])
+            pixel = (y+lo[face,1])*nx + x+lo[face,0]
+            if cells.shape[1] == 3:
+                a, b, c = corners[face].transpose(1,0,2)
+                u, v, p = b-a, c-a, xy[pixel]-a
+                det = u[:,0]*v[:,1] - v[:,0]*u[:,1]
+                w = u[:,0]*p[:,1] - u[:,1]*p[:,0]
+                z = p[:,0]*v[:,1] - p[:,1]*v[:,0]
+                ok = (w >= 0) & (z >= 0) & (w+z <= det)
+                pixel, face = pixel[ok], face[ok]
+            ids[pixel] = offset+face
+    chosen = ids[active]
+    missing = chosen < 0
+    if missing.any():
+        pts = xy[active][missing]
+        from .hybrid_mesh import element_geometry
+        tree = s.STRtree(element_geometry(mesh))
+        idx = tree.nearest(s.points(pts))
+        if np.any(s.distance(tree.geometries[idx], s.points(pts)) > 1.e-8):
+            raise ValueError("Display sample outside the local domain")
+        chosen[missing] = idx
+    return _interpolate(mesh, xy[active], chosen)
