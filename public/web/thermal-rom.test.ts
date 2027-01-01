@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildElectricalPayload, configureCoupledRun } from './electrical-utils.js';
+import { buildElectricalCsv, buildElectricalPayload, configureElectricalRun, reportableAmpacity } from './electrical-utils.js';
 import { automaticHybridRequest } from './hybrid-patch.js';
 import { effectiveSolverProject } from './solver-choice.js';
+import { projectSummary } from './project-library.js';
 import { StateStore } from './state.js';
 import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
 
@@ -78,7 +79,7 @@ test('coupled opt-in survives a saved project and only reaches the submitted CPU
     const effective = effectiveSolverProject(project, caps);
     const electrical = { ...buildElectricalPayload(effective, action), ...runtime };
     assert.ok(!Object.hasOwn(electrical, 'thermal_rom')); // Preview/probe stage
-    configureCoupledRun(project, electrical, native, archive);
+    configureElectricalRun(project, electrical, native, archive);
     return { electrical, ...automaticHybridRequest(project, electrical, native) };
   };
   assert.equal(submit(p).electrical.thermal_rom, undefined);
@@ -143,4 +144,76 @@ test('coupled diagnostics distinguish first full-order training, cached solves a
   const fallback = thermalRomDiagnostics({ ...trained, status: 'fallback', reason });
   assert.equal(fallback[0], '已回退至全阶求解');
   assert.ok(fallback.includes(reason));
+});
+
+test('ampacity uses the shared saved CPU ROM independently of the existing response model', () => {
+  const store = new StateStore();
+  const p = store.state.project;
+  Object.assign(p.electrical, { enabled: true, action: 'ampacity', current_A: 12, transient_backend: 'cpu',
+    solver_policy: 'manual', ports: [5, 25].map((x, i) =>
+      ({ role: i ? 'out' : 'in', layer: 1, x_mm: x, y_mm: 5, w_mm: 2, h_mm: 2 })) });
+  const submit = (project, native = true) => {
+    const electrical = buildElectricalPayload(project, 'ampacity');
+    assert.ok(!Object.hasOwn(electrical, 'thermal_rom'));
+    configureElectricalRun(project, electrical, native);
+    return { electrical, ...automaticHybridRequest(project, electrical, native) };
+  };
+  assert.equal(submit(p).electrical.thermal_rom, undefined);
+  p.electrical.thermal_rom.enabled = true;
+  store.loadProject(JSON.parse(store.serializeProject()));
+  const saved = store.state.project;
+  assert.equal(saved.thermal_rom.enabled, false);
+  function run(el = {}, project = {}) {
+    return submit({ ...saved, ...project, electrical: { ...saved.electrical, ...el } });
+  }
+  for (const runMode of ['pulse', 'steady']) {
+    for (const thermal_mode of ['legacy', 'board', 'full_fine', 'smart']) {
+      for (const response_model of [true, false]) {
+        const body = run({ thermal_mode, search: { response_model } }, { runMode });
+        assert.ok(!Object.hasOwn(body, 'thermal_rom'));
+        assert.deepEqual(body.electrical.thermal_rom, { enabled: true });
+        assert.equal(body.electrical.search.response_model === true, response_model);
+        assert.equal(body.hybrid_primary === true, thermal_mode === 'smart');
+      }
+    }
+  }
+  assert.equal(submit(saved, false).electrical.thermal_rom, undefined);
+  for (const body of [
+    run({ transient_backend: 'gpu' }), run({ transient_backend: 'auto' }),
+    run({ thermal_mode: 'smart' }, { hybrid_primary: false }),
+    run({ thermal_mode: 'smart' }, { mixed_backend: 'amgx' }),
+    run({ thermal_mode: 'legacy' }, { submodel: { enabled: true } }),
+    run({ thermal_mode: 'region', region_mm: [5, 5, 2, 2] }),
+    run({}, { nonlinear: { enabled: true, copperK: { enabled: true } } }),
+    run({}, { nonlinear: { enabled: true, autoNaturalConv: true } }),
+    run({}, { nonlinear: { enabled: true, convectionInputMode: 'conv_only', radiation: { enabled: true } } }),
+  ]) assert.equal(body.electrical.thermal_rom, undefined);
+});
+
+test('ROM ampacity only publishes an allowable current after full checks of both bounds', () => {
+  const amp = { status: 'bracketed', allowable_A: 11, lower_A: 11, upper_A: 11.1, fixed_ratio: true,
+    networks: [{ name: 'VIN', rated_A: 20, ratio: 2, lower_A: 22, upper_A: 22.2, allowable_A: 22 }],
+    trials: [{ current_A: 11, method: 'full' }, { current_A: 11.05, method: 'reduced' }] };
+  const report = { kind: 'ampacity', active: true, status: 'hit', rank: 4, operator_nodes: 200,
+    full_trials: 3, reduced_trials: 8, full_solves: 10, reduced_solves: 80, max_relative_residual: 3e-7,
+    rejected: 2, build_s: .1, solve_s: .5, cache: 'memory', verified_bounds: true };
+  assert.equal(reportableAmpacity(amp), true); // Saved full-order result.
+  for (const verified_bounds of [false, true]) {
+    const bounds = { ...amp, thermal_rom: { ...report, verified_bounds } };
+    const data = { ampacity: bounds };
+    assert.equal(reportableAmpacity(bounds), verified_bounds);
+    assert.equal(projectSummary({ savedElectrical: { data } }).allowableA, verified_bounds ? 11 : undefined);
+    const csv = buildElectricalCsv(data);
+    const networkRow = csv.split('\r\n').find(row => row.startsWith('"network","VIN"'));
+    assert.equal(networkRow?.split(',').at(-1), verified_bounds ? '22' : '');
+    assert.match(csv, /"max_drop_mV","status","method"/);
+    const details = thermalRomDiagnostics(bounds.thermal_rom).join(' ');
+    assert.ok(details.includes(verified_bounds ? '下界通过，上界越限' : '尚无全阶复核通过的双侧区间'));
+    for (const term of ['已复用', '全阶试算 3 次', '降阶试算 8 次', '预测未通过校验 2 次', '最大相对残差 3e-7'])
+      assert.ok(details.includes(term));
+  }
+  assert.equal(reportableAmpacity({ ...amp, status: 'undetermined', thermal_rom: report }), false);
+  const fallback = { ...report, active: false, status: 'fallback', reason: '残差过大', reduced_solves: 0 };
+  assert.equal(reportableAmpacity({ ...amp, thermal_rom: fallback }), true);
+  assert.ok(thermalRomDiagnostics(fallback).includes('残差过大'));
 });

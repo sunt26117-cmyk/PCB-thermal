@@ -1442,6 +1442,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv,
                                            accept_candidate=hasattr(net, 'mixed_backend'))
         if coupled is not None and run_mode == 'pulse':
+            coupled.steady_converged = bool(pic_res['converged'])
             context.pop('thermal_lu', None)
         steady = pic_res['theta']
         if adaptive:

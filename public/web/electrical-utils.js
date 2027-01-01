@@ -696,10 +696,18 @@ export function configureMeshReview(project, electrical, native, saveStageData =
   return true;
 }
 
+// Legacy full-order searches predate ROM metadata. When supplied, the
+// solver's final two-sided verification is required before publishing an ampere limit.
+export function reportableAmpacity(amp) {
+  return amp?.status === 'bracketed' && Number.isFinite(amp.allowable_A)
+    && (!amp.thermal_rom || amp.thermal_rom.verified_bounds === true);
+}
+
 // Use the actual CPU and mesh settings after applying solver policy. Source
 // P(T) and electrical resistivity can change loads on a fixed thermal matrix.
-export function coupledRomEligible(project, electrical, native) {
-  if (!native || !project.electrical?.enabled || electrical?.action !== 'coupled'
+export function electricalRomEligible(project, electrical, native) {
+  if (!native || !project.electrical?.enabled || !['coupled', 'ampacity'].includes(electrical?.action)
+      || (electrical.action === 'ampacity' && project.electrical.action !== 'ampacity')
       || (project.electrical.solver_policy !== 'auto_fast' && project.electrical.transient_backend === 'gpu')
       || electrical.transient_backend !== 'cpu' || electrical.auto_cudss
       || !['steady', 'pulse'].includes(project.runMode) || project.ecu?.enabled
@@ -712,14 +720,14 @@ export function coupledRomEligible(project, electrical, native) {
     && (project.environment?.mode ?? 'bare') === 'bare' && !Object.keys(project.packagePaths || {}).length
     && !project.heatsinkBlocks?.some(block => block.dynamic)
     && !electrical.save_stage_data && !electrical.via_history_indices?.length
-    && !(project.runMode === 'pulse' && electrical.auto_time_step && electrical.reject_over_target);
+    && !(electrical.action === 'coupled' && project.runMode === 'pulse' && electrical.auto_time_step && electrical.reject_over_target);
 }
 
 // Apply run-only options after port validation, backend selection, and any
 // requested per-via recording. Mesh previews and recommendation probes skip this.
-export function configureCoupledRun(project, electrical, native, saveStageData = false) {
+export function configureElectricalRun(project, electrical, native, saveStageData = false) {
   const review = configureMeshReview(project, electrical, native, saveStageData);
-  if (project.electrical?.thermal_rom?.enabled === true && coupledRomEligible(project, electrical, native)) {
+  if (project.electrical?.thermal_rom?.enabled === true && electricalRomEligible(project, electrical, native)) {
     electrical.thermal_rom = { enabled: true };
   }
   return review;
@@ -1059,13 +1067,18 @@ export function buildElectricalCsv(electrical) {
   }
   if (amp?.fixed_ratio) {
     rows.push(['[FixedRatioAmpacity]', 'name', 'rated_A', 'ratio', 'lower_A', 'upper_A', 'allowable_A']);
-    for (const n of rails) rows.push(['network', n.name, n.rated_A, n.ratio, n.lower_A, n.upper_A, n.allowable_A]);
+    const reportAllowed = !amp.thermal_rom || reportableAmpacity(amp);
+    for (const n of rails) rows.push(['network', n.name, n.rated_A, n.ratio, n.lower_A, n.upper_A,
+      reportAllowed ? n.allowable_A : null]);
     rows.push([]);
   }
   if (amp && Array.isArray(amp.trials) && amp.trials.length > 0) {
-    rows.push(['[AmpacityTrials]', 'current_A', 'resolved', 'exceeded', 'peak_C', 'limit_C', 'max_drop_mV', 'status']);
+    const hasMethod = amp.trials.some(t => t.method === 'full' || t.method === 'reduced');
+    rows.push(['[AmpacityTrials]', 'current_A', 'resolved', 'exceeded', 'peak_C', 'limit_C', 'max_drop_mV', 'status',
+      ...(hasMethod ? ['method'] : [])]);
     for (const t of amp.trials) {
-      rows.push(['trial', t.current_A, t.resolved, t.exceeded, t.peak_C, t.limit_C, t.max_drop_mV, t.status]);
+      rows.push(['trial', t.current_A, t.resolved, t.exceeded, t.peak_C, t.limit_C, t.max_drop_mV, t.status,
+        ...(hasMethod ? [t.method] : [])]);
     }
     rows.push([]);
   }

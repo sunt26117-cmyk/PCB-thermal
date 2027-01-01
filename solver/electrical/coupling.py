@@ -372,7 +372,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
     dc_data = d if _verification is None else _verification.dc_input(d)
     problem, notes = engine.board(dc_data, artwork=artwork)
     setup_key = cached_setup = None
-    if (action == 'coupled' and not probe and _verification is None
+    if (action in ('coupled', 'ampacity') and not probe and _verification is None
             and mode in ('board', 'full_fine') and isinstance(cfg.get('thermal_rom'), dict)
             and cfg['thermal_rom'].get('enabled') is True):
         import thermal_rom_cache
@@ -674,7 +674,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         allow_response = not (d.get('sources') or d.get('packages') or
                               d.get('packagePaths') or cfg.get('tj_limits_C'))
         bounds = search(evaluate, cfg.get('search') or {}, rated, circuit=circuit,
-                        allow_response=allow_response)
+                        allow_response=allow_response, project=d, net=ctx['net'])
         result = dict(ampacity=bounds, thermal_cell_mm=spacing, thermal_mesh=mesh_mode,
                       performance=diagnostics())
         attach_mesh(result)

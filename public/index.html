@@ -1091,8 +1091,8 @@
                   </select>
                 </label>
                 <div id="elThermalRomPanel" hidden>
-                  <label class="check-label"><input id="elThermalRom" type="checkbox" aria-describedby="elThermalRomHint"> 复用电热耦合降阶模型（实验）</label>
-                  <p id="elThermalRomHint" class="note-hint">首次由全阶计算训练模型。相同热网络再次计算时，可在更新铜耗和器件功耗后尝试降阶求解。残差或资源检查未通过时回退全阶，详见「求解诊断」。</p>
+                  <label class="check-label"><input id="elThermalRom" type="checkbox" aria-describedby="elThermalRomHint"> 复用电热降阶模型（实验）</label>
+                  <p id="elThermalRomHint" class="note-hint">首次由全阶计算训练模型。相同热网络再次计算时，可在更新铜耗和器件功耗后尝试降阶求解。残差或资源检查未通过时回退全阶。<span id="elAmpRomHint" hidden>载流反推仅在中间试算使用降阶模型，允许电流须经全阶复核下界通过、上界越限。</span></p>
                 </div>
                 <div class="el-solver-actions">
                   <button id="elSolverProbe" type="button" class="btn btn-xs">初算并推荐</button>

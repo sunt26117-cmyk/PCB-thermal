@@ -101,7 +101,7 @@ import {
   netCoarsenResultLabel,
   highLossCandidate,
   highLossResultLabel,
-  configureCoupledRun, coupledRomEligible, standaloneElectricalView,
+  configureElectricalRun, electricalRomEligible, reportableAmpacity, standaloneElectricalView,
   bindStageArchiveOption,
   renderStageArchive,
   decodeElectricalMaps,
@@ -1564,6 +1564,7 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     };
     await waitForSolveEngine(checkPending);
     if (coldStart) elPayload = buildElectricalPayload(p, action, portsOverride, selectedIndex);
+    if (action === 'ampacity') configureElectricalRun(p, elPayload, window.__NATIVE_DESKTOP__);
     const payload = buildSolverPayload({
       electrical: elPayload,
       ...automaticHybridRequest(p, elPayload, window.__NATIVE_DESKTOP__),
@@ -1634,13 +1635,16 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
       renderAllViews();
       const amp = elRes.ampacity || {};
       const statusTxt =
-        amp.status === 'bracketed' && amp.allowable_A != null
+        reportableAmpacity(amp)
           ? amp.fixed_ratio
             ? `固定比例 · 首路允许标称电流 ${Number(amp.allowable_A)} A（区间 [${Number(amp.lower_A)}, ${Number(amp.upper_A)}] A）`
             : `允许电流 ≈ ${Number(amp.allowable_A).toFixed(2)} A（区间 [${Number(amp.lower_A).toFixed(2)}, ${Number(amp.upper_A).toFixed(2)}] A）`
+          : amp.status === 'bracketed' && amp.thermal_rom && amp.thermal_rom.verified_bounds !== true
+          ? '上下界尚未完成全阶复核，暂无允许电流'
           : `状态：${amp.status || 'undetermined'}${amp.reason ? `（${amp.reason}）` : ''}，不报告单一允许电流`;
       const response = amp.response_model;
-      const method = response?.eligible ? ` · 预测 ${response.proposals.length} 次，已收敛 ${response.verified_trials}/${response.attempted_trials} 次`
+      const method = response?.fallback_reason === 'ampacity_rom' ? ' · 已使用降阶模型选择试算电流'
+        : response?.eligible ? ` · 预测 ${response.proposals.length} 次，已收敛 ${response.verified_trials}/${response.attempted_trials} 次`
         : response ? ' · 已使用原搜索' : '';
       $('workOutcome').textContent = `载流反推完成 · ${statusTxt}${method}`;
       playSolveSound('success');
@@ -1729,7 +1733,7 @@ async function runSimulation() {
     await waitForSolveEngine(() => checkPendingSolve(jobId, p, revision));
     // Early validation above sees no desktop capabilities during startup.
     if (coldStart && useElectricalCoupled) elPayload = coupledElectricalPayload(p);
-    const reviewMesh = configureCoupledRun(p, elPayload, window.__NATIVE_DESKTOP__, stageArchiveOption.selected());
+    const reviewMesh = configureElectricalRun(p, elPayload, window.__NATIVE_DESKTOP__, stageArchiveOption.selected());
     if (reviewMesh && elPayload.pause_after_mesh && (!window.resumeDesktopMesh || !window.readDesktopStatus)) {
       throw Error('当前桌面引擎无法暂停检查网格，请勾选「网格生成后自动继续」。');
     }
@@ -2335,7 +2339,7 @@ function startMeshReview(wp, project, electrical) {
     if (wp.reviewAction !== 'coupled') return true;
     try {
       const rebuilt = coupledElectricalPayload(project);
-      configureCoupledRun(project, rebuilt, true, stageArchiveOption.selected());
+      configureElectricalRun(project, rebuilt, true, stageArchiveOption.selected());
       return JSON.stringify(rebuilt) === request;
     } catch { return false; }
   };
@@ -2461,12 +2465,13 @@ function syncSolverRecommendation() {
   $('chkThermalRom').disabled = busy || !romAvailable;
   const el = project.electrical;
   const effective = effectiveSolverProject(project, window.__SOLVER_CAPS__).electrical;
-  const mixedExtras = effective?.thermal_mode === 'smart' && (stageArchiveOption?.selected()
+  const mixedExtras = effective?.action === 'coupled' && effective.thermal_mode === 'smart' && (stageArchiveOption?.selected()
     || (project.runMode === 'pulse' && $('viaHistoryIds').value.trim()));
-  const coupledAvailable = !mixedExtras && coupledRomEligible(project, effective, window.__NATIVE_DESKTOP__);
-  $('elThermalRomPanel').hidden = !coupledAvailable;
-  $('elThermalRom').disabled = busy || !coupledAvailable;
-  $('elThermalRom').checked = coupledAvailable && el?.thermal_rom?.enabled === true;
+  const electricalRomAvailable = !mixedExtras && electricalRomEligible(project, effective, window.__NATIVE_DESKTOP__);
+  $('elAmpRomHint').hidden = el?.action !== 'ampacity';
+  $('elThermalRomPanel').hidden = !electricalRomAvailable;
+  $('elThermalRom').disabled = busy || !electricalRomAvailable;
+  $('elThermalRom').checked = electricalRomAvailable && el?.thermal_rom?.enabled === true;
   const policyAvailable = window.__NATIVE_DESKTOP__ && supportsSolverPolicy(project);
   const automatic = policyAvailable && el.solver_policy === 'auto_fast';
   $('elSolverPolicyRow').hidden = !policyAvailable;
@@ -4224,7 +4229,7 @@ function renderKpiStrip() {
     $('kpiTotalP').textContent = Number.isFinite(watts) ? `${watts.toFixed(standalone ? 4 : 2)} W` : '—';
     $('kpiTotalP').title = standalone && rt.action === 'dc' ? '当前冷态直流铜耗' : '';
     const amp = rt.data?.ampacity;
-    const current = amp?.status === 'bracketed' && Number.isFinite(amp.allowable_A)
+    const current = reportableAmpacity(amp)
       ? ` · ${amp.fixed_ratio ? '首路 ' : ''}${amp.allowable_A.toFixed(2)} A` : '';
     const label = rt.action === 'dc' ? '冷态直流' : `载流反推${current}`;
     $('kpiStatus').textContent = standalone ? label + (rt.stale ? ' · 已过期' : '') : '待仿真';
@@ -5098,8 +5103,10 @@ function renderElectricalResults() {
   let ampHtml = '';
   const amp = el.ampacity;
   if (amp && typeof amp === 'object') {
-    const isBracketed = amp.status === 'bracketed' && amp.allowable_A != null;
+    const isBracketed = reportableAmpacity(amp);
     const ampBannerCls = isBracketed ? 'info' : 'warn';
+    const boundsNote = amp.thermal_rom && amp.thermal_rom.verified_bounds !== true
+      ? '上下界尚未完成全阶复核' : '未形成有效包围区间';
     const elCfg = st.project.electrical || {};
     const condParts = [
       st.project.runMode ? `工况 ${st.project.runMode}` : null,
@@ -5114,6 +5121,8 @@ function renderElectricalResults() {
       ({ shared: '等电位自动分流', split: '指定出口份额' })[elCfg.return_mode],
     ].filter(Boolean);
     const trials = Array.isArray(amp.trials) ? amp.trials : [];
+    const romLines = thermalRomDiagnostics(amp.thermal_rom);
+    const showMethod = trials.some(t => t.method === 'full' || t.method === 'reduced');
     const hasTables = trials.some(t => t.table_feedback);
     const tableWarning = trials.some(t => Object.values(t.table_feedback || {}).some(row => row.clamped)
       || t.power_warnings?.length);
@@ -5129,22 +5138,25 @@ function renderElectricalResults() {
             ? `<strong>首路安全下界 ${Number(amp.lower_A)} A · 超限上界 ${Number(amp.upper_A)} A</strong>`
             : isBracketed
             ? `<strong>载流能力已收敛 (bracketed)：允许电流 ${Number(amp.allowable_A).toFixed(2)} A</strong> · 安全下界 ${Number(amp.lower_A).toFixed(2)} A · 超限上界 ${Number(amp.upper_A).toFixed(2)} A${amp.margin_A != null ? ` · 当前裕量 ${Number(amp.margin_A) >= 0 ? '+' : ''}${Number(amp.margin_A).toFixed(2)} A` : ''}`
-            : `<strong>载流反推状态：${escapeHtml(amp.status || 'undetermined')}（未形成有效包围区间，不报告单一允许电流）</strong> · 下界 ${amp.lower_A != null ? Number(amp.lower_A).toFixed(2) + ' A' : '—'} · 上界 ${amp.upper_A != null ? Number(amp.upper_A).toFixed(2) + ' A' : '—'}`
+            : `<strong>载流反推状态：${escapeHtml(amp.status || 'undetermined')}（${boundsNote}，不报告单一允许电流）</strong> · 下界 ${amp.lower_A != null ? Number(amp.lower_A).toFixed(2) + ' A' : '—'} · 上界 ${amp.upper_A != null ? Number(amp.upper_A).toFixed(2) + ' A' : '—'}`
         }
         ${amp.reason ? `<div style="margin-top:2px;">说明：${escapeHtml(amp.reason)}</div>` : ''}
         ${condParts.length ? `<div style="margin-top:2px;opacity:0.9;">适用条件：${escapeHtml(condParts.join(' · '))}</div>` : ''}
       </div>
+      ${romLines.length ? `<div class="sub-box"><div class="sub-box-title">载流反推降阶模型 · ${escapeHtml(romLines[0])}</div>
+        <div class="mono">${romLines.slice(1).map(escapeHtml).join('<br>')}</div></div>` : ''}
       ${
         trials.length
           ? `<div class="mini-table-wrap" style="max-height:115px;">
               <table class="mini-table">
-                <thead><tr><th>#</th><th>试算 I (A)</th><th>峰值 (°C)</th><th>限值 (°C)</th><th>压降 (mV)</th>${hasTables ? '<th>稳态参考查表功耗 (W)</th>' : ''}<th>是否越限</th><th>状态</th></tr></thead>
+                <thead><tr><th>#</th><th>试算 I (A)</th>${showMethod ? '<th>热求解</th>' : ''}<th>峰值 (°C)</th><th>限值 (°C)</th><th>压降 (mV)</th>${hasTables ? '<th>稳态参考查表功耗 (W)</th>' : ''}<th>是否越限</th><th>状态</th></tr></thead>
                 <tbody>
                   ${trials
                     .map(
                       (t, i) => `<tr>
                         <td class="mono">${i + 1}</td>
                         <td class="mono">${amp.fixed_ratio ? Number(t.current_A) : Number(t.current_A).toFixed(2)}</td>
+                        ${showMethod ? `<td>${t.method === 'full' ? '全阶' : t.method === 'reduced' ? '降阶' : '—'}</td>` : ''}
                         <td class="mono">${t.peak_C != null ? Number(t.peak_C).toFixed(2) : '—'}</td>
                         <td class="mono">${t.limit_C != null ? Number(t.limit_C).toFixed(1) : '—'}</td>
                         <td class="mono">${t.max_drop_mV != null ? Number(t.max_drop_mV).toFixed(2) : '—'}</td>

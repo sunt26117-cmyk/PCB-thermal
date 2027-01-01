@@ -34,7 +34,7 @@ def _predict(trials, drop_limit):
     return min(estimates)
 
 
-def search(evaluate, settings, rated, circuit=None, *, allow_response=False):
+def search(evaluate, settings, rated, circuit=None, *, allow_response=False, project=None, net=None):
     ceiling = number(settings.get('max_A', max(10., rated*4)), .001, 1e6, '搜索电流上界')
     joint = hasattr(circuit, 'rated_currents')
     if joint:
@@ -52,11 +52,17 @@ def search(evaluate, settings, rated, circuit=None, *, allow_response=False):
     predictions = []
     pending = []
     drop_limit = getattr(circuit, 'cfg', {}).get('drop_limit_mV')
-    if model and drop_limit is not None:
+    option = (project or {}).get('electrical', {}).get('thermal_rom')
+    accelerator = None
+    if isinstance(option, dict) and option.get('enabled') is True:
+        from ampacity_rom import Search
+        accelerator = Search(project, net, budget)
+    if (model or accelerator) and drop_limit is not None:
         drop_limit = number(drop_limit, 0, 1e12, '压降上限')
 
     def result(status, reason):
-        failing = next((t for t in trials if t['current_A'] == hi and t['resolved']), {})
+        failing = next((t for t in reversed(trials) if t['current_A'] == hi and t['resolved']
+                        and t.get('method', 'full') == 'full'), {})
         bounds = dict(status=status, reason=reason, trials=trials, lower_A=lo, upper_A=hi,
                     first_exceeded=failing.get('first_exceeded'),
                     allowable_A=lo if status == 'bracketed' else None,
@@ -64,7 +70,8 @@ def search(evaluate, settings, rated, circuit=None, *, allow_response=False):
         if requested:
             bounds['response_model'] = dict(eligible=bool(allow_response), proposals=predictions,
                                             attempted_trials=len(trials), fallback_reason=fallback_reason,
-                                            verified_trials=sum(bool(t['resolved']) for t in trials))
+                                            verified_trials=sum(bool(t['resolved']) for t in trials
+                                                                if t.get('method', 'full') == 'full'))
         if joint:
             bounds.update(fixed_ratio=True, networks=[])
             for name, amps, c in zip(circuit.names, circuit.rated_currents, circuit.members):
@@ -73,7 +80,16 @@ def search(evaluate, settings, rated, circuit=None, *, allow_response=False):
                 for key in ('lower_A', 'upper_A', 'allowable_A'):
                     row[key] = None if bounds[key] is None else bounds[key]/rated*amps
                 bounds['networks'].append(row)
+        if accelerator:
+            accelerator.finish(bounds)
         return bounds
+
+    if accelerator and accelerator.enabled:
+        # Both methods propose unverified currents. Only one may schedule trials.
+        if requested:
+            fallback_reason = 'ampacity_rom'
+        status, reason, lo, hi = accelerator.run(evaluate, trials, ceiling, tolerance, rated, drop_limit)
+        return result(status, reason)
 
     current = 0.
     suspect = None

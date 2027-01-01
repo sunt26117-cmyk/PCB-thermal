@@ -1,6 +1,7 @@
 // The catalogue stores editable metadata separately from the portable workbench
 // document. Never take a database id or revision from a JSON import.
 import { createDefaultProject } from './physics-utils.js';
+import { reportableAmpacity } from './electrical-utils.js';
 import { validateProjectFile } from './project-tools.js';
 import { validateEcu } from './ecu-model.js';
 import { validateSignalDraft } from './si-project.js';
@@ -51,7 +52,7 @@ export function projectSummary(project, board, thumbnail) {
     totalW: heat?.snapshotSummary?.totalP,
     currentA: solution?.current_A ?? (project.electrical?.enabled && project.electrical.action !== 'ampacity'
       ? project.electrical.current_A : undefined),
-    allowableA: limit?.status === 'bracketed' ? limit.allowable_A : undefined,
+    allowableA: reportableAmpacity(limit) ? limit.allowable_A : undefined,
     dropMv: solution?.max_drop_mV ?? solution?.drop_mV,
     signal: typeof signal?.summary === 'string' ? signal.summary.slice(0, 300) : undefined,
   };

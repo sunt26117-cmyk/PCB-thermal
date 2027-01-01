@@ -9,6 +9,7 @@ Windows 完整版基线为 `c9194b5`，下表另含之后的源码改动。遇�
 | 工作项 | 最短代码路径 | 判断依据与复核 |
 | --- | --- | --- |
 | 导入 Gerber、钻孔、板框、槽 | `solver/intake.py` → `engine.board` → 热、电、信号分别消费板图 | [钻孔与槽](plated-slots.md)，`verify_excellon.py`。钻孔记录、金属化孔、槽壁、网格边段是不同计数。 |
+| 载流反推降阶 | `solver/ampacity_rom.py`、`electrical/ampacity_proposal.py`、`verify_pcb2_ampacity_rom.py` | [第三期使用说明与 PCB2 对照](ampacity-rom.md) |
 | 电热耦合降阶 | `solver/coupled_rom.py`、`coupled_basis.py`、`verify_pcb2_coupled_rom.py` | [第二期使用说明与 PCB2 对照](coupled-rom.md) |
 | 线性热降阶与重复仿真 | `solver/thermal_rom.py`、`thermal_krylov.py`、`thermal_rom_cache.py` | [第一期使用说明与 PCB2 对照](thermal-rom.md) |
 | 热源注入、查表、结温 | `public/web/app.js` → `solver/source_pads.py`、`physics_nonlinear.py`、`thermal_ports.py` | [功耗表](device-power-table.md)，`verify_power_table.py`。核对表格温度是焊盘还是结温，`copperOnly` 控制注热面积。 |

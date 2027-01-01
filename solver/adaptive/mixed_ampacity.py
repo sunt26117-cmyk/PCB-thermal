@@ -105,7 +105,8 @@ def solve(d, context, dc):
 
     allow_response = not (d.get('sources') or d.get('packages') or d.get('packagePaths')
                           or cfg.get('tj_limits_C'))
-    bounds = search(evaluate, cfg.get('search') or {}, rated, circuit=rating, allow_response=allow_response)
+    bounds = search(evaluate, cfg.get('search') or {}, rated, circuit=rating,
+                    allow_response=allow_response, project=d, net=net)
     net.heat_flow = flow
     pitch = net.system.pitch
     performance = dict(requested_mode='smart', requested_cell_mm=d['cell'], thermal_mesh='mixed',
