@@ -1,5 +1,6 @@
 """Real BLDC local mesh comparison. Each measurement has its own CPU process."""
 import argparse
+import math
 import json
 import multiprocessing
 import platform
@@ -49,7 +50,64 @@ def _peak_mib():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1 << (20 if sys.platform == 'darwin' else 10))
 
 
-def measure(case, method, pitch, ep, send, current=8., steps=1, pts=None):
+def dense_capacity_reference(case, heat):
+    """Compute CAD-domain capacity with nominal circular bore corrections.
+
+    This oracle uses original polygon areas and material data, not FE areas
+    or assembled mass. The selected bore identities are checked against
+    the original drill list and complete shared interior rings.
+    """
+    regions = [case.domain, *case.copper]
+    areas = np.array([g.area for g in regions])
+    correction = np.zeros_like(areas)
+    curves = heat.integration_mesh.curves
+    selected = set()
+    if curves is not None:
+        # The element curve records identify which drill was certified; the
+        # hole-area correction comes from the original CAD and nominal radius.
+        keep = np.ones(len(curves.radius), bool) if curves.foil is None else ~curves.foil
+        selected = set(map(tuple, np.round(np.c_[curves.center[keep], curves.radius[keep]], 9)))
+        nominal = {(round(x, 9), round(y, 9)): diameter/2 for x, y, diameter in case.vias}
+        for x, y, r in selected:
+            assert abs(r - nominal[x, y]) < 1.e-8
+            planes = []
+            for k, region in enumerate(regions):
+                matches = []
+                for part in s.get_parts(region):
+                    for ring in part.interiors:
+                        xy = np.asarray(ring.coords)[:-1]
+                        if len(xy) >= 4 and np.max(abs(np.linalg.norm(xy - [x, y], axis=1) - r)) < 1.e-7:
+                            matches.append(s.Polygon(ring).area)
+                assert len(matches) <= 1
+                if matches:
+                    correction[k] += math.pi*r*r - matches[0]
+                    planes.append(k)
+            assert 0 in planes and len(planes) >= 3, planes
+    board = heat.board
+    rho_cp = board.layer_laminate()[1]
+    copper_cp = board.materials.rho_copper*board.materials.cp_copper
+    slab = np.asarray(board.slab_thicknesses())
+    foil = np.asarray(case.cu)*1.e-6
+
+    def plate(ar):
+        return float(np.sum((rho_cp*slab*ar[0] +
+                             (copper_cp-rho_cp)*foil*ar[1:])*1.e-6))
+
+    # All complete plated barrels add the same true annulus, regardless
+    # of whether a drill boundary uses chordal or circular integration.
+    vias = np.asarray([*case.vias, *case.passive_vias])
+    radius = vias[:, 2]*.5e-3
+    t = board.via_plating
+    via_storage = float(np.sum(np.pi*(radius**2-(radius-t)**2))*slab.sum()*copper_cp)
+    expected = plate(areas-correction)+via_storage
+    assert abs(heat.via_capacity_J_K/via_storage-1) < 1.e-9
+    return dict(expected_J_K=expected, polygonal_J_K=plate(areas)+via_storage,
+                curved_bores=len(selected), domain_correction_mm2=float(correction[0]),
+                copper_correction_mm2=correction[1:].tolist(), via_J_K=via_storage,
+                selected_bores=sorted(selected))
+
+
+def measure(case, method, pitch, ep, send, current=8., steps=1, pts=None, dense_capacity=False):
     if pts is None:
         pts, _ = probes(case)
     if method == 'tree':
@@ -67,16 +125,18 @@ def measure(case, method, pitch, ep, send, current=8., steps=1, pts=None):
         if sim.electric is not None:
             row['electric_quality'] = triangle_quality(sim.electric.mesh, ep)
         row['probes_C'] = sim.heat.sample(field, pts)
+        if dense_capacity:
+            row['capacity_oracle'] = dense_capacity_reference(case, sim.heat)
     row.update(mode=method, pitch_mm=pitch, electric_pitch_mm=ep,
                rss_MiB=_peak_mib(), total_s=row['build_s']+row['solve_s'])
     send.send(row)
     send.close()
 
 
-def fresh(case, *args, current=8., steps=1, pts=None):
+def fresh(case, *args, current=8., steps=1, pts=None, dense_capacity=False):
     ctx = multiprocessing.get_context('spawn')
     rx, tx = ctx.Pipe(duplex=False)
-    worker = ctx.Process(target=measure, args=(case, *args, tx, current, steps, pts))
+    worker = ctx.Process(target=measure, args=(case, *args, tx, current, steps, pts, dense_capacity))
     worker.start()
     tx.close()
     try:
@@ -108,7 +168,7 @@ def dense_comparison(repeats):
                   excluded_per_layer=int((~active).sum()), rows=[])
     for method, pitch in [('mixed', .08), ('graded', .08), ('graded', .0625), ('graded', .125)]:
         count = repeats if pitch == .08 else 1
-        samples = [fresh(case, method, pitch, None, current=0., pts=pts) for _ in range(count)]
+        samples = [fresh(case, method, pitch, None, current=0., pts=pts, dense_capacity=True) for _ in range(count)]
         row = sorted(samples, key=lambda item: item['total_s'])[count//2]
         field = row.pop('probes_C')
         if not report['rows']:
@@ -190,8 +250,19 @@ if __name__ == '__main__':
             opt.out.write_text(json.dumps(data, indent=2, allow_nan=False)+'\n', encoding='utf8')
         ref, other, finer, coarse = data['rows']
         assert other['heat_quality']['short_triangles'] < ref['heat_quality']['short_triangles']
+        # The ungraded baseline uses the original inscribed CAD polygons;
+        # graded rows use true circular bores where physically certified.
+        # Keep the strict mass and conservation tolerance against independent,
+        # geometry-specific analytical capacities (rather than unlike domains).
+        assert ref['capacity_oracle']['curved_bores'] == 0
+        assert other['capacity_oracle']['curved_bores'] > 0
         for row in data['rows']:
-            assert row['balance_W'] < 1.e-8 and abs(row['heat_capacity_J_K']/ref['heat_capacity_J_K']-1) < 1.e-9
+            expected = row['capacity_oracle']['expected_J_K']
+            assert row['balance_W'] < 1.e-8
+            assert abs(row['heat_capacity_J_K']/expected-1) < 1.e-9, row['capacity_oracle']
+            assert abs(row['capacity_oracle']['polygonal_J_K']/ref['capacity_oracle']['polygonal_J_K']-1) < 1.e-9
+        # The candidate mesh resolutions must retain the same selected bores.
+        assert other['capacity_oracle']['selected_bores'] == finer['capacity_oracle']['selected_bores'] == coarse['capacity_oracle']['selected_bores']
         assert max(other['max_K'], finer['max_K']) < 1.
         sys.exit(0)
     if not opt.graded and (opt.amps != 8 or opt.watts != 1 or opt.steps != 1):
