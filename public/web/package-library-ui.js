@@ -58,15 +58,27 @@ export function setupPackageLibrary({ getDraft, setDraft }) {
   function renderInfo() {
     const model = selectedModel();
     const conversion = model.conversion;
-    el('cauerLibraryInfo').textContent = [
+    const rawRef = model.source.reference || '';
+    const refLabel = /^https?:\/\//i.test(rawRef)
+      ? (() => {
+          try {
+            const u = new URL(rawRef);
+            const file = u.pathname.split('/').pop() || u.hostname;
+            return `${u.hostname.replace(/^assets\./, '')} · ${decodeURIComponent(file)}`;
+          } catch { return rawRef; }
+        })()
+      : rawRef;
+    const infoEl = el('cauerLibraryInfo');
+    infoEl.textContent = [
       SOURCE_LABELS[model.source.kind],
       conversion
         ? `Foster ${conversion.inputStages} 阶 → Cauer ${conversion.outputStages} 阶，采样误差 ${(conversion.maxRelativeError * 100).toExponential(1)}%`
         : `Cauer ${model.stages.length} 阶`,
       model.contactLabel,
-      model.source.reference,
+      refLabel,
       model.source.note,
     ].filter(Boolean).join(' · ');
+    infoEl.title = rawRef ? `资料出处：${rawRef}` : '';
     deleteBtn.disabled = !userModels.some(({ id }) => id === model.id);
     exportBtn.disabled = userModels.length === 0;
   }

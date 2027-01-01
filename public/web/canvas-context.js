@@ -1,4 +1,5 @@
 import { markerRect } from './canvas-geometry.js';
+import { powerModelLabel } from './device-geometry.js';
 import { activeNetwork } from './electrical-utils.js';
 import { pruneOrphanedSourceBindings } from './physics-utils.js';
 import { fitRegion, nextRegionName } from './project-tools.js';
@@ -13,6 +14,7 @@ export function setupCanvasContext({store, syncFormFromState, renderAllViews, co
   const bar = byId('ctxEditBar');
   const menu = byId('canvasMarkerMenu');
   const error = byId('ctxEditError');
+  const empty = byId('inspectorEmptyState');
   let previous = null;
 
   function selected(hit = store.state.view.selectedItem) {
@@ -31,29 +33,49 @@ export function setupCanvasContext({store, syncFormFromState, renderAllViews, co
 
   function sync() {
     const item = selected();
-    bar.hidden = !item || store.state.view.viewportTab !== '2d' ||
-      item.rect.layer !== store.state.view.activeLayer + 1;
+    bar.hidden = !item;
+    if (empty) empty.hidden = Boolean(item);
     if (bar.hidden) { previous = null; return; }
     const {kind, index, p, row, name, rect} = item;
     const key = [kind,index,store.state.view.networkIndex].join('/');
-    if (key !== previous) error.textContent = '';
+    if (key !== previous) {
+      error.textContent = '';
+      // Auto-open inspector to Properties tab on a fresh selection so editing is always one click away
+      if (store.state.view.viewportTab !== 'matrix' && !store.state.meshInspecting) {
+        window.__setInspectorOpen?.(true, 'props');
+      }
+    }
     previous = key;
     const source = kind === 'source';
     const port = kind === 'el_port';
     const pad = kind === 'pad';
     const via = port && row.via_index != null;
     byId('ctxEditTag').textContent = labels[kind];
+    const layerHint = byId('ctxLayerHint');
+    if (layerHint) {
+      const otherLayer = rect.layer !== store.state.view.activeLayer + 1;
+      layerHint.hidden = !otherLayer;
+      layerHint.textContent = otherLayer ? `位于 L${rect.layer}` : '';
+    }
     byId('ctxEditName').hidden = !(source || kind === 'probe' || port);
+    const nameFieldWrap = byId('ctxEditName').closest('.field');
+    if (nameFieldWrap) nameFieldWrap.hidden = byId('ctxEditName').hidden;
     byId('ctxEditName').value = name;
     byId('ctxEditValWrap').hidden = !source && !pad;
     byId('ctxEditVal').value = source ? row[6] : pad ? row[5] : '';
-    byId('ctxEditValLabel').textContent = source ? 'W' : 'h';
+    byId('ctxEditValLabel').textContent = source ? 'W' : 'W/(m²·K)';
+    const valTitle = byId('ctxEditValTitle');
+    if (valTitle && valTitle.firstChild) valTitle.firstChild.textContent = source ? '功耗 ' : '对流 ';
     byId('ctxEditRole').hidden = !port;
+    const roleWrap = byId('ctxEditRoleWrap');
+    if (roleWrap) roleWrap.hidden = !port;
     if (port) byId('ctxEditRole').value = row.role;
     byId('ctxViaLabel').hidden = !via;
     if (via) byId('ctxViaLabel').textContent = 'Via #' + row.via_index;
     const layer = byId('ctxEditLayer');
     layer.hidden = via || kind === 'el_region';
+    const layerWrap = byId('ctxEditLayerWrap');
+    if (layerWrap) layerWrap.hidden = layer.hidden;
     layer.disabled = rect.locked;
     const layers = pad || kind === 'heatsink' ? [1,p.layers] : Array.from({length:p.layers}, (_, i) => i+1);
     layer.replaceChildren(...[...new Set(layers)].map(l => new Option('L'+l, l, false, l === rect.layer)));
@@ -64,9 +86,20 @@ export function setupCanvasContext({store, syncFormFromState, renderAllViews, co
       input.disabled = rect.locked;
       input.removeAttribute('aria-invalid');
     }
+    const lockNote = byId('ctxLockNote');
+    if (lockNote) lockNote.hidden = !rect.locked;
     byId('ctxEditPackage').hidden = !source;
-    byId('ctxEditPowerModel').hidden = !source;
-    byId('ctxEditSourcePads').hidden = !source || !p.sourcePads?.[name]?.length;
+    const pmBtn = byId('ctxEditPowerModel');
+    pmBtn.hidden = !source;
+    if (source) {
+      const mode = powerModelLabel(p.nonlinear?.powerModels?.[name]);
+      pmBtn.textContent = 'P(T) · ' + mode;
+      pmBtn.title = '编辑 ' + name + ' 的温度功耗模型';
+    }
+    const padsCount = source ? (p.sourcePads?.[name]?.length || 0) : 0;
+    const padsBtn = byId('ctxEditSourcePads');
+    padsBtn.hidden = !source || !padsCount;
+    if (padsCount) padsBtn.textContent = padsCount + ' 焊盘';
     byId('ctxEditHeatsink').hidden = kind !== 'heatsink';
     byId('ctxEditCopy').hidden = !canCopy(item);
   }

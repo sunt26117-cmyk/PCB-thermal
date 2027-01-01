@@ -473,5 +473,79 @@ dialog.si-modal[open] { grid-template-rows: auto minmax(0, 1fr); }
 .si-modal .si-margin[data-tone="partial"] { color: var(--warn-text); border-color: currentColor; }
 .si-board-results h4 { margin: 14px 0 5px; }
 .si-board-results .si-grid-scroll { max-height: min(420px, 45vh); }
+
+/* Docked primary top-bar workspace below live .cae-header */
+dialog.si-modal.si-workspace-docked[open] {
+  position: fixed;
+  inset: var(--header-h, 44px) 0 0 0;
+  width: 100vw;
+  height: calc(100dvh - var(--header-h, 44px));
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--border-mid);
+  border-radius: 0;
+  z-index: 42;
+  background: var(--bg-app);
+  box-shadow: none;
+}
+dialog.si-modal.si-workspace-docked .si-header {
+  min-height: 40px;
+  padding: 5px 14px;
+  background: var(--bg-panel);
+}
+dialog.si-modal.si-workspace-docked .si-header h2 { font-size: 13.5px; }
+dialog.si-modal.si-workspace-docked .si-header p { font-size: 11px; }
+body:has(#btnQuickSave) dialog.si-modal.si-workspace-docked #si-save-project {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+.si-modal .si-warnings li.si-info-note {
+  color: var(--text-secondary);
+}
+.si-modal .si-tr-setup {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.si-modal .si-tr-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.si-modal .si-tr-submit {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border-mid);
+  margin-top: 6px;
+}
+.si-modal .si-tr-results-nav {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.si-modal .si-tr-empty {
+  text-align: center;
+  padding: 28px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+.si-modal .si-tr-empty h4 { margin: 0; font-size: 14px; }
+.si-modal .si-tr-empty .si-help { margin: 0; max-width: 340px; }
+@media (min-width: 1180px) {
+  .si-modal .si-tr-conditions .si-fields {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
 .si-board-results .si-results-table td { font-variant-numeric: tabular-nums; }
 .si-net-chip { font-variant-numeric: tabular-nums; }

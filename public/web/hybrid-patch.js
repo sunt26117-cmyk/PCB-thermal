@@ -3,9 +3,12 @@ import { HYBRID_QUALITY_LABELS, hybridSizeText, normalizeHybridQuality } from '.
 import { prepareDialog } from './modal.js';
 
 const coords = ['xmin', 'ymin', 'xmax', 'ymax'];
+const coordPlaceholders = { xmin: '0', ymin: '0', xmax: '20', ymax: '20' };
 const number = (name, label, value = '', attrs = '') =>
   `<label class="field">${label}<input type="number" name="${name}" value="${value}" required step="any" ${attrs}></label>`;
-const bounds = prefix => '<div class="hp-bounds">' + coords.map(k => number(prefix + k, k)).join('') + '</div>';
+const bounds = prefix => '<div class="hp-bounds">' + coords.map(k =>
+  number(prefix + k, k, '', prefix ? '' : `placeholder="${coordPlaceholders[k]}"`)
+).join('') + '</div>';
 
 export function automaticHybridRequest(project, electrical, native) {
   const enabled = electrical
@@ -52,13 +55,20 @@ function createDialog() {
   const dialog = document.createElement('dialog');
   dialog.id = 'dlgHybrid';
   dialog.className = 'cae-modal';
+  dialog.tabIndex = -1;
   dialog.innerHTML = `
     <header class="modal-head"><div><h2>局部混合网格复核</h2>
       <p>三角形与四边形有限元 · 使用当前板图和叠层，单独计算，不覆盖整板结果</p></div></header>
     <section class="modal-content">
       <form id="hpForm"><fieldset>
         <div class="sub-box">
-          <div class="sub-box-title">板内窗口 · mm <span id="hpSize"></span></div>
+          <div class="sub-box-title">
+            <span>板内窗口 · mm</span>
+            <div class="row-bar">
+              <span id="hpSize" class="unit"></span>
+              <button class="btn btn-xs" id="hpPickRect" type="button" title="临时关闭弹窗并在 2D 画布上拖拽框选复核窗口">在 2D 框选</button>
+            </div>
+          </div>
           <div class="note-hint">以板框左下角为原点，Y 向上。切边避开钻孔。</div>
           ${bounds('')}
           <label class="check-label"><input type="checkbox" name="mapped" disabled> 稳态切边沿用整板当前帧（逐层）</label>
@@ -114,12 +124,12 @@ function createDialog() {
       </fieldset></form>
       <section class="hp-view">
         <div class="row-between">
-          <label>复核视图 <select id="hpLayer" disabled class="cae-input" style="width:auto"></select></label>
+          <label id="hpLayerWrap" class="hp-layer-wrap">复核视图 <select id="hpLayer" disabled class="cae-input" style="width:auto"></select></label>
           <label class="check-label"><input type="checkbox" id="hpLines" checked> 单元边界</label>
         </div>
         <div class="hp-preview">
           <canvas aria-label="局部求解网格、热层温度与电位"></canvas>
-          <p>填写窗口坐标，设置热源或通流条件<br>计算后可切换热层与电网格</p>
+          <p>填写窗口坐标或点击「在 2D 框选」<br>计算后可切换热层与电网格</p>
         </div>
         <div class="hp-report"></div>
         <div class="note-hint">切边指定恒温或冻结整板当前帧，上下表面对流。过孔参与导热，电流仅在同层隔离铜片的两个面接触间流动。
@@ -127,7 +137,8 @@ function createDialog() {
       </section>
     </section>
     <footer class="modal-foot"><span role="status" class="modal-status"></span>
-      <button type="button" class="btn" id="hpCancel" hidden>取消计算</button>
+      <button type="button" class="btn modal-close" id="hpCloseBtn">关闭</button>
+      <button type="button" class="btn btn-danger" id="hpCancel" hidden>取消计算</button>
       <button type="submit" class="btn btn-primary" form="hpForm" id="hpRun">运行局部复核</button></footer>`;
   prepareDialog(dialog);
   document.body.append(dialog);
@@ -603,31 +614,48 @@ export function initAutomaticHybrid({ banner, summary, button, state }) {
   };
 }
 
-export function initHybridPatch({ button, state, request, cancel }) {
+export function initHybridPatch({ button, state, request, cancel, onPickWindow }) {
   const enable = () => { button.style.display = ''; };
   if (window.__NATIVE_DESKTOP__) enable();
   else window.addEventListener('pcb-desktop-ready', enable, { once: true });
 
-  let dialog, open;
+  let dialog, api;
   button.onclick = () => {
     if (!window.__NATIVE_DESKTOP__ || state.busy) return;
     if (!dialog) {
       dialog = createDialog();
-      open = bind(dialog, state, request, cancel);
+      api = bind(dialog, state, request, cancel, onPickWindow);
     }
-    open();
+    api.open();
+  };
+  return {
+    applyPickedWindow(rect) {
+      api?.applyPickedWindow(rect);
+    },
+    reopen() {
+      api?.reopen();
+    },
   };
 }
 
-function bind(dialog, state, request, cancel) {
+function bind(dialog, state, request, cancel, onPickWindow) {
   const $ = s => dialog.querySelector(s);
   const form = $('form'), fields = form.elements, status = $('.modal-status');
-  const layer = $('#hpLayer'), lines = $('#hpLines'), canvas = $('canvas');
-  const close = $('.modal-dismiss'), run = $('#hpRun'), stop = $('#hpCancel');
+  const layer = $('#hpLayer'), layerWrap = $('#hpLayerWrap'), lines = $('#hpLines'), canvas = $('canvas');
+  const close = $('.modal-dismiss'), closeBtn = $('#hpCloseBtn'), pickBtn = $('#hpPickRect'), run = $('#hpRun'), stop = $('#hpCancel');
   let result, nets = [], revision;
   const paint = () => draw(canvas, result, layer.value, lines.checked);
   new ResizeObserver(paint).observe(canvas);
   layer.onchange = lines.onchange = paint;
+  if (closeBtn) closeBtn.onclick = () => dialog.close();
+  if (pickBtn) {
+    pickBtn.hidden = typeof onPickWindow !== 'function';
+    pickBtn.onclick = () => {
+      if (run.disabled || typeof onPickWindow !== 'function') return;
+      dialog.close();
+      onPickWindow();
+    };
+  }
   function syncFields() {
     const net = fields.net.value.trim();
     const adaptive = fields.loadAdaptive.checked;
@@ -653,6 +681,7 @@ function bind(dialog, state, request, cancel) {
   function display(data) {
     result = data;
     layer.disabled = lines.disabled = !data;
+    layerWrap?.classList.toggle('is-empty', !data);
     layer.replaceChildren(...(data?.thermal.temperature_C || []).map((_,i) => new Option('热层 L'+(i+1), i)));
     if (data?.electric) layer.add(new Option('电网格 · 电位 L'+(data.layer+1), 'electric'));
     if (data) layer.value = String(data.peak_layer);
@@ -679,6 +708,8 @@ function bind(dialog, state, request, cancel) {
         config.cut_profile = cutProfile(state, config.bounds_mm);
       }
       close.disabled = run.disabled = $('fieldset').disabled = true;
+      if (closeBtn) closeBtn.disabled = true;
+      if (pickBtn) pickBtn.disabled = true;
       stop.hidden = false;
       message(inspect ? '正在读取铜网与引脚…' : config.load_adaptive ? '正在预解、分级构网并求解…' : '正在划分网格并求解…');
       const data = await request(config);
@@ -695,6 +726,8 @@ function bind(dialog, state, request, cancel) {
       message(err.message || String(err), true);
     } finally {
       close.disabled = run.disabled = $('fieldset').disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
+      if (pickBtn) pickBtn.disabled = false;
       stop.hidden = true;
     }
   }
@@ -703,7 +736,7 @@ function bind(dialog, state, request, cancel) {
   stop.onclick = () => { message('正在取消…'); cancel(); };
   dialog.oncancel = event => { if (run.disabled) { event.preventDefault(); stop.click(); } };
   dialog.onkeydown = event => event.stopPropagation();
-  return () => {
+  const open = () => {
     const p = state.project;
     if (revision !== state.projectRevision) {
       revision = state.projectRevision;
@@ -719,6 +752,26 @@ function bind(dialog, state, request, cancel) {
     }
     if (result?.mapped_cut) display(null);
     syncFields();
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
+    dialog.focus({ preventScroll: true });
+  };
+  return {
+    open,
+    reopen() {
+      if (!dialog.open) dialog.showModal();
+      dialog.focus({ preventScroll: true });
+    },
+    applyPickedWindow(rect) {
+      const r2 = v => Math.round(v * 100) / 100;
+      fields.xmin.value = String(r2(rect.x - rect.a / 2));
+      fields.ymin.value = String(r2(rect.y - rect.c / 2));
+      fields.xmax.value = String(r2(rect.x + rect.a / 2));
+      fields.ymax.value = String(r2(rect.y + rect.c / 2));
+      syncFields();
+      if (result) display(null);
+      message(`已填入窗口 [${fields.xmin.value}, ${fields.ymin.value}] → [${fields.xmax.value}, ${fields.ymax.value}] mm`);
+      if (!dialog.open) dialog.showModal();
+      dialog.focus({ preventScroll: true });
+    },
   };
 }

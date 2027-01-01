@@ -191,7 +191,7 @@ export function initEcu({ store, request, cancel, apply }) {
     $('ecuBody').scrollTop = 0;
     if (action === 'import') $('ecuImport').click();
   };
-  $('btnEcu').onclick = $('btnEcuBoundary').onclick = () => open();
+  $('btnEcu').onclick = () => open();
   $('ecuDock').querySelectorAll('[data-tool]').forEach(b => { b.onclick = () => open(b.dataset.tool); });
   $('ecuEnabled').onchange = () => { if (applyError) status(); };
   $('ecuImport').onclick = () => $('ecuFile').click();

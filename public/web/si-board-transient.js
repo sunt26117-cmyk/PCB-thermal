@@ -58,7 +58,6 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   const next = button('继续到工况与滤波 →', () => navigate('conditions'), 'si-button si-primary');
   next.id = 'si-transient-next';
   const show = button('查看结果', () => navigate('results'));
-  show.hidden = true;
   const missing = node('details', null, 'si-tr-missing');
   const actions = block('si-panel si-tr-submit', missing,
     page('conditions', block('si-tr-consent', partial.item, confirm.item)), status,
@@ -69,8 +68,19 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
 
   const output = block('si-tr-output');
   const back = button('← 返回工况与滤波', () => navigate('conditions'));
-  const resultsView = block('si-tr-view', back, button('选网与回流', () => navigate('board')), output);
+  const toBoard = button('选网与回流', () => navigate('board'));
+  const resNav = block('si-tr-results-nav', back, toBoard);
+  const emptyCta = block('si-panel si-tr-empty',
+    node('h4', '尚无瞬态耦合结果'),
+    node('p', '完成选网与激励配置后，点击「运行分析」查看耦合矩阵与受扰端波形。', 'si-help'),
+    button('前往「工况与滤波」运行分析 →', () => navigate('conditions'), 'si-button si-primary'));
+  const resultsView = block('si-tr-view', resNav, emptyCta, output);
   resultsView.hidden = true;
+  function setResultAvailable(available) {
+    show.hidden = resNav.hidden = output.hidden = !available;
+    emptyCta.hidden = available;
+  }
+  setResultAvailable(false);
   pane.append(form, resultsView);
   const hint = node('span', '', 'si-tr-target');
   const candidates = block('si-control-group si-tr-hits');
@@ -140,7 +150,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   function invalidate() {
     revision++;
     if (!show.hidden) results.clear();
-    show.hidden = true;
+    setResultAvailable(false);
     confirm.el.checked = false;
     filterTarget = '';
     candidates.replaceChildren();
@@ -776,7 +786,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
         const project = getProject?.();
         results.show(data, { ...config, stack: { copper_um: project?.cu, gaps_mm: project?.gaps,
           board_mm: project?.thick, via_um: project?.viaWall } }, selected.receivers);
-        show.hidden = false;
+        setResultAvailable(true);
         if (pageVisit === visit) navigate('results');
         else if (active === 'results') results.paint();
       });
@@ -792,7 +802,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     setup = bound.setup;
     advanced = false;
     target = 'sources.name';
-    show.hidden = true;
+    setResultAvailable(false);
     results.clear();
     confirm.el.checked = partial.el.checked = false;
     candidates.replaceChildren();

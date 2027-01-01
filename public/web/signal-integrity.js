@@ -73,14 +73,14 @@ function pinField([role, label]) {
 
 function buildDialog() {
   const dialog = document.createElement('dialog');
-  dialog.className = 'cae-modal si-modal';
+  dialog.className = 'cae-modal si-modal si-workspace-docked';
   dialog.setAttribute('aria-labelledby', 'si-title');
   dialog.innerHTML =
     '<header class="si-header">' +
       '<div><h2 id="si-title">信号完整性</h2><p>PWM 大电流对弱信号的耦合筛查</p></div>' +
       '<div class="si-control-group">' +
         '<button type="button" id="si-cancel" class="si-button" hidden>取消求解</button>' +
-        '<button type="button" id="si-close" class="si-button si-close" aria-label="关闭">×</button>' +
+        '<button type="button" id="si-close" class="si-button si-close" title="返回板卡视图" aria-label="关闭">×</button>' +
       '</div>' +
     '</header>' +
     '<section class="si-pane si-workspace">' +
@@ -199,6 +199,7 @@ function appendWarning(target, messages) {
   for (const message of warnings) {
     const item = document.createElement('li');
     item.textContent = message;
+    if (/^钻孔统计：/.test(message.trim())) item.className = 'si-info-note';
     list.append(item);
   }
   target.append(list);
@@ -1121,13 +1122,21 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       }
     }, { capture: true });
   }
-  dialog.addEventListener('close', () => { if (!dialog.open) cancelWork(); });
+  dialog.addEventListener('close', () => {
+    if (!dialog.open) {
+      cancelWork();
+      delete document.documentElement.dataset.activeWorkspace;
+      window.dispatchEvent(new CustomEvent('pcb-si-state', { detail: { open: false } }));
+    }
+  });
   for (const eventName of ['keydown', 'keyup', 'keypress']) {
     dialog.addEventListener(eventName, event => event.stopPropagation());
   }
   function open() {
     if (dialog.open) return;
-    dialog.showModal();
+    dialog.show();
+    document.documentElement.dataset.activeWorkspace = 'si';
+    window.dispatchEvent(new CustomEvent('pcb-si-state', { detail: { open: true } }));
     setTab(state.tab ?? 'board');
     renderBoardControls();
     reloadBoard = haveBoard() && !state.board;

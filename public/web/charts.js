@@ -17,7 +17,7 @@ const CURVE_PALETTE_LIGHT = [
   '#0f766e',
   '#2563eb',
   '#e11d48',
-  '#d97706',
+  '#b45309',
   '#7c3aed',
   '#0891b2',
   '#65a30d',
@@ -274,10 +274,10 @@ export function renderTransientChart(
     (showLegendChips ? (defaultSeries.length > 6 ? 40 : 24) : 22) +
     (cursorT !== null ? 20 : 0) +
     (pickedList.length ? 26 : 0);
-  const H = Math.max(114, availH - headerReserve);
-  const ml = 46;
+  const H = Math.max(120, availH - headerReserve);
+  const ml = 48;
   const mr = 16;
-  const mt = 12;
+  const mt = 22;
   const mb = 22;
   const pw = W - ml - mr;
   const ph = Math.max(66, H - mt - mb);

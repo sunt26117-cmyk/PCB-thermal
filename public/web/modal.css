@@ -7,11 +7,14 @@ dialog.cae-modal [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) {
   dialog.cae-modal[open] { animation: none; }
 }
-dialog.cae-modal:is([data-movable], #dlgGuide, #dlgProjectConfirm)[open],
+dialog.cae-modal[open] {
+  max-height: min(92dvh, calc(100vh - 28px));
+}
+dialog.cae-modal:is([data-movable], #dlgGuide, #dlgProjectConfirm, #dlgComponentPicker)[open],
 #dlgProjectEdit form {
   display: flex;
   flex-direction: column;
-  max-height: 92dvh;
+  max-height: min(92dvh, calc(100vh - 28px));
   overflow: hidden;
 }
 dialog.cae-modal[data-moved] {
@@ -195,3 +198,30 @@ dialog#dlgProjectConfirm { width: min(430px, 94vw); }
   #dlgHybrid .modal-content { grid-template-rows: minmax(0,1fr); overflow: hidden; }
   #dlgHybrid form, #dlgHybrid .hp-view { min-height: 0; overflow: auto; }
 }
+.hp-layer-wrap.is-empty { opacity: 0.52; }
+#dlgHybrid .modal-foot { flex-wrap: wrap; gap: 6px; }
+#dlgComponentPicker.comp-picker-dialog {
+  width: min(940px, 95vw);
+  height: min(760px, 90dvh);
+  padding: 0;
+}
+#dlgComponentPicker .comp-picker-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-mid);
+  flex-shrink: 0;
+}
+#dlgComponentPicker .comp-picker-toolbar input[type="search"] { flex: 1 1 220px; }
+#dlgComponentPicker .comp-picker-toolbar select { width: auto; max-width: 240px; }
+#dlgComponentPicker .comp-picker-table-wrap { max-height: none; overflow: visible; }
+#dlgComponentPicker .comp-picker-table th,
+#dlgComponentPicker .comp-picker-table td {
+  white-space: nowrap;
+  padding: 5px 8px;
+  vertical-align: middle;
+}
+#dlgComponentPicker .cp-actions { gap: 4px; flex-wrap: nowrap; }
+#dlgComponentPicker .modal-content { padding: 10px 16px; flex: 1 1 auto; }

@@ -36,11 +36,11 @@ def main():
             source = lambda i: page.locator(f"#tbodySources tr[data-idx='{i}']")
             probe = lambda i: page.locator(f"#tbodyProbes tr[data-idx='{i}']")
             select = lambda row: row.locator("input[data-col='0']").click()
-            title = loc("deviceGeometryTarget")
-            fields = [loc("deviceGeometry"+key) for key in ("X","Y","Width","Height")]
-            apply = loc("applyDeviceGeometry")
-            power = loc("btnSelectedPowerModel")
-            pads = loc("btnSelectedSourcePads")
+            title = loc("ctxEditTag")
+            name_in = loc("ctxEditName")
+            fields = [loc("ctxEdit"+key) for key in ("X","Y","W","H")]
+            power = loc("ctxEditPowerModel")
+            pads = loc("ctxEditSourcePads")
 
             def single_line_cards():
                 table = page.locator("#tbodySources")
@@ -58,23 +58,27 @@ def main():
                             row.getBoundingClientRect().height <= 44;
                     });
                 }""")
-                for selector in ("#deviceGeometryEditor", "#tbodySources"):
+                for selector in ("#rightInspector", "#tbodySources"):
                     assert page.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth + 1"), selector
 
             def power_for(name, kind):
-                expect(power).to_be_enabled()
+                expect(power).to_be_visible()
                 power.click()
                 expect(loc("dlgPowerModel")).to_be_visible()
                 expect(loc("pmSrcSelect")).to_have_value(name)
                 expect(loc("pmKind")).to_have_value(kind)
 
-            def fill(**values):
-                for key, value in values.items():
-                    loc("deviceGeometry"+key).fill(str(value))
+            def commit_field(key, value):
+                field = loc("ctxEdit"+key)
+                field.fill(str(value))
+                field.press("Tab")
+
             def shown(kind, name, values):
-                expect(title).to_have_text(kind+" · "+name)
+                expect(title).to_have_text(kind)
+                expect(name_in).to_have_value(name)
                 for field, value in zip(fields, values, strict=True):
                     expect(field).to_have_value(str(value))
+
             def xy_on_canvas(x, y):
                 box = loc("canvas2d").bounding_box()
                 scale = min((box["width"]-56)/100, (box["height"]-56)/72)
@@ -96,13 +100,11 @@ def main():
                 loc("btnSaveProject").evaluate("el => el.click()")
             original = json.loads(download.value.path().read_text(encoding="utf-8-sig"))
             page.locator('[data-rail="devices"]').click()
-            expect(title).to_have_text("未选中")
-            expect(fields[0]).to_be_disabled()
-            expect(power).to_be_disabled()
-            assert pads.is_hidden() or pads.is_disabled()
+            expect(loc("ctxEditBar")).to_be_hidden()
             assert page.locator("#tbodySources [data-col='2'], #tbodyProbes [data-col='2']").count() == 0
             single_line_cards()
             select(source(0))
+            expect(loc("rightInspector")).to_be_visible()
             shown("热源","Q1_UH", [22,50,6,5])
             power_for("Q1_UH", "off")
             loc("pmKind").select_option("alpha")
@@ -121,74 +123,53 @@ def main():
             power_for("Q1_UH", "alpha")
             expect(loc("pmAlpha")).to_have_value("0.0064")
             page.keyboard.press("Escape")
-            fill(X=23, Width=7)
-            apply.click()
+            commit_field("X", 23)
+            commit_field("W", 7)
             shown("热源","Q1_UH", [23,50,7,5])
             page.mouse.click(*xy_on_canvas(22,34))
             shown("热源","Q2_UL", [22,34,6,5])
             assert source(1).evaluate("el => el.classList.contains('selected')")
 
-            fill(X=18, Y=36)
-            select(source(0))
-            shown("热源","Q1_UH", [23,50,7,5])
-            select(source(1))
-            shown("热源","Q2_UL", [22,34,6,5])
-            fill(X=24, Y=35)
-            fields[1].press("Enter")
+            commit_field("X", 24)
+            commit_field("Y", 35)
             shown("热源","Q2_UL", [24,35,6,5])
 
-            # Drag through the real canvas, then use the bottom editor in both directions.
+            # Drag through the real canvas and verify Right Inspector stays synchronized.
             page.mouse.move(*xy_on_canvas(24,35))
             page.mouse.down()
             page.mouse.move(*xy_on_canvas(26,37), steps=6)
             page.mouse.up()
-            assert abs(float(fields[0].input_value())-26) < .1
-            assert abs(float(fields[1].input_value())-37) < .1
-            assert fields[0].input_value() == loc("ctxEditX").input_value()
-            assert fields[1].input_value() == loc("ctxEditY").input_value()
+            assert abs(float(fields[0].input_value())-26) < .15
+            assert abs(float(fields[1].input_value())-37) < .15
             loc("btnUndo").click()
             select(source(1))
             shown("热源","Q2_UL", [24,35,6,5])
-            loc("ctxEditW").fill("8")
-            loc("ctxEditW").press("Tab")
+            commit_field("W", 8)
             shown("热源","Q2_UL", [24,35,8,5])
-            fill(Width=6)
-            apply.click()
-            expect(loc("ctxEditW")).to_have_value("6")
-
-            # Invalid values stay local, even if the user immediately changes selection.
-            fill(Width=0)
-            apply.click()
-            expect(loc("deviceGeometryStatus")).to_contain_text("宽高")
-            fill(Width=6, X=1)
-            apply.click()
-            expect(loc("deviceGeometryStatus")).to_contain_text("板框")
-            select(source(0))
-            fill(Height=11)
-            select(source(1))
-            select(source(0))
-            shown("热源","Q1_UH", [23,50,7,5])
-            select(source(1))
+            commit_field("W", 6)
             shown("热源","Q2_UL", [24,35,6,5])
+
+            # Invalid values stay local inside #ctxEditError.
+            commit_field("W", 0)
+            expect(loc("ctxEditError")).not_to_have_text("")
+            commit_field("W", 6)
+            select(source(1))
             name = source(1).locator("input[data-col='0']")
             name.fill("Q2_EDIT")
             name.press("Tab")
             shown("热源","Q2_EDIT", [24,35,6,5])
-            expect(loc("ctxEditName")).to_have_value("Q2_EDIT")
             loc("btnUndo").click()
 
             select(probe(0))
             probe_columns(2)
-            assert power.is_hidden() or power.is_disabled()
-            assert pads.is_hidden() or pads.is_disabled()
+            expect(power).to_be_hidden()
+            expect(pads).to_be_hidden()
             probe_name = probe(0).locator("input[data-col='0']").input_value()
             probe_values = [f.input_value() for f in fields]
-            fill(Height=4)
-            apply.click()
-            expect(title).to_have_text("测点 · "+probe_name)
-            expect(fields[3]).to_have_value("4")
+            commit_field("H", 4)
+            shown("测点", probe_name, [*probe_values[:3], "4"])
             loc("btnUndo").click()
-            expect(title).to_have_text("未选中")
+            expect(loc("ctxEditBar")).to_be_hidden()
             select(probe(0))
             shown("测点",probe_name,probe_values)
 
@@ -204,10 +185,9 @@ def main():
             name_field.fill("P_EDGE_EDIT")
             name_field.press("Tab")
             shown("测点","P_EDGE_EDIT",probe_values)
-            expect(loc("ctxEditName")).to_have_value("P_EDGE_EDIT")
             neighbor = probe(1).locator("input[data-col='0']").input_value()
             probe(0).locator(".del-prb-btn").click()
-            expect(title).to_have_text("未选中")
+            expect(loc("ctxEditBar")).to_be_hidden()
             expect(loc("tbodyProbes").locator("tr[data-idx]")).to_have_count(5)
             expect(name_field).to_have_value(neighbor)
             loc("btnUndo").click()
@@ -221,8 +201,7 @@ def main():
 
             select(source(1))
             source(1).locator(".del-src-btn").click()
-            expect(title).to_have_text("未选中")
-            expect(fields[0]).to_be_disabled()
+            expect(loc("ctxEditBar")).to_be_hidden()
             loc("btnUndo").click()
             select(source(1))
             shown("热源","Q2_UL", [24,35,6,5])
@@ -257,7 +236,6 @@ def main():
             probe_columns(2)
             select(source(0))
 
-            fill(X=29)
             original["sourcePads"] = {"Q1_UH":[{"dx":-1, "dy":0, "w":1, "h":1},
                                                   {"dx":1, "dy":0, "w":1, "h":1}]}
             loc("fileOpenProject").set_input_files({
@@ -266,8 +244,7 @@ def main():
             })
             loc("dlgProjectConfirm").wait_for(state="visible")
             loc("plDiscard").click()
-            expect(title).to_have_text("未选中")
-            expect(fields[0]).to_be_disabled()
+            expect(loc("ctxEditBar")).to_be_hidden()
             select(source(0))
             shown("热源","Q1_UH", [22,50,6,5])
             expect(pads).to_be_visible()

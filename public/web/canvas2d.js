@@ -274,6 +274,7 @@ export class PCBEditor2D {
     }
     if (
       tool === 'heatsink' ||
+      tool === 'hybrid_win' ||
       tool === 'source' ||
       tool === 'probe' ||
       tool === 'pad' ||
@@ -557,6 +558,7 @@ export class PCBEditor2D {
 
       if (
         tool === 'heatsink' ||
+        tool === 'hybrid_win' ||
         tool === 'source' ||
         tool === 'probe' ||
         tool === 'pad' ||

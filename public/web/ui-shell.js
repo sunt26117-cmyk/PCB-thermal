@@ -207,9 +207,8 @@ export function initUiShell(ctx) {
   // -----------------------------------------------------------------
   const popoverPairs = [
     ['btnProjectMenu', 'projectMenuPopover'],
-    ['btnColorbarCfg', 'colorbarPopover'],
-    ['btn3dLayersToggle', 'dock3dLayersPopover'],
     ['btnExportMenu', 'exportMenuPopover'],
+    ['btnEngineStatus', 'engineStatusPopover'],
   ];
 
   const closeAllPopovers = (exceptId = null) => {
@@ -244,12 +243,88 @@ export function initUiShell(ctx) {
   document.addEventListener('click', () => closeAllPopovers());
 
   const quickSave = el('btnQuickSave');
-  const saveProject = () => el(window.__NATIVE_DESKTOP__ ? 'btnSaveLocalProject' : 'btnSaveProject')?.click();
+  const saveProject = () => {
+    if (document.querySelector('dialog.si-modal[open]') && el('si-save-project')) {
+      el('si-save-project').click();
+      return;
+    }
+    el(window.__NATIVE_DESKTOP__ ? 'btnSaveLocalProject' : 'btnSaveProject')?.click();
+  };
   if (quickSave) {
     quickSave.onclick = saveProject;
   }
 
-  // Keep header busy pulse synced to #cancelWork visibility
+  // Right Contextual Inspector (Properties / 3D View / Colorbar)
+  const rightInspector = el('rightInspector');
+  const btnInspectorToggle = el('btnInspectorToggle');
+  const btnCloseInspector = el('btnCloseInspector');
+  const inspectorTabs = [...document.querySelectorAll('.inspector-tab[data-inspector-tab]')];
+  const inspectorPanels = {
+    props: el('inspPanelProps'),
+    view3d: el('inspPanelView3d'),
+    colorbar: el('inspPanelColorbar'),
+  };
+  let activeInspectorTab = 'props';
+
+  const setInspectorOpen = (open, tab = null) => {
+    if (!rightInspector) return;
+    if (tab && inspectorPanels[tab]) activeInspectorTab = tab;
+    rightInspector.classList.toggle('is-collapsed', !open);
+    btnInspectorToggle?.setAttribute('aria-expanded', String(open));
+    btnInspectorToggle?.classList.toggle('btn-active', open);
+    inspectorTabs.forEach((b) => {
+      const on = b.dataset.inspectorTab === activeInspectorTab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    Object.entries(inspectorPanels).forEach(([key, panel]) => {
+      if (panel) panel.hidden = key !== activeInspectorTab;
+    });
+    el('btn3dLayersToggle')?.setAttribute('aria-expanded', String(open && activeInspectorTab === 'view3d'));
+    el('btnColorbarCfg')?.setAttribute('aria-expanded', String(open && activeInspectorTab === 'colorbar'));
+    requestAnimationFrame(() => {
+      getEditor2d()?.render?.();
+      getViewer3d()?.resize?.();
+    });
+  };
+  window.__setInspectorOpen = setInspectorOpen;
+
+  inspectorTabs.forEach((btn) => {
+    btn.addEventListener('click', () => setInspectorOpen(true, btn.dataset.inspectorTab));
+  });
+  if (btnInspectorToggle) {
+    btnInspectorToggle.onclick = () => {
+      const isClosed = rightInspector?.classList.contains('is-collapsed');
+      const fallbackTab = store.state.view.viewportTab === '3d' && !store.state.view.selectedItem ? 'view3d' : activeInspectorTab;
+      setInspectorOpen(Boolean(isClosed), fallbackTab);
+    };
+  }
+  if (btnCloseInspector) {
+    btnCloseInspector.onclick = () => setInspectorOpen(false);
+  }
+  el('btn3dLayersToggle')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isSameOpen = !rightInspector?.classList.contains('is-collapsed') && activeInspectorTab === 'view3d';
+    setInspectorOpen(!isSameOpen, 'view3d');
+  });
+  el('btnColorbarCfg')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isSameOpen = !rightInspector?.classList.contains('is-collapsed') && activeInspectorTab === 'colorbar';
+    setInspectorOpen(!isSameOpen, 'colorbar');
+  });
+
+  // Wire Verify & Export card proxy buttons
+  document.querySelectorAll('[data-export-proxy]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = el(btn.dataset.exportProxy);
+      target?.click();
+    });
+  });
+  el('btnVerifyHybridOpen')?.addEventListener('click', () => {
+    el('btnHybridPatch')?.click();
+  });
+
+  // Keep header busy class synced without pulsing strobe animation
   const header = document.querySelector('.cae-header');
   const cancelBtn = el('cancelWork');
   if (header && cancelBtn && typeof MutationObserver !== 'undefined') {
@@ -365,6 +440,28 @@ export function initUiShell(ctx) {
     if (!store.state.busy) {
       el('runSolveLabel').textContent = labels[solveMode] || '开始仿真';
     }
+    if (document.querySelector('dialog.si-modal[open]')) {
+      runBtn.closest('header').dataset.domain = 'si';
+      runBtn.classList.remove('mode-elec');
+      modeBtns.forEach((b) => {
+        b.classList.remove('active');
+        b.setAttribute('aria-selected', 'false');
+        b.tabIndex = -1;
+      });
+      const siBtn = el('btnSignalIntegrity');
+      if (siBtn) {
+        siBtn.classList.add('active');
+        siBtn.setAttribute('aria-selected', 'true');
+        siBtn.tabIndex = 0;
+      }
+      return;
+    }
+    const siBtn = el('btnSignalIntegrity');
+    if (siBtn) {
+      siBtn.classList.remove('active');
+      siBtn.setAttribute('aria-selected', 'false');
+      siBtn.tabIndex = -1;
+    }
     runBtn.closest('header').dataset.domain = solveMode === 'thermal' ? 'thermal' : 'electrical';
     runBtn.classList.toggle('mode-elec', solveMode !== 'thermal');
     modeBtns.forEach((b) => {
@@ -375,9 +472,12 @@ export function initUiShell(ctx) {
     });
   };
   _refreshRunButtonLabelFn = updateRunButtonLabel;
+  window.addEventListener('pcb-si-state', updateRunButtonLabel);
 
   const setSolveMode = (mode) => {
     if (store.state.busy) return;
+    const siDialog = document.querySelector('dialog.si-modal[open]');
+    if (siDialog) siDialog.close();
     solveMode = ['thermal', 'dc', 'coupled', 'ampacity'].includes(mode) ? mode : 'thermal';
     const elCfg = ensureElectrical();
     if (solveMode === 'thermal') {
@@ -613,6 +713,7 @@ export function initUiShell(ctx) {
     probe: '框选测点中 · 拖拽绘制（Shift 连续绘制 · Esc 退出）',
     pad: '框选导热垫中 · 拖拽绘制（Esc 退出）',
     heatsink: '拖动框选散热片接触区 · Esc 返回参数',
+    hybrid_win: '拖动框选局部混合网格窗口 · 松开回填坐标，Esc 返回弹窗',
     inspect: '测温 · 吸附结果过孔，Shift 点击普通点，Esc 退出',
     el_pick: '选网预览中 · 点击铜皮或过孔高亮网络（Esc 退出）',
     el_in: '框选入口 IN 接触区（或点选过孔 · Esc 退出）',

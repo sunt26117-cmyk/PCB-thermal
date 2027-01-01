@@ -103,13 +103,18 @@ export function editPadGroup(comp, project, hasPackage, commit) {
   const previous = source && project.sourcePads?.[name];
   const previousPaths = [];
   const choices = previous && source[1] !== comp.layer ? null : restorePadChoices(candidates,source,previous,previousPaths);
+  const autoSingleChoice = source && !previous && candidates.length
+    ? candidates.map(row => row.every((v, j) => Math.abs(v - source[j + 2]) < 1e-4) ? 1 : null)
+    : null;
+  const effectiveChoices = choices || (autoSingleChoice?.some(v => v != null) ? autoSingleChoice : null);
+  const fmtCoord = v => Number(Number(v).toFixed(3));
   const previousConfig = Object.hasOwn(project.packagePaths || {}, name) ? project.packagePaths[name] : null;
   const cauer = hasPackage(name);
   $('spTitle').textContent = `${comp.ref} · L${comp.layer} · ${source ? '更新热源 '+name : '新建单个热源'}`;
   $('spOrigin').textContent = `来源 ${comp.source || '未知'} · 可见 ${candidates.length}/${count} 个焊盘。新焊盘默认不选，请按封装资料确认散热路径，编号仅表示候选顺序。` +
     (comp.source === 'ic_cluster' || comp.pad_match === 'proximity' ? ' 位置聚类可能混入邻件。' : '') +
     (candidates.length < count ? ' 返回列表已截断或含无效焊盘，未列出的焊盘不参与分配。' : '') +
-    (!choices ? ' 原几何已变化，请重新勾选。' : '');
+    (!choices && !autoSingleChoice ? ' 原几何已变化，请重新勾选。' : '');
   $('spPower').value = source?.[6] ?? 4;
   $('spMode').value = previous?.[0]?.weight != null ? 'manual' : 'auto';
   $('spPathMode').checked = Boolean(previousConfig);
@@ -122,9 +127,9 @@ export function editPadGroup(comp, project, hasPackage, commit) {
   ]));
   let renderedPaths = [];
   $('spRows').innerHTML = candidates.map(([x,y,w,h],i)=>`
-    <tr><td><label><input type="checkbox" aria-label="焊盘 ${i+1}" ${choices?.[i]!=null?'checked':''}> #${i+1}</label></td>
-    <td>${x}, ${y}</td><td>${w} × ${h}</td>
-    <td><input type="number" aria-label="焊盘 ${i+1} 权重" min="0" step="any" value="${choices?.[i] ?? 1}"></td>
+    <tr><td><label><input type="checkbox" aria-label="焊盘 ${i+1}" ${effectiveChoices?.[i]!=null?'checked':''}> #${i+1}</label></td>
+    <td class="mono" title="精确坐标: ${x}, ${y}">${fmtCoord(x)}, ${fmtCoord(y)}</td><td class="mono" title="精确尺寸: ${w} × ${h}">${fmtCoord(w)} × ${fmtCoord(h)}</td>
+    <td><input type="number" aria-label="焊盘 ${i+1} 权重" min="0" step="any" value="${effectiveChoices?.[i] ?? 1}"></td>
     <td hidden><input type="text" maxlength="24" placeholder="如 D 或 S"></td>
     <td>—</td><td>—</td></tr>`).join('');
   const rows = Array.from($('spRows').rows);

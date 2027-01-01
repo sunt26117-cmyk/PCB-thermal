@@ -171,7 +171,7 @@ def exercise(page, out, restart):
         output = transient.locator('.si-tr-output').filter(has_text='mV')
         output.wait_for()
         print('PWM', output.inner_text()[:100])
-        click('si-save-project')
+        click('btnQuickSave')
         saved('PWM 干扰')
         click('si-close')
         library()
