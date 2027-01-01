@@ -1,6 +1,6 @@
 # 桌面热求解与网格 · 当前状态
 
-**先看这页判定当前功能和证据，再按需查[算法与架构](solver-algorithms.md)。** 本页覆盖 64 位桌面端。整板槽壁与独立混合求解基线为 `dc9b66d`。本页也覆盖后续的温变铜热导优化。确认 Windows 版本时请核对对应构建的提交号与 SHA-256。旧版 [HANDOFF](HANDOFF.md) 与 [mixed-primary](mixed-primary.md) 中关于整板槽壁、冷态直流及载流反推的限制以本页的状态为准。历史包不能证明包含这些修改。
+**先看这页判定当前功能和证据，再按需查[算法与架构](solver-algorithms.md)。** 本页覆盖 64 位桌面端。整板槽壁与独立混合求解基线为 `dc9b66d`。本页也覆盖后续的温变铜热导优化。确认 Windows 版本时请核对对应构建的提交号与 SHA-256。[交接清单](HANDOFF.md) 的历史章节与 [mixed-primary](mixed-primary.md) 中关于整板槽壁、冷态直流及载流反推的限制以本页的状态为准。历史包不能证明包含这些修改。
 
 [模块索引、主图操作与非线性实测](desktop-index.md) · [几何与加密](solver-algorithms.md#grade) · [热与电的离散](solver-algorithms.md#physics) · [重算与回退](solver-algorithms.md#reuse)
 
@@ -102,6 +102,19 @@
 
 另取第 140 步起点构造同网格热算子，使用已存增量构造右端，仅测回代。预热后交错各三次，1 线程默认精化 / 限一次的中位数为 306 / 185 ms，2 线程为 213 / 111 ms。此项不能外推整程或 Windows 六核耗时。
 
+#### 最终源码复测
+
+修复 PARDISO 自检入口后，用 `c9194b5` 与相同的 `fb76418` 基线再次对照。保留相同的网格、控制参数、环境和温度采样。虚拟机可见 3 个逻辑处理器，CPU 配额等效 2 核，MKL 限 2 线程。仅计算求解阶段。
+
+| 指标 | 基线 | 首轮优化 | 发布源码复测 | 复测比基线减少 |
+|---|---:|---:|---:|---:|
+| 稳态 / s | 48.72 | 46.76 | 46.77 | 4.0% |
+| 瞬态 / s | 692.60 | 379.43 | 405.84 | 41.4% |
+| 含阶段衔接的求解总计 / s | 743.55 | 427.72 | 454.58 | 38.9% |
+| 进程峰值 / MiB | 1,999 | 1,545 | 1,543 | 22.8% |
+
+最终复测的 153 个接受步、积分权重、306 轮 Picard、热节点坐标和热点位置全部与基线一致。持续稳态各节点结果相同。2 s 脉冲逐步对比的最大温差为 3.20×10⁻⁹ K，出现在第 149 步。各步空间 P95 温差最高为 7.00×10⁻¹⁰ K，峰值温升相对差最高为 7.28×10⁻¹⁰%。最大电流收支误差 4.00×10⁻¹¹ A，最大热平衡误差 3.05×10⁻¹² W。两域仍为 PARDISO，后端回退为零。两次优化版计时存在波动，不据此推断 Windows 六核耗时。
+
 ### PCB2 整板混合电热 2 s 复测（未启用温变铜热导）
 
 初次均衡档整板求解在极短边附近的电线性系统上失败。换基修复后复用同一输入预先生成的反馈网格，重建电路并走严格 `mixed_primary.run` 入口。自动时间步开启，线性后端指定直接法。Linux 实际用 SuperLU，测量不包含首次网格构建。以下数据用于检查求解链路与守恒。
@@ -122,7 +135,7 @@
 | P0 | PCB2 精度与冷启动 | 重点复核 Q6、Q2 的铜面注热、探针面积权重及局部网格收敛。在整板冷启动与自动后端下核对实测结果。 |
 | P1 | 自动步与非线性性能 | 同机、相同工况分别比较首次与复算。记录矩阵、预条件、真实线程、额外探测和接受步分布。现有 PCB2 算例没有第三轮。 |
 | P1 | 真板反推 | 固定相同电极、负载、限值与边界，比较不同网格的上下界、允许电流和耗时。不能把小板验证写成 PCB2 已验。 |
-| P1 | Windows x64 | 原生回归、依赖清单和完整包启动均核对提交号。当前改动未发布。 |
+| P1 | Windows x64 多核实测 | [版本和构建验证](HANDOFF.md)与[PCB2 线程扫描](windows-cpu-benchmark.md#温变铜混合板线程扫描)分别记录。用客户机器的 1、2、4、6 线程中位数评估，不外推 GitHub 运行机的性能。 |
 
 ## 复测与更新
 
@@ -135,6 +148,12 @@ python -B solver/verify_mixed_cold.py
 python -B solver/verify_mixed_ampacity.py
 python -B solver/verify_mixed_primary.py
 python -B solver/verify_mixed_backend.py
+python -B solver/verify_mixed_increment.py
+python -B solver/verify_mixed_electric_reuse.py
+python -B solver/verify_pardiso_phases.py
+python -B scripts/test_benchmark_mkl_threads.py
+# V25 需要可用的原生 MKL PARDISO
+python -B solver/verify_stage4_v25.py
 python -B solver/verify_nonlinear_reuse.py
 python -B solver/verify_large_pulse_cpu.py --dll "$AMGCL_LIBRARY"
 python -B solver/verify_adaptive.py

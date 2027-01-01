@@ -1,6 +1,49 @@
-# PCB Thermal 桌面版 · 本地开发交接清单
+# PCB Thermal 桌面版 · 开发交接清单
 
-> 接手先看 [最新工程清单](solver-current-status.md)、[算法与架构](solver-algorithms.md) 和 [模块索引与验收记录](desktop-index.md)。下文保留历次交付记录，版本以各条标注为准。
+[最新工程清单](solver-current-status.md) · [算法与架构](solver-algorithms.md) · [模块索引与验收记录](desktop-index.md)
+
+## 当前交付 · Windows x64 完整版 `c9194b5`
+
+| 查什么 | 入口 |
+| --- | --- |
+| 对应源码 | [c9194b5](https://github.com/sunt26117-cmyk/PCB-thermal/tree/c9194b5f2911bc8791e1bee5d32f41e7c4b7f920)，含[三个 P0](https://github.com/sunt26117-cmyk/PCB-thermal/commit/b16a84711cbebd42d35391fffab78c3e1c1d6293) 与 [PARDISO 验解入口修复](https://github.com/sunt26117-cmyk/PCB-thermal/commit/c9194b5f2911bc8791e1bee5d32f41e7c4b7f920)。上一版对照为 `fb76418`。随后只更新交接文档。 |
+| 成品 | [下载 windows-x64-full](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071569826/artifacts/18374945987) · [GitHub Actions 记录](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071569826) · [启动与依赖](win64l-start.txt) |
+| 成品校验 | `release/BLDC_PCB_Thermal_v1.0.exe`，940,862,577 字节，SHA-256 为 `3383fcf3b5fc6a277952b59a25549f73187cfe3f9c3236500d3aaacd73f91887` |
+| 原生验收 | [桌面与求解器](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071568817) · [多核 CPU](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071600793) · [通用回归和 V25](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071568802) |
+| 复现和排错 | [工况及误差表](solver-current-status.md#pcb2-逐层温变铜热导对照) · [四个复用开关](solver-current-status.md#混合电热瞬态复用的复核方法) · [算法](solver-algorithms.md#reuse) · [Windows 线程扫描](windows-cpu-benchmark.md#温变铜混合板线程扫描) |
+
+下载 Actions 产物需要登录 GitHub。完整解压后进入 `release`，执行 `Get-FileHash .\BLDC_PCB_Thermal_v1.0.exe -Algorithm SHA256` 并与包内 `SHA256SUMS.txt` 核对。多个构建共用 L6 标题和文件名，另看 `evidence/bundle.json` 中的 `commit`。仓库旧套件 ZIP、浏览器单文件及通用回归的精简包均不作为本次交付。若产物过期，用对应提交及 [windows-full.yml](../.github/workflows/windows-full.yml) 重建，重新构建后的哈希可能改变。
+
+### 已完成及验收范围
+
+- [x] **热网络**。第二轮 Picard 使用本时间步第一轮已验证的热增量作初值。仍更新温变铜热导，按当前矩阵验残差。见 `solver/nonlinear_step.py`、`solver/adaptive/mixed_backend.py`。
+- [x] **电网络**。各网络分别缓存单位电流电位和参考分解，最多两轮修正。复核当前电阻率下的电流与功率，失败走原求解路径。越限探测和回滚不能污染主步。见 `solver/electrical/mixed_dc.py`、`coupling.py`。
+- [x] **直接法**。换步后只在稀疏结构相同时复用 PARDISO 符号分析。参考右端的精化限制受条件约束并在结束时恢复。自检与正常求解共用 `solve` 入口。V25 向自检注入错误解，要求拒绝因子、释放内存且 SuperLU 重算正确。见 `solver/pcbthermal/fvm.py`、`solver/verify_stage4_v25.py`。
+- [x] **PCB2 数值对照**。采用相同的 512,268 节点混合网格、逐层温变铜热导、自动时间步和 Picard 容差。首轮基线与优化版瞬态分别为 692.60 s 和 379.43 s，均为 153 个接受步、306 轮，未计建网。发布源码再次跑完整脉冲，稳态 46.77 s，瞬态 405.84 s，后者较基线缩短 41.4%。153 步全场最大差 3.20×10⁻⁹ K，热点节点一致。Linux 本地 23 组回归和 V25 通过。
+- [x] **Windows 完整版**。Windows 通用回归、桌面、多核及完整构建均通过。已核对原生窗口、STEP 导入、工程重开、BLDC 脉冲与大矩阵自检。下载后核对 x64 文件头和 SHA-256。统一换行符后，包内 413 份求解器及前端源文件与构建提交一致。 包含 MKL PARDISO、AMGCL、原生栅格库、cuDSS、STEP 和 ngspice。AMGX 需另配。工作流禁用 GPU，不能据此认定 NVIDIA 实卡速度。
+
+PCB2 的 8 A、六颗 MOS 各 1 W、环境 25 °C 均为验证假设。持续稳态板温 283.236 °C，超过 175 °C 限值。从环境温度启动的 2 s 脉冲峰值为 51.472 °C。两个结果对应不同通电时长。1% 门槛衡量算法相对同网格基线的温升差，无法代替网格收敛、结温模型和实物标定。Windows 多核验收运行机识别到 2 个物理核、4 个逻辑线程。Actions 使用公开 BLDC 和合成算例，PCB2 原图与本地工程未上传。
+
+### Windows 成品实测
+
+包内 `evidence/` 保留工况和验证输出。两个公开 BLDC 算例均为 8 A、加热 2 s、CPU 自动步，走 CG 与两线程 AMGCL。它们与 PCB2 温变铜混合网格直接法的测量路径不同。
+
+| 算例 | 耗时 | 内部步 | 板温峰值 | 最大步收支误差 |
+|---|---:|---:|---:|---:|
+| `bldc-pulse.json` | 65.17 s | 35 | 25.734 °C | 5.86×10⁻¹⁴ W |
+| `bldc-dense.json`，六颗 MOS 各 1 W | 228.36 s | 168 | 53.425 °C | 5.40×10⁻¹² W |
+
+单独的 10 万节点自检中，MKL 直接法 1 / 2 线程中位耗时为 0.5004 / 0.4621 s。普通迭代测试受物理核上限影响回退到 AMG。另一个大脉冲自检确认 AMGCL 确实调动 2 线程，该例耗时 2.62 s，单线程 SciPy Jacobi-CG 为 1.46 s。两项使用的求解器不同，不能承诺多线程在每个场景都加速。
+
+### 下一个开发者从哪里开始
+
+1. **优先核对精度**。在实际工程检验 Q6、Q2 的铜面注热、层和探针面积权重。保持电极、负载和边界一致，至少两档网格对照热点和六条测温曲线，分开报告网格误差与算法误差。
+2. **再量 Windows 性能**。用新的输出目录运行 `py scripts/benchmark_mkl_threads.py --exe <EXE> --board <PCB2.zip> --out pcb2-runs`。比较 1、2、4、6 线程中实际获准的档位，首轮另列，后三轮取中位数。检查 `step_sha256`、两域实际后端、回退次数及温升偏差。分别报告建网、稳态、瞬态、峰值内存。自动后端、低内存和 GPU 另做对照。
+3. **真板载流反推**。用实际温限与相同边界测粗细网格的通过和失败电流上下界。不要把 V24 的 150 °C 直接套到 PCB2，临界工况要复算。
+4. **AI 助手仍在设计阶段**。见[桌面助手建议](desktop-assistant-plan.md)。先验证读工程、工况差异、另存运行、结果对比，不向模型发送原始板图。此版没有接入模型服务。
+
+---
+
 
 ## 历次源码交接
 

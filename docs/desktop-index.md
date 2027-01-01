@@ -1,8 +1,8 @@
 # 桌面工程索引与验收记录
 
-[当前状态清单](solver-current-status.md) · [网格、数学与求解架构](solver-algorithms.md) · [历史交付记录](HANDOFF.md)
+[当前状态清单](solver-current-status.md) · [网格、数学与求解架构](solver-algorithms.md) · [当前交付与开发交接](HANDOFF.md)
 
-这份索引对应 `027e4fd` 后的桌面源码。遇到具体问题先查所在行，确认当前工程的请求和实际求解结果，再阅读相应函数。旧版本包、评估计划和某次测试通过记录都有各自的适用范围。
+这份索引覆盖到 `c9194b5`。遇到具体问题先查所在行，确认当前工程的请求和实际求解结果，再阅读相应函数。旧版本包、评估计划和某次测试通过记录都有各自的适用范围。
 
 ## 按问题定位
 
@@ -17,9 +17,11 @@
 | 板上串扰与滤波 | `public/web/si-board-*.js` → `solver/signal_integrity/__init__.py` → `board_routes.py`、`board_transient.py`、`spice.py` | [板图端口](si-board-transient.md) · [自定义激励](si-stimulus.md) · [ngspice](si-spice-engine.md)。与热仿真独立，先核对参考回路和端接。 |
 | STEP、壳体与板层 | `desktop/app_desktop.py` → `solver/ecu_step.py`、`ecu_thermal.py`；显示在 `public/web/ecu-model.js`、`viewer3d.js` | `verify_ecu_step.py`、`desktop/verify_layer_ui.py`。模型显示、坐标变换和参与求解的热边界须分别检查。 |
 | 本地工程与结果 | `public/web/state.js`、`project-library*.js` → `desktop/project_library.py` | [工程库操作](project-library.md)，`desktop/verify_project_library.py`。确认结果属于当前工程版本，独立电学网格预览只在本次运行保留。 |
-| 桌面发布 | `desktop/BLDC_PCB_Thermal.spec`、`.github/workflows/windows-desktop.yml`、`windows-full.yml` | 按源码提交号核对原生 Windows 验证和产物清单。仓库旧 ZIP 与这里的本地源码不同。本轮没有生成或上传 EXE。 |
+| 桌面发布 | `desktop/BLDC_PCB_Thermal.spec`、`.github/workflows/windows-desktop.yml`、`windows-full.yml` | 按源码提交号核对原生 Windows 验证和产物清单。本轮使用 [Windows x64 完整构建](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071569826)，发布状态及 SHA-256 见[开发交接](HANDOFF.md)。仓库旧 ZIP 保持原样。 |
 
 ## 非线性为什么变慢
+
+最新整板混合电热对照见 [PCB2 温变铜热导复测](solver-current-status.md#pcb2-逐层温变铜热导对照)。先看 `mixed_mesh.active`、两域后端及回退，再查每步迭代轮数、热增量回代、电网参考分解和 PARDISO 各阶段的计数。下方保留早期微型测试，不能直接套用到 51 万节点整板。
 
 界面 `chkNonlinear` 的事件处理器会切到实际负载直算。若未配置铜导热温漂、辐射、自动自然对流或器件功耗模型，还会自动勾选 `copperK`。有器件表时应先核对各子项。电热任务的焦耳热迭代由电网络独立触发，关闭铜**热导率**温漂不会同时关闭铜**电阻率**温漂。
 

@@ -2,7 +2,7 @@
 
 PCB 瞬态和稳态热分析工作台。支持 Gerber 与 Excellon 导入、热源与测点编辑、TIM 与散热器接触、Cauer 封装热网络、非线性功耗和局部细网格。仿真在当前设备上运行。
 
-> **从这里接手**　[最新工程清单](docs/solver-current-status.md) · [求解算法与架构](docs/solver-algorithms.md) · [模块索引与验收记录](docs/desktop-index.md) · [历史交接](docs/HANDOFF.md)。旧套件和浏览器包与当前桌面源码版本不同。
+> **从这里接手**　[最新工程清单](docs/solver-current-status.md) · [求解算法与架构](docs/solver-algorithms.md) · [模块索引与验收记录](docs/desktop-index.md) · [Windows 完整版与开发交接](docs/HANDOFF.md)。旧套件和浏览器包与当前桌面源码版本不同。
 
 ## 运行
 
