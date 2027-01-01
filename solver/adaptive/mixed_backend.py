@@ -55,9 +55,9 @@ def _gpu_session(route, stats):
         raise OSError('GPU disabled')
     if route == 'amgx':
         from electrical.amgx_backend import Session
-    else:
-        from electrical.cudss_backend import Session
-    return Session(stats)
+        return Session(stats)
+    from electrical.cudss_backend import Session
+    return Session(stats,acceptance=_mixed_gpu_acceptance)
 
 
 def _pyamg(matrix):
@@ -130,6 +130,15 @@ def _checked_defect(a, b, x, norm_b, roundoff):
     return bool(ok), absolute, relative, r
 
 
+def _mixed_gpu_acceptance(matrix,b,y):
+    """Use the existing CPU/mixed precision gate plus signed conservation."""
+    ok,absolute,relative,defect=_checked_defect(matrix,b,y,float(np.linalg.norm(b)),_stiff(matrix))
+    balance=float(abs(defect.sum()))
+    limit=1.e-8*float(np.linalg.norm(b,1))+1.e-12
+    passed=bool(ok and np.isfinite(balance) and balance<=limit)
+    return passed,dict(absolute=absolute,relative=relative,balance=balance,balance_limit=limit,accepted=passed)
+
+
 def _same_graph(a, b):
     return (a.shape == b.shape and np.array_equal(a.indptr, b.indptr)
             and np.array_equal(a.indices, b.indices))
@@ -148,6 +157,8 @@ class Backend:
         self.requested = requested
         self.config = dict(config or {})
         self.stats = dict(requested=requested)
+        if self.config.get('gpu_route_reason') == 'ampacity_amgx_not_ready':
+            self.stats.update(requested_preference='amgx',request_reason='ampacity_amgx_not_ready')
         for kind in ('thermal', 'electric'):
             self.stats[kind] = dict(actual=None, calls=0, factors=0, reuses=0, iterations=0,
                                     max_relative_residual=0., max_absolute_residual=0., calls_by_backend={}, fallbacks=[])
@@ -720,3 +731,5 @@ class _Factor:
         self.stats.update(actual=self.actual, calls=self.stats['calls']+1,
                           max_relative_residual=max(self.stats['max_relative_residual'], relative),
                           max_absolute_residual=max(self.stats['max_absolute_residual'], residual))
+
+

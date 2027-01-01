@@ -556,6 +556,31 @@ export function smartMeshDiagnostics(result, action) {
   const decision = result?.window_decision?.reason ?? el?.window_decision?.reason ?? adaptive?.reason;
   const decisionText = decision === 'dense_refinement' ? '四叉树加密过密，采用整板规则细网格' : decision;
   const detail = [reason && `混合网格回退原因 ${reason}`, decisionText !== reason && decisionText].filter(Boolean);
+  // A successful CPU fallback is not equivalent to never scheduling GPU.
+  // Retain the GPU request, exact rejection(s), and measured allowance.
+  const mixedStats = mixed?.backend;
+  if (mixedStats?.request_reason === 'ampacity_amgx_not_ready')
+    detail.push('载流反推请求 AMGX，运行库未就绪，使用 CPU');
+  if (['amgx','cudss'].includes(mixedStats?.requested))
+    detail.push('混合网格 GPU 请求 ' + mixedStats.requested);
+  for (const [kind,label] of [['thermal','热'],['electric','电']]) {
+    const run = mixedStats?.[kind];
+    for (const message of run?.fallbacks || [])
+      if (typeof message === 'string' && message) {
+        const name = /^(cudss|amgx|amgcl|direct|pyamg|cg):/i.exec(message)?.[1] || '求解器';
+        const cause = /residual|残差/i.test(message) ? 'FP64 残差检查未通过'
+          : /vram|显存|headroom/i.test(message) ? '显存安全预算不足'
+          : /内存|host.*budget/i.test(message) ? '主机内存预算不足'
+          : /size|规模|上限/i.test(message) ? '矩阵规模超出已验证上限'
+          : /runtime|dll|未安装|native Windows|disabled/i.test(message) ? 'GPU 运行库或设备不可用'
+          : /converg|收敛/i.test(message) ? '迭代未收敛'
+          : '其他求解器错误（查本地诊断记录）';
+        detail.push(label + '求解回退 ' + name + '：' + cause);
+      }
+    const gpu = run?.gpu;
+    if (Number.isFinite(gpu?.start_free_mib) && Number.isFinite(gpu?.budget_mib))
+      detail.push(label + 'GPU 起始空闲 ' + gpu.start_free_mib + ' MiB，预算 ' + gpu.budget_mib + ' MiB');
+  }
   const transient = result?.nonlinear_log?.transient;
   const regular = mode === 'full_fine' && !el && !result?.thermal_mesh;
   const stats = el ?? result;
@@ -996,3 +1021,5 @@ export function actualTransientBackend(electrical, transient = null) {
   const label = parts.join(' · ');
   return fallback ? `${label}（${fallbackLabels[fallback] || fallback}）` : label;
 }
+
+

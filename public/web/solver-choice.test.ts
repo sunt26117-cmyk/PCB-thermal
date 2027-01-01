@@ -7,7 +7,7 @@ import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, actua
   actualTransientBackend, amgxHint, desktopHardwareLabel, effectiveSolverProject, gpuEnclosureHint, largeCpuHint,
   formatSolverProbe, isSolverProbe, progressGpuSolverLabel, recommendSolver,
   selectTransientBackend, solverProbeAvailability, solverSettingsSnapshot, updateSolverSettings,
-  solverRouteLabel, supportsSolverPolicy,
+  solverRouteLabel, supportsSolverPolicy, smartMeshDiagnostics,
   enclosureUpgradeHint, largeSchurBorder, variableEnclosureBorder } from './solver-choice.js';
 
 test('actual AMGCL smoothing uses hierarchy results, not the requested option', () => {
@@ -1286,4 +1286,16 @@ test('Picard counts refer to accepted steps, never imputed from old totals', () 
   const mixed = completedSolverReport({mixed_mesh:{active:true, backend:{
     thermal:{actual:'superlu', factors:4, reuses:26, calls:30}}}});
   assert.match(mixed.detail[0],/分解 4 次、复用 26 次/);
+});
+
+test('mixed GPU diagnostics preserve requested device, reason and measured budget', () => {
+  const r = smartMeshDiagnostics({mixed_mesh:{active:true, backend:{requested:'cudss',
+    thermal:{actual:'pardiso', calls_by_backend:{pardiso:1}, fallbacks:['cudss: cuDSS residual rejected'],
+      gpu:{start_free_mib:4610,budget_mib:1538}}}}},'coupled');
+  assert.ok(r.detail.some(x => x.includes('cudss')));
+  assert.ok(r.detail.some(x => x.includes('FP64')));
+  assert.ok(r.detail.some(x => x.includes('4610') && x.includes('1538')));
+  const u = smartMeshDiagnostics({mixed_mesh:{active:true, backend:{requested:'cudss',
+    thermal:{actual:'pardiso',fallbacks:['untrusted arbitrary saved exception path']}}}},'coupled');
+  assert.ok(!u.detail.join(' ').includes('untrusted arbitrary'));
 });
