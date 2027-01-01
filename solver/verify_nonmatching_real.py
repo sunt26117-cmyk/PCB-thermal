@@ -10,7 +10,7 @@ from adaptive.hybrid_mesh import triangulated
 from benchmark_auto_hybrid import project
 import engine
 
-def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=None,arcs=False,fast_match=False,workers=1,coarse_mm=None,board_path=None,spatial_workers=1,mesh_workers=1,geometry_pitch=None):
+def prepare_fixture(pitch,compact=False,controls=False,adaptive=False,halo=None,arcs=False,fast_match=False,workers=1,board_path=None,spatial_workers=1,mesh_workers=1,geometry_pitch=None):
     if board_path is None:
         d=project(False)
         d['sources']=[[*r[:-1],.25] for r in d['sources']]
@@ -68,9 +68,16 @@ def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=N
             levels.ravel()[keep]=1
             print('Protected source halo mm',halo,'finest cells',int(keep.sum()),'max pitch',pitch*int(levels.max()),flush=True)
         print('Adaptive plan',pitch,json.dumps(plan),flush=True)
-    model=build_independent(case.board_template,case.domain,case.copper,pitch,
+    options=dict(board=case.board_template,domain=case.domain,copper=case.copper,pitch=pitch,
                             sources=case.sources,vias=case.vias,passive_vias=case.passive_vias,
-                            slot_rims=case.slot_rims,walls=walls,origin=case.bounds[:2],backend=backend,controls=controls,levels=levels,detail=detail,fast_matching=fast_match,overlap_workers=workers,spatial_workers=spatial_workers,mesh_workers=mesh_workers)
+                            slot_rims=case.slot_rims,walls=walls,origin=case.bounds[:2],controls=controls,levels=levels,detail=detail,fast_matching=fast_match,overlap_workers=workers,spatial_workers=spatial_workers,mesh_workers=mesh_workers)
+    return options,d,fixture,backend,geometry_pitch,t
+
+
+def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=None,arcs=False,fast_match=False,workers=1,coarse_mm=None,board_path=None,spatial_workers=1,mesh_workers=1,geometry_pitch=None):
+    options,d,fixture,backend,geometry_pitch,t=prepare_fixture(pitch,compact,controls,adaptive,halo,arcs,fast_match,workers,board_path,spatial_workers,mesh_workers,geometry_pitch)
+    pitch=options['pitch']
+    model=build_independent(backend=backend,**options)
     build=perf_counter()-t
     print('Direct matrix',model.K.shape,model.K.nnz,'assembly seconds',build,'power',model.power.sum(),flush=True)
     try:

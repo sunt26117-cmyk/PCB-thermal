@@ -31,6 +31,7 @@ class IndependentHeat:
     control_xy: tuple = ()
     spatial_workers: int = 1
     mesh_workers: int = 1
+    source_maps: tuple = ()
 
     def reconstruct(self, temperature):
         if not self.maps:
@@ -38,7 +39,8 @@ class IndependentHeat:
         return np.concatenate([P@temperature[a:b] for P,a,b in zip(self.maps,self.offsets[:-1],self.offsets[1:])])
 
 def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_vias=(),
-                      slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1,spatial_workers=1,mesh_workers=1):
+                      slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1,spatial_workers=1,mesh_workers=1,
+                      retain_sources=False):
     L=board.layers
     if len(copper)!=L or L<2:
         raise ValueError('Prototype requires one geometry per plane, at least two layers')
@@ -91,6 +93,7 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
     kz=board.gap_properties()[0]
     kxy,rho_cp=board.layer_laminate()
     blocks=[];caps=[];films=[];watts=[];bare=[];maps=[];control_counts=[];control_xy=[]
+    source_maps=[]
     for k,m in enumerate(meshes):
         op=operators(m)
         fill=copper_fill(m,op,[copper[k]],domain,check_islands=True)[0]
@@ -111,11 +114,12 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
             _,length=_full_board_edges(m,[*vias,*passive_vias])
             g+=board.h_side*slab[k]*length
         q=np.zeros(counts[k])
-        rows=[(r,w) for i,r,w in sources if i==k and w>0.]
+        rows=[(j,r,w) for j,(i,r,w) in enumerate(sources) if i==k and w>0.]
+        projections=[]
         if rows:
             elements=element_geometry(m)
             tree=s.STRtree(elements)
-            for region,w in rows:
+            for j,region,w in rows:
                 ids=tree.query(region)
                 a=s.area(s.intersection(elements[ids],region))
                 covered=float(a.sum())
@@ -123,6 +127,14 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
                 if expected<=0 or not np.isclose(covered,expected,rtol=1.e-7,atol=1.e-10):
                     raise ValueError('Source footprint not covered by independent mesh')
                 q+=op.mean[ids].T@(a*(w/covered))
+                if retain_sources:
+                    from pcbthermal import memory
+                    # CSR row, conversion scratch and the eventual projection
+                    # through up to four controls per element vertex.
+                    need=memory.process_rss_bytes()+512*len(ids)+32*counts[k]
+                    if not memory.check_desktop_budget('nonmatching_source_map',need)[0]:
+                        raise MemoryError('Independent source projection exceeds desktop budget')
+                    projections.append((j,sp.csr_matrix((a/covered)[None,:]) @ op.mean[ids]))
         local=op.stiffness(sheet)+sp.diags(g)
         if controls:
             from .mixed_board import _control_mesh
@@ -143,6 +155,12 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
             g=P.T@g;q=P.T@q
         else:
             control_xy.append(m.xy)
+        for j,unit in projections:
+            if controls:
+                unit=unit@P
+            if not np.isclose(unit.sum(),1.,rtol=1.e-10,atol=1.e-12):
+                raise ValueError('Independent heat injection lost unit power')
+            source_maps.append((k,j,unit))
         watts.append(q);films.append(g)
         blocks.append(local)
     if controls:
@@ -213,7 +231,8 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
         raise ValueError('Independent board matrix violates energy conservation')
     np.testing.assert_allclose(q.sum(),sum(w for k,r,w in sources),rtol=1.e-10,atol=1.e-12)
     return IndependentHeat(meshes,K,C,g,q,off,tuple(pairs),barrel.capacity_J_K,
-                           float(sum(a.sum() for a in slots.capacity)),tuple(maps),workers,tuple(control_xy),spatial_workers,mw)
+                           float(sum(a.sum() for a in slots.capacity)),tuple(maps),workers,tuple(control_xy),spatial_workers,mw,
+                           tuple(source_maps))
 
 
 
