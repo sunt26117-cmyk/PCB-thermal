@@ -33,7 +33,7 @@ import { initEcu, ecuResults } from './ecu-ui.js';
 import { initPcba } from './pcba-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
 import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
-import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch } from './hybrid-patch.js';
+import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch, pureRegularGpuRequest } from './hybrid-patch.js';
 import { estimateHybridSizes, HYBRID_QUALITY_LABELS, hybridPeakCurrent, hybridSizeText,
   normalizeHybridQuality, validHybridSizes } from './hybrid-quality.js';
 import { initSignalIntegrity } from './signal-integrity.js';
@@ -1132,6 +1132,12 @@ function setupHybridPatch() {
     $('stepPcbFineMm').value = String(project.submodel?.fine_cell_mm ?? .5);
     $('stepPcbFineLabel').textContent = primary ? 'PCB 回退细格' : 'PCB 目标细格';
     $('pureMeshReview').hidden = !pure || selected !== 'smart';
+    $('pureRegularGpuControl').hidden = !pure || step || selected !== 'board';
+    $('selPureRegularGpu').value = project.pure_thermal_backend || '';
+    $('pureRegularGpuHint').textContent = window.__SOLVER_CAPS__?.cudss === true
+      ? '仅显式请求裸板固定系数普通网格稳态/脉冲；其他情况记录原因后使用 CPU。'
+      : '当前未检测到 cuDSS 运行库；若请求 GPU，仍保留 CPU 回退及原因。';
+
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
     const smartRoute = `${primary ? '优先尝试整板混合网格，再尝试' : '先尝试'}整板四叉树。四叉树无法建网时尝试整板规则细网格，细网格建网失败时停止。`;
     $('subSmartHint').textContent = selected === 'board' ? '使用整板基础步长。'
@@ -1164,6 +1170,10 @@ function setupHybridPatch() {
       hint.textContent = `${recommended ? '当前工况建议' : '当前工况估算'} · 最小方格步长 / 三角短边目标。窄缝与孔边按板图保留，可采用更细单元。`;
     }
   }
+  $('selPureRegularGpu').onchange = event => {
+    store.state.project.pure_thermal_backend = event.target.value === 'cudss' ? 'cudss' : '';
+    store.markProjectDirty();
+  };
   for (const { panel } of qualityControls) {
     panel.querySelector('[data-mixed-backend]').onchange = event => {
       store.state.project.mixed_backend = event.target.value;
@@ -2003,6 +2013,7 @@ async function runSimulation() {
     const payload = buildSolverPayload({
       ...(useElectricalCoupled ? { electrical: elPayload } : thermalRomRequest(p, window.__NATIVE_DESKTOP__)),
       ...hybridRequest,
+      ...pureRegularGpuRequest(p, useElectricalCoupled ? elPayload : null, window.__NATIVE_DESKTOP__),
     });
 
     // Ensure board preview matches current board parameters before solving

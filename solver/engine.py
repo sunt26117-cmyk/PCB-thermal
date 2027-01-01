@@ -920,10 +920,47 @@ def _large_steady_cpu_stats(d, context, observer):
     return stats
 
 
+def _pure_regular_gpu_reason(d, context, observer):
+    """Conservative explicit first step: bare, fixed linear regular heat only."""
+    net = context['net']
+    if context.get('joule') is not None or (d.get('electrical') or {}).get('enabled'):
+        return 'not_pure_thermal'
+    if hasattr(net, 'mesh') or hasattr(net, 'mixed_backend'):
+        return 'not_regular_grid'
+    if observer is not None:
+        return 'observer_owns_solver'
+    if d.get('mode') != 'load' or d.get('runMode', 'pulse') not in ('steady', 'pulse'):
+        return 'unsupported_thermal_mode'
+    if (d.get('nonlinear') or {}).get('enabled') or has_nonlinear(d):
+        return 'variable_thermal_operator'
+    if (getattr(net, 'correction', None) is not None
+            or (d.get('environment') or {}).get('mode', 'bare') != 'bare'
+            or d.get('ecu') or d.get('packages') or d.get('packagePaths')
+            or d.get('heatsinkBlocks') or d.get('focus')):
+        return 'extended_or_bordered_thermal_model'
+    return None
+
+
 def solve_prepared(d, context, observer=None):
     # Never share a CUDA session between trials, including failed steady solves.
     net = context['net']
     cfg = d.get('electrical') or {}
+    pure_request = d.get('pure_thermal_backend')
+    if pure_request is not None:
+        if pure_request != 'cudss':
+            raise ValueError('Unsupported explicit pure regular thermal backend')
+        reason = _pure_regular_gpu_reason(d, context, observer)
+        context = dict(context, pure_gpu_info=dict(requested='cudss',
+                       eligible=reason is None, reason=reason))
+        if reason is None:
+            from adaptive.mixed_backend import Backend
+            gpu = Backend('cudss', {'retain_cudss_slots': d.get('retain_cudss_slots') is True})
+            context['pure_gpu_backend'] = gpu
+            context['pure_gpu_info']['backend'] = gpu.stats
+            try:
+                return _solve_prepared(d, context, observer, None, False)
+            finally:
+                gpu.close()
     if hasattr(net, 'mixed_backend'):
         # Use the same physical integration, event locator and output packer.
         # The mixed network owns both CPU and GPU sessions.
@@ -1136,6 +1173,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     nx, ny = net.nx, net.ny
     Q_unit_board, W_board = context['Q_unit_board'], context['W_board']
     info = dict(context['info'], notes=list(context['notes']))
+    pure_gpu = context.get('pure_gpu_backend')
+    if 'pure_gpu_info' in context:
+        info['pure_thermal_backend'] = context['pure_gpu_info']
     notes = info['notes']
     estimate = context['estimate']
     dx, dy = context['w'] / nx, context['h'] / ny
@@ -1279,7 +1319,11 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         if adaptive:
             return net.factor(A)
         if bdr:
+            if pure_gpu is not None:
+                info['pure_thermal_backend'].update(reason='bordered_matrix', eligible=False)
             return Bordered(A, bdr)
+        if pure_gpu is not None and not is_nl and observer is None:
+            return pure_gpu.factor(A, kind='thermal')
         if not is_nl and observer is not None:
             return getattr(observer, 'linear_factor', fvm.lu_factor)(A)
         return fvm.lu_factor(A)
