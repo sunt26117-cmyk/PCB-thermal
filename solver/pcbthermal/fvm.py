@@ -266,10 +266,12 @@ class _PardisoFactor:
             finally:
                 _record_phase(key, elapsed, failed, iterations, limit)
 
-    def solve(self, b):
-        return self.solve_tagged(b, purpose='physical')
-
     def solve_tagged(self, b, *, purpose='physical', thermal_reference_refine1=False):
+        # The factor probe must exercise the same solve entry point as callers.
+        # Keep the tagged API optional for adapters that only support solve(b).
+        return self.solve(b, purpose=purpose, thermal_reference_refine1=thermal_reference_refine1)
+
+    def solve(self, b, *, purpose='physical', thermal_reference_refine1=False):
         if self._closed or self._solver is None:
             raise RuntimeError("Pardiso factor already closed")
         arr = np.asarray(b, dtype=np.float64)
