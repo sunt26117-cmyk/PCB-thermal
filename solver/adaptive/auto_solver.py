@@ -49,19 +49,21 @@ def _native_candidate(data, net, matrix, border, fixed, plan, *, direct_ok):
         plan['cpu_skip'] = 'cpu_thread_limit'
         return None
     if border:
-        cost = shell.required_bytes(matrix, border) if fixed else native.block_required_bytes(matrix)
+        cost = shell.setup_growth(matrix, border) if fixed else native.setup_growth(matrix, block=True)
     else:
-        cost = native.required_bytes(matrix)
-    plan['native_bytes'] = int(cost)
-    low_memory = not memory.check_desktop_budget('amg_auto', cost)[0]
+        cost = native.setup_growth(matrix)
+    ready, check = memory.check_desktop_growth('amg_auto', cost)
+    plan['native_bytes'] = check.get('required_bytes', cost)
+    low_memory = not ready
     if low_memory:
         plan['cpu_skip'] = 'memory_budget'
         # Leave a viable direct solve alone. When CG is required, budget
         # the much smaller pre-pulse kernel separately from the hierarchy.
         if not pulse or direct_ok:
             return None
-        plan['diagonal_bytes'] = native.diagonal_required_bytes(matrix)
-        if not memory.check_desktop_budget('diagonal_cg', plan['diagonal_bytes'])[0]:
+        ready, check = memory.check_desktop_growth('diagonal_cg', native._diagonal_growth(matrix), reclaim=True)
+        plan['diagonal_bytes'] = check.get('required_bytes', native._diagonal_growth(matrix))
+        if not ready:
             return None
     try:
         lib = native._load_library()

@@ -133,8 +133,8 @@ class ThermalClock:
             from pcbthermal import memory
             # One saved DC factor per rail and vector scratch for the two BE
             # half-steps and indicator. No extra thermal factor is retained.
-            required = memory.process_rss_bytes() + stepper.joule.circuit.budget_bytes + 8*before.nbytes
-            if not memory.check_desktop_budget('time_rollback', required)[0]:
+            extra = stepper.joule.circuit.budget_bytes + 8*before.nbytes
+            if not memory.check_desktop_growth('time_rollback', extra, reclaim=True)[0]:
                 raise ValueError('自动时间步回滚超出内存预算')
         stats = self.stats
         for retry in range(self.max_halvings + 1):

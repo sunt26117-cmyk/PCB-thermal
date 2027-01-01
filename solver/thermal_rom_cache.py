@@ -146,6 +146,20 @@ def clear(disk=False):
 clear()
 
 
+def release_basis_cache():
+    """Evict only serialized RAM snapshots. Skip a current lookup or publish."""
+    # A budget check can call this from inside get() or put() under _lock.
+    if not _lock.acquire(blocking=False):
+        return 0
+    try:
+        count = len(_lru)
+        _lru.clear()
+        _stats['evictions'] += count
+        return count
+    finally:
+        _lock.release()
+
+
 def _used():
     return sum(sum(map(len, parts)) for parts in _lru.values())
 

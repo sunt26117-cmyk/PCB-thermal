@@ -110,7 +110,7 @@ def high_loss_targets(rt, board, shape, power, status):
     # One XY projection per net, then a single summed-area table. Bound
     # temporary gathers on both dense copper and long, thin boards.
     extra = 16*2**20 + 32*rt.ny*rt.nx + 4*nx*ny + 64*(nx+ny)
-    if not memory.check_desktop_budget('protect_high_loss', memory.process_rss_bytes()+extra)[0]:
+    if not memory.check_desktop_growth('protect_high_loss', extra)[0]:
         raise ValueError('高铜耗区投影超出内存预算')
     high = np.zeros((rt.ny, rt.nx), bool)
     for member, density in power:
@@ -245,7 +245,7 @@ def plan(rt, targets, problem, fine, circuit, contacts, hot, status, power, data
     if not np.any(targets == 2):
         raise ValueError('没有二级铜图细化')
     extra = 64*2**20 + rt.foil.size*16 + rt.nx*rt.ny*64 + targets.size*24
-    if not memory.check_desktop_budget('load_focus', memory.process_rss_bytes()+extra)[0]:
+    if not memory.check_desktop_growth('load_focus', extra)[0]:
         raise ValueError('工况分区内存不足')
     blocked = _blocked(rt, circuit.mask, fine, power, status, rank_by_load=True)
     if balanced:

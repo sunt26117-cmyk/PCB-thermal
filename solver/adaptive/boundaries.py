@@ -296,6 +296,18 @@ class FrozenFactor:
         self._history = None
         self.history_step = None
         self.native = None
+        self.diagonal_workspace = None
+
+    def _scratch(self):
+        from .native_amg import DiagonalWorkspace
+        if self.diagonal_workspace is None:
+            self.diagonal_workspace = DiagonalWorkspace()
+        return self.diagonal_workspace
+
+    def _free_scratch(self):
+        if self.diagonal_workspace is not None:
+            self.diagonal_workspace.close()
+            self.diagonal_workspace = None
 
     def begin_fixed_steady(self):
         """One independent Picard trial, even when ampacity reuses the AMG hierarchy."""
@@ -305,6 +317,7 @@ class FrozenFactor:
             self.steady_sweeps = True
 
     def close(self):
+        self._free_scratch()
         self._recycle = False
         self._history = None
         if self.native is not None:
@@ -335,6 +348,20 @@ class FrozenFactor:
         except Exception:
             pass
 
+    def _guard_border_jacobi(self, matrix):
+        # JacobiCG borrows CSR but must convert CSC, including during a probe.
+        n, nnz = int(matrix.shape[0]), int(matrix.nnz)
+        convert = 16*nnz + 8*(n+1) if matrix.format != 'csr' else 0
+        safe, check = memory.check_desktop_growth('border_jacobi', 112*n + convert, reclaim=True)
+        if not safe:
+            self.close()
+            mib = 1 << 20
+            detail = (f"（新增需 {check['growth_bytes']/mib:.1f} MiB，"
+                      f"可新增 {check['growth_budget_bytes']/mib:.1f} MiB，"
+                      f"已驻留 {check['rss_bytes']/mib:.1f} MiB）") if 'growth_bytes' in check else ''
+            raise memory.MemoryGuardError('附加边界节点的对角 CG 超出内存预算'+detail)
+        return check
+
     def _setup_amg(self, matrix):
         if not self.border and getattr(self.net, 'aggregate_steady', False):
             # Guard the live footprint at every phase of the reduced setup.
@@ -353,8 +380,8 @@ class FrozenFactor:
                 self.cg_info['fallback'] = 'aggregation_unavailable'
                 report['reason'] = str(exc)[:200]
             if self.preconditioner is None:
-                safe, check = memory.check_desktop_budget(
-                    'aggregation_jacobi', memory.process_rss_bytes() + 112*matrix.shape[0])
+                safe, check = memory.check_desktop_growth(
+                    'aggregation_jacobi', 112*matrix.shape[0], reclaim=True)
                 report['jacobi_budget'] = check
                 if not safe:
                     self.close()
@@ -362,7 +389,7 @@ class FrozenFactor:
             return
         # Reserve hierarchy, setup workspaces and the retained finest operator.
         n, nnz = int(matrix.shape[0]), int(matrix.nnz)
-        required = int(memory.process_rss_bytes()) + 160*nnz + 192*n
+        required = 160*nnz + 192*n
         fill = 0
         if self.border and matrix.format in ('csr', 'csc'):
             # Several macro rows may induce disjoint fill in PyAMG's R @ A @ P.
@@ -371,21 +398,13 @@ class FrozenFactor:
             degrees = [int(d) for d in np.diff(matrix.indptr[-self.border-1:])]
             fill = 12 * sum(d*d for d in degrees)
             self.cg_info.update(border_degree=max(degrees), border_fill_bytes=fill)
-        ok, check = memory.check_desktop_budget('amg_setup', required + fill)
+        ok, check = memory.check_desktop_growth('amg_setup', required + fill)
         self.cg_info.update(budget=check)
         if not ok:
-            self.cg_info['fallback'] = ('high_degree_border' if fill and required <= check['budget_bytes']
+            self.cg_info['fallback'] = ('high_degree_border' if fill and required <= check.get('growth_budget_bytes',0)
                                         else 'budget')
             if self.border:
-                # JacobiCG keeps a CSR view and FP64 vectors. For CSC it
-                # allocates a second sparse matrix (allow 64-bit indices).
-                convert = 16*nnz + 8*(n+1) if matrix.format == 'csc' else 0
-                safe, check = memory.check_desktop_budget(
-                    'border_jacobi', memory.process_rss_bytes() + 112*n + convert)
-                self.cg_info['jacobi_budget'] = check
-                if not safe:
-                    self.close()
-                    raise memory.MemoryGuardError('附加边界节点的多重网格与对角 CG 均超出内存预算')
+                self.cg_info['jacobi_budget'] = self._guard_border_jacobi(matrix)
             return
         start = time.perf_counter()
         try:
@@ -418,18 +437,18 @@ class FrozenFactor:
         if not stats.get('memory_paused'):
             return
         if self.border and stats.get('block_border') == self.border:
-            from .native_amg import block_required_bytes
-            required = block_required_bytes(matrix)
+            from .native_amg import setup_growth
+            extra = setup_growth(matrix, block=True)
         elif bordered:
-            from .bordered_amg import required_bytes
-            required = required_bytes(matrix, self.border)
+            from .bordered_amg import setup_growth
+            extra = setup_growth(matrix, self.border)
         else:
-            from .native_amg import required_bytes
-            required = required_bytes(matrix)
+            from .native_amg import setup_growth
+            extra = setup_growth(matrix)
         # Include the live fallback preconditioner. Do not credit hypothetical
         # releases, and never have two active hierarchies during reconstruction.
-        margin = max(64 << 20, int(required * .05))
-        if not memory.check_desktop_budget('amg_recovery', required + margin)[0]:
+        margin = max(64 << 20, int((memory.process_rss_bytes()+extra) * .05))
+        if not memory.check_desktop_growth('amg_recovery', extra + margin)[0]:
             stats['memory_ready'] = 0
             return
         stats['memory_ready'] = stats.get('memory_ready', 0) + 1
@@ -454,7 +473,7 @@ class FrozenFactor:
         try:
             with fvm.mkl_threads(1):
                 x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'],
-                                                 large=True, short=True, stats=stats)
+                                                 large=True, short=True, stats=stats, workspace=self._scratch())
         except InvalidThermalOperator:
             raise
         except AttributeError:
@@ -490,8 +509,7 @@ class FrozenFactor:
             self._history = None
         errors = (ArithmeticError, RuntimeError, ValueError, MemoryError, np.linalg.LinAlgError)
         if self._history is None:
-            required = memory.process_rss_bytes() + 24 * rhs.nbytes
-            if not memory.check_desktop_budget('pulse_history', required)[0]:
+            if not memory.check_desktop_growth('pulse_history', 24 * rhs.nbytes)[0]:
                 stats['krylov_disabled'] = 'budget'
                 return self.native.solve(matrix, rhs, initial)
         try:
@@ -570,16 +588,17 @@ class FrozenFactor:
         elif candidate and stats.get('memory_paused'):
             self._resume_after_pressure(matrix, bordered)
         if candidate and 'fallback' not in stats:
+            self._free_scratch()
             try:
                 from .native_amg import FixedAMG
                 if self.native is not None:
                     # The live hierarchy is already in RSS. Only reserve work
                     # vectors for this solve, not a second copy of the setup.
-                    reuse_bytes = memory.process_rss_bytes() + 64 * matrix.shape[0]
+                    reuse_bytes = 64 * matrix.shape[0]
                     if stats.get('variable_copper') or stats.get('changing_boundary') or stats.get('step_reuse'):
                         # CSR conversion and symmetry check for the current K(T).
                         reuse_bytes += 40*matrix.nnz + 16*matrix.shape[0]
-                    if not memory.check_desktop_budget('amg_reuse', reuse_bytes)[0]:
+                    if not memory.check_desktop_growth('amg_reuse', reuse_bytes)[0]:
                         raise MemoryError('AMGCL reuse budget')
                 with fvm.mkl_threads(1):
                     if self.native is None:
@@ -692,7 +711,7 @@ class FrozenFactor:
                 progress.emit_now(adaptive_solver='cg+diagonal_omp', native_threads=None, adaptive_fallback=reason)
             try:
                 with fvm.mkl_threads(1):
-                    options = dict(large=bool(stats.get('large_board')), stats=stats)
+                    options = dict(large=bool(stats.get('large_board')), stats=stats, workspace=self._scratch())
                     if steady_retry:
                         options['steady'] = True
                     elif shell_retry:
@@ -738,21 +757,28 @@ class FrozenFactor:
 
     def _cg_once(self, matrix, rhs, initial, *, trial):
         from .coupled import JacobiCG
+        self._free_scratch()
         large = matrix.shape[0] >= 100000 and np.dtype(np.intp).itemsize == 8
         # Sparse CG/AMG work is effectively single-threaded here; the
         # 1/2/4/8-thread benchmark on an adaptive case showed 1 thread fastest
         # (1.51 s vs 1.88/2.25/2.58 s) because MKL/OpenMP pool overhead adds
         # without parallelizing SciPy's sparse matvec.
         with fvm.mkl_threads(1):
+            checked_border = False
             if not trial and not self.cg_info:
                 self.cg_info['method'] = 'jacobi'
                 if large or getattr(self.net, 'aggregate_steady', False):
                     self._setup_amg(matrix)
+                    checked_border = 'jacobi_budget' in self.cg_info
                 if self.preconditioner is None:
                     self.cg_info['method'] = 'jacobi'
                 else:
                     self.cg_info['method'] = 'amg'
             # Picard changes the operator: reuse only the fixed SPD preconditioner.
+            if self.border and self.preconditioner is None and not checked_border:
+                budget = self._guard_border_jacobi(matrix)
+                if not trial:
+                    self.cg_info['jacobi_budget'] = budget
             method = 'cg+amg' if self.preconditioner is not None else 'cg+jacobi'
             fallback = self.cg_info.get('fallback')
             active = progress.is_active()
@@ -823,8 +849,7 @@ class FrozenFactor:
         try:
             if self._history is None:
                 # Ten persistent FP64 vectors, plus CG and projection workspaces.
-                required = memory.process_rss_bytes() + 24 * rhs.nbytes
-                if not memory.check_desktop_budget('steady_history', required)[0]:
+                if not memory.check_desktop_growth('steady_history', 24 * rhs.nbytes)[0]:
                     self._drop_history('budget')
                     return initial
                 self._history = KrylovHistory(matrix, self.cg_info)

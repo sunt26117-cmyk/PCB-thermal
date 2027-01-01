@@ -1115,7 +1115,7 @@ def _pulse_pad_map(unit):
         return unit
     # Dense -> CSC uses temporary COO coordinates. A declined optimization
     # leaves the original, already validated source matrix untouched.
-    if not memory.check_desktop_budget('pulse_pads', memory.process_rss_bytes() + 64 * nnz)[0]:
+    if not memory.check_desktop_growth('pulse_pads', 64 * nnz)[0]:
         return unit
     try:
         return sp.csc_matrix(unit)

@@ -336,22 +336,38 @@ def desktop_available_bytes(include_commit: bool = True) -> Optional[float]:
     return None if avail is None else float(avail)
 
 
-def desktop_budget_bytes(safety: float = 0.80) -> float:
-    """Active memory budget capped by limit_bytes(), available RAM * safety, and 32-bit cap."""
+_READ_AVAILABLE = object()
+
+
+def desktop_budget_bytes(safety: float = 0.80, *, resident=0, available=_READ_AVAILABLE) -> float:
+    """Total process ceiling. Only a measured live allocation can credit resident bytes."""
     import numpy as np
-    avail = desktop_available_bytes(include_commit=True)
-    budget = min(limit_bytes(), (avail if avail is not None else 8e9) * float(safety))
+    avail = desktop_available_bytes(include_commit=True) if available is _READ_AVAILABLE else available
+    # The OS already excludes the existing process footprint from available
+    # RAM/commit. Leave the safety margin on free bytes and the absolute
+    # process and address-space caps intact. Unknown RAM gets no RSS credit.
+    dynamic = 8e9 * float(safety) if avail is None else resident + max(0, avail) * float(safety)
+    budget = min(limit_bytes(), dynamic)
     if np.dtype(np.intp).itemsize == 4:
         budget = min(budget, 1_600_000_000.0)
     return float(max(0.0, budget))
 
 
+class _LivePeak(int):
+    """A numeric peak for existing monitoring hooks, carrying its exact RSS sample."""
+    def __new__(cls, resident, extra):
+        peak = super().__new__(cls, resident + extra)
+        peak.resident = resident
+        return peak
+
+
 def check_desktop_budget(stage: str, required_bytes: float, *, safety: float = 0.80):
     """Evaluate a lightweight desktop memory budget guard at a named solve checkpoint."""
+    live = isinstance(required_bytes, _LivePeak)
+    rss = required_bytes.resident if live else process_rss_bytes()
     avail = desktop_available_bytes(include_commit=True)
-    budget = desktop_budget_bytes(safety=safety)
+    budget = desktop_budget_bytes(safety=safety, resident=rss if live else 0, available=avail)
     req = float(required_bytes)
-    rss = process_rss_bytes()
     info = dict(
         stage=str(stage),
         required_bytes=int(max(0.0, req)),
@@ -359,7 +375,36 @@ def check_desktop_budget(stage: str, required_bytes: float, *, safety: float = 0
         rss_bytes=int(rss),
         available_bytes=None if avail is None else int(avail),
     )
+    if live:
+        info.update(growth_bytes=int(required_bytes)-rss, growth_budget_bytes=max(0,int(budget)-rss))
     return (req <= budget), info
+
+
+def check_desktop_growth(stage: str, extra_bytes: float, *, reclaim=False):
+    """Guard a new allocation, in bytes above the live working set.
+
+    Static plans and precomputed high-water estimates keep using check_desktop_budget.
+    Report both totals and increments. Retry at most once and never subtract cache
+    size estimates from actual memory use.
+    """
+    extra = math.ceil(extra_bytes)
+    if extra < 0:
+        raise ValueError('Negative allocation size')
+
+    def sample():
+        rss = max(0, math.ceil(process_rss_bytes()))
+        return check_desktop_budget(stage, _LivePeak(rss, extra))
+
+    ok, first = sample()
+    if ok or not reclaim:
+        return ok, first
+    from .pressure import release_optional_caches
+    try:
+        released = release_optional_caches()
+    except MemoryError:
+        return False, first
+    ok, latest = sample()
+    return ok, dict(latest, before_reclaim=first, reclaim=released)
 
 
 _BASELINE: Optional[float] = None       # Resident size read once for the process, kept for every later estimate (see baseline_bytes)

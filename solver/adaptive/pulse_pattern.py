@@ -75,8 +75,8 @@ class PulsePattern:
                and n >= layers*cells and matrix.dtype == np.float64, 'extended_operator')
         # Include transient setup temporaries, both new value vectors, and
         # a canonical CSR conversion when the input is CSC. No relaxed guard.
-        need = memory.process_rss_bytes() + 32*matrix.nnz + 88*links + 48*n
-        _check(memory.check_desktop_budget('pulse_pattern', need)[0], 'budget')
+        extra = 32*matrix.nnz + 88*links + 48*n
+        _check(memory.check_desktop_growth('pulse_pattern', extra)[0], 'budget')
         # Only use the exact layer-scaling identity on a fully registered raster.
         # Leave the original law available for independent event probes.
         if law.raster_k0 is None:

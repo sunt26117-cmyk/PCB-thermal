@@ -16,8 +16,13 @@ _SOLVE_ERRORS = (ImportError, OSError, MemoryError, RuntimeError, ValueError, At
                  FloatingPointError, np.linalg.LinAlgError)
 
 
-def _check_total(stage, required):
-    ok, snapshot = memory.check_desktop_budget('mixed_' + stage, required)
+def _check_total(stage, required, *, growth=False):
+    if growth:
+        ok, snapshot = memory.check_desktop_growth('mixed_' + stage, required,
+                                                  reclaim=stage in ('assembly', 'matrix', 'cg', 'shell'))
+        required = snapshot.get('required_bytes', required)
+    else:
+        ok, snapshot = memory.check_desktop_budget('mixed_' + stage, required)
     if not ok:
         label = {'assembly':'矩阵组装', 'layer_nodes':'叠层节点', 'matrix':'矩阵检查',
                  'direct':'直接法', 'shell':'外壳耦合', 'gpu_host':'GPU 主机端',
@@ -28,7 +33,7 @@ def _check_total(stage, required):
 
 
 def _budget(stage, extra):
-    _check_total(stage, memory.process_rss_bytes() + int(extra))
+    _check_total(stage, int(extra), growth=True)
 
 
 def direct_bytes(matrix):
@@ -320,8 +325,7 @@ class MixedShellFactor:
             return False
         # Do not hold a cached LU into the next assembly if its presence
         # would already exhaust the normal direct admission budget.
-        need = memory.process_rss_bytes() + int(board.direct_bytes)
-        if not memory.check_desktop_budget('mixed_stage_reuse', need)[0]:
+        if not memory.check_desktop_growth('mixed_stage_reuse', board.direct_bytes)[0]:
             stats = board.stats
             stats['stage_cache_drops'] = stats.get('stage_cache_drops', 0) + 1
             return False
@@ -444,8 +448,7 @@ class _Factor:
         # fall out of scope before the engine allocates its output frames.
         size = (24*self.solver.nnz + 128*a.shape[0] + (1 << 20)
                 + a.data.nbytes + a.indices.nbytes + a.indptr.nbytes)
-        if (size <= limit and memory.check_desktop_budget(
-                'mixed_cache', memory.process_rss_bytes() + size)[0]):
+        if size <= limit and memory.check_desktop_growth('mixed_cache', size)[0]:
             self.backend._steady_factor = a, self.solver, size
 
     def _direct_factor(self, a):

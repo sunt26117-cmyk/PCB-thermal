@@ -61,6 +61,14 @@ def pulse(border, backend):
     assert stats['pre_steady_diagonal_threads'] == stats['threads'] >= 2
     assert stats['steady_calls'] == 0 and stats['steady_team_samples'] == stats['pre_steady_diagonal_samples']
     assert stats.get('diagonal_calls', 0) == len(calls.call_args_list)-len(steady)
+    if native_amg._has_diagonal_workspace(native_amg._load_library()):
+        builds = stats['diagonal_workspace_builds']
+        reuses = stats['diagonal_workspace_reuses']
+        assert 0 < builds == stats['diagonal_workspace_releases'], stats
+        assert stats['diagonal_workspace_bytes'] == 0, stats
+        assert reuses > 0 and builds + reuses == len(calls.call_args_list), stats
+        print('PASS workspace builds', builds, 'reuses', reuses, 'releases', builds,
+              'steady calls', len(steady), 'transient calls', stats['diagonal_calls'])
     assert log['max_balance_W'] < 1.e-6
     reference = engine.run(baseline)
     np.testing.assert_allclose(result['z'], reference['z'], rtol=0., atol=1.e-7)

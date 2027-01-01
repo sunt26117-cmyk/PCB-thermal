@@ -36,12 +36,16 @@ def supported_size(matrix, border, *, large=False):
     return border in (1, 3) and 100000 <= n-border and native_size(matrix, large=large)
 
 
-def required_bytes(matrix, border):
+def setup_growth(matrix, border):
     # Same native hierarchy reserve as FixedAMG, plus full operator snapshot,
     # sparse split/conversion scratch, dense B and Y, and recovery vectors.
     n = matrix.shape[0]
-    return int(memory.process_rss_bytes() + 200*matrix.nnz + 256*n
+    return int(200*matrix.nnz + 256*n
                + 40*matrix.nnz + (96 + 16*border)*n)
+
+
+def required_bytes(matrix, border):
+    return int(memory.process_rss_bytes() + setup_growth(matrix, border))
 
 
 def begin_fixed_pulse(data, matrix, border, stats, *, enclosure_cpu=False):
@@ -89,8 +93,8 @@ class FixedBorderedAMG:
                 or matrix.format not in ('csr', 'csc') or matrix.dtype != np.float64
                 or not matrix.has_canonical_format):
             raise ValueError('Schur requires a canonical FP64 CSR/CSC operator')
-        reserve = required_bytes(matrix, border)
-        ok, _ = memory.check_desktop_budget('amg_setup', reserve)
+        ok, budget = memory.check_desktop_growth('amg_setup', setup_growth(matrix, border))
+        reserve = budget.get('required_bytes') or required_bytes(matrix, border)
         stats['schur_required_bytes'] = reserve
         if not ok:
             raise MemoryError('enclosure Schur host budget')

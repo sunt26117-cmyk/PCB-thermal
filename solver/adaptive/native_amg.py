@@ -77,8 +77,7 @@ def prefer_large_pulse(data, matrix, *, detail=None, block_border=0):
         if detail is not None:
             detail['auto_cpu_limit'] = cpu.get('reason', 'unknown_topology')
         return skipped('cpu_thread_limit')
-    estimate = block_required_bytes(matrix) if block_border else required_bytes(matrix)
-    if not memory.check_desktop_budget('amg_auto', estimate)[0]:
+    if not memory.check_desktop_growth('amg_auto', setup_growth(matrix, block=bool(block_border)))[0]:
         return skipped('memory_budget')
     try:
         lib = _load_library()
@@ -116,6 +115,13 @@ def _bind(lib):
             method = getattr(lib, name)
             method.argtypes = [integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
             method.restype = integer
+    if _has_diagonal_workspace(lib):
+        lib.create_diagonal_workspace.argtypes = [integer, integer]
+        lib.create_diagonal_workspace.restype = ptr
+        lib.solve_diagonal_workspace.argtypes = [ptr, integer, integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
+        lib.solve_diagonal_workspace.restype = integer
+        lib.destroy_diagonal_workspace.argtypes = [ptr]
+        lib.destroy_diagonal_workspace.restype = None
     lib.destroy.argtypes = [ptr]
     lib.destroy.restype = None
     return lib
@@ -145,14 +151,19 @@ def _check_threads(threads):
             raise ThreadLimitChanged(threads, profile)
 
 
+def setup_growth(matrix, *, block=False):
+    n, nnz = int(matrix.shape[0]), int(matrix.nnz)
+    return 200*nnz + 256*n + (40*nnz + 96*n if block else 0)
+
+
 def required_bytes(matrix):
-    return int(memory.process_rss_bytes() + 200*matrix.nnz + 256*matrix.shape[0])
+    return int(memory.process_rss_bytes() + setup_growth(matrix))
 
 
 def block_required_bytes(matrix):
     # Extraction of the sparse principal block plus CG's full-size vectors.
     # The high-degree air/wall rows never enter an AMG coarsening product.
-    return required_bytes(matrix) + 40*matrix.nnz + 96*matrix.shape[0]
+    return int(memory.process_rss_bytes() + setup_growth(matrix, block=True))
 
 
 def _observe_team(lib, stats, method='amg', iterations=None):
@@ -218,15 +229,77 @@ def check_thermal_operator(matrix):
             raise InvalidThermalOperator('asymmetric thermal conductance')
 
 
+def _has_diagonal_workspace(lib):
+    return all(hasattr(lib, name) for name in ('create_diagonal_workspace',
+               'solve_diagonal_workspace', 'destroy_diagonal_workspace'))
+
+
+class DiagonalWorkspace:
+    """One solve sequence owns the native scratch. Never retain x, rhs or CSR."""
+    def __init__(self):
+        self._lock = Lock()
+        self._handle = self._lib = self._stats = None
+        self.nbytes = 0
+
+    def _release(self):
+        if self._handle:
+            handle, lib, stats = self._handle, self._lib, self._stats
+            self._handle = self._lib = self._stats = None
+            self.nbytes = 0
+            lib.destroy_diagonal_workspace(handle)
+            if stats is not None:
+                stats['diagonal_workspace_bytes'] = 0
+                stats['diagonal_workspace_releases'] = stats.get('diagonal_workspace_releases', 0) + 1
+
+    def close(self):
+        with self._lock:
+            self._release()
+
+    def __del__(self):
+        self._release()
+
+    def _prepare(self, lib, threads, n, stats):
+        if self._handle:
+            counter = 'diagonal_workspace_reuses'
+        else:
+            self._lib = lib
+            self._handle = lib.create_diagonal_workspace(threads, n)
+            if not self._handle:
+                self._lib = None
+                raise MemoryError('diagonal CG allocation failed')
+            self._stats = stats
+            self.nbytes = int(40*n)
+            counter = 'diagonal_workspace_builds'
+        if stats is not None:
+            stats[counter] = stats.get(counter, 0) + 1
+            stats['diagonal_workspace_bytes'] = self.nbytes
+        return self._handle
+
+
+def _diagonal_growth(matrix):
+    # Covers five FP64 vectors, RHS, solution, steady certificate scratch,
+    # independent residual and thread runtime even on the first cached call.
+    return int(96*matrix.shape[0] + (64 << 20))
+
+
 def diagonal_required_bytes(matrix):
-    # Native vectors, RHS, solution, independent residual and thread runtime.
-    # The steady forest is released before the PCG vectors are allocated.
-    return int(memory.process_rss_bytes() + 96*matrix.shape[0] + (64 << 20))
+    return int(memory.process_rss_bytes() + _diagonal_growth(matrix))
 
 
 def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, stats=None,
-                   enclosure=False, steady=False):
+                   enclosure=False, steady=False, workspace=None):
     """Multicore PCG with independent steady and transient admission checks."""
+    if workspace is None:
+        return _solve_diagonal(matrix, rhs, initial, threads, large, short, stats, enclosure, steady, None)
+    with workspace._lock:
+        try:
+            return _solve_diagonal(matrix, rhs, initial, threads, large, short, stats, enclosure, steady, workspace)
+        except BaseException:
+            workspace._release()
+            raise
+
+
+def _solve_diagonal(matrix, rhs, initial, threads, large, short, stats, enclosure, steady, workspace):
     n = matrix.shape[0]
     # The steady DLL proves exact symmetry before doing any CG work. It can
     # therefore borrow CSC as rows of A.T, with no additional sparse copy.
@@ -242,21 +315,35 @@ def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, s
             or rhs.shape not in ((n,), (n, 1)) or threads not in ((2, 4, 8) if large else (4, 8))
             or (initial is not None and initial.shape != rhs.shape)):
         raise ValueError('unsupported diagonal operator')
-    required = diagonal_required_bytes(matrix)
-    if not memory.check_desktop_budget('diagonal_cg', required)[0]:
+    extra = _diagonal_growth(matrix)
+    if workspace is not None:
+        if workspace.nbytes != 40*n or workspace._stats is not stats:
+            workspace._release()
+        extra -= workspace.nbytes
+    reclaim = stats is None or not stats.get('diagonal_reclaim_attempted')
+    ok, info = memory.check_desktop_growth('diagonal_cg', extra, reclaim=reclaim)
+    if stats is not None and info.get('reclaim') is not None:
+        stats['diagonal_reclaim_attempted'] = True
+    if not ok:
         raise MemoryError('diagonal CG host budget')
     _check_threads(threads)
     _validate_storage(matrix)
     b = np.require(rhs, dtype=np.float64, requirements=['C','A']).reshape(-1)
     x = np.zeros(n) if initial is None else np.array(initial, dtype=np.float64, order='C', copy=True).ravel()
-    lib = _load_library()
-    if steady:
-        solve = lib.solve_diagonal_steady  # absent on older DLLs, never substitute a transient call
+    lib = workspace._lib if workspace is not None and workspace._handle else _load_library()
+    args = (threads, n, matrix.nnz, matrix.indptr.ctypes.data, matrix.indices.ctypes.data,
+            matrix.data.ctypes.data, b.ctypes.data, x.ctypes.data)
+    if workspace is not None and _has_diagonal_workspace(lib):
+        handle = workspace._prepare(lib, threads, n, stats)
+        it = lib.solve_diagonal_workspace(handle, 2 if steady else 1 if short else 0, *args)
+        if it < 0:
+            workspace._release()  # before any diagnostic sparse copies
     else:
-        solve = lib.solve_diagonal_short if short else lib.solve_diagonal
-    it = solve(threads, n, matrix.nnz, matrix.indptr.ctypes.data,
-               matrix.indices.ctypes.data, matrix.data.ctypes.data,
-               b.ctypes.data, x.ctypes.data)
+        if steady:
+            solve = lib.solve_diagonal_steady  # never substitute a transient call
+        else:
+            solve = lib.solve_diagonal_short if short else lib.solve_diagonal
+        it = solve(*args)
     if it == -8:
         raise MemoryError('diagonal CG allocation failed')
     if steady and it in (-4, -5, -9):
@@ -270,8 +357,8 @@ def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, s
         if enclosure:
             # On a rejected full shell the symmetry diagnostic may materialize
             # both a transpose and a zero-pruned copy. Refuse an unsafe check.
-            check_bytes = memory.process_rss_bytes() + 40*matrix.nnz + 48*n + (64 << 20)
-            if not memory.check_desktop_budget('diagonal_validation', check_bytes)[0]:
+            check_bytes = 40*matrix.nnz + 48*n + (64 << 20)
+            if not memory.check_desktop_growth('diagonal_validation', check_bytes)[0]:
                 raise memory.MemoryGuardError('外壳矩阵对称性复核超出内存预算')
         check_thermal_operator(matrix)
         raise RuntimeError('diagonal CG trial rejected (-5)')
@@ -308,14 +395,13 @@ class FixedAMG:
             raise ValueError('expected canonical FP64 CSR/CSC')
         _validate_storage(matrix)
         # Reserve a snapshot and conversion scratch in addition to the PyAMG budget.
-        required = block_required_bytes(matrix) if border else required_bytes(matrix)
-        ok, budget = memory.check_desktop_budget('amg_setup', required)
+        ok, budget = memory.check_desktop_growth('amg_setup', setup_growth(matrix, block=bool(border)))
         if self.large and stats.get('step_reuse') and budget and 'budget_bytes' in budget:
             # Keep the tightest actual admission snapshot in each phase.
             # Do not infer freed pages from handle size or a prior peak RSS.
             phase = 'main' if 'steady_team_samples' in stats else 'steady'
             key = phase + '_setup_budget'
-            margin = int(budget['budget_bytes'] - required)
+            margin = int(budget['budget_bytes'] - budget.get('required_bytes', 0))
             if key not in stats or margin < stats[key]['margin_bytes']:
                 stats[key] = dict(budget, margin_bytes=margin)
         if not ok:

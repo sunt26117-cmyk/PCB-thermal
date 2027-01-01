@@ -168,7 +168,8 @@ if __name__ == '__main__':
         check(mode='validation_budget')
         check(mode='excluded', fallback='AMGCL hierarchy rejected', fallback_code='hierarchy')
         retry()
-        with patch.object(lib, 'solve_diagonal', return_value=1):
+        with patch.object(lib, 'solve_diagonal', return_value=1), \
+                patch.object(lib, 'solve_diagonal_workspace', return_value=1, create=True):
             # A success code with the untouched seed must fail true-residual verification.
             check(mode='stale')
             check(mode='balance')

@@ -449,6 +449,15 @@ struct Diagonal {
     }
 };
 
+// Only D^-1 and AMGCL's r,s,p,q survive between calls. The current matrix
+// check always writes D^-1. CG overwrites r,s,p,q before their first use.
+struct DiagonalWorkspace {
+    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    Diagonal diagonal;
+    CG cg;
+    explicit DiagonalWorkspace(int n) : diagonal(n), cg(n,parameters(false).solver) {}
+};
+
 // Looking up each PCB-to-enclosure entry in a long macro row would cost
 // O(n log n). Instead, match every nonzero below the diagonal to its
 // transpose in a short PCB row (or one of at most three D rows). Strictly
@@ -608,7 +617,7 @@ struct BorderBlock {
 // length-n vectors are allocated (inverse diagonal and AMGCL CG's r,s,p,q).
 int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const int *col,
                   const double *val, const double *rhs, double *x, bool trial=false, int border=0,
-                  bool steady=false) noexcept {
+                  bool steady=false, DiagonalWorkspace *workspace=nullptr) noexcept {
     kernel = {};
     try {
         if (!ptr || !col || !val || !rhs || !x || count<1 || count>64 ||
@@ -624,7 +633,8 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
             overlaps(x,xbytes,col,size_t(nnz)*sizeof(int)) || overlaps(x,xbytes,ptr,(size_t(n)+1)*sizeof(int)))
             return -1;
         ThreadScope threads(count);
-        Diagonal diagonal(h ? 0 : n);
+        Diagonal local(h || workspace ? 0 : n);
+        auto &diagonal = workspace ? workspace->diagonal : local;
         BorderBlock block{h,border};
         const int status = steady ? check_steady(n,nnz,ptr,col,val,rhs,x,diagonal.inv.data()) :
             border ? check_border(n,nnz,ptr,col,val,rhs,x) :
@@ -642,8 +652,10 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
         auto y=amgcl::make_iterator_range(x,x+n);
         auto limits = parameters(false).solver;
         if (trial) limits.maxiter = 40;
+        if (workspace) workspace->cg.prm.maxiter = limits.maxiter;
         const auto [iters,err] = border ? CG(n,limits)(A,block,b,y) :
-            h ? h->solver(A,b,y) : CG(n,limits)(A,diagonal,b,y);
+            h ? h->solver(A,b,y) : workspace ? workspace->cg(A,diagonal,b,y) :
+            CG(n,limits)(A,diagonal,b,y);
         if (!std::isfinite(err) || iters>=limits.maxiter) return -2;
         double r2=0., b2=0.;
         #pragma omp parallel for reduction(+:r2,b2)
@@ -726,4 +738,39 @@ int solve_diagonal_steady(int threads,int n,int nnz,const int *ptr,const int *co
 int solve_diagonal_short(int threads,int n,int nnz,const int *ptr,const int *col,
                          const double *val,const double *rhs,double *x) noexcept {
     return solve_checked(nullptr,threads,n,nnz,ptr,col,val,rhs,x,true);
+}
+
+void *create_diagonal_workspace(int threads,int n) noexcept {
+    if (threads<1 || threads>64 || n<1 || n>max_rows) return nullptr;
+    try {
+        ThreadScope scope(threads);
+        return new DiagonalWorkspace(n);
+    } catch (...) { return nullptr; }
+}
+
+int solve_diagonal_workspace(void *workspace,int mode,int threads,int n,int nnz,
+                             const int *ptr,const int *col,const double *val,
+                             const double *rhs,double *x) noexcept {
+    kernel = {};
+    const auto limit = std::numeric_limits<std::uintptr_t>::max();
+    const auto addr = reinterpret_cast<std::uintptr_t>(workspace);
+    if (!workspace || addr%alignof(DiagonalWorkspace) || addr>limit-sizeof(DiagonalWorkspace) ||
+        mode<0 || mode>2 || n<1 || n>max_rows || nnz<n || nnz>max_nnz) return -1;
+    const auto separate = [&](const auto *p, size_t count) {
+        const size_t bytes = count*sizeof(*p);
+        return p && reinterpret_cast<std::uintptr_t>(p)<=limit-bytes &&
+               !overlaps(p,bytes,workspace,sizeof(DiagonalWorkspace));
+    };
+    if (!separate(ptr,size_t(n)+1) || !separate(col,nnz) || !separate(val,nnz) ||
+        !separate(rhs,n) || !separate(x,n)) return -1;
+    auto &w=*static_cast<DiagonalWorkspace*>(workspace);
+    if (w.busy.test_and_set(std::memory_order_acquire)) return -7;
+    const int result = w.diagonal.inv.size()!=size_t(n) ? -4 :
+        solve_checked(nullptr,threads,n,nnz,ptr,col,val,rhs,x,mode==1,0,mode==2,&w);
+    w.busy.clear(std::memory_order_release);
+    return result;
+}
+
+void destroy_diagonal_workspace(void *workspace) noexcept {
+    delete static_cast<DiagonalWorkspace*>(workspace);
 }

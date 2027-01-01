@@ -17,10 +17,10 @@ _BATCH = 8192
 
 
 def _guard(stage, extra, report):
-    required = memory.process_rss_bytes() + extra
-    ok, check = memory.check_desktop_budget('aggregation_' + stage, required)
+    ok, check = memory.check_desktop_growth('aggregation_' + stage, extra)
     report.setdefault('budgets', []).append(check)
     if not ok:
+        required = check.get('required_bytes', extra)
         raise memory.MemoryGuardError(f'Aggregation {stage} requires {int(required)} bytes, '
                                       f'budget {check["budget_bytes"]} bytes')
 

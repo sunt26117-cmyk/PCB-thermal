@@ -473,7 +473,8 @@ class PicardStepper:
         self._warm = None
         self._copper_history = ()
         self._fixed_history = ()
-        if getattr(self.factor, 'native', None) is not None:
+        if (getattr(self.factor, 'native', None) is not None or
+                getattr(self.factor, 'diagonal_workspace', None) is not None):
             self.factor.close()
         self.factor = None
         self.factor_scale = None
@@ -573,8 +574,7 @@ class PicardStepper:
             work_bytes = 40*matrix.nnz + (144 + 16*border)*matrix.shape[0]
         if work_bytes <= 0:
             return False
-        required = memory.process_rss_bytes() + work_bytes
-        if not memory.check_desktop_budget('tree_probe_cache', required)[0]:
+        if not memory.check_desktop_growth('tree_probe_cache', work_bytes)[0]:
             self._accelerator.stats['probe_cache_limited'] = True
             # Declining to retain an already successful solve is not a
             # fallback. A refusal before solving this probe is.
@@ -775,6 +775,15 @@ class PicardStepper:
                     self.factor.is_probe = self._probing
                     self.factor.short_step = short
                     self.factor.mass_reference = scale
+                    # A new time step needs its own factor and convergence
+                    # state. Transfer only uninitialized vector storage within
+                    # this main solve. Event probes have independent lifetimes.
+                    if getattr(factor, 'diagonal_workspace', None) is not None:
+                        if (not self._probing and not factor.is_probe and
+                                stats is factor.native_stats and factor.border == border):
+                            self.factor.diagonal_workspace, factor.diagonal_workspace = factor.diagonal_workspace, None
+                        else:
+                            factor._free_scratch()
                     if (stats and (not short or stats.get('large_board'))
                             and (not border or stats.get('schur_border') == border
                                  or stats.get('block_border') == border)):
@@ -906,8 +915,7 @@ class PicardStepper:
                     and boundary_at is None and forced is None
                     and saved_log['native_amg'].get('step_reuse')
                     and saved_log['native_amg'].get('predict_increment')
-                    and memory.check_desktop_budget('probe_prediction',
-                                                    memory.process_rss_bytes()+5*before.nbytes)[0]):
+                    and memory.check_desktop_growth('probe_prediction', 5*before.nbytes)[0]):
                 options['midpoint_end'] = midpoint_end
             trial, _, _ = self._step(before, start, dt, scale, boundary_at, forced, 0, weight, **options)
             if self._probe_cpu is not None:
@@ -1020,15 +1028,15 @@ class PicardStepper:
                         and self.factor.native_stats is stats and getattr(self.factor.native, 'changing', False)
                         and built*.5 <= dt*weight <= built*2.
                         and self._stage is not None and self._stage[0] == self.factor_scale):
-                    from adaptive.native_amg import LARGE_MIN_ROWS, required_bytes
+                    from adaptive.native_amg import LARGE_MIN_ROWS, setup_growth
                     matrix = self._stage[1]
                     if matrix.shape[0] >= LARGE_MIN_ROWS:
                         # This replacement is optional. Count the live hierarchy
                         # in RSS and reserve eight FP64 vectors for the upcoming
                         # Picard assembly. Recheck on each repeated step. Both
                         # actual paths retain their own setup/reuse checks.
-                        required = required_bytes(matrix) + 64*matrix.shape[0]
-                        refresh, budget = memory.check_desktop_budget('amg_refresh', required)
+                        extra = setup_growth(matrix) + 64*matrix.shape[0]
+                        refresh, budget = memory.check_desktop_growth('amg_refresh', extra)
                         if not refresh:
                             stats['stage_refresh_deferrals'] = stats.get('stage_refresh_deferrals', 0) + 1
                             stats['last_deferred_refresh'] = budget
@@ -1051,8 +1059,7 @@ class PicardStepper:
             if predict and seed is not None and self._fixed_history:
                 # Current RSS already includes the two retained steps. Ensure
                 # there is still room to form guesses and test both residuals.
-                required = memory.process_rss_bytes() + 6*before.nbytes
-                if memory.check_desktop_budget('increment_prediction', required)[0]:
+                if memory.check_desktop_growth('increment_prediction', 6*before.nbytes)[0]:
                     history = self._fixed_history
             # A change of dt, operator, load or time origin breaks the chain.
             self._fixed_history = ()
@@ -1109,13 +1116,13 @@ class PicardStepper:
                     # assembly and full-system work in addition to a complete
                     # probe hierarchy, including subdivisions after a retry.
                     if cpu.get('fixed_block'):
-                        from adaptive.native_amg import block_required_bytes
-                        required, budget_key = block_required_bytes(K), 'block_probe_setup'
+                        from adaptive.native_amg import setup_growth
+                        required, budget_key = setup_growth(K, block=True), 'block_probe_setup'
                     else:
-                        from adaptive.bordered_amg import required_bytes
-                        required, budget_key = required_bytes(K, border), 'schur_probe_setup'
+                        from adaptive.bordered_amg import setup_growth
+                        required, budget_key = setup_growth(K, border), 'schur_probe_setup'
                     reserve = required + 40*K.nnz + (144 + 16*border)*K.shape[0]
-                    if not memory.check_desktop_budget(budget_key, reserve)[0]:
+                    if not memory.check_desktop_growth(budget_key, reserve)[0]:
                         self._accelerator.stats['probe_cache_limited'] = True
                         cpu.update(fallback='enclosure probe budget', fallback_code='budget')
                         adaptive_cache = False
@@ -1326,16 +1333,14 @@ class PicardStepper:
                     if (predict and iteration in (2, 3) and not border and self.factor.native is not None
                             and not stats.get('fallback') and not stats.get('memory_pauses')):
                         # Two accepted steps plus projection and residual scratch.
-                        required = memory.process_rss_bytes() + 12*increment.nbytes
-                        if memory.check_desktop_budget('increment_history', required)[0]:
+                        if memory.check_desktop_growth('increment_history', 12*increment.nbytes)[0]:
                             self._fixed_history = history[-1:] + (increments,)
                             if iteration == 3:
                                 stats['three_round_steps'] = stats.get('three_round_steps', 0) + 1
                     # Only the Python AMG path retains two accepted pairs. Bound
                     # the vectors and projection scratch independently of setup.
                     if self._warm_copper and iteration == 2 and self.factor.preconditioner is not None:
-                        required = memory.process_rss_bytes() + 10*increment.nbytes
-                        if memory.check_desktop_budget('copper_history', required)[0]:
+                        if memory.check_desktop_growth('copper_history', 10*increment.nbytes)[0]:
                             self._copper_history = history[-1:] + ((first, increment),)
                 return guess, power, budget
             relax = float(cfg.get('relax', 0.5)) if delta > previous_delta else 1.
