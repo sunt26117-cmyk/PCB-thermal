@@ -628,6 +628,12 @@ def dispatch(d, previous):
         # same input more coarsely must never turn it into a valid circuit.
         if isinstance(exc, ConnectivityError):
             raise
+        # Retry the full model on this same mesh before considering a mesh
+        # fallback. The parent electrical dispatcher owns the clean restart.
+        if isinstance((d.get('electrical') or {}).get('thermal_rom'), dict):
+            from coupled_rom import used_prediction
+            if used_prediction() and isinstance(exc, (ValueError, ArithmeticError)):
+                raise
         reason = str(exc) or '内存不足'
     engine.LAST_FIELD_BYTES = None
     message = '整板混合网格回退 · '+reason

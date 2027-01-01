@@ -1320,6 +1320,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         info['thermal_rom'] = diagnostics
         if rom is None:
             notes.append('热降阶回退至全阶求解 · ' + diagnostics['reason'])
+    coupled = None
+    if joule is not None and isinstance((d.get('electrical') or {}).get('thermal_rom'), dict):
+        from coupled_rom import bind
+        coupled = bind(d, net, K, C, observer)
+        if coupled is not None and not adaptive:
+            coupled.diag['setup_reused'] = bool(context.get('_coupled_setup_reused'))
     if is_nl:
         t_limit = float(nl_cfg.get('tLimitC', 175.0))
         p_models = nl_cfg.get('powerModels') or {}
@@ -1364,7 +1370,10 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 powers = np.append(powers, loss)
             del info['notes'][saved_notes:]
 
-            if adaptive:
+            proposed = coupled.predict(K, Q[:, 0]) if coupled is not None else None
+            if proposed is not None:
+                theta_new = proposed[:, None]
+            elif adaptive:
                 gpu = tree_backend.try_gpu(K, Q[:, 0], border, False) if tree_backend is not None else None
                 if gpu is not None:
                     theta_new = gpu[:, None]
@@ -1385,7 +1394,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             elif context.get('_steady_reference') is not None:
                 check(joule is not None and run_mode == 'steady' and not border, '迭代参考不支持此工况')
                 theta_new = context['_steady_reference'].solve(K, Q, cur_theta)
-            elif joule is not None and run_mode == 'steady' and not border:
+            elif joule is not None and (run_mode == 'steady' or coupled is not None) and not border:
                 # Reuse only identical thermal operators within this electrical search.
                 cached = context.get('thermal_lu')
                 if cached is None or (cached[0] != K).nnz:
@@ -1395,6 +1404,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 theta_new = cached[1].solve(Q)
             else:
                 theta_new = factor(K, border).solve(Q) if border else fvm.direct_solve(K, Q)
+            if coupled is not None and proposed is None:
+                coupled.learn(theta_new[:, 0])
             return dict(
                 theta_new=theta_new,
                 deferred=deferred if adaptive else None,
@@ -1430,6 +1441,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         if pic_res is None:
             pic_res = solve_steady_picard(theta0, init_p, nl_cfg, amb, _global_picard_step, _global_picard_conv,
                                            accept_candidate=hasattr(net, 'mixed_backend'))
+        if coupled is not None and run_mode == 'pulse':
+            context.pop('thermal_lu', None)
         steady = pic_res['theta']
         if adaptive:
             info['cg_iterations'] = context['thermal_factor'].cg_iterations
@@ -1780,6 +1793,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         on_accept = joule.attach_tracker(aux_map) if joule is not None else thermal_accepted
         stepper = PicardStepper(net, base_state, d, Q_unit_board, aux_map, joule=joule, on_accept=on_accept,
                                 tree_backend=tree_backend, allow_warm_start=observer is None)
+        stepper.coupled_rom = coupled
         if mixed_pads:
             stepper.system = base_matrix, C, Q_ext_unit, base_ground, 0, None
         if native_stats is not None:
@@ -1889,7 +1903,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                             subdivisions = stepper.log['subdivisions']
                             state, applied, _ = stepper.advance(x[:, 0], t_prev, dt, seg_power_scale, startup, forced=forced)
                             if clock is not None:
-                                clock.accepted(x[:, 0], state, dt, stepper.log['subdivisions'] != subdivisions)
+                                clock.accepted(x[:, 0], state, dt, stepper.log['subdivisions'] != subdivisions,
+                                               projected=coupled is not None and coupled.diag['reduced_solves'] > 0)
                         x = state[:, None]
                         err = stepper.log['max_balance_W']
                         nl_log['transient_end_powers_W'] = applied.tolist()

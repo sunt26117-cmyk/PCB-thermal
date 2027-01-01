@@ -101,7 +101,7 @@ import {
   netCoarsenResultLabel,
   highLossCandidate,
   highLossResultLabel,
-  configureMeshReview, standaloneElectricalView,
+  configureCoupledRun, coupledRomEligible, standaloneElectricalView,
   bindStageArchiveOption,
   renderStageArchive,
   decodeElectricalMaps,
@@ -1729,7 +1729,7 @@ async function runSimulation() {
     await waitForSolveEngine(() => checkPendingSolve(jobId, p, revision));
     // Early validation above sees no desktop capabilities during startup.
     if (coldStart && useElectricalCoupled) elPayload = coupledElectricalPayload(p);
-    const reviewMesh = configureMeshReview(p, elPayload, window.__NATIVE_DESKTOP__, stageArchiveOption.selected());
+    const reviewMesh = configureCoupledRun(p, elPayload, window.__NATIVE_DESKTOP__, stageArchiveOption.selected());
     if (reviewMesh && elPayload.pause_after_mesh && (!window.resumeDesktopMesh || !window.readDesktopStatus)) {
       throw Error('当前桌面引擎无法暂停检查网格，请勾选「网格生成后自动继续」。');
     }
@@ -2335,7 +2335,7 @@ function startMeshReview(wp, project, electrical) {
     if (wp.reviewAction !== 'coupled') return true;
     try {
       const rebuilt = coupledElectricalPayload(project);
-      configureMeshReview(project, rebuilt, true, stageArchiveOption.selected());
+      configureCoupledRun(project, rebuilt, true, stageArchiveOption.selected());
       return JSON.stringify(rebuilt) === request;
     } catch { return false; }
   };
@@ -2460,6 +2460,13 @@ function syncSolverRecommendation() {
   $('chkThermalRom').checked = romAvailable && project.thermal_rom?.enabled === true;
   $('chkThermalRom').disabled = busy || !romAvailable;
   const el = project.electrical;
+  const effective = effectiveSolverProject(project, window.__SOLVER_CAPS__).electrical;
+  const mixedExtras = effective?.thermal_mode === 'smart' && (stageArchiveOption?.selected()
+    || (project.runMode === 'pulse' && $('viaHistoryIds').value.trim()));
+  const coupledAvailable = !mixedExtras && coupledRomEligible(project, effective, window.__NATIVE_DESKTOP__);
+  $('elThermalRomPanel').hidden = !coupledAvailable;
+  $('elThermalRom').disabled = busy || !coupledAvailable;
+  $('elThermalRom').checked = coupledAvailable && el?.thermal_rom?.enabled === true;
   const policyAvailable = window.__NATIVE_DESKTOP__ && supportsSolverPolicy(project);
   const automatic = policyAvailable && el.solver_policy === 'auto_fast';
   $('elSolverPolicyRow').hidden = !policyAvailable;
@@ -4747,7 +4754,7 @@ function renderResultTabs() {
     }
     const romLines = thermalRomDiagnostics(res.data.thermal_rom);
     const romHtml = romLines.length ? `<div class="sub-box">
-      <div class="sub-box-title">线性热降阶模型 · ${escapeHtml(romLines[0])}</div>
+      <div class="sub-box-title">${res.data.thermal_rom.kind === 'coupled' ? '电热耦合降阶模型' : '线性热降阶模型'} · ${escapeHtml(romLines[0])}</div>
       <div class="mono">${romLines.slice(1).map(escapeHtml).join('<br>')}</div>
     </div>` : '';
     logHost.innerHTML = archiveHtml + romHtml + ecuResults(res) + subHtml + fluxHtml + nlHtml;
@@ -7138,6 +7145,10 @@ function bindEvents() {
     $('elAdaptiveSolver').onchange = () => {
       const el = ensureElectrical();
       updateSolverSettings(el, { adaptive_solver: $('elAdaptiveSolver').value });
+      store.markProjectDirty();
+    };
+    $('elThermalRom').onchange = () => {
+      ensureElectrical().thermal_rom = { enabled: $('elThermalRom').checked };
       store.markProjectDirty();
     };
     $('elTransientBackend').onchange = () => {

@@ -1187,7 +1187,11 @@ class PicardStepper:
                     history = ()
             elif iteration == 2 and history:
                 seed = self._copper_seed(matrix, rhs, history, iteration, guess[idx]-before[idx])
-            if frozen_increment is not None:
+            reduced = getattr(self, 'coupled_rom', None) if not self._probing else None
+            projected = reduced.predict(matrix, rhs, dt, weight) if reduced is not None else None
+            if projected is not None:
+                increment = projected
+            elif frozen_increment is not None:
                 increment = self._solve(matrix, rhs, border, key, signature, None,
                                         frozen_increment=frozen_increment)
                 frozen_increment = None
@@ -1216,8 +1220,11 @@ class PicardStepper:
                 seed = None
                 initial = (guess[idx]-before[idx] if getattr(self.net, 'iterative', False)
                            or (iteration > 1 and self._cache_mixed and not self._probing
+                               and self.factor is not None
                                and getattr(self.factor.factor, 'route', None) in ('amgcl', 'cg', 'pyamg')) else None)
                 increment = self._solve(matrix, rhs, border, key, signature, initial)
+            if reduced is not None and projected is None:
+                reduced.learn(increment)
             if predict:
                 if iteration > 3 or stats.get('fallback') or getattr(self.factor, 'native', None) is None:
                     # A short Jacobi step or a fallback breaks this native sequence.

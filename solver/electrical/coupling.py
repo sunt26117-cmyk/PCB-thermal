@@ -234,6 +234,16 @@ def _recheck_limits(e, cfg, ambient):
 
 
 def run_electrical(project, fine=False):
+    cfg = project['electrical']
+    option = cfg.get('thermal_rom')
+    if (cfg.get('action', 'coupled') == 'coupled' and isinstance(option, dict)
+            and option.get('enabled') is True):
+        from coupled_rom import run
+        return run(project, fine, _dispatch_electrical)
+    return _dispatch_electrical(project, fine)
+
+
+def _dispatch_electrical(project, fine):
     cfg = dict(project['electrical'])
     action = cfg.get('action', 'coupled')
     run_mode = project.get('runMode', 'pulse')
@@ -361,7 +371,13 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
     # independently. Never read hooks or override objects from project data.
     dc_data = d if _verification is None else _verification.dc_input(d)
     problem, notes = engine.board(dc_data, artwork=artwork)
-    topo = Topology(problem, artwork, cfg)
+    setup_key = cached_setup = None
+    if (action == 'coupled' and not probe and _verification is None
+            and mode in ('board', 'full_fine') and isinstance(cfg.get('thermal_rom'), dict)
+            and cfg['thermal_rom'].get('enabled') is True):
+        import thermal_rom_cache
+        setup_key, cached_setup = thermal_rom_cache.coupled_setup(d)
+    topo = cached_setup[0] if cached_setup else Topology(problem, artwork, cfg)
     topology_done = perf_counter()
     if action == 'pick':
         mask, contacts, selected = topo.select(ports, point=True)
@@ -404,9 +420,15 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         _verification.before_mesh(d, circuit)
     progress.enter_phase('thermal_mesh')
     reference = getattr(_verification, 'steady_reference', None)
-    ctx = engine.prepare(d, distributed=True, circuit=circuit if adaptive else None,
-                         _steady_reference=reference,
-                         extra_bytes=circuit.budget_bytes if reference is not None else 0)
+    if cached_setup:
+        ctx = cached_setup[1]
+        ctx['_coupled_setup_reused'] = True
+    else:
+        ctx = engine.prepare(d, distributed=True, circuit=circuit if adaptive else None,
+                             _steady_reference=reference,
+                             extra_bytes=circuit.budget_bytes if reference is not None else 0)
+        if setup_key is not None:
+            thermal_rom_cache.remember_coupled_setup(setup_key, topo, ctx)
     meta = ctx['info'].get('adaptive_mesh')
     if not hasattr(ctx['net'], 'mesh'):
         engine.check_budget(ctx['prob'], d, ctx['net'].nl, ctx['nx'], ctx['ny'],

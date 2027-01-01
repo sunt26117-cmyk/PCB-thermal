@@ -94,8 +94,18 @@ class ThermalClock:
             raise ValueError('自动时间步曲率指标非有限')
         return slope, indicator
 
-    def accepted(self, before, after, dt, subdivided):
-        self._commit(dt, subdivided, *self._measure(before, after, dt))
+    def accepted(self, before, after, dt, subdivided, *, projected=False):
+        slope, indicator = self._measure(before, after, dt)
+        if (projected and self.slope is not None and not subdivided
+                and dt <= 1.e-9*self.previous_dt):
+            # A floating-point stage tail may be ~1e-14 s. Dividing the
+            # projected state error by that tail poisons the NEXT curvature.
+            # Keep this step, its original indicator and recommendation. Use
+            # the secant over both intervals for the next slope comparison.
+            # A new load segment has a fresh clock, never span a switch.
+            slope = (self.previous_dt*self.slope + (after-before))/(self.previous_dt+dt)
+            self.stats['projected_tail_secants'] = self.stats.get('projected_tail_secants', 0) + 1
+        self._commit(dt, subdivided, slope, indicator)
 
     def _commit(self, dt, subdivided, slope, indicator):
         factor = 1.

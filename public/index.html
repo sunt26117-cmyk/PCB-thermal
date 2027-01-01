@@ -1090,6 +1090,10 @@
                     <option value="manual">手动选择求解器</option>
                   </select>
                 </label>
+                <div id="elThermalRomPanel" hidden>
+                  <label class="check-label"><input id="elThermalRom" type="checkbox" aria-describedby="elThermalRomHint"> 复用电热耦合降阶模型（实验）</label>
+                  <p id="elThermalRomHint" class="note-hint">首次由全阶计算训练模型。相同热网络再次计算时，可在更新铜耗和器件功耗后尝试降阶求解。残差或资源检查未通过时回退全阶，详见「求解诊断」。</p>
+                </div>
                 <div class="el-solver-actions">
                   <button id="elSolverProbe" type="button" class="btn btn-xs">初算并推荐</button>
                   <button id="elSolverAdopt" type="button" class="btn btn-xs" style="display:none">采用推荐</button>

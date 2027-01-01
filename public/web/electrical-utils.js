@@ -38,6 +38,7 @@ export function createDefaultElectrical() {
     fast_pulse_cpu: false,
     variable_copper_amg: false,
     reuse_thermal_pattern: false,
+    thermal_rom: { enabled: false },
     bordered_amg_cpu: false,
     krylov_history: false,
     fast_pulse_reference: false,
@@ -273,6 +274,7 @@ export function normalizeElectrical(raw) {
     fast_pulse_cpu: raw.fast_pulse_cpu === true,
     variable_copper_amg: raw.variable_copper_amg === true,
     reuse_thermal_pattern: raw.reuse_thermal_pattern === true,
+    thermal_rom: { enabled: raw.thermal_rom?.enabled === true },
     bordered_amg_cpu: raw.bordered_amg_cpu === true,
     krylov_history: raw.krylov_history === true,
     fast_pulse_reference: raw.fast_pulse_reference === true,
@@ -352,6 +354,7 @@ export function serializeElectricalConfig(raw) {
     ...(norm.fast_pulse_cpu && { fast_pulse_cpu: true }),
     ...(norm.variable_copper_amg && { variable_copper_amg: true }),
     ...(norm.reuse_thermal_pattern && { reuse_thermal_pattern: true }),
+    ...(norm.thermal_rom.enabled && { thermal_rom: { enabled: true } }),
     ...(norm.bordered_amg_cpu && { bordered_amg_cpu: true }),
     ...(norm.krylov_history && { krylov_history: true }),
     ...(norm.fast_pulse_reference && { fast_pulse_reference: true }),
@@ -691,6 +694,35 @@ export function configureMeshReview(project, electrical, native, saveStageData =
     if (electrical.adaptive_mesh?.source_patch_detail) delete electrical.adaptive_mesh.source_patch_detail;
   }
   return true;
+}
+
+// Use the actual CPU and mesh settings after applying solver policy. Source
+// P(T) and electrical resistivity can change loads on a fixed thermal matrix.
+export function coupledRomEligible(project, electrical, native) {
+  if (!native || !project.electrical?.enabled || electrical?.action !== 'coupled'
+      || (project.electrical.solver_policy !== 'auto_fast' && project.electrical.transient_backend === 'gpu')
+      || electrical.transient_backend !== 'cpu' || electrical.auto_cudss
+      || !['steady', 'pulse'].includes(project.runMode) || project.ecu?.enabled
+      || !fixedTreeCoefficients(project)) return false;
+  const mode = electrical.thermal_mode ?? 'legacy';
+  if (mode === 'legacy') return !project.submodel?.enabled && !electrical.adaptive_mesh?.enabled;
+  if (mode === 'board' || mode === 'full_fine') return true;
+  return mode === 'smart' && project.hybrid_primary !== false
+    && !['amgx', 'cudss'].includes(electrical.mixed_backend || project.mixed_backend)
+    && (project.environment?.mode ?? 'bare') === 'bare' && !Object.keys(project.packagePaths || {}).length
+    && !project.heatsinkBlocks?.some(block => block.dynamic)
+    && !electrical.save_stage_data && !electrical.via_history_indices?.length
+    && !(project.runMode === 'pulse' && electrical.auto_time_step && electrical.reject_over_target);
+}
+
+// Apply run-only options after port validation, backend selection, and any
+// requested per-via recording. Mesh previews and recommendation probes skip this.
+export function configureCoupledRun(project, electrical, native, saveStageData = false) {
+  const review = configureMeshReview(project, electrical, native, saveStageData);
+  if (project.electrical?.thermal_rom?.enabled === true && coupledRomEligible(project, electrical, native)) {
+    electrical.thermal_rom = { enabled: true };
+  }
+  return review;
 }
 
 /**

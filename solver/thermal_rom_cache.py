@@ -131,6 +131,7 @@ def clear(disk=False):
     """Reset this worker. Keep the persistent tier unless explicitly purged."""
     with _lock:
         _worker.regular = None
+        _worker.coupled = None
         _lru.clear()
         _stats.update(hits=0, disk_hits=0, misses=0, puts=0, evictions=0, last_hit='miss')
         if disk:
@@ -376,3 +377,59 @@ def regular_context(d, factory, check_budget):
             _worker.regular = key, dict(ctx, info=deepcopy(ctx['info']), net=copy(ctx['net']),
                                         notes=list(ctx['notes']))
     return ctx, False
+
+
+def _setup_limit():
+    return min(384*_MIB, _limit('PCB_THERMAL_ROM_CACHE_MIB', 512),
+               memory.desktop_budget_bytes()//8)
+
+
+def coupled_setup(d):
+    """Get a private copy of a pristine CPU board, before any Joule state.
+
+    Hash all assembly and validation inputs. Only the main current can vary.
+    The circuit, conflict checks, attachments, thermal map and solver handles
+    are built afresh on every request. Never deserialize Python objects.
+    """
+    cfg = d['electrical']
+    nl = d.get('nonlinear') or {}
+    if (os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1' or not d.get('files')
+            or d.get('checkOnly') or d.get('auditOnly') or not _setup_limit()
+            or (d.get('submodel') or {}).get('reuse_cache') is False
+            or cfg.get('transient_backend', 'cpu') != 'cpu' or cfg.get('auto_cudss')
+            or (d.get('environment') or {}).get('mode', 'bare') != 'bare'
+            or any(d.get(k) for k in ('packages', 'packagePaths', 'heatsinkBlocks', 'ecu'))
+            or (nl.get('enabled') and (nl.get('autoNaturalConv') or
+                (nl.get('copperK') or {}).get('enabled') or (nl.get('radiation') or {}).get('enabled')))):
+        return None, None
+    inputs = dict(d, electrical={k: v for k, v in cfg.items() if k != 'current_A'})
+    digest = sha256()
+    try:
+        for chunk in json.JSONEncoder(allow_nan=False).iterencode(inputs):
+            digest.update(chunk.encode())
+    except (ValueError, TypeError, MemoryError):
+        return None, None
+    key = digest.digest()
+    cached = getattr(_worker, 'coupled', None)
+    _worker.coupled = None
+    if cached and key == cached[0] and cached[1] <= _setup_limit() and _reserve(cached[1]):
+        try:
+            fresh = deepcopy(cached[2])
+        except (TypeError, ValueError, MemoryError, RecursionError):
+            return None, None
+        _worker.coupled = cached
+        return key, fresh
+    return key, None
+
+
+def remember_coupled_setup(key, topology, ctx):
+    # Raster labels, cuts, contact runs, board matrices and independent mutable
+    # arrays in the next working copy. Large assemblies bypass this shortcut.
+    estimate = (96*topology.labels.size + 1536*ctx['net'].K.shape[0]
+                + ctx['Q_unit_board'].nbytes + (24 << 20))
+    if estimate > _setup_limit() or not _reserve(2*estimate):
+        return
+    try:
+        _worker.coupled = key, estimate, deepcopy((topology, ctx))
+    except (TypeError, ValueError, MemoryError, RecursionError):
+        _worker.coupled = None
