@@ -67,3 +67,9 @@ python -B solver/verify_nonmatching_real.py --pitch 1.2 --compact-rims --control
 ```
 
 Threading is bounded by actual layer pairs and the desktop memory budget. The two-level operator is solely a preconditioner, not a geometry coarsening. Local factors must be fixed checked direct routes; no iterative fallback as a variable block preconditioner.
+
+## Second real board holdout (local only)
+
+The 4-layer second physical artwork has 480 active round plated holes and 3 plated slots. Six prescribed 0.25 W heat sources, total 1.5 W, ambient 25 C. At nominal 0.8 mm using strict arcs, protected layer controls, exact quadrature, two overlap workers and 10 mm coarse preconditioner: 274215 controls, 5867525 nonzeros, 132 iterations, residual 1.85e-10, heat balance 2.84e-9 W, peak 87.54659 C, build 57.68 s, solve 10.59 s. The historical shared fixed-property comparison peak is 86.32733 C with 334428 controls. New peak difference 1.22 K; independent spatial convergence is still required. No raw Gerber or generated local temperature arrays are in the repository.
+
+Reproduction uses the same generic direct algorithm with `--board <authorized locally available PCB2 Gerber archive>` (the fixture payload helper is board-specific, not the solver).

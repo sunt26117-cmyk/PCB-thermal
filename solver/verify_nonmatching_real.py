@@ -10,9 +10,16 @@ from adaptive.hybrid_mesh import triangulated
 from benchmark_auto_hybrid import project
 import engine
 
-def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=None,arcs=False,fast_match=False,workers=1,coarse_mm=None):
-    d=project(False)
-    d['sources']=[[*r[:-1],.25] for r in d['sources']]
+def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=None,arcs=False,fast_match=False,workers=1,coarse_mm=None,board_path=None):
+    if board_path is None:
+        d=project(False)
+        d['sources']=[[*r[:-1],.25] for r in d['sources']]
+        fixture='repository BLDC Gerber'
+    else:
+        from verify_pcb2_large import payload
+        d=payload(board_path,route='multicore',mode='steady',current_A=8.,mos_W=.25,
+                  heat_s=2.,cool_s=0.,steps=12,load_focus=False,solver='auto')
+        fixture='local PCB2 Gerber'
     if d.get('electrical'):d['electrical']['enabled']=False
     d.update(hybrid_primary=True,auto_hybrid=True,hybrid_quality='fast',mixed_backend='direct')
     d=mp._inputs(d,None);mp._check(d,None)
@@ -90,17 +97,18 @@ def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=N
                            f'temp{k}':T[physical_off[k]:physical_off[k+1]]})
         np.savez_compressed(out.with_suffix('.npz'),**arrays,layers=len(model.meshes),
                             watts=model.power.sum(),dofs=len(rise),pitch=pitch)
-        report=dict(fixture='repository BLDC Gerber',compact_rims=compact,block_cg=block,controls=controls,adaptive_plan=adaptive,halo_mm=halo,strict_arcs=arcs,fast_matching=fast_match,overlap_workers=model.overlap_workers,coarse_mm=coarse_mm,pitch_mm=pitch,source_W=float(model.power.sum()),dofs=len(rise),
+        report=dict(fixture=fixture,compact_rims=compact,block_cg=block,controls=controls,adaptive_plan=adaptive,halo_mm=halo,strict_arcs=arcs,fast_matching=fast_match,overlap_workers=model.overlap_workers,coarse_mm=coarse_mm,pitch_mm=pitch,source_W=float(model.power.sum()),dofs=len(rise),
                     nodes=[len(m.xy) for m in model.meshes],nnz=model.K.nnz,capacity_J_K=float(model.C.sum()),
                     peak_C=vmax,residual=res,balance_W=balance,build_s=build,solve_s=solve,backend=backend.stats)
         out.with_suffix('.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
         print(json.dumps(report),flush=True)
     finally:backend.close()
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--pitch',type=float,default=.6);p.add_argument('--out',type=Path,required=True);p.add_argument('--compact-rims',action='store_true');p.add_argument('--block-cg',action='store_true');p.add_argument('--controls',action='store_true');p.add_argument('--adaptive-plan',action='store_true');p.add_argument('--halo-mm',type=float);p.add_argument('--strict-arcs',action='store_true');p.add_argument('--fast-match',action='store_true');p.add_argument('--overlap-workers',type=int,default=1);p.add_argument('--coarse-mm',type=float)
+    p=argparse.ArgumentParser();p.add_argument('--pitch',type=float,default=.6);p.add_argument('--out',type=Path,required=True);p.add_argument('--compact-rims',action='store_true');p.add_argument('--block-cg',action='store_true');p.add_argument('--controls',action='store_true');p.add_argument('--adaptive-plan',action='store_true');p.add_argument('--halo-mm',type=float);p.add_argument('--strict-arcs',action='store_true');p.add_argument('--fast-match',action='store_true');p.add_argument('--overlap-workers',type=int,default=1);p.add_argument('--coarse-mm',type=float);p.add_argument('--board',type=Path)
     a=p.parse_args()
     if a.out.exists() or a.out.with_suffix('.json').exists() or a.out.with_suffix('.npz').exists():p.error('use new output path')
-    run(a.pitch,a.out,a.compact_rims,a.block_cg,a.controls,a.adaptive_plan,a.halo_mm,a.strict_arcs,a.fast_match,a.overlap_workers,a.coarse_mm)
+    run(a.pitch,a.out,a.compact_rims,a.block_cg,a.controls,a.adaptive_plan,a.halo_mm,a.strict_arcs,a.fast_match,a.overlap_workers,a.coarse_mm,a.board)
+
 
 
 
