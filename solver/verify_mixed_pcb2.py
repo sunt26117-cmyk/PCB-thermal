@@ -8,7 +8,8 @@ grading uses a thermal predictor. This is not a standalone DC UI benchmark.
 A solver fallback must not turn this check green. No archive is redistributed.
 """
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+from hashlib import sha256
 import json
 from pathlib import Path
 from time import perf_counter, process_time
@@ -130,6 +131,51 @@ def check_dc_project(project):
                 feedback_rebuilt=len(meshes) == 2, meshes=meshes)
 
 
+@contextmanager
+def _observe_pulse():
+    """Instrument only the standalone benchmark worker, never the UI solver.
+
+    Time the steady solve up to Picard return, then the transient from
+    stepper setup through the last accepted callback. Hash actual substeps,
+    including the two startup half-steps, independently of output sampling.
+    """
+    from unittest.mock import patch
+    import engine
+    from electrical.events import ExceedanceTracker
+    from nonlinear_step import PicardStepper
+    from pcbthermal import fvm
+
+    prepare, picard = engine.solve_prepared, engine.solve_steady_picard
+    init, accept = PicardStepper.__init__, ExceedanceTracker.on_accept
+    times, report, steps = {}, {}, sha256()
+
+    def begin(*args, **kwargs):
+        times['steady'] = perf_counter()
+        return prepare(*args, **kwargs)
+
+    def steady(*args, **kwargs):
+        result = picard(*args, **kwargs)
+        if 'steady' in times:
+            report['steady_s'] = perf_counter() - times['steady']
+        return result
+
+    def pulse(*args, **kwargs):
+        init(*args, **kwargs)
+        times['pulse'] = perf_counter()
+
+    def accepted(self, stepper, before, after, t0, dt, scale, weight, *args, **kwargs):
+        result = accept(self, stepper, before, after, t0, dt, scale, weight, *args, **kwargs)
+        steps.update(np.asarray([t0, dt, weight, scale], dtype='<f8').tobytes())
+        report['transient_s'] = perf_counter() - times['pulse']
+        return result
+
+    with patch.object(engine, 'solve_prepared', begin), patch.object(engine, 'solve_steady_picard', steady), \
+            patch.object(PicardStepper, '__init__', pulse), patch.object(ExceedanceTracker, 'on_accept', accepted), \
+            fvm.record_pardiso_phases(report.setdefault('pardiso_phases', {})):
+        yield report
+    report['step_sha256'] = steps.hexdigest()
+
+
 def measure(board, *, current=8., seconds=2., quality='balanced', backend='auto', mesh=None,
             check_dc=False, copper_level=0):
     data = payload(board, route='multicore', heat_s=seconds, cool_s=0., current_A=current,
@@ -158,7 +204,7 @@ def measure(board, *, current=8., seconds=2., quality='balanced', backend='auto'
             last[:] = [phase, step]
             print(f'{perf_counter()-start:.2f}s {phase} step {step}', flush=True)
 
-    with progress.progress_scope(record, 'pcb2'):
+    with progress.progress_scope(record, 'pcb2'), _observe_pulse() as timings:
         result = mixed_primary.run(data)
     elapsed, used = perf_counter()-start, process_time()-cpu
     info, electrical = result['mixed_mesh'], result['electrical']
@@ -179,7 +225,7 @@ def measure(board, *, current=8., seconds=2., quality='balanced', backend='auto'
     require(view['scope'] == 'board', 'Expected entire board')
     if mesh:
         np.savez(mesh, **{k:np.asarray(view['thermal'][k]) for k in ('xy', 'tri', 'quad', 'temperature_C')})
-    return dict(elapsed_s=elapsed, cpu_s=used, peak_RSS_MiB=peak_rss_bytes()/2**20,
+    return dict(elapsed_s=elapsed, cpu_s=used, peak_RSS_MiB=peak_rss_bytes()/2**20, **timings,
                 copper_level=copper_level, steady_reference=steady,
                 pulse_peak_C=result['transient_board_peak_C'],
                 current_A=current, heat_s=seconds, mos_W=1., probe_C=(np.array(result['z'][-1][0])
@@ -189,7 +235,8 @@ def measure(board, *, current=8., seconds=2., quality='balanced', backend='auto'
                 **{k:info[k] for k in ('build_s', 'solve_s', 'feedback_rebuilt', 'geometry', 'thermal_nodes',
                     'thermal_xy_tri', 'thermal_xy_quad', 'backend', 'capacity_J_K', 'pitch_mm')},
                 transient={k:transient.get(k) for k in ('auto_time_step','steps','iterations','matrix_builds',
-                           'matrix_reuses','max_balance_W','peak_C')})
+                           'matrix_reuses','max_balance_W','peak_C','peak_time_s','picard_step_counts',
+                           'subdivisions','max_residual_W')})
 
 
 if __name__ == '__main__':

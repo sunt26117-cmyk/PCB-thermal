@@ -8,6 +8,8 @@ the material and wall calculations, which use SI.
 """
 from bisect import bisect_right
 import math
+import os
+from time import perf_counter
 
 import numpy as np
 import scipy.sparse as sp
@@ -400,6 +402,31 @@ class _DifferenceBasis:
         return np.bincount(self.cell, current*drop), self.trace.T @ current
 
 
+class _ElectricReuse:
+    """Cost and last unit-current coordinates for one transient conductor.
+
+    The operator on the live direct factor is the reference conductance
+    snapshot, including foil, vias, slots and any difference basis. It stays
+    fixed across hits. Never keep a second copy of the factor or its CSR.
+    """
+
+    def __init__(self, stats, name):
+        self.unit = None
+        self.stats = stats.setdefault('network_reuse', {})[name] = dict(
+            attempts=0, hits=0, exact_hits=0, attempt_s=0., direct_calls=0, direct_s=0.,
+            physical_retries=0, retry_s=0., stopped=False)
+
+    def check_cost(self):
+        # Compare total cost C*n with avoided refactorizations p*n*F.
+        # Sample a few calls first, including any failed barrel iterations.
+        s = self.stats
+        # Conservatively credit only hits that avoided a numerical factor.
+        if (s['attempts'] >= 8 and s['direct_calls']
+                and s['attempt_s']*s['direct_calls'] >= (s['hits']-s['exact_hits'])*s['direct_s']):
+            s['stopped'] = True
+            self.unit = None
+
+
 class _Network:
     """One grounded sparse system per independent set of ports."""
 
@@ -474,6 +501,7 @@ class _Network:
             self.B = self.B @ self.basis.P
             self.rhs = self.basis.P.T @ self.rhs
         self.factor = None
+        self.reuse = None
         self.fixed = None
         self.static_row = None
         self.wall_loss = np.zeros_like(wall.r0)
@@ -482,7 +510,7 @@ class _Network:
         self.branches = int(sum(len(block)*math.comb(block.shape[1], 2)
                                 for block in (self.mesh.tri, self.mesh.quad)) + len(a))
 
-    def _voltage(self, sheet_matrix, resistance, amps):
+    def _voltage(self, sheet_matrix, resistance, amps, reuse=None):
         if not amps:
             return np.zeros_like(self.rhs)
         if self.fixed is not None:
@@ -493,13 +521,91 @@ class _Network:
         if self.backend is None:
             self.factor = fvm.lu_factor(A)
         else:
-            self.factor = self.backend.factor(A.tocsr(), kind='electric', reuse=self.factor)
+            A = A.tocsr()
+            if reuse is not None:
+                stats = reuse.stats
+                if reuse.unit is not None:
+                    start = perf_counter()
+                    exact = self.factor.stats.get('exact_unit_hits', 0)
+                    unit = self.factor.try_electric(A, self.rhs, reuse.unit)
+                    stats['attempts'] += 1
+                    reuse.unit = unit
+                    stats['attempt_s'] += perf_counter()-start
+                    if unit is not None:
+                        stats['hits'] += 1
+                        stats['exact_hits'] += self.factor.stats.get('exact_unit_hits', 0) - exact
+                        return unit*amps
+                start = perf_counter()
+                factors = self.backend.stats['electric']['factors']
+            self.factor = self.backend.factor(A, kind='electric', reuse=self.factor)
         unit = self.factor.solve(self.rhs)
+        if reuse is not None and self.factor.route == 'direct':
+            reuse.unit = unit
+            # Exact matrix hits need only a backsolve. They are not samples
+            # of the cost of a new checked numerical factorization.
+            if self.factor.stats['factors'] > factors:
+                stats['direct_s'] += perf_counter()-start
+                stats['direct_calls'] += 1
         if not self.alpha:
             self.fixed = unit
         return unit*amps
 
+    def _state(self):
+        # All solution arrays are replaced, never edited in place.
+        return {key: getattr(self, key) for key in (
+            'wall_loss', 'voltage', 'source_V', 'density', 'power', 'fixed', 'static_row',
+            'foil_loss', 'foil_rho', 'amps', 'slot_states')}
+
+    def _discard_factor(self):
+        if self.factor is not None:
+            self.factor.close()
+            self.factor = None
+        self.reuse.unit = None
+
+    @property
+    def reuse_active(self):
+        return self.reuse is not None and not self.reuse.stats['stopped']
+
     def solve(self, temperature, amps):
+        reuse = self.reuse
+        if not self.reuse_active or not amps:
+            return self._solve(temperature, amps)
+        start = perf_counter()
+        saved = self._state()
+        stats = reuse.stats
+        hits, exact, elapsed = stats['hits'], stats['exact_hits'], stats['attempt_s']
+        try:
+            result = self._solve(temperature, amps, reuse)
+        except (ValueError, FloatingPointError):
+            # A checked linear solution may still fail wall feedback, KCL,
+            # IV or the dual transfer checks. Replay the entire conductor
+            # with fresh factors, starting from the original wall loads.
+            self.__dict__.update(saved)
+            self._discard_factor()
+            if stats['hits'] == hits:
+                raise
+            stats['hits'] = hits
+            stats['exact_hits'] = exact
+            stats['physical_retries'] += 1
+            retry = perf_counter()
+            stats['attempt_s'] = elapsed + (retry-start)
+        else:
+            reuse.check_cost()
+            return result
+        # Drop the failed solve's traceback and array temporaries before
+        # allocating another factor. The direct error, if any, is final.
+        try:
+            result = self._solve(temperature, amps)
+        except (ValueError, FloatingPointError):
+            self.__dict__.update(saved)
+            self._discard_factor()
+            raise
+        finally:
+            stats['retry_s'] += perf_counter()-retry
+        reuse.check_cost()
+        return result
+
+    def _solve(self, temperature, amps, reuse=None):
         # During a fixed-resistivity pulse the foil solution within a current
         # segment is identical. Loaded barrels still need fresh temperatures.
         if self.static_row is not None and self.static_row['current_A'] == amps:
@@ -526,7 +632,7 @@ class _Network:
             resistance = via.r0*(1. + self.alpha*(mean-self.ref))
             branches = np.concatenate([resistance.ravel(), *slot_resistance]) if self.slots else resistance
             require(np.all(np.isfinite(branches) & (branches > 0)), '孔壁温度或电阻率无效')
-            coordinates = self._voltage(sheet, branches, amps)
+            coordinates = self._voltage(sheet, branches, amps, reuse)
             solution[self.free] = coordinates if self.basis is None else self.basis.P @ coordinates
             v = solution[self.groups]
             dv = -np.diff(v[via.nodes], axis=1)
@@ -652,22 +758,42 @@ class MixedDC:
                 raise ValueError(f"{c['name']} · {exc}") from exc
         self.vias = []
 
-    def snapshot(self):
+    def begin_transient(self):
+        if self.duration is None or os.getenv('PCB_THERMAL_ELECTRIC_REUSE') == '0':
+            return
+        for net in self.members:
+            if not net.alpha or net.vias.isothermal or net.backend is None:
+                continue
+            direct = (net.factor.route == 'direct' if net.factor is not None else
+                      net.backend.requested in ('auto', 'direct', 'mkl'))
+            if direct:
+                net.reuse = _ElectricReuse(net.backend.stats['electric'], net.cfg['name'])
+
+    def snapshot(self, *, probe=False):
         """Return a rollback hook for transient event and adaptive-time probes.
 
-        solve replaces the solution arrays and never edits them in place.
-        Backend factors are caches, revalidated against every new matrix.
+        Detach main factors before probes. An ordinary rejected step may
+        already have refactorized in place, so discard its numerical cache.
         """
-        fields = ('wall_loss', 'voltage', 'source_V', 'density', 'power', 'fixed', 'static_row',
-                  'foil_loss', 'foil_rho', 'amps', 'slot_states')
-        saved = [[getattr(m, key) for key in fields] for m in self.members]
+        saved = [m._state() for m in self.members]
         vias = self.vias
+        detached = []
+        if probe:
+            for m in self.members:
+                if m.reuse_active:
+                    detached.append((m, m.reuse, m.factor))
+                    m.factor = m.reuse = None
 
         def restore():
             self.vias = vias
             for m, values in zip(self.members, saved):
-                for key, value in zip(fields, values):
-                    setattr(m, key, value)
+                m.__dict__.update(values)
+                if m.reuse_active:
+                    m._discard_factor()
+            for m, reuse, factor in detached:
+                if m.factor is not None:
+                    m.factor.close()
+                m.reuse, m.factor = reuse, factor
         return restore
 
     def solve(self, temperature_C, time_s=None):

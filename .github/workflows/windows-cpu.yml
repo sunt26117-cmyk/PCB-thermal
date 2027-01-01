@@ -113,6 +113,7 @@ jobs:
           PCB_THERMAL_AMGCL_ROOT: ${{ github.workspace }}\desktop\amgcl
         run: npm run test:submodel-desktop
       - run: python -B desktop/verify_cpu_benchmark.py
+      - run: python -B scripts/test_benchmark_mkl_threads.py
       - run: python -B desktop/verify_runtime.py
       - name: Check actual process affinity on Windows
         shell: python

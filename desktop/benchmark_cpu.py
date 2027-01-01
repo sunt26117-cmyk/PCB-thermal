@@ -409,6 +409,23 @@ def pulse_sample(args, row, bench):
     compare_pulse(bench, row, args.output, baseline)
 
 
+def mkl_sweep_limits(runtime, expected):
+    """Check the PARDISO domain and OpenMP nesting inside the measured worker."""
+    from threadpoolctl import threadpool_info
+
+    hw.require(runtime is not None, 'No verified MKL runtime')
+    # Use the documented by-value C ABI; the all-uppercase and lowercase
+    # Fortran exports of this function take their argument by reference.
+    get_limit = ctypes.CDLL(str(runtime)).MKL_Domain_Get_Max_Threads
+    get_limit.argtypes = [ctypes.c_int]
+    get_limit.restype = ctypes.c_int
+    domain_limit = get_limit(4)  # MKL_DOMAIN_PARDISO in mkl_service.h
+    levels = [ctypes.CDLL(pool['filepath']).omp_get_max_active_levels()
+              for pool in threadpool_info() if pool['prefix'] == 'libiomp']
+    hw.require(domain_limit == expected and levels == [1], 'Unexpected PARDISO thread or OpenMP nesting limit')
+    return dict(pardiso_thread_limit=domain_limit, intel_omp_max_active_levels=levels)
+
+
 def worker(args):
     row = dict(status='failed', route=args.worker, threads=int(os.environ['PCB_THERMAL_CPU_THREADS']),
                runtime_environment=ENVIRONMENT)
@@ -431,12 +448,29 @@ def worker(args):
                        thread_configuration=bench.thread_configuration(), dll_sha256=hashes,
                        mkl_file=runtime.name if runtime else None,
                        mkl_unavailable=None if fvm.USE_PARDISO else reason)
-            if args.worker == 'pulse':
+            if 'PCB_THERMAL_BENCH_START_S' in os.environ:
+                row.update(mkl_sweep_limits(runtime, row['threads']))
+                # perf_counter is shared across processes on supported Windows Python.
+                row['startup_to_workload_s'] = perf_counter() - float(os.environ['PCB_THERMAL_BENCH_START_S'])
+            if args.worker == 'mixed_pcb2':
+                from verify_mixed_pcb2 import measure
+                hw.require(fvm.USE_PARDISO and args.board, 'PCB2 benchmark needs MKL and a board')
+                sample = measure(args.board, backend='mkl', copper_level=1)
+                for kind in ('thermal', 'electric'):
+                    domain = sample['backend'][kind]
+                    hw.require(domain['calls'] > 0 and domain['calls_by_backend'] == {'pardiso': domain['calls']}
+                               and not domain['fallbacks'],
+                               f'{kind} did not complete the mixed MKL route')
+                row.update(backend='MKL-Pardiso', pcb2=sample, wall_s=sample['elapsed_s'],
+                           cpu_s=sample['cpu_s'], board_sha256=bench.fingerprint(args.board))
+            elif args.worker == 'pulse':
                 pulse_sample(args, row, bench)
             elif args.worker == 'large_pulse':
                 large_sample(row, bench)
             else:
                 matrix_sample(args.worker, row, bench)
+            if 'PCB_THERMAL_BENCH_START_S' in os.environ:
+                row['pardiso_phases'] = fvm.pardiso_phase_stats()
             row.update(pardiso=fvm.pardiso_stats(), mkl_pool_limit=fvm.current_mkl_threads(),
                        peak_rss_bytes=bench.memory.peak_rss_bytes(),
                        mean_active_cores=row['cpu_s']/row['wall_s'], status='passed')
@@ -726,7 +760,7 @@ def main(argv=None):
     parser.add_argument('--report', type=Path, required=True, help='New JSON output path')
     parser.add_argument('--summary-file', type=Path, help='New, human-readable UTF-8 text file')
     parser.add_argument('--no-pause', action='store_true', help=argparse.SUPPRESS)
-    parser.add_argument('--worker', choices=['direct', 'iterative', 'pulse', 'large_pulse'], help=argparse.SUPPRESS)
+    parser.add_argument('--worker', choices=['direct', 'iterative', 'pulse', 'large_pulse', 'mixed_pcb2'], help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.load_focus and not (args.pulse or args.board):

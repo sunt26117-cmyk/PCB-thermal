@@ -65,6 +65,8 @@ class JouleLoad:
 
     def attach_tracker(self, aux_map):
         self.transient_start = perf_counter()
+        if hasattr(self.circuit, 'begin_transient'):
+            self.circuit.begin_transient()
         self.tracker = ExceedanceTracker(self, aux_map, config=self.cfg)
         if not self.event_refine:
             # Search can skip root polishing, never the midpoint safety check.

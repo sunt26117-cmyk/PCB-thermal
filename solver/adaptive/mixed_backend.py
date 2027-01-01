@@ -127,6 +127,10 @@ class Backend:
             self.stats[kind] = dict(actual=None, calls=0, factors=0, reuses=0, iterations=0,
                                     max_relative_residual=0., max_absolute_residual=0., calls_by_backend={}, fallbacks=[])
         self.stats['thermal'].update(frozen_reuses=0, frozen_corrections=0, frozen_rejections=0)
+        # Restrict the cap to a frozen transient operator whose physical
+        # solve actually used multiple refinement steps. A failed trial
+        # disables it for the remainder of this run.
+        self.refine_reference_once = os.getenv('PCB_THERMAL_REFERENCE_REFINE1', '1') != '0'
         self._factors = WeakSet()
         self.unavailable = {}
         self.session = self.gpu_key = None
@@ -275,6 +279,7 @@ class _Factor:
         self.gpu_key = object()
         self.solver = self.previous_lu = self.preconditioner = None
         self.actual = None
+        self.transient_reference = False
         self.from_steady_cache = False
         self.cache_limit = 0
 
@@ -374,19 +379,76 @@ class _Factor:
         self.stats['iterations'] += int(it)
         return x
 
-    def _reference_solve(self, rhs):
-        # PyPardisoError inherits directly from Exception. Limit this catch to
-        # the triangular solve so a failed phase 33 can retry on a fresh LU.
+    @property
+    def _limited_reference(self):
+        return (self.kind == 'thermal' and self.transient_reference
+                and self.backend.refine_reference_once
+                and (getattr(self.solver, 'physical_refinements', None) or 0) > 1)
+
+    def _reference_solve(self, rhs, *, correction=False):
+        # Count attempts, including failed solves and retries. A fresh factor
+        # solves the unmodified physical problem if a phase 33 call fails.
+        self.stats['reference_backsolves'] = self.stats.get('reference_backsolves', 0) + 1
         try:
-            return self.solver.solve(rhs)
+            return fvm.solve_tagged(self.solver, rhs, 'correction' if correction else 'reference',
+                                    thermal_reference_refine1=self._limited_reference)
         except Exception:
+            # PyPardisoError inherits directly from Exception.
             return None
 
-    def try_frozen(self, matrix, rhs):
+    def _correct(self, a, b, x, norm_b, stiff, limit):
+        """Apply the reference inverse only to defects of the current system.
+
+        x is private scratch. All residuals, including the first check with
+        no backsolve, use the original RHS norm and the current operator.
+        """
+        previous = np.inf
+        for step in range(limit + 1):
+            if not _valid_solution(x, b):
+                return None
+            ok, residual, relative, defect = _checked_defect(a, b, x, norm_b, stiff)
+            if ok:
+                return x, residual, relative, step
+            if step == limit or not np.isfinite(residual) or residual >= .9*previous:
+                return None
+            previous = residual
+            self.stats['frozen_corrections'] = self.stats.get('frozen_corrections', 0) + 1
+            delta = self._reference_solve(defect, correction=True)
+            if not _valid_solution(delta, b):
+                return None
+            x += delta
+
+    def try_electric(self, matrix, rhs, initial):
+        """Check a unit-current candidate without consuming the reference LU."""
+        if self.kind != 'electric' or self.route != 'direct' or self.solver is None:
+            return None
+        a = _checked_matrix(matrix)
+        b = _checked_rhs(rhs, a.shape[0])
+        before = self.stats['factors']
+        result = None
+        if b.ndim == 1 and _same_graph(self.matrix, a) and _valid_solution(initial, b):
+            try:
+                result = self._correct(a, b, initial.copy(), float(np.linalg.norm(b)), _stiff(a), 2)
+            except _SOLVE_ERRORS:
+                pass
+        if result is None:
+            self.stats['frozen_rejections'] = self.stats.get('frozen_rejections', 0) + 1
+            return None
+        x, residual, relative, count = result
+        self.stats['frozen_reuses'] = self.stats.get('frozen_reuses', 0) + 1
+        # The old path already skipped refactorization for identical matrices.
+        if np.array_equal(a.data, self.matrix.data):
+            self.stats['exact_unit_hits'] = self.stats.get('exact_unit_hits', 0) + 1
+        if not count:
+            self.stats['zero_backsolves'] = self.stats.get('zero_backsolves', 0) + 1
+        self._record(False, before, residual, relative)
+        return x
+
+    def try_frozen(self, matrix, rhs, initial=None):
         """Try one heat RHS with the reference LU, leaving its exact CSR untouched.
 
-        Return to factor(matrix) on the same route if a trial fails. Only a
-        verified physical solution contributes to call and residual statistics.
+        A poor Picard increment must not force a refactorization. Retry the
+        ordinary frozen solve first, then let the caller factor the current A.
         """
         if (self.kind != 'thermal' or self.route != 'direct' or self.solver is None
                 or self.from_steady_cache or self.cache_limit):
@@ -402,27 +464,36 @@ class _Factor:
             return None
         shape, b = b.shape, b.ravel()
         before = self.stats['factors']
+        result = None
         try:
             norm_b = float(np.linalg.norm(b))
             stiff = _stiff(a)
-            previous = np.inf
-            x = self._reference_solve(b.copy())
-            for step in range(4):
-                if not _valid_solution(x, b):
-                    return None
-                ok, residual, relative, defect = _checked_defect(a, b, x, norm_b, stiff)
-                if ok:
-                    break
-                if step == 3 or not np.isfinite(residual) or residual >= .9*previous:
-                    return None
-                previous = residual
-                self.stats['frozen_corrections'] += 1
-                delta = self._reference_solve(defect)
-                if not _valid_solution(delta, b):
-                    return None
-                x += delta
+            if isinstance(initial, np.ndarray) and initial.shape == (b.size, 1):
+                initial = initial[:, 0]
+            warm = _valid_solution(initial, b)
+            if warm or self._limited_reference:
+                if warm:
+                    self.stats['increment_trials'] = self.stats.get('increment_trials', 0) + 1
+                try:
+                    x = initial.copy() if warm else self._reference_solve(b.copy())
+                    result = self._correct(a, b, x, norm_b, stiff, 3)
+                except _SOLVE_ERRORS:
+                    pass
+                if warm and result is not None:
+                    hist = self.stats.setdefault('increment_backsolves', {})
+                    key = str(result[3])
+                    hist[key] = hist.get(key, 0) + 1
+            if result is None:
+                if self._limited_reference:
+                    self.backend.refine_reference_once = False
+                    self.stats['refinement_resets'] = self.stats.get('refinement_resets', 0) + 1
+                x = self._reference_solve(b.copy())
+                result = self._correct(a, b, x, norm_b, stiff, 3)
         except _SOLVE_ERRORS:
             return None
+        if result is None:
+            return None
+        x, residual, relative, _ = result
         self.stats['frozen_reuses'] += 1
         self._record(False, before, residual, relative)
         return x.reshape(shape)
@@ -455,7 +526,8 @@ class _Factor:
                     # Reuse the factor to correct the actual requested RHS,
                     # including any loss of accuracy in a stiff terminal row.
                     for _ in range(2):
-                        x += self.solver.solve(b-self.matrix @ x)
+                        defect = b-self.matrix @ x
+                        x += fvm.solve_tagged(self.solver, defect, 'direct_correction')
                         ok, residual, relative = _residual(self.matrix, b, x, norm_b, roundoff=self.stiff)
                         if ok:
                             break

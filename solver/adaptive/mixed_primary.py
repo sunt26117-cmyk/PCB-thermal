@@ -234,9 +234,20 @@ class Circuit:
     def set_profile_time(self, start):
         self.time = start
 
-    def snapshot_trial(self, load):
+    def begin_transient(self):
+        if self.cfg.get('action', 'coupled') == 'coupled':
+            self.dc.begin_transient()
+
+    def snapshot_step(self, load):
+        if any(m.reuse_active for m in self.dc.members):
+            return self.snapshot_trial(load)
+
+    def snapshot_probe(self, load):
+        return self.snapshot_trial(load, probe=True)
+
+    def snapshot_trial(self, load, *, probe=False):
         values = self.drop, getattr(load, 'last_power', 0.), load.last_drop
-        restore_dc = self.dc.snapshot()
+        restore_dc = self.dc.snapshot(probe=probe)
         def restore():
             restore_dc()
             self.drop, load.last_power, load.last_drop = values
@@ -270,7 +281,7 @@ class Circuit:
     def probe_drop(self, current, state, ambient):
         if not current:
             return 0.
-        restore = self.dc.snapshot()
+        restore = self.dc.snapshot(probe=True)
         try:
             return float(self.compute(state,ambient)[1]['max_drop_mV'])
         finally:
@@ -386,6 +397,8 @@ def _report(result, load, net, el, d, started, prepared):
     circuit = load.circuit
     if load.powered_state is None:
         raise ValueError('整板混合网格没有有效通电状态')
+    for member in circuit.dc.members:
+        member.reuse = None
     _, rep = circuit.compute(load.powered_state, load.ambient)
     if el.get('maps',True) and d.get('fields') is not False:
         circuit.dc.add_fields(rep)
@@ -562,6 +575,7 @@ def _run(d, el, backend):
 def run(d):
     """Strict desktop entry, also used for acceptance without silent fallback."""
     from .mixed_backend import Backend
+    from pcbthermal import fvm
     import engine
     engine.LAST_FIELD_BYTES = None
     el = d.get('electrical') or {}
@@ -569,7 +583,8 @@ def run(d):
         el = None
     backend = Backend.from_project(d)
     try:
-        return _run(d, el, backend)
+        with fvm.record_pardiso_phases(backend.stats.setdefault('pardiso_phases', {})):
+            return _run(d, el, backend)
     finally:
         backend.close()
 

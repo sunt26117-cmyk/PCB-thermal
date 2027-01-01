@@ -20,10 +20,12 @@ equals the injected power to solver precision, which the results report.
 """
 
 import contextlib
+import copy
 import hashlib
 import logging
 import os
 import threading
+from time import perf_counter
 
 import numpy as np
 import scipy.sparse as sp
@@ -68,6 +70,50 @@ log = logging.getLogger(__name__)
 def pardiso_stats():
     """Return a snapshot copy of Pardiso phase/reuse/release counters."""
     return dict(_PARDISO_STATS)
+
+
+_PHASES = threading.local()
+
+
+def _phase_totals():
+    if not hasattr(_PHASES, 'totals'):
+        _PHASES.totals = {}
+    return _PHASES.totals
+
+
+def pardiso_phase_stats():
+    """Snapshot phase costs on the calling thread, including failed calls."""
+    return copy.deepcopy(_phase_totals())
+
+
+@contextlib.contextmanager
+def record_pardiso_phases(bucket):
+    """Also accumulate phase costs in a caller-owned stage or domain bucket."""
+    outer = getattr(_PHASES, 'buckets', ())
+    if any(item is bucket for item in outer):
+        yield
+        return
+    _PHASES.buckets = (*outer, bucket)
+    try:
+        yield
+    finally:
+        _PHASES.buckets = outer
+
+
+def _record_phase(key, elapsed, failed, iterations, limit):
+    for bucket in (_phase_totals(), *getattr(_PHASES, 'buckets', ())):
+        row = bucket.setdefault(key, {})
+        row['calls'] = row.get('calls', 0) + 1
+        row['seconds'] = row.get('seconds', 0.) + elapsed
+        row['failures'] = row.get('failures', 0) + int(failed)
+        if iterations is not None:
+            hist = row.setdefault('internal_refinements', {})
+            n = str(iterations)
+            hist[n] = hist.get(n, 0) + 1
+        elif key.startswith('phase33_') and not failed:
+            row['refinement_count_unavailable'] = row.get('refinement_count_unavailable', 0) + 1
+        if limit:
+            row[limit] = row.get(limit, 0) + 1
 
 
 @contextlib.contextmanager
@@ -121,6 +167,7 @@ class _PardisoFactor:
     """SPD (mtype=2) PyPardisoSolver adapter with phase=11 symbolic reuse and safe phase=-1 release."""
 
     def __init__(self, A_csr, mtype=2):
+        self.physical_refinements = None
         # mtype=2: real symmetric positive definite; mtype=11: real unsymmetric
         self._mtype = int(mtype)
         self._closed = False
@@ -131,11 +178,9 @@ class _PardisoFactor:
         try:
             if self._use_phases:
                 dummy = np.zeros(self._A.shape[0], dtype=np.float64)
-                self._solver.set_phase(11)
-                self._solver._call_pardiso(self._A, dummy)
+                self._phase(11, dummy)
                 _PARDISO_STATS["symbolic_runs"] += 1
-                self._solver.set_phase(22)
-                self._solver._call_pardiso(self._A, dummy)
+                self._phase(22, dummy)
                 _PARDISO_STATS["numerical_runs"] += 1
             else:
                 self._solver.factorize(self._A)
@@ -162,8 +207,7 @@ class _PardisoFactor:
         self._A = A
         if self._use_phases:
             dummy = np.zeros(self._A.shape[0], dtype=np.float64)
-            self._solver.set_phase(22)
-            self._solver._call_pardiso(self._A, dummy)
+            self._phase(22, dummy)
             _PARDISO_STATS["symbolic_reuses"] += 1
             _PARDISO_STATS["numerical_runs"] += 1
         else:
@@ -171,32 +215,82 @@ class _PardisoFactor:
             _PARDISO_STATS["numerical_runs"] += 1
         return self
 
+    def _iparm(self, index):
+        # Optional instrumentation must work with older wrappers and test adapters.
+        try:
+            return int(self._solver.get_iparm(index))
+        except Exception:
+            return None
+
+    def _phase(self, phase, rhs, purpose='physical', thermal_reference_refine1=False):
+        solver = self._solver
+        solver.set_phase(phase)
+        saved = iterations = limit = None
+        if thermal_reference_refine1:
+            # After phase 11, oneMKL has written its complete defaults and
+            # selected user parameters (iparm[0] == 1). Never force this bit
+            # on a zero/uninitialized array, or alter negative precision modes.
+            maximum = self._iparm(8)
+            if self._iparm(1) == 1 and maximum is not None and maximum >= 1 and hasattr(solver, 'set_iparm'):
+                limit = 'refine1_calls'
+                if maximum > 1:
+                    saved = maximum
+            else:
+                limit = 'refine1_unavailable'
+        failed = True
+        start = perf_counter()
+        try:
+            if saved is not None:
+                solver.set_iparm(8, 1)
+                if self._iparm(8) != 1:
+                    raise RuntimeError("Cannot set PARDISO refinement limit for the reference RHS")
+            result = solver._call_pardiso(self._A, rhs)
+            if phase == 33:
+                iterations = self._iparm(7)  # Actual steps from this RHS, 1-based PyPardiso API.
+                if purpose == 'physical':
+                    self.physical_refinements = iterations
+            failed = False
+            return result
+        finally:
+            elapsed = perf_counter() - start
+            key = 'phase33_' + purpose if phase == 33 else 'phase' + str(phase)
+            try:
+                if saved is not None:
+                    solver.set_iparm(8, saved)
+                    if self._iparm(8) != saved:
+                        raise RuntimeError("Cannot restore PARDISO refinement limit")
+            except Exception:
+                failed = True
+                self.close()  # An unverified configuration cannot survive into a physical solve.
+                raise
+            finally:
+                _record_phase(key, elapsed, failed, iterations, limit)
+
     def solve(self, b):
+        return self.solve_tagged(b, purpose='physical')
+
+    def solve_tagged(self, b, *, purpose='physical', thermal_reference_refine1=False):
         if self._closed or self._solver is None:
             raise RuntimeError("Pardiso factor already closed")
         arr = np.asarray(b, dtype=np.float64)
-        if self._use_phases:
-            self._solver.set_phase(33)
-            if arr.ndim == 1:
-                return np.asarray(self._solver._call_pardiso(self._A, np.ascontiguousarray(arr)), dtype=np.float64)
-            if arr.ndim == 2:
-                if arr.shape[1] == 1:
-                    out = self._solver._call_pardiso(self._A, np.ascontiguousarray(arr[:, 0]))
-                    return np.asarray(out, dtype=np.float64).reshape(-1, 1)
-                cols = [
-                    np.asarray(self._solver._call_pardiso(self._A, np.ascontiguousarray(arr[:, j])), dtype=np.float64)
-                    for j in range(arr.shape[1])
-                ]
-                return np.column_stack(cols)
-            raise ValueError(f"Unsupported RHS ndim={arr.ndim}")
+        if thermal_reference_refine1 and (purpose not in ('reference', 'correction') or arr.ndim != 1
+                                          or self._mtype != 2):
+            raise ValueError("Refinement experiment requires one thermal reference RHS")
+
+        def solve_column(column):
+            rhs = np.ascontiguousarray(column)
+            if self._use_phases:
+                result = self._phase(33, rhs, purpose, thermal_reference_refine1)
+            else:
+                result = self._solver.solve(self._A, rhs)
+            return np.asarray(result, dtype=np.float64)
+
         if arr.ndim == 1:
-            return np.asarray(self._solver.solve(self._A, np.ascontiguousarray(arr)), dtype=np.float64)
+            return solve_column(arr)
         if arr.ndim == 2:
             if arr.shape[1] == 1:
-                out = self._solver.solve(self._A, np.ascontiguousarray(arr[:, 0]))
-                return np.asarray(out, dtype=np.float64).reshape(-1, 1)
-            cols = [np.asarray(self._solver.solve(self._A, np.ascontiguousarray(arr[:, j])), dtype=np.float64) for j in range(arr.shape[1])]
-            return np.column_stack(cols)
+                return solve_column(arr[:, 0]).reshape(-1, 1)
+            return np.column_stack([solve_column(arr[:, j]) for j in range(arr.shape[1])])
         raise ValueError(f"Unsupported RHS ndim={arr.ndim}")
 
     def close(self):
@@ -233,6 +327,14 @@ EDGE_FILM_FLOOR = 0.25
 # Reuse of the last LU factorisation for a repeated matrix, only inside a factor_reuse() block (the top-path split solves the same board
 # several times with other powers). One entry per thread, released before a new factorisation, so at most one LU is alive (the peak is that LU plus the matrices of the solve under way).
 _REUSE = threading.local()
+
+
+def solve_tagged(factor, rhs, purpose, *, thermal_reference_refine1=False):
+    """Use the optional phase-aware API without changing the solve(b) protocol."""
+    solve = getattr(factor, 'solve_tagged', None)
+    if solve is None:
+        return factor.solve(rhs)
+    return solve(rhs, purpose=purpose, thermal_reference_refine1=thermal_reference_refine1)
 
 
 def _close_factor(factor):
@@ -294,7 +396,8 @@ def lu_factor(A, *, reuse=None):
                         pf = _PardisoFactor(A, mtype=2)
                     x0 = 1.0 + np.arange(A.shape[0], dtype=float) / A.shape[0]
                     b0 = A @ x0
-                    rel = float(np.linalg.norm(A @ pf.solve(b0) - b0)) / max(float(np.linalg.norm(b0)), 1e-300)
+                    trial = solve_tagged(pf, b0, 'self_check')
+                    rel = float(np.linalg.norm(A @ trial - b0)) / max(float(np.linalg.norm(b0)), 1e-300)
                     if np.isfinite(rel) and rel <= SYMMETRIC_LU_TOLERANCE:
                         return _accepted_factor(pf, A.shape[0], can_reuse_pardiso and pf._use_phases)
                     _PARDISO_STATS["fallbacks"] += 1

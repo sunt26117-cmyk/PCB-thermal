@@ -1,4 +1,6 @@
 """Implicit midpoint and backward Euler integration for PCB electrothermal networks."""
+import os
+
 import numpy as np
 import scipy.sparse as sp
 
@@ -373,6 +375,9 @@ class PicardStepper:
         # backend. Cache the exact stage only, never a probe or variable K.
         self._cache_mixed = (hasattr(net, 'mixed_backend') and interior is None
                              and not net.boundary.variable and net.boundary.law is None)
+        mixed_copper = hasattr(net, 'mixed_backend') and interior is None and net.boundary.law is not None
+        self._reuse_mixed_increment = mixed_copper and os.getenv('PCB_THERMAL_INCREMENT_REUSE') != '0'
+        self._reuse_mixed_symbolic = mixed_copper and os.getenv('PCB_THERMAL_STAGE_SYMBOLIC_REUSE') != '0'
         self._cache_stage = joule is not None and self.fixed_matrix and not hasattr(net, 'mesh')
         # A local P(T) table changes only the load when the heat-transfer
         # coefficients are fixed. The Dirichlet boundary is sampled anew
@@ -671,7 +676,7 @@ class PicardStepper:
                 self._last_backend_sig = sig
                 progress.emit_now(actual_backend='cpu', thermal_mesh='quadtree', fallback_reason=None)
 
-    def _solve(self, matrix, rhs, border, factor_scale, signature, initial):
+    def _solve(self, matrix, rhs, border, factor_scale, signature, initial, *, frozen_increment=None):
         if self.interior_solve is not None and not self._probing:
             return self.interior_solve(matrix, rhs)
         accel = self._accelerator
@@ -692,6 +697,9 @@ class PicardStepper:
         if not self._probing or not self._cache_stage or border or self.interior is not None:
             if not self._probing and self.factor_scale != factor_scale:
                 self._drop_probe()
+            if frozen_increment is not None:
+                return self._cpu_solve(matrix, rhs, border, factor_scale, signature, initial,
+                                       frozen_increment=frozen_increment)
             return self._cpu_solve(matrix, rhs, border, factor_scale, signature, initial)
 
         # Borrow only the separate probe factor; the main factor is held by
@@ -709,7 +717,7 @@ class PicardStepper:
         accel.stats['cpu_probe_factors'] += self.log['factorizations'] - before
         return solution
 
-    def _cpu_solve(self, matrix, rhs, border, factor_scale, signature, initial):
+    def _cpu_solve(self, matrix, rhs, border, factor_scale, signature, initial, *, frozen_increment=None):
         if hasattr(self.net, 'mesh'):
             from adaptive.boundaries import FrozenFactor
             if self.factor is None or self.factor_scale != factor_scale:
@@ -745,10 +753,17 @@ class PicardStepper:
                 mixed_reuse = (getattr(self, '_cache_mixed', False) and not self._probing and factor is not None
                                and reference > 0 and reference*.5 <= scale <= reference*2.
                                and getattr(factor.factor, 'route', None) in ('amgcl', 'pyamg'))
-                if mixed_reuse:
-                    # Keep a hierarchy, never a numerical system. Invalidate
-                    # the signature to force a current-matrix update below.
+                # A new dt changes C/dt. Invalidate the signature so the first
+                # solve MUST go through Backend.factor and its exact matrix
+                # checks. PARDISO can retain phase 11 for an unchanged graph,
+                # but cannot use the old numerical inverse for this new stage.
+                mixed_symbolic = (getattr(self, '_reuse_mixed_symbolic', False)
+                                  and not self._probing and not border and factor is not None
+                                  and isinstance(getattr(factor.factor, 'solver', None), fvm._PardisoFactor))
+                if mixed_reuse or mixed_symbolic:
                     factor.reference = None
+                    if mixed_symbolic:
+                        factor.mass_reference = scale
                 elif reuse:
                     if short:
                         stats['short_amg_reuses'] = stats.get('short_amg_reuses', 0) + 1
@@ -779,7 +794,11 @@ class PicardStepper:
             try:
                 if (self.log.get('native_amg') or {}).get('krylov_history'):
                     self.factor.history_step = self._history_step
-                solution = self.factor.solve(matrix, rhs[:, None], signature, None if initial is None else initial[:, None])
+                if frozen_increment is not None:
+                    solution = self.factor.solve(matrix, rhs[:, None], signature,
+                                                 frozen_increment=frozen_increment[:, None])
+                else:
+                    solution = self.factor.solve(matrix, rhs[:, None], signature, None if initial is None else initial[:, None])
                 if not self._probing and getattr(self.net, '_stage_capture', False):
                     from stage_archive import current
                     archive = current()
@@ -858,9 +877,13 @@ class PicardStepper:
         saved_probing = self._probing
         saved_probe_cpu = self._probe_cpu
         restore_dc = None
-        if hasattr(getattr(self.joule, 'circuit', None), 'members') or hasattr(
-                getattr(self.joule, 'circuit', None), '_last_voltage') or hasattr(
-                getattr(self.joule, 'circuit', None), 'snapshot_trial'):
+        circuit = getattr(self.joule, 'circuit', None)
+        if hasattr(circuit, 'snapshot_probe'):
+            # Probes always roll back. Keep the main LU separate even if a
+            # probe refactorizes in place on the same sparse graph.
+            restore_dc = circuit.snapshot_probe(self.joule)
+        elif (hasattr(circuit, 'members') or hasattr(circuit, '_last_voltage')
+              or hasattr(circuit, 'snapshot_trial')):
             from adaptive_time import _dc_snapshot
             restore_dc = _dc_snapshot(self.joule)
         saved_j_power = getattr(self.joule, 'last_power', None) if self.joule is not None else None
@@ -980,6 +1003,9 @@ class PicardStepper:
 
     def _step(self, before, start, dt, scale, boundary_at, forced, depth, weight, *, midpoint_end=None):
         cfg = self.cfg
+        circuit = getattr(self.joule, 'circuit', None)
+        restore_electric = (circuit.snapshot_step(self.joule)
+                            if not self._probing and hasattr(circuit, 'snapshot_step') else None)
         # A one-off tail may borrow a hierarchy built up to 2x away. If the
         # altered step persists, a single refresh amortizes better than many
         # extra PCG iterations. The current stage CSR and warm seed are valid.
@@ -1041,6 +1067,8 @@ class PicardStepper:
         previous_power = None
         previous_delta = np.inf
         fixed_flux = None
+        # Private to this attempt. Never carry a hint into a probe or subdivision.
+        frozen_increment = None
         for iteration in range(1, max(1, int(cfg.get('maxIter', 50))) + 1):
             self.log['iterations'] += 1
             film_state = (1 - weight) * before + weight * guess
@@ -1159,7 +1187,11 @@ class PicardStepper:
                     history = ()
             elif iteration == 2 and history:
                 seed = self._copper_seed(matrix, rhs, history, iteration, guess[idx]-before[idx])
-            if self.window_operator is not None:
+            if frozen_increment is not None:
+                increment = self._solve(matrix, rhs, border, key, signature, None,
+                                        frozen_increment=frozen_increment)
+                frozen_increment = None
+            elif self.window_operator is not None:
                 increment, rhs = self.window_operator.solve(
                     matrix, rhs, film_state[self.boundary], before=before[idx],
                     weight=weight, initial=guess[idx]-before[idx])
@@ -1207,6 +1239,15 @@ class PicardStepper:
             if not np.isfinite(delta) or not np.isfinite(power).all():
                 self.log['stop_reason'] = 'non_finite'
                 raise ValueError('瞬态迭代出现非有限温度或功耗，已触发熔断停止求解')
+            if (iteration == 1 and self._reuse_mixed_increment and not self._probing
+                    and self.factor is not None and self.factor_scale == key
+                    and getattr(self.factor.factor, 'route', None) == 'direct'):
+                # Use the checked linear increment, before any Picard damping or
+                # cancellation from subtracting two nearly equal temperatures.
+                try:
+                    frozen_increment = increment.copy()
+                except MemoryError:
+                    pass
             if delta <= float(cfg.get('tolT', 0.02)) and dp <= float(cfg.get('tolP', 0.001)):
                 guess[idx] = candidate
                 average = before[idx] + weight * increment
@@ -1293,6 +1334,8 @@ class PicardStepper:
             relax = float(cfg.get('relax', 0.5)) if delta > previous_delta else 1.
             guess[idx] += relax * (candidate - guess[idx])
             previous_delta, previous_power = delta, power
+        if restore_electric is not None:
+            restore_electric()
         if self._pending_accept is not None and int(cfg.get('maxIter', 50)) >= 2:
             # Retry the entire outer interval. Never queue a recursive tree of
             # tentative states or publish half of a failed startup interval.

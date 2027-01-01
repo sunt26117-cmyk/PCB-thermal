@@ -831,9 +831,9 @@ class FrozenFactor:
             self._drop_history('allocation')
             return initial
 
-    def solve(self, matrix, rhs, signature, initial=None):
+    def solve(self, matrix, rhs, signature, initial=None, *, frozen_increment=None):
         if hasattr(self.net, 'mixed_backend'):
-            return self._mixed(matrix, rhs, signature, initial)
+            return self._mixed(matrix, rhs, signature, initial, frozen_increment)
         if self.net.iterative or self.budget_fallback == 'cg':
             return self._cg(matrix, rhs, initial)
         if not getattr(self.net, 'auto_direct_retry', False):
@@ -848,7 +848,7 @@ class FrozenFactor:
         # Drop the exception traceback and any temporary factor before CG.
         return self._retry_cg(matrix, rhs, initial)
 
-    def _mixed(self, matrix, rhs, signature, initial):
+    def _mixed(self, matrix, rhs, signature, initial, frozen_increment=None):
         # PicardStepper owns a separate direct factor per (dt, weight), and
         # isolates event probes from both the main stage and steady solve.
         backend = self.net.mixed_backend
@@ -866,7 +866,12 @@ class FrozenFactor:
                         and np.array_equal(signature[:6], self.reference[:6])
                         and np.all(ref > 0.) and np.isfinite(ref).all()
                         and np.all(abs(signature[6:]-ref) <= .05*ref)):
-                    result = old.try_frozen(matrix, rhs)
+                    # This hint belongs only to the same-step LU correction.
+                    # Keep it separate from Krylov seeds, including on fallback.
+                    if frozen_increment is None:
+                        result = old.try_frozen(matrix, rhs)
+                    else:
+                        result = old.try_frozen(matrix, rhs, initial=frozen_increment)
                     if result is not None:
                         return result
                 old.stats['frozen_rejections'] += 1
@@ -877,6 +882,10 @@ class FrozenFactor:
         self.reference = signature.copy()
         before = self.factor.stats['factors']
         result = self.factor.solve(rhs, initial=initial)
+        # The ordinary physical solve above retains its library defaults.
+        # Only subsequent defect solves for a transient stage can opt in.
+        self.factor.transient_reference = (
+            getattr(self, 'mass_reference', 0.) > 0. and not self.is_probe and signature.size > 6)
         self.count += self.factor.stats['factors'] - before
         return result
 
