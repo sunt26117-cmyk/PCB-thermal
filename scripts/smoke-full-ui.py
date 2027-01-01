@@ -263,6 +263,7 @@ def exercise(page, base, step, evidence, directory, previous=None):
             assert not errors, errors
             previous['project_library'].update(restart_ready_s=ready_s, recomputed=False)
             return previous
+        page.locator('[data-rail=boundary]').click()
         page.locator('#btnEcu').click()
         with page.expect_response(lambda r: r.url.endswith('/api/solve/ecu-step'), timeout=120000) as call:
             page.locator('#ecuFile').set_input_files(step)
