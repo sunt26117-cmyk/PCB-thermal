@@ -25,6 +25,21 @@ integer reference for the compensated FP64 inner product. The Windows x64
 build uses SSE2 without requiring AVX. The inner product changes summation
 order. Acceptance still uses the true residual of the current operator.
 
+## Low-memory pre-pulse solve
+
+The optional `solve_diagonal_steady` export uses OpenMP Jacobi PCG on a
+grounded thermal graph. It checks exact symmetry and certifies positivity
+without adding an artificial transient mass. The Python caller checks the
+true residual and net balance against the original CSR or CSC matrix.
+Pre-pulse solves keep their own thread samples and counters. Older builds
+without this export continue to use the standard CPU fallback.
+
+Run these checks from the repository root after building the DLL.
+
+    $env:PCB_THERMAL_NATIVE_64BIT = '1'
+    desktop\.venv\Scripts\python.exe -B solver\verify_steady_diagonal_kernel.py --dll desktop\amgcl\amg_cpu.dll
+    desktop\.venv\Scripts\python.exe -B solver\verify_pre_steady_diagonal.py --dll desktop\amgcl\amg_cpu.dll
+
 ## Optional desktop packaging
 
 After successful tests, from desktop/amgcl in the same PowerShell session run

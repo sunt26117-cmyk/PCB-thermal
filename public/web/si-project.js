@@ -25,6 +25,7 @@ export function signalSummary(config, result) {
     case 'board_transient': {
       const peak = Math.max(...result.waveform.receivers.map(row => row.peak_abs_mV));
       return '板图瞬态 ' + config.sources.length + ' × ' + config.receivers.length +
+        (result.peec?.applied ? ' · PEEC 转移阻抗' : result.peec?.status === 'fallback' ? ' · PEEC 已降级' : '') +
         (result.known_terms_only ? ' · 仅已知项' : '') + ' · 峰值 ' + mV(peak);
     }
     case 'waveform': {

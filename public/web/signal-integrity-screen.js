@@ -1,5 +1,6 @@
 import { formatValue } from './signal-integrity-core.js';
 import { createSignalDownloads } from './si-export.js';
+import { dielectricAdvice, dielectricLabel, nearDistanceAdvice } from './si-board-advice.js';
 
 const mm = n => Number.isFinite(n) ? formatValue(n, 4) + ' mm' : '未核实';
 const unique = rows => [...new Set(rows)];
@@ -212,11 +213,11 @@ function renderClosure(result, cfg, data) {
   }
   scroll.append(table);
   result.append(node('p', '基准粗网 ' + value(grid.coarse_nH) + ' nH，细网 ' + value(grid.fine_nH) +
-    ' nH。细网中含假设接线的积分项为 ' + value(data.closure_terms_nH) + ' nH。', 'si-help'),
-    node('h4', '闭合高度对照 · 互感及两档网格绝对差（nH）'), scroll,
+    ' nH。细网的端部等效闭合积分为 ' + value(data.closure_terms_nH) + ' nH。', 'si-help'),
+    node('h4', '端部等效闭合高度对照 · 互感及两档网格绝对差（nH）'), scroll,
     node('p', count + ' / ' + heights.length ** 2 + ' 个组合通过网格核对。' +
       (Number.isFinite(shift) ? '与两回路均为 1 mm 的基准相比，最大绝对变化为 ' + value(shift) + ' nH。' : '') +
-      (flip ? '通过核对的组合中互感有正有负，请复核真实闭合路径。' : ''), flip ? 'si-review' : 'si-help'));
+      (flip ? '通过核对的组合中互感有正有负，请复核 PCBA 端点和回流假设。' : ''), flip ? 'si-review' : 'si-help'));
 }
 
 function renderCapacitance(output, cfg, data, board, run, transfer, changed, savedLoop) {
@@ -310,7 +311,7 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed, sav
   const allow = node('input');
   allow.type = 'checkbox';
   allow.onchange = invalidate;
-  consent.append(allow,document.createTextNode('仅用于试算，接受板面外 1 mm 高、半径 0.2 mm 的直连闭合假设'));
+  consent.append(allow,document.createTextNode('接受 PCBA 端点按 1 mm 等效高度、0.2 mm 半径直连闭合的试算假设'));
   const calculate = button('计算有向互感', () => {
     if (!mesh.reportValidity() || !contact.reportValidity()) return;
     const config = { action:'loop', reference:cfg.reference, assume_closure:allow.checked,
@@ -343,14 +344,16 @@ function renderCapacitance(output, cfg, data, board, run, transfer, changed, sav
   });
 }
 
-export function initScreen({ pane, run, changed, openPair, locate, pick, onCount, transfer }) {
+export function initScreen({ pane, run, changed, openPair, locate, pick, onCount, transfer, getProject }) {
   pane.innerHTML =
     '<section class="si-panel si-screen-editor">' +
       '<div class="si-panel-head"><h3>网对与接收脚</h3><button type="button" class="si-button" id="si-screen-clear">清空</button></div>' +
       '<button type="button" class="si-button" id="si-screen-suggest">载入候选</button>' +
       '<details class="si-chain" id="si-suggestion-reasons"><summary>候选依据</summary><div></div></details>' +
       '<div class="si-fields"><label class="si-field"><span>参考网</span><select id="si-screen-reference"></select></label>' +
-        '<label class="si-field"><span>近邻距离 <small>mm</small></span><input type="number" id="si-screen-distance" min=".00001" max="50" step="any" value="1.5" required></label></div>' +
+        '<label class="si-field"><span>近邻距离 <small>mm</small></span><input type="number" id="si-screen-distance" min=".00001" max="50" step="any" value="1.5" required>' +
+        '<small id="si-screen-distance-advice" class="si-help"></small></label></div>' +
+      '<button type="button" class="si-button" id="si-screen-distance-auto">恢复推荐距离</button>' +
       '<h4>接收端 · 最多 6 个</h4><div class="si-select-row">' +
         '<select id="si-screen-victim" aria-label="添加接收网"></select><button id="si-screen-pick-victim" class="si-button" type="button">板上点选</button></div>' +
       '<div id="si-screen-contacts"></div><h4>施扰源 · 最多 6 个</h4>' +
@@ -360,7 +363,8 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
       '<p class="si-help">同一网可多次添加不同接收脚。缺少焊盘或参考网时保留几何筛查。</p>' +
       '<button type="button" class="si-button si-primary" id="si-screen-run">筛查网对</button>' +
       '<h4>全板互容与回路互感</h4>' +
-      '<div class="si-fields"><label class="si-field"><span>相对介电常数 Dk</span><input id="si-screen-er" type="number" min="1" max="15" step="any" placeholder="材料值" required></label>' +
+      '<div class="si-fields"><label class="si-field"><span>相对介电常数 Dk</span><input id="si-screen-er" type="number" min="1" max="15" step="any" placeholder="材料值" required>' +
+      '<small id="si-screen-er-advice" class="si-help"></small></label>' +
       '<label class="si-field"><span>最小网格 mm</span><input id="si-screen-pitch" type="number" min=".1" max=".5" step="any" value=".16" required></label></div>' +
       '<p class="si-help">需指定参考网。其余未激励铜网按交流地处理。核对两档网格后可将网络带到回路端口。</p>' +
       '<button type="button" class="si-button" id="si-screen-caps">提取全板互容</button>' +
@@ -370,11 +374,19 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
   const reference = el('reference'), distance = el('distance');
   const output = el('output');
   const reasons = pane.querySelector('#si-suggestion-reasons');
-  let board, sources = [], contacts = [], busy = false;
+  let board, sources = [], contacts = [], busy = false, distanceAuto = true;
   let readLoop = null;
   const victimNames = () => unique(contacts.map(c => c.net));
   const net = name => board?.nets.find(n => n.name === name);
   const request = () => screenRequest(sources, contacts, reference.value, distance.valueAsNumber);
+  function recommendDistance() {
+    const sourcesByLayer = sources.flatMap(name => net(name)?.layers ?? []);
+    const layers = unique(victimNames().flatMap(name => net(name)?.layers ?? [])).filter(layer => sourcesByLayer.includes(layer));
+    const advice = nearDistanceAdvice(getProject?.(), board, layers);
+    if (distanceAuto) distance.value = advice.value;
+    el('distance-auto').disabled = distanceAuto || !board;
+    el('distance-advice').textContent = '推荐 ' + mm(advice.value) + ' · ' + advice.basis;
+  }
   function sync() {
     el('run').disabled = busy || !request() || !distance.validity.valid;
     el('caps').disabled = el('run').disabled || !reference.value;
@@ -424,6 +436,7 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
       remove.setAttribute('aria-label', '移除施扰源 ' + name);
       return remove;
     }));
+    recommendDistance();
     clearResult();
   }
   function add(role, name, pin) {
@@ -451,11 +464,12 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
     for (const c of contacts) c.reference_pin = '';
     draw();
   };
-  distance.oninput = clearResult;
+  distance.oninput = () => { distanceAuto = false; recommendDistance(); clearResult(); };
+  el('distance-auto').onclick = () => { distanceAuto = true; recommendDistance(); clearResult(); };
   function clear() {
     sources = [];
     contacts = [];
-    distance.value = '1.5';
+    distanceAuto = true;
     reference.value = '';
     draw();
   }
@@ -463,6 +477,9 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
   function reset(data) {
     board = data;
     for (const key of ['er', 'pitch']) el(key).value = el(key).defaultValue;
+    const advice = dielectricAdvice(getProject?.());
+    el('er').value = advice?.value ?? '';
+    el('er-advice').textContent = dielectricLabel(advice);
     reasons.open = false;
     clear();
     const suggestions = data?.suggestions ?? {};
@@ -521,13 +538,15 @@ export function initScreen({ pane, run, changed, openPair, locate, pick, onCount
     contacts = saved.contacts.filter(c => exists(c.net)).map(c => ({
       net: c.net, pin: pin(c.net, c.pin), reference_pin: pin(reference.value, c.reference_pin),
     }));
-    for (const key of ['distance', 'er', 'pitch']) el(key).value = saved[key] ?? el(key).defaultValue;
+    distanceAuto = typeof saved.distanceAuto === 'boolean' ? saved.distanceAuto : saved.distance == null;
+    if (!distanceAuto) distance.value = saved.distance ?? distance.defaultValue;
+    for (const key of ['er', 'pitch']) if (saved[key] !== undefined) el(key).value = saved[key];
     draw();
     if (!lost && saved.loop) readLoop = () => saved.loop;
     return lost;
   }
   return { reset, add, busy(value) { busy = value; sync(); }, restoreDraft,
-    getDraft: () => structuredClone({ sources, contacts, reference: reference.value, distance: distance.value,
+    getDraft: () => structuredClone({ sources, contacts, reference: reference.value, distance: distance.value, distanceAuto,
       er: el('er').value, pitch: el('pitch').value, loop: readLoop?.() ?? null }) };
 }
 

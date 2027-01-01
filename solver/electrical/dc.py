@@ -83,8 +83,7 @@ class Circuit:
         for c in contacts:
             protected[c] = True
         for i in selected:
-            iy, ix = topology.rims[i]
-            protected[:, iy, ix] = True
+            protected[topology.via_contacts[i]] = True
         slots = [c for c in getattr(topology, 'slot_contacts', ()) if c.selected(mask)]
         for c in slots:
             protected[c.pixels] = True
@@ -126,10 +125,11 @@ class Circuit:
         vertical = []
         for m, i in enumerate(selected):
             v = topology.problem.vias[i]
-            ring_y, ring_x = topology.rims[i]
+            pixels = topology.via_contacts[i]
             ids = n + m*board.layers + np.arange(board.layers)
-            k, pixel = np.nonzero(nodes[:, ring_y, ring_x] >= 0)
-            edges.append((nodes[k, ring_y[pixel], ring_x[pixel]], ids[k], np.full(len(k), pitch*.5),
+            k = pixels[0]
+            require(np.all(nodes[pixels] >= 0), '过孔接触跨越多个未合并的电气网络')
+            edges.append((nodes[pixels], ids[k], np.full(len(k), pitch*.5),
                           pitch*self.thickness[k]))
             cross_section = v.copper_area(board.via_plating)*1e6
             vertical.append((ids[:-1], ids[1:], heights, np.full(len(heights), cross_section)))
@@ -310,6 +310,11 @@ class Circuit:
         axes = []
         start = 0
         for size in self.face_counts:
+            # An empty weighted bincount has integer dtype. There is no
+            # transverse flux on a single row or column of foil.
+            if size == 0:
+                axes.append(np.zeros(self.foil_count, dtype=float))
+                continue
             s = slice(start, start + size)
             start += size
             def flux_sum(ids, values):

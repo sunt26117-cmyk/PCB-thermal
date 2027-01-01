@@ -12,6 +12,7 @@ from pcbthermal import memory
 # not round connectivity keys afterwards: noding has to precede polygonizing.
 _GRID = 1.e-8  # mm
 _MAX_NODES = 460_000
+PLAN_NODE_BYTES = 4800
 _MAX_TARGET_CELLS = 4_000_000
 _MAX_LEVEL = 4
 _BUDGET_ERROR = '局部混合网格超出预算，请增大网格间距或缩小窗口'
@@ -23,6 +24,8 @@ class Mesh:
     xy: np.ndarray
     tri: np.ndarray
     quad: np.ndarray
+    fan_nodes: int = 0  # final XY rows hold interior transition points
+    curves: object = None  # analytic circular sides, indexed by triangle row
 
 
 def element_geometry(mesh):
@@ -33,7 +36,8 @@ def element_geometry(mesh):
 def triangulated(mesh):
     """Split each Q1 cell into two P1 cells without changing any nodes."""
     q = mesh.quad
-    return Mesh(mesh.xy, np.vstack((mesh.tri, q[:, [0, 1, 2]], q[:, [0, 2, 3]])), q[:0])
+    return Mesh(mesh.xy, np.vstack((mesh.tri, q[:, [0, 1, 2]], q[:, [0, 2, 3]])), q[:0],
+                mesh.fan_nodes, mesh.curves)
 
 
 def _grid_lines(bounds, origin, pitch):
@@ -237,7 +241,7 @@ def _release_grid(grid, features, origin, pitch, steps):
     return s.difference(grid, breaks)
 
 
-def _graded_parts(graph, origin, pitch, steps, capacity):
+def _graded_parts(graph, origin, pitch, steps, capacity, guides=None):
     """Restore local resolution on long runs of released CAD intersections.
 
     A single 45-degree edge can run all the way from the finest zone into
@@ -245,7 +249,7 @@ def _graded_parts(graph, origin, pitch, steps, capacity):
     again after each split. Process the noded graph once for both faces.
     """
     parts = s.get_parts(graph)
-    threshold = 1.5*pitch*min(1., float(steps.min()))
+    threshold = 1.5*pitch*(min(1., float(steps.min())) if steps is not None else 1.)
     long = s.length(parts) > threshold
     xy, ids = s.get_coordinates(parts[long], return_index=True)
     changed = False
@@ -253,7 +257,13 @@ def _graded_parts(graph, origin, pitch, steps, capacity):
         length = np.hypot(*np.diff(xy, axis=0).T)
         i = np.flatnonzero((ids[1:] == ids[:-1]) & (length > threshold))
         mid = (xy[i] + xy[i+1])*.5
-        split = length[i] > 1.5*_local_pitch(mid, origin, pitch, steps)
+        split = (length[i] > 1.5*_local_pitch(mid, origin, pitch, steps)
+                 if steps is not None else np.ones(len(i), bool))
+        if guides is not None and split.any():
+            # Only the approved bore guides occupy this protected strip.
+            # A linear midpoint on a chord would lie inside the true hole.
+            rows, _ = guides.query(s.points(mid), predicate='dwithin', distance=2*_GRID)
+            split[rows] = False
         if not split.any():
             break
         if len(ids) + split.sum() > 5*capacity:
@@ -265,6 +275,84 @@ def _graded_parts(graph, origin, pitch, steps, capacity):
     if changed:
         parts[long] = s.linestrings(xy, indices=ids)
     return parts
+
+
+def _grade_junctions(parts, pitch, capacity, protected=None):
+    """Grade long sides next to small CAD chords at a multi-face junction.
+
+    Work on the noded graph, before polygonization, so both neighbouring
+    materials get exactly the same knots. Nothing is added along an analytic
+    drill, to a near-zero sliver, or beyond the optional knot allowance.
+    """
+    sizes = s.get_num_coordinates(parts)
+    ids = np.flatnonzero(sizes >= 2)
+    if not len(ids):
+        return parts
+    start = np.cumsum(sizes)-sizes
+    stop = start+sizes-1
+    xy = s.get_coordinates(parts)
+    budget = min(capacity-len(xy), max(6, len(xy)//100))
+    if budget <= 0:
+        return parts
+    first, last = start[ids], stop[ids]
+    tips = np.r_[first, last]
+    step = np.repeat([1, -1], len(ids))
+    _, vertex, degree = np.unique(xy[tips], axis=0, return_inverse=True, return_counts=True)
+    # An isolated endpoint or ordinary bend has no transverse interface.
+    mid = np.flatnonzero((degree[vertex] >= 3) & (degree[vertex] <= 8))
+    if not len(mid):
+        return parts
+    v = xy[tips+step]-xy[tips]
+    length = np.linalg.norm(v, axis=1)
+    short = np.full(len(degree), np.inf)
+    np.minimum.at(short, vertex, length)
+    h = short[vertex[mid]]
+    mid = mid[(length[mid] > np.maximum(5*h, pitch)) & (h > .08*pitch)]
+    if not len(mid):
+        return parts
+    order = vertex.argsort()
+    count = degree[vertex[mid]]
+    pos = np.cumsum(degree)[vertex[mid]]-count
+    a = np.repeat(mid, count)
+    b = order[np.repeat(pos-np.cumsum(count)+count, count)+np.arange(count.sum())]
+    cosine = (v[a]*v[b]).sum(1)/np.maximum(length[a]*length[b], 1.e-30)
+    # In a triangle straddling this junction, the altitude relative to
+    # the longer spoke predicts a sub-target angle at its other end.
+    height = length[b]*np.sqrt(np.maximum(0., 1-cosine*cosine))
+    acute = ((cosine > 0.) & (cosine < .98) & (length[a] > 5*length[b]) &
+             (height < .09*(length[a]-length[b]*cosine)))
+    size = np.full(len(tips), np.inf)
+    np.minimum.at(size, a[acute], length[b[acute]])
+    edges = mid[np.isfinite(size[mid])]
+    if not len(edges):
+        return parts
+    if protected is not None:
+        center = xy[tips[edges]]+.5*v[edges]
+        hit, _ = protected.query(s.points(center), predicate='dwithin', distance=2*_GRID)
+        edges = np.delete(edges, np.unique(hit))
+    # Keep at most three new knots per end. The two ends have disjoint
+    # insertion intervals and cannot create a short edge in the middle.
+    edges = edges[np.argsort(size[edges]/length[edges])]
+    row = np.repeat(edges, 3)
+    factor = np.tile([1.5, 4., 10.], len(edges))
+    t = size[row]*factor/length[row]
+    where = np.flatnonzero(t < .43)[:budget]
+    if not len(where):
+        return parts
+    row, t = row[where], t[where]
+    idx = tips[row]
+    positions = idx+t*step[row]
+    order = positions.argsort()
+    new = xy[idx]+v[row]*t[:, None]
+    offset = np.ceil(positions[order]).astype(int)
+    owner = np.repeat(np.arange(len(parts)), sizes)
+    touched = np.unique(owner[offset])
+    joined = np.insert(xy, offset, new[order], axis=0)
+    keys = np.insert(owner, offset, owner[offset])
+    mask = np.isin(keys, touched)
+    copy = parts.copy()
+    copy[touched] = s.linestrings(joined[mask], indices=np.searchsorted(touched, keys[mask]))
+    return copy
 
 
 def _snap(regions):
@@ -279,14 +367,24 @@ def _snap(regions):
     return rounded
 
 
-def _partition(island, interfaces, origin, pitch, capacity, steps):
+def _partition(island, interfaces, origin, pitch, capacity, steps, curved_rims=None,
+               grade_junctions=False):
     # As in signal_integrity.ground, node all lines *together*. Clipping cells
     # individually would duplicate intersections and can leave hanging nodes.
     snapped = _snap(island)
     # Round both operands before noding. An aperture can have the same
     # drill rim on several layers, and must produce exactly one chain.
     cuts = s.intersection(s.boundary(interfaces), snapped, grid_size=_GRID)
-    features = s.union_all([snapped.boundary, *cuts], grid_size=_GRID)
+    guides = []
+    protected = None
+    if curved_rims:
+        from .bore_plan import guides as bore_guides
+        guides, low, high = bore_guides(curved_rims)
+        # Snap *before* union, just like the coincident foil and drill rings.
+        # Otherwise a single shared endpoint can produce two adjacent nodes.
+        guides = list(s.set_precision(guides, _GRID))
+        protected = s.STRtree(s.polygons(guides))
+    features = s.union_all([snapped.boundary, *cuts, *guides], grid_size=_GRID)
     # Long serpentine routes can cross a lattice many more times than
     # suggested by the number of original artwork vertices.
     if s.get_num_coordinates(features) + 2*features.length/pitch > capacity:
@@ -294,16 +392,21 @@ def _partition(island, interfaces, origin, pitch, capacity, steps):
     lines = (_grid_lines(island.bounds, origin, pitch) if steps is None else
              _graded_lines(island.bounds, origin, pitch, steps))
     grid = np.asarray(list(lines), dtype=object)
+    if guides and len(grid):
+        grid = _clip_runs(grid, low, high)
+        grid = grid[~s.is_empty(grid)]
     grid = _release_grid(grid, features, origin, pitch, steps)
     graph = s.union_all([features, *grid], grid_size=_GRID)
     # Long, nearly aligned interfaces can lose a run of grid cuts. Restore
     # resolution along those edges exactly once, before creating either face.
     if s.get_num_coordinates(graph) > 5*capacity:
         raise ValueError(_BUDGET_ERROR)
-    if steps is None:
+    if steps is None and not guides:
         parts = [s.segmentize(graph, 1.5*pitch)]
     else:
-        parts = _graded_parts(graph, origin, pitch, steps, capacity)
+        parts = _graded_parts(graph, origin, pitch, steps, capacity, protected)
+        if steps is not None and grade_junctions:
+            parts = _grade_junctions(parts, pitch, capacity, protected)
     if s.get_num_coordinates(parts).sum() > 5*capacity:
         raise ValueError(_BUDGET_ERROR)
     faces = s.get_parts(s.polygonize(parts))
@@ -325,7 +428,7 @@ def _elements(faces, origin, pitch, steps):
     cut[ids[regular]] = False
     lo, hi = low[regular], high[regular]
     quad = np.stack((lo, np.c_[hi[:, 0], lo[:, 1]], hi, np.c_[lo[:, 0], hi[:, 1]]), axis=1)
-    triangles = s.get_parts(s.constrained_delaunay_triangles(faces[cut]))
+    triangles, face = s.get_parts(s.constrained_delaunay_triangles(faces[cut]), return_index=True)
     tri = s.get_coordinates(triangles).reshape(-1, 4, 2)[:, :3]
     # GEOS triangular rings may have either winding.
     a, b = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
@@ -340,10 +443,12 @@ def _elements(faces, origin, pitch, steps):
     points = np.vstack((tri.reshape(-1, 2), quad.reshape(-1, 2)))
     xy, idx = np.unique(points, axis=0, return_inverse=True)
     idx = idx.ravel()
-    return Mesh(xy, idx[:3*len(tri)].reshape(-1, 3), idx[3*len(tri):].reshape(-1, 4)), area
+    return Mesh(xy, idx[:3*len(tri)].reshape(-1, 3), idx[3*len(tri):].reshape(-1, 4)), area, face
 
 
-def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None, detail=None):
+def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None, detail=None,
+               fan_node_bytes=PLAN_NODE_BYTES, curved_rims=None, grade_junctions=False,
+               material_patch=None):
     """Mesh a polygon or multipolygon with optional polygonal material cuts.
 
     All distances are mm. The Cartesian lattice passes through origin (default
@@ -354,6 +459,7 @@ def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None, detail
     cover more than the domain, e.g. an island inside a larger patch.
     Optional detail[y, x] subdivides nominal cells by 2 or 4 (depth 1 or
     2) with 2:1 transitions. Neither raster changes shape.
+    fan_node_bytes reserves stack headroom for optional graded fan repair.
     """
     if not hasattr(s, 'constrained_delaunay_triangles') or s.geos_version < (3, 10, 0):
         raise ValueError('混合网格需要 Shapely 2.1 及 GEOS 3.10 或更高版本')
@@ -411,21 +517,37 @@ def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None, detail
             if bound > _MAX_NODES:
                 raise ValueError(_BUDGET_ERROR)
     bound += s.get_num_coordinates(regions).sum()
+    if curved_rims:
+        bound += sum(n for _, n in curved_rims.values())
     if not np.isfinite(bound) or bound > _MAX_NODES:
         raise ValueError(_BUDGET_ERROR)
-    ok, budget = memory.check_desktop_budget('hybrid_mesh', bound * 4800)
+    ok, budget = memory.check_desktop_budget('hybrid_mesh', bound * PLAN_NODE_BYTES)
     if not ok:
-        raise ValueError(_BUDGET_ERROR)
-    capacity = min(_MAX_NODES, budget['budget_bytes']//4800)
+        limit = budget.get('budget_bytes')
+        detail_msg = '' if limit is None else f" {limit/1e9:.3f} GB"
+        raise memory.MemoryGuardError(f"混合网格平面建网预计 {bound*PLAN_NODE_BYTES/1e9:.3f} GB，"
+                                      f"超出预算{detail_msg}")
+    capacity = min(_MAX_NODES, budget['budget_bytes']//PLAN_NODE_BYTES)
 
-    coords, tris, quads = [], [], []
-    offset = 0
+    coords, tris, quads, owners = [], [], [], []
+    offset = face_offset = 0
     try:
         tree = s.STRtree(_snap(regions[1:]))
-        for island in islands:
+        per_island = {}
+        if curved_rims:
+            keys = list(curved_rims)
+            holes, owner = s.get_rings(islands, return_index=True)
+            interior = np.flatnonzero(np.diff(owner) == 0)+1
+            ids, hit = s.STRtree(s.polygons(holes[interior])).query(s.points(keys), predicate='within')
+            if not np.array_equal(np.sort(ids), np.arange(len(keys))):
+                raise ValueError('曲边孔壁与板框内孔无法一一匹配')
+            for i, j in zip(ids, owner[interior[hit]]):
+                per_island.setdefault(j, {})[keys[i]] = curved_rims[keys[i]]
+        for k, island in enumerate(islands):
             cuts = tree.geometries[tree.query(island)]
-            faces = _partition(island, cuts, origin, pitch, capacity-offset, steps)
-            local, area = _elements(faces, origin, pitch, steps)
+            faces = _partition(island, cuts, origin, pitch, capacity-offset, steps, per_island.get(k),
+                               grade_junctions)
+            local, area, face = _elements(faces, origin, pitch, steps)
             if not area or abs(area-island.area) > max(1.e-12, 2*_GRID*island.length):
                 raise ValueError('局部混合网格面积不守恒，请检查轮廓和微小间隙')
             if offset + len(local.xy) > capacity:
@@ -433,7 +555,23 @@ def build_mesh(domain, pitch, *, interfaces=(), origin=None, levels=None, detail
             coords.append(local.xy)
             tris.append(local.tri + offset)
             quads.append(local.quad + offset)
+            if steps is not None:
+                owners.append(face+face_offset)
+                face_offset += len(faces)
             offset += len(local.xy)
     except s.errors.GEOSException as exc:
         raise ValueError('局部混合网格剖分失败，请检查轮廓或调整网格间距') from exc
-    return Mesh(np.vstack(coords), np.vstack(tris), np.vstack(quads))
+    mesh = Mesh(np.vstack(coords), np.vstack(tris), np.vstack(quads))
+    # All mandatory island nodes take precedence. Index sets of distinct
+    # islands are disjoint even when their face IDs or coordinates coincide.
+    if steps is not None:
+        from .hybrid_fans import repair_fans
+        limit = min(capacity, int(budget['budget_bytes']//fan_node_bytes))
+        if limit > offset:
+            face = np.concatenate(owners)
+            if material_patch is not None:
+                from .arc_transition import support
+                mesh,face = support(mesh,face,material_patch,min(limit-offset,max(2,offset//500)))
+            mesh = repair_fans(mesh, face, limit-len(mesh.xy),
+                               local_pitch=lambda p: _local_pitch(p, origin, pitch, steps))
+    return mesh

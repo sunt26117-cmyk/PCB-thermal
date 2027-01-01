@@ -74,3 +74,39 @@ test('selected networks outline drawn temperatures and keep their fill on the ba
   }
   assert.equal(state.electricalRuntime.networkHighlight, highlight);
 });
+
+test('UI-01 render removes the old temperature image before and after a resized preview arrives', t => {
+  const images: string[] = [];
+  const ctx = new Proxy({
+    drawImage: (image: { name: string }) => images.push(image.name),
+  }, { get: (target, key) => Reflect.get(target, key) ?? (() => {}) });
+  for (const [key, value] of Object.entries({ window: { devicePixelRatio: 1 },
+    document: { documentElement: { dataset: {} }, getElementById: () => null },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }) })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => original ? Object.defineProperty(globalThis, key, original) : Reflect.deleteProperty(globalThis, key));
+  }
+  const editor = Object.assign(Object.create(PCBEditor2D.prototype), {
+    canvas: {}, ctx, _drawSelection() {}, _getLUT: () => new Uint8Array(1024),
+    heatOffscreen: { name: 'temperature', getContext: () => ({
+      createImageData: () => ({ data: new Uint8ClampedArray(16) }), putImageData() {},
+    }) },
+  });
+  const state = {
+    project: { w: 20, h: 10, layers: 2, ambient: 25 }, board: { w: 20, h: 10, layers: 2 },
+    view: { fieldOverlayMode: 'temperature', showThermalOverlay: true, activeLayer: 0,
+      scaleMode: 'locked', lockMinC: 20, lockMaxC: 40, tool2d: 'select', zoom2d: 1 },
+    result: { fieldData: Float32Array.of(0,100,0,100,10,200,10,200), data: { w: 20, h: 10,
+      fields_meta: { nx: 2, ny: 2, layers: 2, moments: 1, cases: 1 } } },
+    electricalRuntime: {},
+  };
+  editor.render(state);
+  assert.deepEqual(images.splice(0), ['temperature']);
+  state.project.w = 40;
+  editor.render(state);
+  assert.deepEqual(images.splice(0), []);
+  state.board.w = 40;
+  editor.render(state);
+  assert.deepEqual(images.splice(0), []);
+});

@@ -1,6 +1,9 @@
-import { sampleFieldAtMM } from './physics-utils.js';
+import { sampleFieldAtMM, thermalInputs } from './physics-utils.js';
 import { HYBRID_QUALITY_LABELS, hybridSizeText, normalizeHybridQuality } from './hybrid-quality.js';
 import { prepareDialog } from './modal.js';
+import { smartMeshDiagnostics } from './solver-choice.js';
+import { curvedMeshTriangles, traceCurvedTriangle } from './thermal-mesh.js';
+import { meshDensity, paintMeshDensity } from './mesh-density.js';
 
 const coords = ['xmin', 'ymin', 'xmax', 'ymax'];
 const coordPlaceholders = { xmin: '0', ymin: '0', xmax: '20', ymax: '20' };
@@ -11,37 +14,68 @@ const bounds = prefix => '<div class="hp-bounds">' + coords.map(k =>
 ).join('') + '</div>';
 
 export function automaticHybridRequest(project, electrical, native) {
+  const step = !electrical && project.ecu?.enabled;
+  const stepSmart = step && project.submodel?.ecu_smart_board === true;
   const enabled = electrical
     ? ['coupled', 'ampacity', 'dc'].includes(electrical.action)
       && (electrical.thermal_mode ?? (electrical.action === 'dc' ? project.electrical?.thermal_mode : null)) === 'smart'
-    : !project.ecu?.enabled && project.submodel?.enabled && project.submodel.smart_mesh === true;
-  return native && enabled ? {
+    : step ? stepSmart : project.submodel?.enabled && project.submodel.smart_mesh === true;
+  if (!native || !enabled) return {};
+  const meshReview = stepSmart ? { thermal_smart_board: true, pause_after_mesh: project.submodel.pause_after_mesh === true }
+    : !electrical && project.submodel?.pause_after_mesh === true ? { pause_after_mesh: true } : {};
+  if (stepSmart && project.hybrid_primary === false) return meshReview;
+  return {
+    ...meshReview,
     auto_hybrid: true, hybrid_primary: project.hybrid_primary !== false,
     ...(project.mixed_backend ? { mixed_backend: project.mixed_backend } : {}),
     hybrid_quality: normalizeHybridQuality(project.hybrid_quality),
-  } : {};
+  };
 }
 
-export function automaticHybridSummary(result) {
+export function automaticHybridSummary(result, action, standaloneData) {
   const auto = result?.data?.auto_hybrid;
   if (result?.stale) return null;
-  const mixed = result?.data?.mixed_mesh;
-  const fallback = mixed?.active === false ? `整板已回退 · ${mixed.reason}` : '';
-  if (typeof auto?.active !== 'boolean') return fallback ? { windows: [], text: fallback } : null;
-  const windows = auto.active && Array.isArray(auto.windows)
+  const data = standaloneData ? { ...result?.data, ...standaloneData } : result?.data;
+  const mixed = data?.mixed_mesh ?? data?.electrical?.mixed_mesh;
+  const mesh = data?.adaptive_mesh ?? data?.electrical?.adaptive_mesh;
+  const {route, backend, detail} = smartMeshDiagnostics(data, action);
+  const enclosure = mixed?.active ? mixed.enclosure : null;
+  const stepPitch = enclosure?.model === 'distributed' && enclosure.mode === 'ecu'
+    ? enclosure.pitch_mm : mesh?.ecu_pitch_mm;
+  const stepNodes = enclosure?.nodes ?? mesh?.ecu_nodes;
+  const shell = Number.isFinite(stepPitch)
+    ? `STEP 外壳独立网格 ${stepPitch} mm${Number.isSafeInteger(stepNodes) ? ` · ${stepNodes.toLocaleString()} 个节点` : ''}`
+    : enclosure?.model === 'lumped' ? '外壳 3 节点' : '';
+  const windows = auto?.active && Array.isArray(auto.windows)
     ? auto.windows.filter(window => window?.bounds_mm?.length === 4 && (window.thermal?.temperature_C?.length ||
       (window.scope === 'board' && window.electric?.xy?.length && window.electric.voltage_V?.length)))
     : [];
-  if (fallback) return { windows, text: fallback + (windows.length ? ` · 另有 ${windows.length} 个局部窗口` : '') };
+  if (mixed?.active === false || (mesh && !data.submodel && !mixed?.active &&
+      (data.window_decision || data.performance?.requested_mode === 'smart'))) {
+    const cells = mesh?.mode === 'quadtree' ? mesh.xy_leaves : mesh?.grid_shape?.[0]*mesh?.grid_shape?.[1];
+    const count = route === '栅格电网' ? `${data.nodes.toLocaleString()} 个电节点`
+      : Number.isFinite(cells) ? `${cells.toLocaleString()} 个平面格` : '';
+    const text = [route && `实际网格 ${route}`, count, shell, backend && `实际求解 ${backend}`, ...detail,
+      windows.length ? `另有 ${windows.length} 个局部窗口` : ''].filter(Boolean).join(' · ');
+    return { windows, text };
+  }
+  if (typeof auto?.active !== 'boolean') {
+    return mixed?.active && (backend || shell) ? { windows, text: [route, shell, backend].filter(Boolean).join(' · ') } : null;
+  }
   if (auto.scope === 'board' && windows.length) {
     const row = windows[0];
     if (!row.thermal) {
       const grid = row.electric;
-      return { windows, text: `冷态直流 · ${grid.xy.length.toLocaleString()} 电节点 · 三角形 ${grid.tri.length} · 四边形 ${grid.quad.length} · ${row.backend.electric.actual}` };
+      const solver = backend || row.backend?.electric?.actual;
+      return { windows, text: `冷态直流 · 整板混合电网格 · ${grid.xy.length.toLocaleString()} 电节点 · 三角形 ${grid.tri.length} · 四边形 ${grid.quad.length}${solver ? ` · ${solver}` : ''}` };
     }
     const label = Number.isFinite(row.sample_current_A) ? `载流反推 · 试算 ${Number(row.sample_current_A.toPrecision(6))} A` : '整板主求解';
-    return { windows, text: `${label} · ${row.thermal_nodes.toLocaleString()} 热节点 · ${row.backend.thermal.actual}` };
+    const cells = Array.isArray(row.thermal.tri) && Array.isArray(row.thermal.quad)
+      ? `三角形 ${row.thermal.tri.length.toLocaleString()} · 四边形 ${row.thermal.quad.length.toLocaleString()}` : '';
+    const solver = backend || row.backend?.thermal?.actual;
+    return { windows, text: [label, '整板混合网格', `${row.thermal_nodes.toLocaleString()} 热节点`, cells, shell, solver].filter(Boolean).join(' · ') };
   }
+  if (mixed?.active) return { windows, text: [route, shell, backend].filter(Boolean).join(' · ') };
   if (!windows.length) {
     const reason = typeof auto.reason === 'string' && auto.reason ? ` · ${auto.reason}` : '';
     return { windows, text: `本次未生成局部混合网格${reason}` };
@@ -76,8 +110,11 @@ function createDialog() {
           <div class="form-grid-3">
             ${number('pitch','<span id="hpPitchLabel">热网格 mm</span>',.25,'min=".005" max="10"')}
             ${number('cut','切边恒温 °C')}
-            ${number('h','对流 W/(m²·K)',10,'min="0"')}
+            ${number('h','双面换热 W/(m²·K)',10,'min="0"')}
           </div>
+          <label class="check-label"><input type="checkbox" name="projectSurface" aria-describedby="hpSurface"> 采用项目裸板上下表面换热和窗内静态 TIM</label>
+          <div id="hpSurface" class="note-hint"></div>
+          <div class="note-hint">整板温度仅约束切边。局部复核未耦合外壳、动态散热块、自动自然对流或独立辐射模型。需要这些热路时请使用整板求解。</div>
           <label class="check-label"><input type="checkbox" name="loadAdaptive" aria-describedby="hpAdaptiveHint"> 负载驱动分级加密</label>
           <div id="hpAdaptiveHint" class="note-hint" hidden>
             粗网格预解按输入电流和热源功耗估算铜损和温度梯度，再结合距离确定加密范围。保护电极、过孔和热源，远处步长可依次放大为最小步长的 2、4、8 倍。构网优先保留真实窄缝和孔边轮廓，抑制孔边、斜边的碎三角。预解和重新构网有额外开销。
@@ -125,7 +162,7 @@ function createDialog() {
       <section class="hp-view">
         <div class="row-between">
           <label id="hpLayerWrap" class="hp-layer-wrap">复核视图 <select id="hpLayer" disabled class="cae-input" style="width:auto"></select></label>
-          <label class="check-label"><input type="checkbox" id="hpLines" checked> 单元边界</label>
+          <label class="check-label" title="紫红框标出网格密集区，与温度无关"><input type="checkbox" id="hpLines" checked> 单元边界</label>
         </div>
         <div class="hp-preview">
           <canvas aria-label="局部求解网格、热层温度与电位"></canvas>
@@ -145,7 +182,15 @@ function createDialog() {
   return dialog;
 }
 
-export function patchConfig(fields) {
+function surfaceLimit(project) {
+  const nl = thermalInputs(project).nonlinear;
+  if (project.ecu?.enabled || (project.environment?.mode || 'bare') !== 'bare') return '外壳耦合';
+  if (nl.enabled && nl.autoNaturalConv) return '自动自然对流';
+  if (nl.enabled && nl.radiation.enabled) return '独立辐射模型';
+  return '';
+}
+
+export function patchConfig(fields, project) {
   const n = k => fields[k].valueAsNumber;
   const box = prefix => {
     const b = coords.map(k => n(prefix+k));
@@ -153,6 +198,14 @@ export function patchConfig(fields) {
     return b;
   };
   const cfg = { bounds_mm: box(''), pitch_mm: n('pitch'), h: n('h'), cut_C: n('cut'), view: true };
+  if (fields.projectSurface?.checked) {
+    const limit = surfaceLimit(project);
+    if (limit) throw Error('局部复核不支持' + limit + '，请使用整板求解');
+    delete cfg.h;
+    cfg.project_surface = { top: project.topH, bottom: project.botH,
+      pads: project.pads || [], heatsinkBlocks: project.heatsinkBlocks || [],
+      deductTimOcclusion: project.nonlinear?.deductTimOcclusion ?? true };
+  }
   if (fields.loadAdaptive.checked) {
     cfg.load_adaptive = true;
     const edge = n('minEdge');
@@ -217,7 +270,7 @@ export function moveHybridView(camera, bounds, width, height, { factor = 1, dx =
     y: move(camera.y, y-(height-28)/2, dy, bounds[3]-bounds[1]) };
 }
 
-function draw(canvas, result, layer, lines, showField = true, electricLayer = 0, camera = fitView) {
+export function drawHybridMesh(canvas, result, layer, lines, showField = true, electricLayer = 0, camera = fitView) {
   const { width, height } = canvas.getBoundingClientRect();
   if (!width || !height) return;
   const density = window.devicePixelRatio || 1;
@@ -248,6 +301,7 @@ function draw(canvas, result, layer, lines, showField = true, electricLayer = 0,
     lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]);
   }
   const xy = mesh.xy;
+  const curved = curvedMeshTriangles(mesh);
   const xMin = cx-width/(2*scale), xMax = cx+width/(2*scale);
   const yMin = cy-plotHeight/(2*scale), yMax = cy+plotHeight/(2*scale);
   ctx.save();
@@ -261,12 +315,15 @@ function draw(canvas, result, layer, lines, showField = true, electricLayer = 0,
   ctx.strokeStyle = 'rgba(3,15,33,.58)';
   ctx.lineWidth = .65/scale;
   for (const cells of [mesh.quad, mesh.tri]) {
-    for (const cell of cells) {
+    const arcs = cells === mesh.tri ? curved : null;
+    for (let index = 0; index < cells.length; index++) {
+      const cell = cells[index], arc = arcs?.get(index);
       if (filtered && mesh.layer[cell[0]] !== electricLayer) continue;
       // Skip only cells wholly beyond a shared clip plane. A large cell
       // crossing the viewport is visible even if all its vertices are outside.
       if (camera.zoom > 1) {
-        let outside = 15;
+        let outside = arc ? (arc.x1 < xMin ? 1 : arc.x0 > xMax ? 2 : 0) |
+          (arc.y1 < yMin ? 4 : arc.y0 > yMax ? 8 : 0) : 15;
         for (const i of cell) {
           const p = xy[i];
           outside &= (p[0] < xMin ? 1 : p[0] > xMax ? 2 : 0) | (p[1] < yMin ? 4 : p[1] > yMax ? 8 : 0);
@@ -277,29 +334,56 @@ function draw(canvas, result, layer, lines, showField = true, electricLayer = 0,
       ctx.beginPath();
       let total = 0;
       for (const i of cell) {
-        ctx.lineTo(xy[i][0], xy[i][1]);
+        if (!arc) ctx.lineTo(xy[i][0], xy[i][1]);
         if (values) total += values[i];
       }
-      ctx.closePath();
+      if (arc) traceCurvedTriangle(ctx, xy, cell, arc.sides);
+      else ctx.closePath();
       ctx.fillStyle = values ? color((total/cell.length-lo)/Math.max(minimumSpan,hi-lo))
         : cell.length === 4 ? '#53cad3' : '#ffbc63';
       ctx.fill();
       if (lines) ctx.stroke();
     }
   }
+  const pitch = electric ? result.quality?.electric_pitch_mm ?? result.quality?.pitch_mm : result.quality?.pitch_mm;
+  const dense = lines && meshDensity(mesh, result.bounds_mm, pitch, filtered ? electricLayer : undefined);
+  if (dense) paintMeshDensity(ctx, dense, scale);
   ctx.restore();
   ctx.font = '12px sans-serif';
   ctx.fillStyle = '#d9e5fa';
   ctx.textAlign = 'center';
+  const densityLegend = dense ? '  ·  紫红框为密集网格' : '';
   if (values) {
     const ramp = ctx.createLinearGradient(18,0,width-18,0);
     for (let i=0; i<=20; i++) ramp.addColorStop(i/20, color(hi-lo < minimumSpan ? 0 : i/20));
-    ctx.fillText(`${electric ? '节点电位' : '节点温度'} ${(lo*unitScale).toFixed(3)} – ${(hi*unitScale).toFixed(3)} ${electric ? 'mV' : '°C'}  ·  单元节点均值`, width/2, height-16, width-24);
+    ctx.fillText(`${electric ? '节点电位' : '节点温度'} ${(lo*unitScale).toFixed(3)} – ${(hi*unitScale).toFixed(3)} ${electric ? 'mV' : '°C'}  ·  单元节点均值${densityLegend}`, width/2, height-16, width-24);
     ctx.fillStyle = ramp;
     ctx.fillRect(18,height-11,width-36,4);
   } else {
-    ctx.fillText(`${electric ? '电网格' : '热网格'}  ·  橙色三角形 / 青色四边形`, width/2, height-12, width-24);
+    ctx.fillText(`${electric ? '电网格' : '热网格'}  ·  橙色三角形 / 青色四边形${densityLegend}`, width/2, height-12, width-24);
   }
+}
+
+function boreReport(geometry) {
+  const rows = [];
+  if (geometry?.curved_vias > 0) {
+    const segments = [8,12,16].filter(n => geometry.curved_segments?.[n] > 0)
+      .map(n => `${n} 段 × ${geometry.curved_segments[n]} 孔`);
+    rows.push(`圆弧积分 · ${geometry.curved_vias} 个镀孔` + (segments.length ? ' · ' + segments.join('，') : ''));
+  }
+  const excluded = geometry?.curved_excluded;
+  if (excluded) {
+    const reasons = [[excluded.island_or_displacement_budget, '铜岛面积或轮廓偏差'],
+      [excluded.clearance_or_pitch, '净距、接触区或网格尺寸'],
+      [(excluded.shared_rim ?? 0) + (excluded.noncircular ?? 0), '孔形或跨层接触']]
+      .filter(([count]) => count > 0).map(([count, reason]) => `${reason}限制 ${count} 孔`);
+    if (reasons.length) rows.push('保留直边孔壁 · ' + reasons.join('，'));
+  }
+  const capacity = geometry?.via_capacity_J_K;
+  if (Number.isFinite(capacity) && capacity > 0) {
+    rows.push(`镀铜孔壁总热容 · ${Number((1000*capacity).toPrecision(5))} mJ/K`);
+  }
+  return rows;
 }
 
 export function hybridPatchReport(r, automatic = false) {
@@ -308,6 +392,7 @@ export function hybridPatchReport(r, automatic = false) {
     return [
       `冷态直流 · ${r.networks} 路电网 · ${e.xy.length} 电节点`,
       `三角形 ${e.tri.length} · 四边形 ${e.quad.length} · 镀孔 ${r.vias}`,
+      ...boreReport(r.geometry),
       `${HYBRID_QUALITY_LABELS[r.quality.preset]} · 实际目标步长 ${hybridSizeText(r.quality.pitch_mm)} mm · ${r.backend.electric.actual}`,
       ...(r.backend.electric.fallbacks || []), ...(r.warnings || []),
     ].join('\n');
@@ -326,6 +411,30 @@ export function hybridPatchReport(r, automatic = false) {
     }
     if (Number.isFinite(r.geometry?.min_edge_mm)) {
       rows.push(`热网格实际最短边 ${Number(r.geometry.min_edge_mm.toPrecision(4))} mm · 约束内部节点 ${r.geometry.constrained_xy ?? 0} 个/层`);
+    }
+    const geo = r.geometry;
+    rows.push(...boreReport(geo));
+    if (geo?.line_fits || geo?.circle_fits || geo?.fitted_drills) {
+      const shift = 1000 * Math.max(geo.max_rim_shift_mm ?? 0, geo.max_arc_shift_mm ?? 0);
+      rows.push(`轮廓简化 · 直线 ${geo.line_fits ?? 0} 段 · 圆弧 ${geo.circle_fits ?? 0} 段 · 重采样镀孔 ${geo.fitted_drills ?? 0} 个 · 边界偏差上限 ${Number(shift.toPrecision(3))} µm`);
+    }
+    if (geo?.loaded_fits) {
+      const loaded = (geo.foil_arc_edges ?? 0) - (geo.shared_integrated ?? 0);
+      rows.push(`通电铜边 · 简化 ${geo.loaded_fits} 处 · 双侧圆弧积分 ${loaded} 条共边`);
+    }
+    if (geo?.shared_fits) {
+      const edges = geo.shared_arc_sides ?? 0;
+      const arcs = edges ? ` · 双侧圆弧积分 ${geo.shared_integrated ?? 0}/${edges} 条候选边` : '';
+      rows.push(`跨层轮廓共用 · ${geo.shared_fits} 处 · 减少 ${geo.shared_removed_vertices ?? 0} 个轮廓点${arcs}`);
+    }
+    const at = p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)
+      ? `（${p.map(v => v.toFixed(3)).join(', ')} mm）` : '';
+    for (const [label, g] of [['热网格', geo], ['积分网格', geo?.integration_quality]]) {
+      if (!Number.isFinite(g?.min_angle_deg) || !Number.isFinite(g.min_area_mm2)) continue;
+      rows.push(`${label} · 最小角 ${Number(g.min_angle_deg.toPrecision(3))}°${at(g.min_angle_xy_mm)} · 最小面积 ${Number((1e6*g.min_area_mm2).toPrecision(4))} µm²${at(g.min_area_xy_mm)}`);
+      if (g.acute_triangles || g.tiny_triangles) {
+        rows.push(`网格复核 · 小于 ${g.target_angle_deg}° 的三角形 ${g.acute_triangles} 个 · 小于局部步长平方 ${Number((100*g.target_area_ratio).toPrecision(3))}% 的三角形 ${g.tiny_triangles} 个`);
+      }
     }
     if (r.electric) rows.push(`${r.networks} 路电网 · ${r.electric.xy.length} 电节点 · 功率投影误差 ${r.mapping_max_error_W.toExponential(2)} W`);
     for (const [key, label] of [['thermal','热'], ['electric','电']]) {
@@ -369,9 +478,18 @@ export function hybridPatchReport(r, automatic = false) {
   const electricLoad = r.electrical_load;
   const load = electricLoad?.mode === 'projected' ? '整板铜耗投影' : r.electric ? `电热耦合 · ${r.current_A} A` : '纯热';
   const cutSource = r.cut_source === 'submodel' ? '热子模型' : '整板';
-  const boundary = r.mapped_cut ? (automatic ? `沿用${cutSource}逐层切边温度` : '逐层切边') : `切边 ${r.cut_C} °C`;
+  const boundary = r.mapped_cut ? (automatic ? `沿用${cutSource}逐层切边温度` : '逐层切边 · 整板温度仅约束切边')
+    : r.cut_C === null ? '绝热切边' : `切边 ${r.cut_C} °C`;
   const source = `${load}  ·  ${boundary}  ·  板图 ${r.import_s.toFixed(2)} s  ·  建模 ${r.build_s.toFixed(2)} s  ·  求解 ${r.solve_s.toFixed(2)} s`;
   const rows = automatic ? [headline, source] : [source, headline];
+  if (!automatic) {
+    const b = r.surface_boundary;
+    rows.unshift('独立局部复核 · 未耦合外壳、动态散热块或独立辐射模型',
+      b ? `环境 ${b.ambient_C} °C · 上表面 ${b.top} · 下表面 ${b.bottom} W/(m²·K) · ` +
+        (b.mode === 'project' ? `项目固定换热 · 窗内静态 TIM ${b.tim_count} 处` : '手动换热 · 未引入项目 TIM')
+        : '求解器未报告局部表面换热设置');
+    if (b?.tim_count) rows.push(`静态 TIM 散热 ${r.tim_W.toPrecision(4)} W`);
+  }
   const heater = `${r.heater_W.toPrecision(4)} W`;
   if (automatic) {
     rows.push(`窗内热源功率 ${heater}`);
@@ -412,6 +530,7 @@ export function hybridPatchReport(r, automatic = false) {
       `热网格目标步长 ${sizes(thermal)}`);
     if (electric) rows.push(`电网格目标步长 ${sizes(electric)}`);
     if (geometry) {
+      rows.push(...boreReport(geometry));
       if (automatic && Number.isFinite(geometry.thermal_edge_target_mm) &&
           geometry.thermal_edge_target_mm !== r.quality?.triangle_mm) {
         rows.push(`局部加密后热网格短边目标 ${mm(geometry.thermal_edge_target_mm)} mm`);
@@ -427,7 +546,7 @@ export function hybridPatchReport(r, automatic = false) {
       ...stats.fallbacks.map(reason => `${label}求解回退 · ${reason}`));
   }
   const heat = automatic ? '' : `热源 ${heater}  ·  `;
-  rows.push(`${heat}切边 ${r.cut_W.toPrecision(4)} W  ·  对流 ${r.convection_W.toPrecision(4)} W`,
+  rows.push(`${heat}切边 ${r.cut_W.toPrecision(4)} W  ·  ${automatic ? '对流' : '表面换热'} ${r.convection_W.toPrecision(4)} W`,
     `储热速率 ${r.storage_W.toPrecision(4)} W  ·  热平衡误差 ${r.balance_W.toExponential(1)} W`, ...(r.warnings || []));
   return rows.join('\n');
 }
@@ -443,7 +562,7 @@ function createAutomaticHybridDialog() {
         <label>窗口 <select class="cae-input" name="window"></select></label>
         <label>视图 <select class="cae-input" name="view"></select></label>
         <label>板层 <select class="cae-input" name="layer"></select></label>
-        <label class="check-label"><input type="checkbox" checked> 单元边界</label>
+        <label class="check-label" title="紫红框标出网格密集区，与温度无关"><input type="checkbox" checked> 单元边界</label>
         <div class="hp-zoom" role="group" aria-label="网格缩放">
           <button type="button" class="btn btn-xs" data-zoom="out" aria-label="缩小">−</button>
           <output>100%</output>
@@ -512,7 +631,7 @@ function createAutomaticHybridDialog() {
     minus.disabled = reset.disabled = camera.zoom === 1;
     plus.disabled = camera.zoom === maxZoom;
     canvas.classList.toggle('zoomed', camera.zoom > 1);
-    draw(canvas, selected, electric ? 'electric' : layer.value, lines.checked,
+    drawHybridMesh(canvas, selected, electric ? 'electric' : layer.value, lines.checked,
       view.value === 'temperature' || view.value === 'voltage', Number(layer.value), camera);
   }
 
@@ -592,10 +711,15 @@ export function initAutomaticHybrid({ banner, summary, button, state }) {
       return rt.stale ? rt : (rt.meshView ?? rt);
     return rt?.meshView && !rt.stale ? rt.meshView : state.result;
   };
+  const summarize = result => {
+    const rt = state.electricalRuntime;
+    return ['dc', 'ampacity'].includes(rt?.action) && rt.data
+      ? automaticHybridSummary(result, rt.action, rt.data) : automaticHybridSummary(result);
+  };
   button.onclick = () => {
     if (state.busy || viewer?.dialog.open) return;
     const result = current();
-    const data = automaticHybridSummary(result);
+    const data = summarize(result);
     if (!data?.windows.length) return;
     viewer ??= createAutomaticHybridDialog();
     viewer.show(result, data.windows);
@@ -607,7 +731,7 @@ export function initAutomaticHybrid({ banner, summary, button, state }) {
     stale = snapshot.stale;
     busy = state.busy;
     if (viewer?.dialog.open) viewer.dialog.close();
-    const data = busy ? null : automaticHybridSummary(snapshot);
+    const data = busy ? null : summarize(snapshot);
     banner.hidden = !data;
     button.hidden = !data?.windows.length;
     summary.textContent = data?.text ?? '';
@@ -644,7 +768,7 @@ function bind(dialog, state, request, cancel, onPickWindow) {
   const layer = $('#hpLayer'), layerWrap = $('#hpLayerWrap'), lines = $('#hpLines'), canvas = $('canvas');
   const close = $('.modal-dismiss'), closeBtn = $('#hpCloseBtn'), pickBtn = $('#hpPickRect'), run = $('#hpRun'), stop = $('#hpCancel');
   let result, nets = [], revision;
-  const paint = () => draw(canvas, result, layer.value, lines.checked);
+  const paint = () => drawHybridMesh(canvas, result, layer.value, lines.checked);
   new ResizeObserver(paint).observe(canvas);
   layer.onchange = lines.onchange = paint;
   if (closeBtn) closeBtn.onclick = () => dialog.close();
@@ -669,6 +793,13 @@ function bind(dialog, state, request, cancel, onPickWindow) {
     fields.mapped.disabled = fields.transient.checked || !canMap(state);
     if (fields.mapped.disabled) fields.mapped.checked = false;
     fields.cut.disabled = fields.mapped.checked;
+    const p = state.project, limit = surfaceLimit(p);
+    fields.projectSurface.disabled = !!limit;
+    if (limit) fields.projectSurface.checked = false;
+    fields.h.disabled = fields.projectSurface.checked;
+    $('#hpSurface').textContent = (limit ? `项目含${limit}，不支持导入。 ` : '') +
+      (fields.projectSurface.checked ? `上表面 ${p.topH} · 下表面 ${p.botH} W/(m²·K)。窗内有动态散热块时停止复核。`
+        : '使用手动双面换热系数，未引入项目 TIM。');
     $('#hpFrame').textContent = fields.transient.checked ? '瞬态采用固定切边温度' :
       canMap(state) ? `工况 ${state.view.caseIdx+1} · 帧 ${state.view.momentIdx+1} · 仅读取边缘温度` : '逐层切边需要有效的整板温度场';
     const pins = nets.find(n => n.name === net)?.pins || [];
@@ -702,7 +833,7 @@ function bind(dialog, state, request, cancel, onPickWindow) {
   async function submit(inspect) {
     if (run.disabled) return;
     try {
-      const config = inspect ? null : patchConfig(fields);
+      const config = inspect ? null : patchConfig(fields, state.project);
       if (config && fields.mapped.checked) {
         delete config.cut_C;
         config.cut_profile = cutProfile(state, config.bounds_mm);
@@ -719,6 +850,9 @@ function bind(dialog, state, request, cancel, onPickWindow) {
         syncFields();
         message(`已识别 ${nets.length} 个网络。请选择同一网络、同一铜层的两个面接触引脚。`);
       } else {
+        if (config.project_surface && data.surface_boundary?.mode !== 'project') {
+          throw Error('求解器未确认项目表面换热设置，请更新桌面求解器');
+        }
         display(data);
         message('局部复核完成');
       }

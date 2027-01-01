@@ -56,6 +56,23 @@ def _distribution(left, right, length):
     return total, total*total/second, float(high)*float(length.sum())/total
 
 
+def _curve_window(net, cell, lower, upper):
+    """Integrate sheet loss between a square and one circular-sided triangle."""
+    from .hybrid_bores import clipped_integral
+    mesh = net.mesh
+    c = mesh.curves
+    row = c.rows(np.array([cell]))[0]
+    nodes = mesh.tri[cell, (c.side[row]+np.arange(3)) % 3]
+    xy = mesh.xy[nodes]
+    # An outward foil arc can leave a window containing all three vertices.
+    # A clockwise drill side lies entirely inside its chord triangle.
+    sag = 2*c.radius[row]*math.sin(c.sweep[row]/4)**2 if c.sweep[row] < 0 else 0.
+    if np.all(xy >= lower+sag) and np.all(xy <= upper-sag):
+        return net.foil_loss[cell]
+    sheet = net.foil[cell]/net.foil_rho[cell]
+    return sheet*clipped_integral(mesh, cell, lower, upper, voltage=net.voltage)
+
+
 class _Contour:
     """Spatial index of the uncompressed, oriented edges of active islands."""
     def __init__(self, copper, points):
@@ -98,12 +115,27 @@ class _Plane:
     def __init__(self, net, ids, copper):
         self.net, self.ids = net, ids
         self.centers = net.op.mean[ids] @ net.mesh.xy
+        self.curved = None
+        self.foil_sag = 0.
+        if getattr(net.mesh, 'curves', None) is not None:
+            from .hybrid_bores import curved_forward
+            self.curved = np.zeros(len(net.op.areas), bool)
+            self.curved[net.mesh.curves.cell] = True
+            c = net.mesh.curves
+            if c.foil is not None:
+                self.foil_sag = float((2*c.radius[c.foil]*np.sin(c.sweep[c.foil]/4)**2).max(initial=0.))
+            which = self.curved[ids]
+            if which.any():
+                basis = np.full((which.sum(), 3), 1./3.)
+                self.centers[which] = curved_forward(net.mesh, ids[which], basis)[0]
         self.tree = cKDTree(self.centers)
         self.reach = 0.
         for start in range(0, len(ids), 32768):
             for _, nodes, _ in self._blocks(ids[start:start+32768]):
                 size = np.ptp(net.mesh.xy[nodes], axis=1)
                 self.reach = max(self.reach, float(np.hypot(*size.T).max()))
+        # Both the mapped search centre and an extremum can lie off the chord.
+        self.reach += 2*self.foil_sag
         self.tied = np.isin(net.groups[:net.n], np.r_[net.terminals, net.groups[net.vias.nodes].ravel()])
         # Sample both spatially distributed cells and hot cells. Bound CAD
         # indexing work independently of the number of inactive islands.
@@ -132,7 +164,16 @@ class _Plane:
         for idx, nodes, _ in self._blocks(self._near(xy, side/math.sqrt(2))):
             coords = net.mesh.xy[nodes]
             if nodes.shape[1] == 3:
-                keep = ((coords.max(axis=1) > lower) & (coords.min(axis=1) < upper)).all(axis=1)
+                lo, hi = coords.min(axis=1), coords.max(axis=1)
+                keep = ((hi > lower) & (lo < upper)).all(axis=1)
+                if self.curved is not None:
+                    arcs = self.curved[idx]
+                    # Include windows lying wholly in the segment between
+                    # chord and arc, then clip against the actual mapping.
+                    near = ((hi > lower-self.foil_sag) & (lo < upper+self.foil_sag)).all(axis=1)
+                    for cell in idx[near & arcs & (net.foil_loss[idx] > 0.)]:
+                        watts += _curve_window(net, cell, lower, upper)
+                    keep &= ~arcs
                 idx = idx[keep]
                 area = s.area(s.intersection(s.polygons(coords[keep]), box))
                 watts += area @ (net.foil_loss[idx]/net.op.areas[idx])
@@ -168,11 +209,40 @@ class _Plane:
         strip = self.ids[near][abs(offset) <= self.reach]
         for ids, nodes, local in self._blocks(strip, stiffness=True):
             xy = net.mesh.xy[nodes]
+            if self.foil_sag and nodes.shape[1] == 3:
+                # The straight P1 flux formula below does not integrate
+                # a curved foil. Retry elsewhere even for a grazing cut
+                # which misses its chord triangle entirely.
+                c = net.mesh.curves
+                at = np.flatnonzero(self.curved[ids])
+                rows = c.rows(ids[at])
+                foil = c.foil[rows]
+                if foil.any():
+                    segment = s.LineString([center-.5*width*normal, center+.5*width*normal])
+                    rows = rows[foil]
+                    sag = 2*c.radius[rows]*np.sin(c.sweep[rows]/4)**2
+                    if s.dwithin(s.polygons(xy[at[foil]]), segment, sag+1.e-10).any():
+                        return None
             d, h = (xy-center) @ tangent, (xy-center) @ normal
             hit = ((d.min(axis=1) <= 0) & (d.max(axis=1) >= 0)
                    & (h.min(axis=1) < width/2-1.e-8) & (h.max(axis=1) > -width/2+1.e-8))
             if not hit.any():
                 continue
+            if self.curved is not None and np.any(self.curved[ids[hit]]):
+                # A physical cut through a barrel-contact element cannot
+                # diagnose a source-free trace. Check the actual clipped
+                # segment: a chord proxy alone can include the empty drill.
+                curved = hit & self.curved[ids]
+                p = s.LineString([center-.5*width*normal, center+.5*width*normal])
+                overlap = s.intersection(s.polygons(xy[curved]), p)
+                ends, owner = s.get_coordinates(overlap, return_index=True)
+                c = net.mesh.curves
+                rows = c.rows(ids[curved])[owner]
+                if np.any(np.linalg.norm(ends-c.center[rows], axis=1) >= c.radius[rows]-1.e-10):
+                    return None
+                hit &= ~curved
+                if not hit.any():
+                    continue
             ids, xy, nodes, d, h = ids[hit], xy[hit], nodes[hit], d[hit], h[hit]
             if np.any(abs(d) < 1.e-8):
                 return None
@@ -291,8 +361,14 @@ class _Plane:
             point = self.centers[i]
             _, nodes, _ = next(self._blocks(np.array([idx])))
             coords = net.mesh.xy[nodes]
-            a, b = _flow(coords, net.voltage[nodes], net.foil[idx]/net.foil_rho[idx])
-            flow = a[0]+b[0]*(point-coords[0, 0])[::-1]
+            if self.curved is not None and self.curved[idx]:
+                from .hybrid_bores import curved_forward
+                _, grad, _ = curved_forward(net.mesh, np.array([idx]), np.full((1, 3), 1./3.))
+                v = net.voltage[nodes[0]]
+                flow = -net.foil[idx]/net.foil_rho[idx] * ((v-v[0]) @ grad[0])
+            else:
+                a, b = _flow(coords, net.voltage[nodes], net.foil[idx]/net.foil_rho[idx])
+                flow = a[0]+b[0]*(point-coords[0, 0])[::-1]
             magnitude = math.hypot(*flow)
             if magnitude > 1.e-10:
                 yield point, flow/magnitude, 0., (bins[i]+.5)*_WINDOW, 'foil'

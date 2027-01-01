@@ -1,6 +1,7 @@
 """Regression checks for the primary mixed solver's load and mesh optimizations."""
 import unittest
 from functools import partial
+from unittest.mock import patch
 
 import numpy as np
 import shapely as s
@@ -9,6 +10,7 @@ from adaptive.hybrid_fem import sampling
 from adaptive.hybrid_heat import axial_heat, build_heat
 from adaptive.hybrid_mesh import _GRID, _grid_hits
 from adaptive.mixed_board import _control_mesh
+from adaptive.mixed_backend import Backend
 from pcbthermal import viawell
 from pcbthermal.model import Via
 from verify_mixed_board import board, model
@@ -40,16 +42,27 @@ class Optimization(unittest.TestCase):
         np.testing.assert_allclose(heat.K @ np.ones(heat.C.size), heat.g.ravel(), atol=1.e-12)
 
     def test_display_matches_fem_at_drilled_pixel_centres(self):
-        sys = model(board(vias=[[3., 4., .6]]))
+        for curved in (False, True):
+            self.check_display_drill(curved)
+
+    def check_display_drill(self, curved):
+        sys = model(board(vias=[[3., 4., .6]], mixed_curved_vias=curved))
         mesh = sys.heat.mesh
+        self.assertEqual(mesh.curves is not None, curved)
         t = np.random.default_rng(31).normal(size=sys.heat.C.shape)
         for nx, ny in [(120, 80), (79, 37)]:
             x, y = np.meshgrid((np.arange(nx)+.5)*24/nx, (np.arange(ny)+.5)*16/ny)
             xy = np.c_[x.ravel(), y.ravel()]
             outside = ~s.intersects_xy(sys.case.domain, *xy.T)
             self.assertTrue(outside.any())
-            line = s.shortest_line(s.points(xy[outside]), sys.case.domain)
-            xy[outside] = s.get_coordinates(s.get_point(line, -1))
+            if curved:
+                a, b = (xy-[3., 4.]).T
+                inside = np.hypot(a, b) < .3
+                angle = np.arctan2(b[inside], a[inside])
+                xy[inside] = [3., 4.] + .3*np.c_[np.cos(angle), np.sin(angle)]
+            else:
+                line = s.shortest_line(s.points(xy[outside]), sys.case.domain)
+                xy[outside] = s.get_coordinates(s.get_point(line, -1))
             expected = (sampling(mesh, xy) @ t.T).T
             np.testing.assert_allclose(sys.project(t, nx, ny).reshape(2, -1), expected, atol=1.e-10)
 
@@ -78,6 +91,24 @@ class Optimization(unittest.TestCase):
         np.testing.assert_allclose(heat.K @ np.ones(heat.C.size), heat.g.ravel(), atol=1.e-12)
         self.assertEqual((heat.K-heat.K.T).nnz, 0)
         self.assertTrue(np.all(heat.C > 0.))
+
+        # Plan the same constrained space before stiffness assembly. Integration
+        # and independent solve DOFs must not be billed as the same arrays.
+        backend = Backend()
+        plan = partial(_control_mesh, threshold=.001, remote=(.2, levels, []))
+        args = dict(domain=domain, pitch=.2, copper=[pad, domain], thickness_um=[35, 35],
+                    dielectric_mm=[1.53], h=12., ambient_C=25., levels=levels,
+                    plan_controls=plan, backend=backend)
+        with patch.object(backend, 'check_layer_nodes', side_effect=MemoryError('control budget')) as guard, \
+                patch('adaptive.hybrid_fem.Operators.stiffness', side_effect=AssertionError('too late')):
+            with self.assertRaisesRegex(MemoryError, 'control budget'):
+                build_heat(**args)
+        guard.assert_called_once_with(heat.C.size)
+        with patch.object(backend, 'check_assembly', wraps=backend.check_assembly) as assembly:
+            planned = build_heat(**args)
+        self.assertEqual(assembly.call_args.args[0], 2*len(original.xy))
+        self.assertEqual((planned.K != heat.K).nnz, 0)
+        np.testing.assert_array_equal(planned.C, heat.C)
 
 
 if __name__ == '__main__':

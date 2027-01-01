@@ -194,6 +194,37 @@ dialog#dlgProjectLibrary {
 #plOpen, #plRestore { grid-column: span 2; min-height: 34px; }
 .pl-footer { padding: 5px 12px 5px 16px; background: var(--bg-header); }
 #plLocation { user-select: all; }
+#plFolder, #plDefaultFolder { flex-shrink: 0; }
+#plConfirmMessage { overflow-wrap: anywhere; }
+/* A save prompt can also open on top of the SI workspace. Always use the
+   workbench's live palette, independent of the canvas background. */
+dialog.pl-dialog {
+  color-scheme: inherit;
+}
+dialog[data-save-choice] #plConfirmMessage {
+  padding-block: 16px;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+dialog[data-save-choice] #plConfirmMessage strong {
+  color: var(--text-primary);
+  font-size: 15px;
+}
+dialog[data-save-choice] #plConfirmMessage span {
+  background: var(--bg-input);
+  padding: 7px 10px;
+  border: 1px solid var(--border-mid);
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font: 12px/1.55 var(--font-mono);
+  user-select: text;
+}
+dialog[data-save-choice] #plDismiss { margin-right: auto; }
+dialog[data-save-choice] .modal-foot { flex-wrap: wrap; }
+dialog.pl-dialog :is(#plSubmit, #plConfirm.btn-primary):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 85%, white);
+  color: var(--on-accent);
+}
 #plStatus { margin-left: auto; overflow-wrap: anywhere; max-width: 75%; max-height: 60px; overflow: auto; }
 #plStatus:not(.pl-danger) { color: var(--ok-text); }
 

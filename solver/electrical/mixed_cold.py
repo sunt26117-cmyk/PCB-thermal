@@ -8,10 +8,10 @@ import progress
 from adaptive.auto_window import recommended_sizes
 from adaptive.hybrid_fem import operators
 from adaptive.hybrid_heat import copper_fill
-from adaptive.hybrid_mesh import build_mesh
+from adaptive.hybrid_mesh import PLAN_NODE_BYTES, build_mesh
 from adaptive.hybrid_quality import compact_rims
 from adaptive.mixed_backend import Backend
-from adaptive.mixed_board import _outline, _plan
+from adaptive.mixed_board import _outline, _plan, compact_foil
 from adaptive.mixed_slots import slot_edges
 from . import mixed_dc
 from .topology import Topology, number, require
@@ -52,15 +52,45 @@ def _geometry(project, problem, networks, backend):
     target = min(cfg['cell_mm'], sizes[preset]['pitch_mm'])
     case, _, indices, reused = _outline(project, problem)
     pads = [pad for _, pad in mixed_dc.contact_regions(cfg, problem.board.layers, *case.bounds[2:])]
-    driven_vias = case.driven_vias
+    driven_vias, driven, original = case.driven_vias, case.driven, case.copper
+    # Recognize the unknown-connectivity sentinel before replacing any rims.
+    known = not (len(driven) == 1 and driven[0] is case.domain)
     case.sources = [(0, pad, 0.) for pad in pads]
-    case, _, geometry = compact_rims(case, target)
+    adaptive = preset != 'fine'
+    curved_mode = adaptive and project.get('mixed_curved_vias', True)
+    fit = adaptive and known and project.get('mixed_loaded_contours', True)
+    case.via_indices = indices
+    reservations = {} if curved_mode else None
+    case, walls, geometry = compact_rims(case, target, adaptive=curved_mode or fit, reservations=reservations)
+    if fit:
+        # Keep every network's contact footprints fixed through both passes.
+        case, arcs = compact_foil(case, target, project, driven, original, known, (), adaptive)
+        geometry.update(arcs)
     case.sources = []
-    case.via_indices, case.driven_vias = indices, driven_vias
+    case.via_indices, case.driven_vias, case.driven = indices, driven_vias, driven
+    curved = {}
+    if curved_mode and walls:
+        from adaptive.bore_plan import plan_bores
+        case, walls, curved = plan_bores(case, walls, pads, preset, cfg, target, geometry, reservations)
+    case.walls, case.curved_rims = walls, curved
     pitch, levels, detail, plan = _plan(case, target, preset, pads, pads, cfg, backend, None)
     mesh = build_mesh(case.domain, pitch, interfaces=(*case.copper, *pads),
-                      origin=case.bounds[:2], levels=levels, detail=detail)
-    backend.check_assembly(problem.board.layers*len(mesh.xy))
+                      origin=case.bounds[:2], levels=levels, detail=detail,
+                      fan_node_bytes=problem.board.layers*PLAN_NODE_BYTES, curved_rims=curved,
+                      grade_junctions=bool(geometry.get('loaded_fits')),
+                      material_patch=getattr(case,'material_patch',None))
+    backend.check_assembly(problem.board.layers*len(mesh.xy), layered=True)
+    if curved:
+        from adaptive.hybrid_bores import attach_bores
+        mesh = attach_bores(mesh, curved)
+    if getattr(case, 'foil_arcs', None) is not None:
+        from adaptive.foil_arcs import attach
+        mesh = attach(mesh, case.foil_arcs)
+    c = mesh.curves
+    geometry['foil_arc_edges'] = int(c.foil.sum()//2) if c and c.foil is not None else 0
+    if getattr(case,'material_patch',None) is not None:
+        from adaptive.shared_material import _pairs
+        geometry['shared_integrated'] = len(_pairs(mesh,case.material_patch)[0])
     op = operators(mesh)
     fill = copper_fill(mesh, op, case.copper, case.domain)
     rims = slot_edges(mesh, case.slot_rims, problem.board.via_plating)

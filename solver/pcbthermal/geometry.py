@@ -1371,6 +1371,29 @@ def board_region(rings):
     return outer.difference(holes)
 
 
+def tim_fraction(poly, net):
+    """Share of each cell's *board* area covered by a rectangular TIM."""
+    dx, dy = net.dx, net.dy
+    cov = part_weights(poly, None, net.nx, net.ny, dx, dy)
+    rings = net.problem.board.rings()
+    if not rings:
+        return cov
+
+    # Only cells cut by both the pad and the board need a joint intersection.
+    cover = net.cover
+    cov[cover == 0.] = 0.
+    rows, cols = np.nonzero((cover > 0.) & (cover < 1.) & (cov > 0.) & (cov < 1.))
+    if rows.size:
+        import shapely
+        contact = board_region(rings).intersection(shapely.Polygon(poly))
+        for start in range(0, rows.size, 4096):
+            r, c = rows[start:start+4096], cols[start:start+4096]
+            cells = shapely.box(c*dx, r*dy, (c+1)*dx, (r+1)*dy)
+            areas = shapely.area(shapely.intersection(cells, contact))
+            cov[r, c] = np.clip(areas / (cover[r, c]*dx*dy), 0., 1.)
+    return cov
+
+
 def rings_coverage(rings, nx, ny, dx, dy, origin=(0.0, 0.0)):
     """!
     @brief Exact board coverage fraction in [0, 1] for (outer, *holes) on an (ny, nx) grid starting at `origin`.

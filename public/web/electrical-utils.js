@@ -78,10 +78,31 @@ function finiteOr(v, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function optionalFinite(v) {
-  if (v === null || v === undefined || v === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? n : null;
+const electricalLimits = {
+  rise_limit_K: { label: '温升限值', unit: 'K', max: 2000 },
+  drop_limit_mV: { label: '压降限值', unit: 'mV', max: 1e12 },
+};
+
+function normalizeOptionalLimit(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    const value = raw.trim();
+    if (value === '') return null;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value) && Number.isFinite(Number(value))) {
+      return Number(value);
+    }
+  }
+  // Keep malformed project values visible and editable. JSON encodes nonfinite numbers as null.
+  return typeof raw === 'number' && !Number.isFinite(raw) ? String(raw) : raw;
+}
+
+export function readElectricalLimit(raw, field) {
+  const value = normalizeOptionalLimit(raw);
+  if (value === null) return null;
+  const { label, unit, max } = electricalLimits[field];
+  if (!Number.isFinite(value)) throw Error(`${label}须填写有限数字，或留空。`);
+  if (value <= 0 || value > max) throw Error(`${label}须大于 0 且不超过 ${max} ${unit}。`);
+  return value;
 }
 
 function normalizePorts(ports) {
@@ -317,8 +338,8 @@ export function normalizeElectrical(raw) {
     reference_C: finiteOr(raw.reference_C, base.reference_C),
     alpha_per_K: Math.max(0, Math.min(0.02, finiteOr(raw.alpha_per_K, base.alpha_per_K))),
     return_mode: returnMode,
-    rise_limit_K: optionalFinite(raw.rise_limit_K),
-    drop_limit_mV: optionalFinite(raw.drop_limit_mV),
+    rise_limit_K: normalizeOptionalLimit(raw.rise_limit_K),
+    drop_limit_mV: normalizeOptionalLimit(raw.drop_limit_mV),
     event_mode: eventMode,
     search: {
       ...(rawSearch.fixed_ratio === true && { fixed_ratio: true }),
@@ -739,6 +760,13 @@ export function configureElectricalRun(project, electrical, native, saveStageDat
 export function buildElectricalPayload(project, actionOverride = null, portsOverride = null, selectedIndex = 0) {
   const el = normalizeElectrical(project?.electrical);
   const action = actionOverride || el.action || 'coupled';
+  const limits = {};
+  if (action === 'coupled' || action === 'ampacity') {
+    for (const field of Object.keys(electricalLimits)) {
+      const value = readElectricalLimit(el[field], field);
+      if (value !== null) limits[field] = value;
+    }
+  }
   const hasGerber = Array.isArray(project?.files) && project.files.length > 0;
   if (action === 'ampacity' && el.additional_networks.length) {
     if (!el.search.fixed_ratio) throw Error('多网络反推请先勾选固定比例联合反推');
@@ -760,6 +788,7 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
     reference_C: Number(el.reference_C ?? 20),
     alpha_per_K: Number(el.alpha_per_K ?? 0.00393),
     event_locator: el.event_mode || 'engineering',
+    ...limits,
   };
   if (action !== 'pick' && el.additional_networks.length) {
     out.additional_networks = el.additional_networks.map(net => ({
@@ -861,12 +890,6 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
   }
   if (action === 'dc') {
     out.temperature_C = Number(el.temperature_C ?? project.ambient ?? 25);
-  }
-  if (el.rise_limit_K != null && Number.isFinite(el.rise_limit_K) && el.rise_limit_K > 0) {
-    out.rise_limit_K = Number(el.rise_limit_K);
-  }
-  if (el.drop_limit_mV != null && Number.isFinite(el.drop_limit_mV) && el.drop_limit_mV > 0) {
-    out.drop_limit_mV = Number(el.drop_limit_mV);
   }
   if (action === 'ampacity') {
     out.search = {

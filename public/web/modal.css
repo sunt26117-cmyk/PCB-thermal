@@ -1,6 +1,7 @@
 /* Native top-layer dialogs. Keep actions reachable while only the form scrolls. */
 dialog.cae-modal { border-radius: 10px; font-size: 12.5px; }
-dialog.cae-modal[open] { animation: modal-in 130ms ease-out; }
+/* Project dialogs must obscure the board from the first rendered frame. */
+dialog.cae-modal[open]:where(:not(.pl-dialog)) { animation: modal-in 130ms ease-out; }
 dialog.cae-modal::backdrop { background: rgb(6 12 22 / 42%); }
 dialog.cae-modal [hidden] { display: none !important; }
 @keyframes modal-in { from { opacity: .4; } to { opacity: 1; } }

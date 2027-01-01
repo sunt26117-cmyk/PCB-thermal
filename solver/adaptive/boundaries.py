@@ -6,32 +6,11 @@ import scipy.sparse as sp
 import progress
 
 from pcbthermal import fvm, memory
-from physics_nonlinear import film_coefficients
-from thermal_ports import Bordered
+from physics_nonlinear import film_coefficients, local_radiation_h
+from thermal_ports import Bordered, contacts
 from .materials import CopperLaw
 from .native_amg import InvalidThermalOperator, ThreadLimitChanged
 from .projection import rectangle_area
-
-
-def contacts(data, board):
-    """Yield validated, non-overlapping contacts and their dynamic block index."""
-    groups = [(None, data.get('pads', []))]
-    for index, block in enumerate(data.get('heatsinkBlocks', [])):
-        groups.append((index if block.get('dynamic') else None, block.get('pads', [])))
-    seen = []
-    for owner, rows in groups:
-        for pad in rows:
-            layer, x, y, w, h, coefficient = map(float, pad)
-            if (not np.isfinite([layer, x, y, w, h, coefficient]).all()
-                    or layer not in (1, board.layers) or min(w, h, coefficient) <= 0
-                    or x < w/2 or x+w/2 > board.width*1000+1e-8
-                    or y < h/2 or y+h/2 > board.height*1000+1e-8):
-                raise ValueError('散热接触区尺寸、层号或换热系数无效')
-            for k, u, v, a, b in seen:
-                if k == layer and abs(x-u) < (w+a)/2-1e-7 and abs(y-v) < (h+b)/2-1e-7:
-                    raise ValueError('同层散热接触区重叠')
-            seen.append((layer, x, y, w, h))
-            yield owner, int(layer)-1, x, y, w, h, coefficient
 
 
 class Boundary:
@@ -62,9 +41,9 @@ class Boundary:
             length = np.bincount(cell, net.mesh.size[cell]*net.mesh.pitch[1-normal],
                                  minlength=len(self.area))
         self.side = getattr(net, 'window_slab', net.links.slab[:, None])*length
-        self.variable = bool(self.config.get('autoNaturalConv') or (
-            self.config.get('convectionInputMode') == 'conv_only' and
-            (self.config.get('radiation') or {}).get('enabled')))
+        self.local_radiation = bool(self.config.get('convectionInputMode') == 'conv_only' and
+                                    (self.config.get('radiation') or {}).get('enabled'))
+        self.variable = bool(self.config.get('autoNaturalConv') or self.local_radiation)
 
         self.enclosed = (data.get('environment') or {}).get('mode', 'bare') != 'bare'
         cfg = self.config.get('copperK') or {}
@@ -99,6 +78,16 @@ class Boundary:
         return np.asarray(film_coefficients(self.board, self.config, top, bottom,
                                             ambient+air, ambient+wall, getattr(self, "master", None)))
 
+    def _wall(self, rise):
+        if hasattr(self, 'ecu') and self.ecu.radiation is not None:
+            return rise[self.ecu.radiation].reshape(self.sink.shape)
+        return rise[-2] if self.enclosed else 0.
+
+    def _radiative_films(self, fields, wall):
+        ambient = self.board.ambient
+        h = local_radiation_h(fields+ambient, wall+ambient, self.config)
+        return h[0], h[self.bottom], h
+
     def conductance(self, coeff):
         top, bottom, side = coeff
         g = self.side*side
@@ -111,6 +100,14 @@ class Boundary:
     def system(self, matrix, ground, rise):
         """Rebuild changes from the same reference, including both ends of each link."""
         coeff = self.coefficients(rise) if self.variable else self.initial
+        films = coeff[3:]
+        if self.local_radiation:
+            fields = rise[:self.sink.size].reshape(self.sink.shape)
+            films = self._radiative_films(fields, self._wall(rise))
+            # These area means are diagnostics only. Each link uses its local h.
+            for j, area in enumerate((*self.open, self.side)):
+                total = area.sum()
+                coeff[j+3] = area.ravel() @ films[j].ravel()/total if total else 0.
         top, bottom, side = coeff[:3]+coeff[3:]
         info = dict(h_top_eff=top, h_bot_eff=bottom, h_side_eff=side,
                     h_rad_top=coeff[3], h_rad_bot=coeff[4])
@@ -121,7 +118,7 @@ class Boundary:
             matrix = matrix + delta
         if self.variable:
             conv = (self.conductance(coeff[:3])-self.air).ravel()
-            rad = (self.conductance(coeff[3:])-self.radiation).ravel()
+            rad = (self.conductance(films)-self.radiation).ravel()
             if hasattr(self, 'ecu'):
                 from ecu_thermal import film_delta
                 matrix = matrix + film_delta(len(ground), conv, rad, self.ecu.radiation)
@@ -145,31 +142,27 @@ class Boundary:
         fields = rise[:self.sink.size].reshape(self.sink.shape)
         top, bottom = self.means(rise)
         coeff = self.coefficients(rise)
+        wall = self._wall(rise)
         if hasattr(self, 'ecu'):
-            tile = fields if self.ecu.radiation is None else rise[self.ecu.radiation].reshape(fields.shape)
-            def fluxes(delta, h):
-                return h*np.array([self.open[0] @ delta[0], self.open[1] @ delta[self.bottom],
-                                   self.side.ravel() @ delta.ravel()])
-            convection = fluxes(fields-rise[-1], coeff[:3])
-            radiation = fluxes(fields-tile, coeff[3:])
-            up, down, side = convection + radiation
-            return dict(top_W=float(up), bottom_W=float(down), side_W=float(side),
-                        convection_W=float(convection.sum()), radiation_W=float(radiation.sum()),
-                        heatsink_W=self.ecu.sink(rise), T_top_mean_C=float(top), T_bot_mean_C=float(bottom))
-        air, wall = rise[-3:-1] if self.enclosed else (0., 0.)
-        sink = self.sink.ravel() @ (fields.ravel()-wall)
-        end = len(rise) - (3 if self.enclosed else 0)
-        for (owner, pads), temp in zip(self.blocks.items(), rise[end-len(self.blocks):end]):
-            for ids, g in pads:
-                sink += g @ (rise[ids]-temp)
+            air = rise[-1]
+            sink = self.ecu.sink(rise)
+        else:
+            air = rise[-3] if self.enclosed else 0.
+            sink = self.sink.ravel() @ (fields.ravel()-wall)
+            end = len(rise) - (3 if self.enclosed else 0)
+            for pads, temp in zip(self.blocks.values(), rise[end-len(self.blocks):end]):
+                for ids, g in pads:
+                    sink += g @ (rise[ids]-temp)
 
-        def flows(target, h):
-            return h * np.array([self.open[0] @ (fields[0]-target),
-                                 self.open[1] @ (fields[self.bottom]-target),
-                                 self.side.ravel() @ (fields.ravel()-target)])
+        def flows(delta):
+            return np.array([self.open[0] @ delta[0], self.open[1] @ delta[self.bottom],
+                             self.side.ravel() @ delta.ravel()])
 
-        conv = flows(air, coeff[:3])
-        rad = flows(wall, coeff[3:])
+        conv = coeff[:3]*flows(fields-air)
+        rad = np.zeros(3)
+        if self.local_radiation:
+            _, _, h = self._radiative_films(fields, wall)
+            rad = flows((fields-wall)*h)
         up, down, side = conv + rad
         return dict(top_W=float(up), bottom_W=float(down), side_W=float(side),
                     convection_W=float(conv.sum()), radiation_W=float(rad.sum()),
@@ -296,6 +289,7 @@ class FrozenFactor:
         self.cg_info = {}
         self._progress_signature = None
         self.native_stats = None
+        self.pre_steady = False
         self.transient_copper = False
         self.steady_sweeps = False
         self._recycle = False
@@ -566,7 +560,14 @@ class FrozenFactor:
             stats['hierarchy_retries'] = stats.get('hierarchy_retries', 0) + 1
             for field in ('fallback', 'fallback_code', 'diagonal_active', 'hierarchy_failed_scale'):
                 stats.pop(field, None)
-        if candidate and stats.get('memory_paused'):
+        if (candidate and self.pre_steady and getattr(self.net, 'auto_diagonal', False)
+                and not self.is_probe and not scale and not stats.get('memory_pauses')
+                and 'fallback' not in stats and 'steady_calls' not in stats):
+            # The fully assembled auto plan already denied AMG setup.
+            # Use the normal recovery policy on subsequent linear solves.
+            stats.update(fallback='AMGCL setup budget', fallback_code='memory_budget',
+                         memory_paused=True, memory_ready=0, memory_pauses=1)
+        elif candidate and stats.get('memory_paused'):
             self._resume_after_pressure(matrix, bordered)
         if candidate and 'fallback' not in stats:
             try:
@@ -677,9 +678,14 @@ class FrozenFactor:
                        (stats.get('fallback_code') == 'hierarchy' and 'hierarchy_failed_scale' in stats))
         bare_retry = (candidate and self.transient_copper and not self.border
                       and (stats.get('variable_copper') or stats.get('large_board')) and stats.get('memory_paused'))
-        if ((shell_retry or bare_retry) and not stats.get('diagonal_disabled') and self.preconditioner is None):
-            # Keep the hierarchy suspended. This bounded, no-hierarchy path has
-            # a separate budget and sees only the current positive-mass CSR.
+        steady_retry = (candidate and self.pre_steady and not self.is_probe and not scale
+                        and stats.get('memory_paused') and 'steady_calls' not in stats
+                        and (not self.border or self.border in (1, 3)))
+        counter = 'pre_steady_diagonal' if steady_retry else 'diagonal'
+        if ((steady_retry or shell_retry or bare_retry) and not stats.get(counter+'_disabled')
+                and self.preconditioner is None):
+            # Keep the hierarchy suspended. The pre-pulse reference has its
+            # own SPD check and counters, independent of transient mass terms.
             from .native_amg import solve_diagonal
             reason = 'hierarchy' if stats.get('fallback_code') == 'hierarchy' else 'budget'
             if progress.is_active():
@@ -687,7 +693,9 @@ class FrozenFactor:
             try:
                 with fvm.mkl_threads(1):
                     options = dict(large=bool(stats.get('large_board')), stats=stats)
-                    if shell_retry:
+                    if steady_retry:
+                        options['steady'] = True
+                    elif shell_retry:
                         options['enclosure'] = True
                     x, it, residual = solve_diagonal(matrix, rhs, initial, stats['threads'], **options)
             except (InvalidThermalOperator, memory.MemoryGuardError):
@@ -695,17 +703,19 @@ class FrozenFactor:
             except (OSError, AttributeError, RuntimeError, ValueError, MemoryError,
                     FloatingPointError) as exc:
                 if isinstance(exc, MemoryError):
-                    stats['diagonal_budget_skips'] = stats.get('diagonal_budget_skips', 0) + 1
+                    stats[counter+'_budget_skips'] = stats.get(counter+'_budget_skips', 0) + 1
                 else:
-                    stats['diagonal_disabled'] = type(exc).__name__
-                stats.pop('diagonal_active', None)
+                    stats[counter+'_disabled'] = type(exc).__name__
+                if not steady_retry:
+                    stats.pop('diagonal_active', None)
                 if self.cg_info.get('method') == 'diagonal_omp':
                     self.cg_info = {}
                 self._progress_signature = None
             else:
-                stats['diagonal_calls'] = stats.get('diagonal_calls', 0) + 1
+                stats[counter+'_calls'] = stats.get(counter+'_calls', 0) + 1
                 used = stats.get('actual_threads')
-                stats['diagonal_active'] = True
+                if not steady_retry:
+                    stats['diagonal_active'] = True
                 self.cg_info.update(method='diagonal_omp', threads=used, fallback=reason)
                 self.cg_iterations += it
                 self.cg_residual = max(self.cg_residual, residual)
@@ -853,9 +863,22 @@ class FrozenFactor:
         # isolates event probes from both the main stage and steady solve.
         backend = self.net.mixed_backend
         old = self.factor
+        if ((self.border == 3 and getattr(self.net.boundary, 'enclosed', False))
+                or (self.border == 1 and getattr(self.net.boundary, 'distributed', False))):
+            from .mixed_backend import MixedShellFactor
+            if old is None:
+                self.factor = MixedShellFactor(backend, self.border)
+            before = backend.stats['thermal']['factors']
+            # Film averages cannot capture changing wall or air masses.
+            self.factor.prepare(matrix)
+            result = self.factor.solve(rhs, initial)
+            self.count += backend.stats['thermal']['factors'] - before
+            return result
         if old is not None:
             same = np.array_equal(signature, self.reference)
-            if same and signature.size == 6:
+            # A moving hotspot can preserve every scalar face average.
+            # Let the backend compare the actual matrix for local radiation.
+            if same and signature.size == 6 and not getattr(self.net.boundary, 'local_radiation', False):
                 return old.solve(rhs, initial=initial)
             # The first six entries are films. Compare every copper value
             # against the *factored* state, never the last successful trial.
@@ -903,7 +926,8 @@ class FrozenFactor:
         if self.factor is not None:
             change = abs(signature-self.reference)
             if np.all(change <= .25*np.maximum(self.reference, 1e-18)):
-                if not change.any() and self.net.boundary.law is None:
+                if (not change.any() and self.net.boundary.law is None
+                        and not getattr(self.net.boundary, 'local_radiation', False)):
                     return self.factor.solve(rhs)
                 solution = np.zeros_like(rhs) if initial is None else initial.copy()
                 previous = np.inf

@@ -8,6 +8,7 @@ import shapely as s
 from adaptive.hybrid_heat import build_heat
 from adaptive.mixed_board import _control_mesh
 from adaptive.mixed_primary import Boundary
+from physics_nonlinear import h_natural_vertical
 from verify_slot_thermal import ARC, STRAIGHT, fixture
 
 
@@ -103,7 +104,23 @@ class MixedSlotHeat(unittest.TestCase):
                     np.testing.assert_allclose(boundary.side.sum(), domain.length*1.e-3*net.board.thickness,
                                                rtol=1.e-8)
                     flux = boundary.flux(t)
-                    self.assertAlmostEqual(flux['side_W'], eff['h_side_eff']*(boundary.side.ravel() @ t))
+                    # The reported film is an area mean. Heat flow needs the
+                    # local fourth power on the original slot and perimeter nodes.
+                    board = net.board
+                    rise = t.reshape(net.C.shape)
+                    if reduced:
+                        rise = (net.prolong_xy @ rise.T).T
+                    area = boundary.side
+                    self.assertEqual(rise.shape, area.shape)
+                    mean_rise = np.average(net.op.mean @ rise.mean(axis=0), weights=net.op.areas)
+                    conv = h_natural_vertical(board.ambient + mean_rise, board.ambient,
+                                              max(board.total_thickness(), .005))
+                    ambient_K = board.ambient + 273.15
+                    radiation = .9 * 5.670374419e-8 * ((ambient_K + rise)**4 - ambient_K**4)
+                    # All fixture temperatures are strictly above ambient.
+                    mean_h = conv + np.sum(area * radiation / rise) / area.sum()
+                    self.assertAlmostEqual(eff['h_side_eff'], mean_h)
+                    self.assertAlmostEqual(flux['side_W'], np.sum(area * (conv * rise + radiation)))
                     self.assertAlmostEqual(g @ t, flux['top_W']+flux['bottom_W']+flux['side_W'])
                 np.testing.assert_allclose((matrices[0]-matrices[1]-liner).data, 0., atol=1.e-12)
                 self.check_balance(h)

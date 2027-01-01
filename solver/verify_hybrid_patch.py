@@ -87,6 +87,8 @@ class HybridPatchTests(unittest.TestCase):
         d['local_hybrid'] = dict(bounds_mm=[1,1,4,3], cut_profile=prof, view=True)
         r = engine.run(d)['local_hybrid']
         self.assertTrue(r['mapped_cut'])
+        self.assertEqual(r['surface_boundary']['mode'], 'manual')
+        self.assertTrue(any('仅约束切边' in w for w in r['warnings']))
         self.assertIsNone(r['cut_C'])
         v = np.asarray(r['thermal']['temperature_C'])[0]
         x, y = np.asarray(r['thermal']['xy']).T
@@ -95,6 +97,29 @@ class HybridPatchTests(unittest.TestCase):
         for change in [dict(dt_s=.2), dict(cut_C=25.), dict(cut_profile=dict(prof, right=[[99,38]]))]:
             with self.assertRaises(ValueError):
                 engine.run(dict(d, local_hybrid={**d['local_hybrid'], **change}))
+
+    def test_surface_boundary(self):
+        d = example()
+        # Half of the pad falls inside the window. No other sink or source.
+        surface = dict(top=0., bottom=0., pads=[[1, 1., 2., 2., 1., 1000.]])
+        d['local_hybrid'] = dict(bounds_mm=[1,1,4,3], cut_C=35., project_surface=surface)
+        r = engine.run(d)['local_hybrid']
+        self.assertEqual(r['surface_boundary']['mode'], 'project')
+        self.assertAlmostEqual(r['surface_boundary']['tim_W_K'], .001)
+        self.assertGreater(r['tim_W'], 0.)
+        self.assertAlmostEqual(r['cut_W'] + r['tim_W'], 0.)
+        self.assertAlmostEqual(r['convection_W'], 0.)
+        surface.update(bottom=200., pads=[])
+        r = engine.run(d)['local_hybrid']
+        self.assertGreater(r['convection_W'], 0.)
+        self.assertAlmostEqual(r['tim_W'], 0.)
+        with self.assertRaisesRegex(ValueError, '不支持外壳'):
+            engine.run(dict(d, environment={'mode':'metal'}))
+        for unsupported in [dict(environment={'mode':'metal'}), dict(radiation=True),
+                            dict(heatsinkBlocks=[dict(dynamic=True, pads=[[1,1,2,2,1,1000]])])]:
+            d['local_hybrid']['project_surface'] = dict(surface, **unsupported)
+            with self.assertRaisesRegex(ValueError, '不支持'):
+                engine.run(d)
 
     def test_invalid(self):
         for change in [dict(bounds_mm=[0,0,1,1]), dict(net='missing'),

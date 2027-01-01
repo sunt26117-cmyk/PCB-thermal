@@ -2,6 +2,12 @@
 import math
 
 
+def frame_label(t, key_marks):
+    """bounded_times preserves the actual event keys, even for close events."""
+    stamp = f'{t*1000:.12g} ms' if 0 < t < 1 else f'{t:.12g} s'
+    return f'{stamp} ({key_marks[t]})' if t in key_marks else stamp
+
+
 def bounded_times(total_dur, req_step, key_marks, cap):
     if not (math.isfinite(total_dur) and math.isfinite(req_step) and total_dur > 0 and req_step > 0):
         raise ValueError('快照时长与间隔须为有限正数')

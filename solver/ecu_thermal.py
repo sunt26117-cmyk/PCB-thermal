@@ -109,13 +109,18 @@ class Network:
         self.ground = np.zeros(pos+1-start)
         plates = {w.part.role:w for w in self.parts if w.part.role != 'side'}
         self._seams(plates, edges, cfg['seam_W_K'])
-        lo, hi, areas = board_cells(net)
-        ncell = len(areas)
+        mixed = hasattr(net, 'mixed_backend')
+        projection = None
+        if mixed:
+            ncell = len(net.mesh.xy)
+        else:
+            lo, hi, areas = board_cells(net)
+            ncell = len(areas)
         self.radiation = None
         nl = d.get('nonlinear') or {}
         if nl.get('convectionInputMode') == 'conv_only' and (nl.get('radiation') or {}).get('enabled'):
             # View approximation: each surface sees its facing wall tile.
-            xy = .5*(lo+hi)
+            xy = net.mesh.xy if mixed else .5*(lo+hi)
             top, bot = (plates[key].project(xy) for key in ('top', 'bottom'))
             layers = net.problem.board.layers
             self.radiation = np.empty(net.C.size, dtype=np.intp)
@@ -126,7 +131,13 @@ class Network:
         total_area = {i:sum(p[3]*p[4] for p in b['pads']) for i, (_, b) in dynamic.items()}
         for owner, layer, x, y, w, h, film in contacts(d, net.problem.board):
             wall = plates['bottom' if layer else 'top']
-            cells, tiles, mm2 = intersect(lo, hi, areas, (x, y, w, h), wall.grid, wall.part.axes)
+            if mixed:
+                if projection is None:
+                    from ecu_mesh import MixedContacts
+                    projection = MixedContacts(net.system.heat)
+                cells, tiles, mm2 = projection.project((x, y, w, h), wall.grid, wall.part.axes)
+            else:
+                cells, tiles, mm2 = intersect(lo, hi, areas, (x, y, w, h), wall.grid, wall.part.axes)
             mapped += len(cells)
             require(mapped <= 2000000, '导热垫与壳网格累计映射超过上限，请调粗壳体网格')
             a = mm2*1.e-6

@@ -192,6 +192,7 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 .si-aggressor { --dot: #ffb368; }
 .si-victim { --dot: #6acaff; }
 .si-ground { --dot: #c7a2ff; }
+.si-candidate { --dot: #5fe1c7; }
 .si-wave-form fieldset { border: 1px solid var(--border-subtle); border-radius: 4px; margin: 0 0 7px; min-width: 0; padding: 5px 7px 7px; }
 .si-wave-form legend { padding: 0 3px; color: var(--text-primary); font-weight: 600; }
 .si-series { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 8px; }
@@ -336,6 +337,7 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
   scrollbar-gutter: auto;
 }
 .si-tr-setup .si-fields, .si-tr-conditions, .si-tr-component, .si-tr-physics { margin-top: 8px; }
+.si-tr-common { align-items: start; }
 .si-tr-setup summary { cursor: pointer; color: var(--text-secondary); }
 .si-tr-setup details[open] summary { color: var(--text-primary); }
 .si-tr-setup .si-control-group:not(:empty) + .si-tr-net { margin-top: 5px; }
@@ -375,8 +377,12 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 @media (max-width: 640px) { .si-spectrum-axis span:nth-child(even) { display: none; } }
 
 .si-tr-route, .si-tr-link, .si-tr-route .si-control-group { margin-top: 8px; }
-.si-tr-waypoint { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 5px; align-items: end; }
 .si-tr-pin-note { grid-column: 1 / -1; color: var(--warn-text); }
+.si-tr-reference { display: grid; grid-template-columns: minmax(48px, 1fr) minmax(65px, 2fr) auto auto; gap: 6px; align-items: center; margin: 5px 0; }
+.si-tr-reference strong, .si-modal .si-button.si-tr-pin-hint { overflow-wrap: anywhere; white-space: normal; }
+.si-tr-reference .si-control-group { gap: 2px; }
+.si-modal .si-tr-reference .si-control-group .si-button { padding: 0 4px; min-height: 23px; }
+.si-tr-pin-hint { grid-column: 1 / -1; min-width: 0; }
 
 /* One fixed PCB stage. Only the right pane scrolls or changes pages. */
 dialog.si-modal {
@@ -549,3 +555,28 @@ body:has(#btnQuickSave) dialog.si-modal.si-workspace-docked #si-save-project {
 }
 .si-board-results .si-results-table td { font-variant-numeric: tabular-nums; }
 .si-net-chip { font-variant-numeric: tabular-nums; }
+.si-return-legend {
+  position: absolute;
+  inset: auto .5rem .4rem;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .45rem;
+  padding: .2rem .45rem;
+  color: #e0e8ed;
+  background: rgba(14, 21, 26, .92);
+  border-radius: .25rem;
+  font-size: .75rem;
+  pointer-events: none;
+}
+.si-return-legend::before {
+  content: '';
+  width: 4rem;
+  height: .5rem;
+  border-radius: .125rem;
+  background: linear-gradient(90deg, #28bef0, #ff9637);
+  flex: none;
+}
+.si-return-legend[hidden], .si-peec-results[hidden] { display: none; }
+.si-peec-settings > :not(summary), .si-peec-results > :not(h4) { margin-block: .45rem; }
+.si-peec-branches .si-grid-scroll { max-height: min(28vh, 18rem); }

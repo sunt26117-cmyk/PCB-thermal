@@ -15,11 +15,11 @@ import { assemblyMesh } from './ecu-view.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   buildColormapLUT,
-  computeFieldBounds,
+  computeFieldColorRange,
   localFieldMetadata,
   extractFieldSlice,
-  sampleActiveThermalAtMM,
 } from './physics-utils.js';
+import { sampleBoardTemperature, thermalGeometry } from './thermal-geometry.js';
 
 function detectSoftwareGl(renderer) {
   try {
@@ -176,6 +176,10 @@ const THERMAL_FRAG = /* glsl */ `
         rise = texture2D(uLocalTex, clamp(mix(tile.xy - uLocalTexel * .5, tile.zw + uLocalTexel * .5, p), tile.xy, tile.zw)).r;
         break;
       }
+    }
+    if (isnan(rise) || isinf(rise)) {
+      gl_FragColor = vec4(cuCol.rgb, cuCol.a * uAlphaScale);
+      return;
     }
     float norm = clamp((rise - uMinRise) / max(uMaxRise - uMinRise, 0.0001), 0.0, 1.0);
     vec3 heatCol = texture2D(uLutTex, vec2(norm, 0.5)).rgb;
@@ -1039,8 +1043,8 @@ export class PCBViewer3D {
     const len = Number(env.length || w + 20);
     const wid = Number(env.width || h + 18);
     const ht = Number(env.height || 26);
-    const botGap = Number(env.botGap || 6);
-    const topGap = Number(env.topGap || 12);
+    const botGap = Number(env.botGap ?? 6);
+    const topGap = Number(env.topGap ?? 12);
     const centerY = (topGap - botGap) / 2;
 
     const boxGeo = new THREE.BoxGeometry(len, ht, wid);
@@ -1201,13 +1205,18 @@ export class PCBViewer3D {
       if (old) old.dispose();
     }
 
-    const resData = resultState?.data;
-    const fieldData = resultState?.fieldData;
+    const geometry = thermalGeometry({ result: resultState, project: this.projectRef, board: this.boardMeta, view });
+    const resData = geometry ? resultState.data : null;
+    const fieldData = geometry ? resultState.fieldData : null;
     const meta = resData?.fields_meta;
     const hasField = Boolean(resData && fieldData && meta && meta.layers > 0);
     const sameFrame = layerOnly && this.resultRef === resultState &&
       this.uploadedMoment === view?.momentIdx && this.uploadedCase === view?.caseIdx;
     this.resultRef = hasField ? resultState : null;
+    if (!hasField && resultState?.fieldData) {
+      this.pickLayer = null;
+      this.pickGroup.visible = false;
+    }
 
     const amb = resultState?.snapshotAmbient ?? this.projectRef?.ambient ?? 25;
     const mIdx = view?.momentIdx ?? 0;
@@ -1227,14 +1236,14 @@ export class PCBViewer3D {
               ? view.activeLayer ?? 0
               : 'all';
         const momentArg = view?.scaleMode === 'timeline' ? 'timeline' : mIdx;
-        const b = computeFieldBounds(
+        const b = computeFieldColorRange(
           fieldData,
           meta,
           momentArg,
           cIdx,
           scope,
           amb,
-          this.boardMeta?.fill,
+          geometry.fill,
           localFieldMetadata(resData)
         );
         minRise = b.minRise;
@@ -1246,8 +1255,10 @@ export class PCBViewer3D {
     // only updates the scale and mesh flags, even for fine submodel tiles.
     for (const entry of this.layerEntries) {
       const u = entry.shaderMat.uniforms;
-      u.uMinRise.value = minRise;
-      u.uMaxRise.value = maxRise;
+      u.uMinRise.value = minRise ?? 0;
+      u.uMaxRise.value = maxRise ?? 1;
+      u.uHasField.value = hasField && minRise !== null && entry.layerIdx < meta.layers &&
+        extractFieldSlice(fieldData, meta, mIdx, cIdx, entry.layerIdx) ? 1.0 : 0.0;
     }
     if (sameFrame) {
       this.applyViewOptions(view);
@@ -1279,8 +1290,8 @@ export class PCBViewer3D {
           const slice = extractFieldSlice(fieldData, sub, mIdx, cIdx, entry.layerIdx);
           if (!slice) continue;
           const k = u.uLocalCount.value++;
-          u.uRegion.value[k].set(sub.x0_mm / resData.w, sub.y0_mm / resData.h,
-            (sub.x0_mm + sub.w_mm) / resData.w, (sub.y0_mm + sub.h_mm) / resData.h);
+          u.uRegion.value[k].set(sub.x0_mm / geometry.w, sub.y0_mm / geometry.h,
+            (sub.x0_mm + sub.w_mm) / geometry.w, (sub.y0_mm + sub.h_mm) / geometry.h);
           u.uTile.value[k].set(.5 / width, (y + .5) / height,
             (sub.nx - .5) / width, (y + sub.ny - .5) / height);
           for (let i = 0; i < sub.ny; i++) {
@@ -1294,7 +1305,6 @@ export class PCBViewer3D {
         u.uLocalTex.value = texture;
         u.uLocalTexel.value.set(1 / width, 1 / height);
       }
-      u.uHasField.value = hasField ? 1.0 : 0.0;
 
       if (hasField && entry.layerIdx < meta.layers) {
         const slice = extractFieldSlice(fieldData, meta, mIdx, cIdx, entry.layerIdx);
@@ -1427,8 +1437,9 @@ export class PCBViewer3D {
     const hit = hits[0];
     const layerIdx = hit.object.userData.layerIdx ?? 0;
     const { w, h } = this.stackInfo;
-    const xMm = Math.max(0, Math.min(w, hit.point.x + w / 2));
-    const yMm = Math.max(0, Math.min(h, -hit.point.z + h / 2));
+    const xMm = hit.point.x + w / 2;
+    const yMm = -hit.point.z + h / 2;
+    if (!Number.isFinite(xMm) || !Number.isFinite(yMm) || xMm < 0 || xMm > w || yMm < 0 || yMm > h) return;
 
     this.pickMarker.position.set(hit.point.x, hit.point.y + 0.6, hit.point.z);
     this.pickRing.position.set(hit.point.x, hit.point.y + 0.12, hit.point.z);
@@ -1437,29 +1448,23 @@ export class PCBViewer3D {
     this.requestRender();
 
     const resData = this.resultRef?.data;
-    const fieldData = this.resultRef?.fieldData;
-    const meta = resData?.fields_meta;
-    const amb = this.resultRef?.snapshotAmbient ?? this.projectRef?.ambient ?? 25;
     const mIdx = this.viewRef?.momentIdx ?? 0;
-    const cIdx = this.viewRef?.caseIdx ?? 0;
-
-    let sample = null;
-    if (fieldData && meta) {
-      sample = sampleActiveThermalAtMM(fieldData, resData, mIdx, cIdx, layerIdx, xMm, yMm, w, h, amb);
-    }
+    const sample = sampleBoardTemperature({
+      result: this.resultRef, project: this.projectRef, board: this.boardMeta, view: this.viewRef,
+    }, { layer: layerIdx + 1, xMm, yMm });
 
     if (this.onPick) {
       this.onPick({
         layer: layerIdx + 1,
-        xMm: Math.round(xMm * 100) / 100,
-        yMm: Math.round(yMm * 100) / 100,
+        xMm,
+        yMm,
         tempC: sample ? sample.bilinearTempC : null,
         riseK: sample ? sample.bilinearRiseK : null,
         cellTempC: sample ? sample.tempC : null,
         bilinearTempC: sample ? sample.bilinearTempC : null,
         cellMm: sample ? sample.cellMm : null,
         source: sample ? sample.source : null,
-        momentLabel: resData?.moment_labels?.[mIdx] || '仿真前预览',
+        momentLabel: (sample && resData.moment_labels?.[mIdx]) || '仿真前预览',
       });
     }
   }

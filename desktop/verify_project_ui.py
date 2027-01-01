@@ -56,6 +56,18 @@ def exercise(page, out, restart):
         control('plName').fill(name)
         click('plSubmit')
 
+    def check_theme(dialog, scheme, filename):
+        page.wait_for_function("s => document.documentElement.dataset.theme === s", arg=scheme)
+        check = control(dialog).evaluate("""el => {
+            const style = getComputedStyle(el);
+            return [style.colorScheme, style.opacity, style.animationName,
+                    ...[el, ...el.querySelectorAll('.modal-head,.modal-content,.modal-foot')]
+                       .map(e => getComputedStyle(e).backgroundColor)];
+        }""")
+        assert check[:3] == [scheme, '1', 'none'], check
+        assert all(color.startswith('rgb(') for color in check[3:]), check
+        control(dialog).screenshot(path=out / filename)
+
     def saved(name):
         page.wait_for_function("""name => document.title.startsWith(name)
                                && !document.querySelector('#btnSaveLocalProject').disabled""", arg=name)
@@ -155,6 +167,7 @@ def exercise(page, out, restart):
         page.locator('[data-solve-mode=ampacity]').click()
         change('inElCurrent', 17.5)
         page.keyboard.press('Control+s')
+        click('plConfirm')
         saved('驱动板 载流工况')
         library()
         click('plNew')
@@ -172,6 +185,11 @@ def exercise(page, out, restart):
         output.wait_for()
         print('PWM', output.inner_text()[:100])
         click('btnQuickSave')
+        control('plSaveCopy').wait_for()
+        check_theme('dlgProjectConfirm', 'light', 'save-gerber-light.png')
+        page.emulate_media(color_scheme='dark')
+        check_theme('dlgProjectConfirm', 'dark', 'save-gerber-dark.png')
+        click('plConfirm')
         saved('PWM 干扰')
         click('si-close')
         library()
@@ -220,7 +238,7 @@ def exercise(page, out, restart):
     with page.expect_download() as download:
         click('plExport')
     raw = json.loads(download.value.path().read_text(encoding='utf-8-sig'))
-    assert raw['savedSimulation']['fieldDataB64'] and raw['workspace']['info']['notes'] == '保留结果'
+    assert raw['savedSimulation']['temperatureGzip']['gzip'] and raw['workspace']['info']['notes'] == '保留结果'
     assert not raw['savedSimulation']['stale']
     with page.expect_file_chooser() as chooser:
         click('plImport')
@@ -259,15 +277,57 @@ def exercise(page, out, restart):
     assert 0 < float(row[1]) <= .10000001 and .6 < float(row[3]) < .8
     control('powerTablePeaks').screenshot(path=out / 'pulse.png')
     print('PASS peak at accepted transient step and cooldown')
+    page.emulate_media(color_scheme='dark')
+    page.wait_for_function("document.documentElement.dataset.theme === 'dark'")
+    click('btnThemeToggle')
+    page.keyboard.press('Control+s')
+    control('plSaveCopy').wait_for()
+    assert '驱动板 热稳态' in control('plConfirmMessage').inner_text()
+    check_theme('dlgProjectConfirm', 'light', 'save-manual-light.png')
+    click('plDismiss')
+    control('btnThemeToggle').click(modifiers=['Shift'])
+    page.keyboard.press('Control+s')
+    control('plSaveCopy').wait_for()
+    check_theme('dlgProjectConfirm', 'dark', 'save-choice-dark.png')
+    page.screenshot(path=out / 'save-choice.png')
+    click('plSaveCopy')
+    control('plName').wait_for()
+    check_theme('dlgProjectEdit', 'dark', 'save-as-dark.png')
+    page.emulate_media(color_scheme='light')
+    check_theme('dlgProjectEdit', 'light', 'save-as-light.png')
+    print('PASS opaque save dialogs, system light/dark updates, manual selection and reset')
+    named('新工况副本')
+    saved('新工况副本')
+    library()
+    assert page.locator('#plRows tr').count() == 4
+    old = control('plLocation').inner_text()
+    click('plFolder')
+    click('plConfirm')
+    wait_list()
+    assert control('plLocation').inner_text() != old
+    assert not page.locator('#plRows tr').count()
+    click('plSaveAs')
+    named('另一个库')
+    wait_list()
+    assert page.locator('#plRows tr').count() == 1
+    click('plDefaultFolder')
+    click('plConfirm')
+    wait_list()
+    assert control('plLocation').inner_text() == old
+    assert page.locator('#plRows tr').count() == 4
+    print('PASS save as, switch library, save, return to original library')
 
 
 def session(browser, out, restart):
     errors = []
-    page = browser.new_page(viewport={'width': 1460, 'height': 920})
+    page = browser.new_page(viewport={'width': 1460, 'height': 920}, color_scheme='light')
     page.on('pageerror', lambda err: errors.append(str(err)))
     page.on('response', lambda r: errors.append(f'{r.status} {r.url}') if r.status >= 400 else None)
     page.set_default_timeout(45000)
     server, port, runtime = start_server()
+    folder = Path(os.environ['LOCALAPPDATA']) / '另一个存储目录'
+    folder.mkdir(parents=True, exist_ok=True)
+    runtime.library.pick = lambda: str(folder)  # Only the native picker is replaced in Edge.
     try:
         runtime.ensure_loaded()
         page.goto(f'http://127.0.0.1:{port}/', wait_until='domcontentloaded')

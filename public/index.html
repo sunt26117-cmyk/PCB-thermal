@@ -40,7 +40,7 @@
           <div id="projectMenuPopover" class="cae-popover cae-popover-left" role="menu" hidden>
             <button id="btnProjectLibrary" type="button" class="menu-item" role="menuitem" hidden>工程管理中心…</button>
             <button id="btnNewLocalProject" type="button" class="menu-item" role="menuitem" hidden>新建空白工程…</button>
-            <button id="btnSaveLocalProject" type="button" class="menu-item" role="menuitem" hidden>保存到本地　Ctrl+S</button>
+            <button id="btnSaveLocalProject" type="button" class="menu-item" role="menuitem" hidden>保存工程…　Ctrl+S</button>
             <button id="btnSaveAsProject" type="button" class="menu-item" role="menuitem" hidden>另存为新工程…</button>
             <div class="menu-divider" id="projectLibraryDivider" hidden></div>
             <button id="btnOpenProject" type="button" class="menu-item" role="menuitem">打开工程 JSON…</button>
@@ -759,7 +759,55 @@
 
             <!-- Adaptive Thermal Submodeling -->
             <div class="sub-box">
-              <div class="sub-box-title">
+              <div id="pureMeshChoice" hidden>
+                <div class="field">
+                  <label for="selPureThermalMesh">热分析网格</label>
+                  <select id="selPureThermalMesh" aria-describedby="subSmartHint">
+                    <option value="board">快速整板</option>
+                    <option value="smart">智能加密</option>
+                    <option value="local">局部热子模型</option>
+                  </select>
+                </div>
+                <p class="note-hint" id="subSmartHint"></p>
+                <div id="stepPcbPitch" hidden>
+                  <label for="stepPcbFineMm"><span id="stepPcbFineLabel">PCB 目标细格</span> <span class="unit">mm</span></label>
+                  <select id="stepPcbFineMm">
+                    <option value="0.4">0.4 mm</option>
+                    <option value="0.5">0.5 mm</option>
+                    <option value="0.6">0.6 mm</option>
+                    <option value="0.8">0.8 mm</option>
+                  </select>
+                </div>
+              </div>
+              <div class="hybrid-quality-control" id="subHybridQuality" hidden>
+                <div class="field">
+                  <label for="selSubHybridQuality">混合网格精度</label>
+                  <select id="selSubHybridQuality" aria-describedby="subHybridQualityHint">
+                    <option value="fast">快速</option>
+                    <option value="balanced" selected>均衡</option>
+                    <option value="fine">精细</option>
+                  </select>
+                </div>
+                <p id="subHybridQualityHint" class="note-hint"></p>
+                <label class="check-label"><input type="checkbox" data-primary checked> 整板混合网格主求解</label>
+                <div class="field">
+                  <label for="selSubMixedBackend">混合网格求解器</label>
+                  <select id="selSubMixedBackend" data-mixed-backend>
+                    <option value="">跟随计算设备</option>
+                    <option value="auto">CPU 自动</option>
+                    <option value="direct">CPU 直接法 · 优先 MKL</option>
+                    <option value="amgcl">CPU 多核 · AMGCL</option>
+                    <option value="cg">CPU 迭代 · CG</option>
+                    <option value="amgx">GPU · AMGX</option>
+                    <option value="cudss">GPU · cuDSS</option>
+                  </select>
+                </div>
+              </div>
+              <div id="pureMeshReview" hidden>
+                <label class="check-label"><input type="checkbox" id="subAutoContinueMesh" checked> 网格生成后自动继续</label>
+                <p class="note-hint">取消勾选可在整板网格生成后暂停检查。局部细窗不支持暂停。</p>
+              </div>
+              <div class="sub-box-title" id="legacySubmodelToggle">
                 <label class="check-label" title="整板粗算 + 热源局部 Gerber 细网格重栅格化（单向热边界 + 可选双向功耗反馈）">
                   <input id="chkSubmodel" type="checkbox">
                   <span>局部热子模型加密 (Submodeling)</span>
@@ -803,35 +851,6 @@
                   </select>
                 </div>
                 <div id="subDesktopOptions" hidden>
-                  <label class="check-label">
-                    <input id="chkSubSmartMesh" type="checkbox" aria-describedby="subSmartHint">
-                    <span>智能加密</span>
-                  </label>
-                  <p class="note-hint" id="subSmartHint">按热源和散热路径自动加密。整板主求解使用全板边界，关闭后沿用局部子模型与窗口复核。</p>
-                  <div class="hybrid-quality-control" id="subHybridQuality" hidden>
-                    <div class="field">
-                      <label for="selSubHybridQuality">混合网格精度</label>
-                      <select id="selSubHybridQuality" aria-describedby="subHybridQualityHint">
-                        <option value="fast">快速</option>
-                        <option value="balanced" selected>均衡</option>
-                        <option value="fine">精细</option>
-                      </select>
-                    </div>
-                    <p id="subHybridQualityHint" class="note-hint"></p>
-                <label class="check-label"><input type="checkbox" data-primary checked> 整板混合网格主求解</label>
-                <div class="field">
-                  <label for="selSubMixedBackend">混合网格求解器</label>
-                  <select id="selSubMixedBackend" data-mixed-backend>
-                    <option value="">跟随计算设备</option>
-                    <option value="auto">CPU 自动</option>
-                    <option value="direct">CPU 直接法 · 优先 MKL</option>
-                    <option value="amgcl">CPU 多核 · AMGCL</option>
-                    <option value="cg">CPU 迭代 · CG</option>
-                    <option value="amgx">GPU · AMGX</option>
-                    <option value="cudss">GPU · cuDSS</option>
-                  </select>
-                </div>
-                  </div>
                   <div class="form-grid-2">
                     <div class="field">
                       <label for="selSubCpuSolver">局部 CPU 求解器</label>
@@ -1003,11 +1022,13 @@
                 </div>
                 <div class="field">
                   <label for="inElRiseLimit">温升限值 ΔT <span class="unit">K</span></label>
-                  <input id="inElRiseLimit" type="number" step="5" min="1" max="250" placeholder="可选">
+                  <input id="inElRiseLimit" type="text" inputmode="decimal" placeholder="可选" aria-describedby="inElRiseLimitError">
+                  <p id="inElRiseLimitError" class="field-error" aria-live="polite"></p>
                 </div>
                 <div class="field">
                   <label for="inElDropLimit">压降限值 ΔV <span class="unit">mV</span></label>
-                  <input id="inElDropLimit" type="number" step="5" min="1" max="50000" placeholder="可选">
+                  <input id="inElDropLimit" type="text" inputmode="decimal" placeholder="可选" aria-describedby="inElDropLimitError">
+                  <p id="inElDropLimitError" class="field-error" aria-live="polite"></p>
                 </div>
               </div>
               <p id="elLimitInfo" class="note-hint"></p>
@@ -1373,8 +1394,8 @@
               <button id="btnReRunStale" type="button" class="btn btn-xs btn-primary">重新仿真</button>
             </div>
           </div>
-          <section id="autoHybridResult" class="auto-hybrid-result" aria-label="自动混合网格结果" hidden>
-            <strong>自动混合网格</strong>
+          <section id="autoHybridResult" class="auto-hybrid-result" aria-label="求解网格结果" hidden>
+            <strong id="solvedMeshLabel">求解网格</strong>
             <span id="autoHybridSummary" role="status"></span>
             <button id="btnAutoHybrid" type="button" class="btn btn-xs btn-primary" aria-haspopup="dialog" hidden>查看混合网格</button>
           </section>
@@ -1681,9 +1702,10 @@
             <div class="kpi-cell kpi-status-cell">
               <span id="kpiStatusDot" class="kpi-status-dot"></span>
               <span id="kpiStatus">待仿真</span>
+              <span id="kpiPeak" class="kpi-val" hidden></span>
             </div>
             <button type="button" class="kpi-cell" data-kpi-tab="hotspots">
-              <span class="kpi-label">板面最高</span>
+              <span class="kpi-label" id="kpiFrameLabel">板面最高</span>
               <span id="kpiMaxBoard" class="kpi-val">—</span>
               <span id="kpiMaxBoardDelta" class="kpi-delta" hidden></span>
             </button>
@@ -1697,8 +1719,9 @@
               <span id="kpiTotalP" class="kpi-val">—</span>
             </button>
             <button type="button" class="kpi-cell" data-kpi-tab="verify">
-              <span class="kpi-label">裕量</span>
+              <span class="kpi-label">温度裕量</span>
               <span id="kpiMargin" class="kpi-val">—</span>
+              <span id="kpiDropMargin" class="kpi-val" hidden></span>
             </button>
             <button type="button" class="kpi-cell" data-kpi-tab="log">
               <span class="kpi-label">守恒</span>
@@ -1761,7 +1784,7 @@
                   <div class="mini-table-wrap">
                     <table class="mini-table">
                       <thead>
-                        <tr><th>节点名称</th><th>当前/末刻 (°C)</th><th>稳态 (°C)</th><th>稳态温升 (K)</th></tr>
+                        <tr><th>节点名称</th><th>瞬态末刻 (°C)</th><th>稳态 (°C)</th><th>稳态温升 (K)</th></tr>
                       </thead>
                       <tbody id="tbodyProbeSummary"></tbody>
                     </table>
@@ -1943,7 +1966,7 @@
         </div>
         <div class="form-grid">
           <div class="field">
-            <label for="hsRSink">散热块→壳体/环境热阻 R_sink <span class="unit">K/W</span></label>
+            <label for="hsRSink">块外表面至壳体或环境的热阻 <span class="unit">K/W</span></label>
             <input id="hsRSink" type="number" step="0.2" value="2.5">
           </div>
           <div class="field">
@@ -1961,6 +1984,7 @@
         <span id="hsGeometryNote" class="note-hint" hidden>多接触区的板面几何将在编辑中保留。</span>
       </div>
       <div id="hsResistanceBar" class="hs-resistance-bar" role="img" aria-label="热阻分项占比"></div>
+      <div class="note-hint">软件按块厚、导热率和接触面积计算块体热阻。若填写的外部热阻已包含块体，请将块厚设为 0，避免重复计入。</div>
       <div id="hsResistanceLabels" class="hs-resistance-labels"></div>
       <div id="hsPreviewCalc" class="closure-bar">热阻链路计算中…</div>
       <p id="hsFormError" class="field-error" role="status"></p>
@@ -2253,6 +2277,8 @@
           <select id="selProfileTimeUnit">
             <option value="s">秒 (s)</option>
             <option value="ms">毫秒 (ms)</option>
+            <option value="us">微秒 (µs)</option>
+            <option value="ns">纳秒 (ns)</option>
             <option value="min">分钟 (min)</option>
           </select>
         </div>
@@ -2269,8 +2295,8 @@
 
       <div class="row-between" id="profileDecimateRow" style="display:none;">
         <label class="check-label">
-          <input id="chkProfileDecimate" type="checkbox" checked>
-          <span>自动抽稀（保留起止点、峰值与拐点）</span>
+          <input id="chkProfileDecimate" type="checkbox">
+          <span>按时长加权缩点（保留各热源能量，近似波形）</span>
         </label>
         <label class="check-label" style="font-size:11.5px;">
           目标点数 <input id="inProfileMaxPts" type="number" min="10" max="200" step="5" value="40" style="width:58px;padding:2px 5px;background:var(--bg-input);border:1px solid var(--border-mid);border-radius:3px;">
@@ -2310,6 +2336,7 @@
     <form method="dialog" class="modal-foot">
       <button id="plDiscard" class="btn" value="discard" hidden>放弃更改</button>
       <button id="plDismiss" class="btn" value="cancel" autofocus>取消</button>
+      <button id="plSaveCopy" class="btn" value="copy" hidden>另存为新工程</button>
       <button id="plConfirm" class="btn" value="save"></button>
     </form>
   </dialog>

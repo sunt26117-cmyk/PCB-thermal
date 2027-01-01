@@ -379,7 +379,14 @@ def mesh_costs(problem, d, circuit, info):
     """Use the same pre-assembly accounting for V24 and the live solver."""
     board = problem.board
     nl = d['nonlinear']
-    overhead = memory.copper_run_bytes(problem) + circuit.budget_bytes
+    overhead = memory.copper_run_bytes(problem)
+    if circuit is not None:
+        overhead += circuit.budget_bytes
+    elif problem.imported:
+        # No DC topology is resident. Reserve space for the masks, labels,
+        # blocked faces and working arrays of the thermal raster topology.
+        overhead += 24*sum(int(np.prod(layer['mask']['shape']))
+                           for layer in problem.imported.layers if copper.has_mask(layer))
     path_count = path_nodes(d)
     if d.get('ecu'):
         from ecu_mesh import layout, estimated_nodes
@@ -416,7 +423,8 @@ def _choose_fast(d, net, meta, matrix, border, cg_ok):
     first = plan['routes'][0]
     net.auto_cudss = first == 'cudss'
     net.auto_gpu_backup = 'cudss' in plan['routes'][1:]
-    net.auto_native = any(route in ('amgcl', 'schur', 'block_pcg') for route in plan['routes'])
+    net.auto_diagonal = 'diagonal_omp' in plan['routes']
+    net.auto_native = net.auto_diagonal or any(route in ('amgcl', 'schur', 'block_pcg') for route in plan['routes'])
     net.auto_direct_retry = first == 'direct' and cg_ok
     if net.auto_direct_retry:
         net.auto_solver_meta = meta
@@ -472,9 +480,14 @@ def prepare(problem, d, circuit, info, artwork):
     max_extra = int(cfg.get('max_extra_level', 2))
     if not 0 <= max_extra <= 2:
         raise ValueError('max_extra_level 应为 0 到 2 的整数')
-    fine, reference_fine = raster_fine_cells(
-        problem, d['cell'], level, max_extra, coarse=bool(cfg.get('coarse_raster', True))
-    )
+    if circuit is None:
+        # Thermal windows specify a fine cell, not an electrical root cell.
+        # Compare with that same reference after local topology refinement.
+        fine = reference_fine = d['cell']
+    else:
+        fine, reference_fine = raster_fine_cells(
+            problem, d['cell'], level, max_extra, coarse=bool(cfg.get('coarse_raster', True))
+        )
     meta = dict(mode='full_fine', fine_cell_mm=reference_fine,
                 base_fine_cell_mm=fine, max_level=level, max_extra_level=max_extra)
     via_targets = _via_targets(cfg, problem.vias, max_extra, meta)
@@ -488,7 +501,8 @@ def prepare(problem, d, circuit, info, artwork):
     budget_checks.append(info_mesh)
     max_leaves = int((limit-overhead-memory.baseline_bytes()) / (per_node*layers+1024))
     if not ok_mesh or max_leaves <= 0:
-        raise ValueError('电热网络超出可用内存')
+        need = overhead + memory.baseline_bytes() + per_node*layers + 1024
+        raise memory.MemoryGuardError(f'电热网络超出可用内存，至少 {need/1e9:.3f} GB，预算 {limit/1e9:.3f} GB')
     radius = float(cfg.get('refine_radius_mm', fine))
     if not np.isfinite(radius) or radius < 0:
         raise ValueError('加密半径必须为非负有限数')
@@ -523,7 +537,7 @@ def prepare(problem, d, circuit, info, artwork):
         if message and progress.is_active():
             progress.emit_now(message=message)
 
-    stage(None, '定位电流热点')
+    stage(None, '定位电流热点' if circuit is not None else '定位热源与测点')
     el = d.get('electrical') or {}
     protect = cfg.get('protect_high_loss') is True
     if protect:
@@ -551,7 +565,13 @@ def prepare(problem, d, circuit, info, artwork):
         merge = 'reason' not in merge_status
     power = [] if cfg.get('load_focus') is True or protect or merge else None
     patch_hot = []
-    if cfg.get('source_patch_detail') is True and not hasattr(circuit, 'members'):
+    if circuit is None:
+        # build() already marks the actual heater polygons. Also resolve the
+        # probes at the fine pitch, without adding any load or contact.
+        seeds = ()
+        boxes.extend((np.array([x-w/2, y-h/2])*1e-3, np.array([x+w/2, y+h/2])*1e-3)
+                     for _, _, x, y, w, h in d['probes'])
+    elif cfg.get('source_patch_detail') is True and not hasattr(circuit, 'members'):
         seeds = _hotspots(circuit, board.ambient, fine, power, patch_hot)
     else:
         seeds = (_hotspots(circuit, board.ambient, fine, power) if power is not None
@@ -707,7 +727,7 @@ def prepare(problem, d, circuit, info, artwork):
     budget_fallback = 'cg' if (not ok_dir and solver != 'cg' and cg_est < limit) else None
     estimate = cg_est if iterative else direct
     if estimate >= limit:
-        raise ValueError('四叉树矩阵超出内存预算')
+        raise memory.MemoryGuardError(f'四叉树矩阵超出内存预算，预计 {estimate/1e9:.3f} GB，预算 {limit/1e9:.3f} GB')
     meta.update(mode='quadtree', solver='cg' if iterative else 'direct',
                 estimated_cg_bytes=int(cg_est),
                 minimum_pitch_mm=(mesh.pitch*1000).tolist(), reason=None,
@@ -759,7 +779,7 @@ def prepare(problem, d, circuit, info, artwork):
         if net.boundary.enclosed or net.boundary.variable or net.boundary.law is not None:
             raise ValueError('聚合稳态仅支持固定裸板热导和边界')
     unit, probes = _ports(net, d, info)
-    stage('ports', '映射电网络功耗')
+    stage('ports', '映射电网络功耗' if circuit is not None else '核对整板热源与测点')
     meta.update(candidate_nodes=net.C.size, dof_ratio=net.C.size/meta["reference_nodes"])
     info.update(nodes=net.C.size, estimated_bytes=int(estimate), adaptive_mesh=meta)
     return dict(prob=problem, net=net, info=info, notes=info['notes'], w=info['w'], h=info['h'],

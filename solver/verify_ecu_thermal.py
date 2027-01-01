@@ -114,7 +114,7 @@ def network(d):
     info = ctx['info']
     net = ctx['net']
     # Same linearized board films at t=0, including both TIM masks.
-    initial = np.full((len(d['cu']), net.ny, net.nx), d['ambient'])
+    initial = np.full(net.C.shape, d['ambient'])
     engine.apply_nonlinear_state(net, ctx['base_state'], initial, d)
     K, C, Q, ground, ids, border = extend(net, d, ctx['Q_unit_board'].copy(), info)
     aux = dict(zip(info['aux_names'], ids))

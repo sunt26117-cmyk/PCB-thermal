@@ -3,6 +3,8 @@
 
 import filecmp
 import os
+import runpy
+import sys
 from pathlib import Path
 
 LAUNCHER = Path(SPECPATH).resolve()
@@ -22,7 +24,6 @@ datas = [
 # to the Python process DLL search path.
 spice_dir = os.environ.get("PCB_THERMAL_NGSPICE_ROOT")
 if spice_dir:
-    import runpy
     verified = runpy.run_path(str(LAUNCHER / 'fetch_ngspice.py'))['checked_files']
     for source, destination in verified(spice_dir):
         datas.append((str(source), destination))
@@ -72,6 +73,15 @@ hiddenimports = [
     "webview",
     "clr",
 ]
+
+# Only build_local_peec.py supplies this spec argument. A checkout on
+# PYTHONPATH or an inherited environment variable cannot opt a release in.
+local_peec = sys.argv[1:2] == ['--local-peec']
+if local_peec:
+    files = runpy.run_path(str(LAUNCHER / 'build_local_peec.py'))['groundtruth_files']
+    for name, source in files(Path(sys.argv[2])).items():
+        datas.append((str(source), str(Path(name).parent)))
+    hiddenimports.extend(['scipy.integrate', 'scipy.linalg.blas', 'numpy.polynomial.legendre'])
 
 # MKL dynamically selects kernels that PyInstaller's static analysis misses.
 from importlib.metadata import distribution
@@ -149,7 +159,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "PIL", "pytest", "IPython"],
+    # Load only the checked source files on disk, never a second copy in PYZ.
+    excludes=["tkinter", "matplotlib", "PIL", "pytest", "IPython", "groundtruth"],
     noarchive=False,
 )
 
@@ -179,14 +190,14 @@ if bundle_amgcl:
     a.binaries = [item for item in a.binaries if Path(item[0]).name.lower() != "vcomp140.dll"]
 
 pyz = PYZ(a.pure, a.zipped_data)
+resources = (a.binaries, a.zipfiles, a.datas)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
+    *(() if local_peec else resources),
     [],
+    exclude_binaries=local_peec,
     name="BLDC_PCB_Thermal_v1.0",
     debug=False,
     bootloader_ignore_signals=False,
@@ -195,3 +206,6 @@ exe = EXE(
     console=False,
     disable_windowed_traceback=False,
 )
+
+if local_peec:
+    COLLECT(exe, *resources, name="full", strip=False, upx=False)

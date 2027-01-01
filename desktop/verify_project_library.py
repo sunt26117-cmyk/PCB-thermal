@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import app_desktop, project_library as library
@@ -119,10 +119,15 @@ class ProjectLibrary(unittest.TestCase):
         data = dict(SAVE, project=dict(PROJECT, files=[dict(name='a.gtl', text='x'*2**20)]))
         first = self.call('save', **data)['item']
         self.assertLess(len(library.handle_request('list', b'{}')[1]), 2048)
-        with closing(sqlite3.connect(self.path)) as db:
-            db.execute("CREATE TRIGGER fail BEFORE UPDATE ON documents BEGIN SELECT RAISE(ABORT,'fault'); END;")
         changed = self.call('update', **key(first), notes='仅改备注')['item']
-        self.call('save', 500, **key(changed), **dict(SAVE, category='不会创建'))
+        change = library._change
+
+        def fail_document_update(db, *args):
+            db.execute("CREATE TEMP TRIGGER fail BEFORE UPDATE ON documents BEGIN SELECT RAISE(ABORT,'fault'); END;")
+            return change(db, *args)
+
+        with patch.object(library, '_change', fail_document_update):
+            self.call('save', 500, **key(changed), **dict(SAVE, category='不会创建'))
         self.assertEqual(self.call('list')['categories'], [SAVE['category']])
         self.assertEqual(self.call('get', id=first['id']), dict(item=changed, project=data['project']))
 
@@ -150,29 +155,85 @@ class ProjectLibrary(unittest.TestCase):
             self.assertEqual(db.execute('SELECT name FROM projects').fetchone()[0], SAVE['name'])
             self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 99)
 
-    def test_http_restart(self):
-        @contextmanager
-        def session():
-            with patch.object(app_desktop.secrets, 'token_urlsafe', return_value='test-session'):
-                server, port, runtime = app_desktop.start_server()
-            def post(op, obj, expected=200, **extra):
-                headers = {'X-Desktop-Token': 'test-session', 'X-Requested-With': 'BLDC-Thermal-Desktop',
-                           'Content-Type': 'application/json', **extra}
-                with closing(HTTPConnection('127.0.0.1', port, timeout=10)) as client:
-                    client.request('POST', '/api/projects/'+op, json.dumps(obj).encode(), headers)
-                    response = client.getresponse()
-                    self.assertEqual(response.status, expected)
-                    reply = json.loads(response.read())
-                    if expected != 200:
-                        self.assertTrue(reply['error'])
-                    return reply
-            try:
-                yield post
-                self.assertIsNone(runtime.worker)
-            finally:
-                server.shutdown()
+    def test_existing_foreign_or_damaged_database_is_never_initialized(self):
+        self.path.parent.mkdir(parents=True)
+        for schema in ('', 'CREATE TABLE other(id TEXT)',
+                       'CREATE TABLE projects(id,updatedAt); CREATE TABLE documents(id);'
+                       'CREATE TABLE categories(name); PRAGMA user_version=1',
+                       ';'.join(library.SCHEMA).replace('body BLOB NOT NULL', 'body TEXT') + '; PRAGMA user_version=2',
+                       ';'.join(library.SCHEMA) + '; PRAGMA user_version=2; CREATE TRIGGER unwanted '
+                       'AFTER INSERT ON projects BEGIN DELETE FROM documents; END'):
+            with self.subTest(schema=schema):
+                with closing(sqlite3.connect(self.path)) as db:
+                    db.executescript(schema)
+                before = self.path.read_bytes()
+                self.call('list', 400)
+                self.call('save', 400, **SAVE)
+                self.assertEqual(self.path.read_bytes(), before)
+                self.path.unlink()
 
-        with session() as post:
+    def test_switch_and_reopen_reject_replaced_database(self):
+        directory = self.path.parent.parent / '自选库'
+        directory.mkdir(parents=True)
+        location = library.LibraryLocation()
+        location.pick = lambda: str(directory)
+        location.run('chooseDirectory', {})
+        target = directory / self.path.name
+        target.unlink()
+        with closing(sqlite3.connect(target)) as db:
+            db.execute('CREATE TABLE other(id TEXT)')
+        before = target.read_bytes()
+        for active in (location, library.LibraryLocation()):
+            with self.assertRaises(library.LibraryError):
+                active.run('list', {})
+            self.assertEqual(before, target.read_bytes())
+        location.run('defaultDirectory', {})
+        settings = location.settings.read_bytes()
+        with self.assertRaises(library.LibraryError):
+            location.run('chooseDirectory', {})
+        self.assertEqual(location.path, self.path)
+        self.assertEqual(location.settings.read_bytes(), settings)
+        self.assertEqual(before, target.read_bytes())
+
+    def test_supported_legacy_schema_migrates(self):
+        self.path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            for sql in library.SCHEMA:
+                db.execute(sql.replace(', lastOpenedAt TEXT', '').replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+            db.execute('PRAGMA user_version=1')
+        self.assertEqual(self.call('list')['items'], [])
+        self.assertTrue(self.call('save', **SAVE)['item']['lastOpenedAt'])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+
+    @contextmanager
+    def session(self, picker=None):
+        with patch.object(app_desktop.secrets, 'token_urlsafe', return_value='test-session'):
+            server, port, runtime = app_desktop.start_server()
+        runtime.library.pick = picker
+
+        def post(op, obj, expected=200, **extra):
+            if op in library.OPS and op != 'list' and 'libraryToken' not in obj:
+                obj = dict(obj, libraryToken=runtime.library.token)
+            headers = {'X-Desktop-Token': 'test-session', 'X-Requested-With': 'BLDC-Thermal-Desktop',
+                       'Content-Type': 'application/json', **extra}
+            with closing(HTTPConnection('127.0.0.1', port, timeout=10)) as client:
+                client.request('POST', '/api/projects/'+op, json.dumps(obj).encode(), headers)
+                response = client.getresponse()
+                reply = json.loads(response.read())
+                self.assertEqual(response.status, expected, reply)
+                if expected != 200:
+                    self.assertTrue(reply['error'])
+                return reply
+
+        try:
+            yield post
+            self.assertIsNone(runtime.worker)
+        finally:
+            server.shutdown()
+
+    def test_http_restart(self):
+        with self.session() as post:
             post('list', {}, 403, **{'X-Desktop-Token': ''})
             post('save', SAVE, 403, **{'X-Requested-With': ''})
             post('list', {}, 403, Origin='https://example.invalid')
@@ -180,11 +241,90 @@ class ProjectLibrary(unittest.TestCase):
             post('list', {'oversized': 'x'*65536}, 413)
             self.assertFalse(self.path.exists())
             initial = post('save', SAVE)['item']
-        with session() as post:
+        with self.session() as post:
             self.assertEqual(post('list', {})['items'], [initial])
             self.assertEqual(post('get', {'id': initial['id']})['project'], PROJECT)
             post('trash', key(initial))
             post('save', {**key(initial), **SAVE}, 409)
+
+    def test_http_switch_library_and_restart(self):
+        folder = self.path.parent.parent / '自选工程库'
+        folder.mkdir(parents=True)
+        picker = Mock(return_value=str(folder))
+
+        with self.session(picker) as post:
+            original = post('save', SAVE)['item']
+            original_database = self.path.read_bytes()
+            self.assertEqual(post('chooseDirectory', {}), {'changed': True, 'location': str(folder)})
+            picker.assert_called_once_with()
+            catalogue = post('list', {})
+            self.assertEqual(catalogue['location'], str(folder))
+            self.assertEqual(catalogue['items'], [])
+            post('get', {'id': original['id']}, 404)
+            custom = post('save', dict(SAVE, name='自选磁盘工程'))['item']
+            self.assertEqual(self.path.read_bytes(), original_database)
+
+        with self.session() as post:
+            catalogue = post('list', {})
+            self.assertEqual(catalogue['location'], str(folder))
+            self.assertEqual(catalogue['items'], [custom])
+            self.assertEqual(post('get', {'id': custom['id']})['project'], PROJECT)
+            self.assertEqual(post('defaultDirectory', {}), {'changed': True, 'location': str(self.path.parent)})
+            self.assertEqual(post('list', {})['items'], [original])
+
+        with self.session(picker) as post:
+            self.assertEqual(post('list', {})['location'], str(self.path.parent))
+            post('chooseDirectory', {})
+            self.assertEqual(post('list', {})['items'], [custom])
+
+    def test_switch_rejects_stale_writes_to_identical_backup(self):
+        backup = self.path.parent.parent / '副本库'
+        backup.mkdir(parents=True)
+        with self.session(lambda: str(backup)) as post:
+            old = post('list', {})['libraryToken']
+            editable = post('save', SAVE)['item']
+            deleted = post('trash', key(post('save', SAVE)['item']))['item']
+            (backup / self.path.name).write_bytes(self.path.read_bytes())
+            post('chooseDirectory', {})
+            new = post('list', {})['libraryToken']
+            self.assertNotEqual(old, new)
+            for token in (old, None):
+                post('save', dict(SAVE, **key(editable), libraryToken=token), 409)
+                post('purge', dict(key(deleted), libraryToken=token), 409)
+            self.assertEqual(post('get', dict(id=editable['id'], libraryToken=new))['item'], editable)
+            self.assertEqual(post('get', dict(id=deleted['id'], libraryToken=new))['item'], deleted)
+
+    def test_http_reject_or_cancel_library_switch(self):
+        base = self.path.parent.parent
+        folder = base / '有效目录'
+        folder.mkdir(parents=True)
+        unrelated = base / '其他数据'
+        unrelated.mkdir()
+        unrelated_database = unrelated / self.path.name
+        with closing(sqlite3.connect(unrelated_database)) as db:
+            db.execute('CREATE TABLE unrelated (id INTEGER PRIMARY KEY)')
+        unrelated_contents = unrelated_database.read_bytes()
+        settings = self.path.with_name('library-location.json')
+        picker = Mock(side_effect=[str(folder), None, 'relative-folder', str(base / '缺失目录'), str(unrelated)])
+
+        with self.session(picker) as post:
+            for op in ('chooseDirectory', 'defaultDirectory'):
+                post(op, {'folder': str(folder)}, 400)
+            picker.assert_not_called()
+            self.assertFalse(settings.exists())
+            post('chooseDirectory', {})
+            saved_settings = settings.read_bytes()
+            self.assertEqual(post('chooseDirectory', {}), {'changed': False})
+            for _ in range(3):
+                post('chooseDirectory', {}, 400)
+            self.assertEqual(post('list', {})['location'], str(folder))
+            self.assertEqual(settings.read_bytes(), saved_settings)
+            self.assertEqual(unrelated_database.read_bytes(), unrelated_contents)
+            self.assertFalse((base / '缺失目录').exists())
+
+        with self.session() as post:
+            post('chooseDirectory', {}, 400)
+            self.assertEqual(post('list', {})['location'], str(folder))
 
 
 if __name__ == '__main__':

@@ -89,11 +89,13 @@ class HybridHeat(unittest.TestCase):
         net = build_heat(**kwargs, vias=[(5., 4., .6)])
         reference = build_heat(**kwargs)
         np.testing.assert_allclose(net.fill @ net.op.areas, [p.area for p in copper], atol=1.e-7)
-        np.testing.assert_allclose(net.C, reference.C)
         difference = net.K-reference.K
         n = len(net.mesh.xy)
         blocks = (difference @ np.repeat(np.eye(4), n, axis=0)).reshape(4, n, 4).sum(axis=1)
         annulus = np.pi*(.3**2 - .275**2)*1.e-6
+        slab = np.array([.1684, .6316, .6316, .1684])*1.e-3
+        np.testing.assert_allclose((net.C-reference.C).sum(axis=1), annulus*8960*385*slab,
+                                   atol=1.e-17, rtol=1.e-12)
         # The insulated third layer is bypassed by the continuous barrel.
         lengths = np.array([.1968+.02625, .9964+.0175+.1968+.02625])*1.e-3
         g1, g2 = 385*annulus/lengths
@@ -101,6 +103,8 @@ class HybridHeat(unittest.TestCase):
                     [0., 0., 0., 0.], [0., -g2, 0., g2]]
         np.testing.assert_allclose(blocks, expected, atol=1.e-12)
         rim = s.dwithin(hole.boundary, s.points(net.mesh.xy), 1.e-8)
+        # The legacy rim contact trace is sampled 1.e-9 mm outside the hole.
+        np.testing.assert_allclose(net.C[:, ~rim], reference.C[:, ~rim], atol=2.e-12, rtol=0.)
         self.assertTrue(rim.any() and np.isnan(net.cut_C[:, rim]).all())
         q = np.zeros(net.fill.shape)
         q[0] = net.op.areas/board.area

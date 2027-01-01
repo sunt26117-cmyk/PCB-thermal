@@ -22,6 +22,123 @@ from . import copper, geometry
 from .geometry import axis_segments_blocked_by_rings, points_in_rings
 
 
+def _foil_primitive(op):
+    """Reuse the normal artwork operation order, including local macro erasures."""
+    from signal_integrity.geometry_artwork import primitive, QUADRANTS
+    from shapely.affinity import rotate, translate
+    kind, _, args = op
+    if kind != 'flash' or args[0].kind != 'M':
+        return primitive(op)
+    ap, x, y = args
+    aperture = Polygon()
+    for part in ap.macro:
+        shape, *p = part['vector']
+        if shape == 'disk':
+            cx, cy, r = p
+            g = shapely.Point(cx, cy).buffer(r, quad_segs=QUADRANTS)
+        elif shape == 'box':
+            cx, cy, w, h, angle = p
+            g = rotate(shapely_box(cx-w, cy-h, cx+w, cy+h), angle, (cx, cy))
+        elif shape == 'outline':
+            pts, angle = p
+            g = rotate(Polygon(pts), angle, (0., 0.))
+        elif shape == 'regular':
+            cx, cy, r, n, angle = p
+            a = np.arange(n)*(math.tau/n) + math.radians(angle)
+            g = Polygon(np.column_stack((cx+r*np.cos(a), cy+r*np.sin(a))))
+        else:
+            cx, cy, outer, inner, gap, angle = p
+            center = shapely.Point(cx, cy)
+            g = center.buffer(outer, quad_segs=QUADRANTS) - center.buffer(inner, quad_segs=QUADRANTS)
+            if gap > 0:
+                cross = (shapely_box(cx-gap, cy-outer, cx+gap, cy+outer) |
+                         shapely_box(cx-outer, cy-gap, cx+outer, cy+gap))
+                g = g - rotate(cross, angle, (cx, cy))
+        aperture = aperture.union(g) if part['exposure'] else aperture.difference(g)
+    return translate(aperture, x, y)
+
+
+def cut_reentrant_gaps(metal, x, y, foil, blocked_x, blocked_y, *, unresolved=None, cuts=None):
+    """Cut local clearances of the final copper geometry, in board mm.
+
+    A U-shaped conductor is a single island even when its two legs must not
+    share a face. Intersect its rings with the pixel-centre scan lines. Sorted
+    crossings alternate entry/exit (including holes); the intervals from an
+    exit to the next entry are gaps. Work scales with boundary crossings, not
+    the number of pairs of interior pixels. Pair all rings in artwork order
+    after dark and clear operations have been combined.
+    """
+    rings, owner = shapely.get_rings(shapely.get_parts(metal), return_index=True)
+    xy, ring = shapely.get_coordinates(rings, return_index=True)
+    removed = 0
+    for axis, (along, across, mask, blocked) in enumerate((
+            (x, y, foil, blocked_x), (y, x, foil.T, blocked_y.T))):
+        if len(along) < 2:
+            continue
+        # Exclude the artificial joins between closed rings. Half-open
+        # intervals count a shared vertex exactly once at a crossing.
+        a, b = xy[:-1, 1-axis], xy[1:, 1-axis]
+        lo = np.searchsorted(across, np.minimum(a, b))
+        hi = np.searchsorted(across, np.maximum(a, b))
+        edges = np.flatnonzero((ring[1:] == ring[:-1]) & (hi > lo))
+        if not edges.size:
+            continue
+        # Bound temporary arrays by splitting only between complete scanlines.
+        spans = np.bincount(lo[edges], minlength=len(across)+1)
+        spans -= np.bincount(hi[edges], minlength=len(spans))
+        cumulative = np.cumsum(np.cumsum(spans[:-1]))
+        start = 0
+        pitch = along[1] - along[0]
+        while start < len(across):
+            target = (cumulative[start-1] if start else 0) + 262144
+            stop = int(np.searchsorted(cumulative, target, side='right'))
+            if stop == start:
+                raise ValueError('单行铜图边界交点过多，请简化铜图后再计算')
+            use = edges[(hi[edges] > start) & (lo[edges] < stop)]
+            end = np.minimum(hi[use], stop)
+            counts = end - np.maximum(lo[use], start)
+            start = stop
+            idx = np.repeat(use, counts)
+            row = np.arange(idx.size) + np.repeat(end - counts.cumsum(), counts)
+            fraction = (across[row] - a[idx]) / (b[idx] - a[idx])
+            pos = xy[idx, axis] + fraction * (xy[idx+1, axis] - xy[idx, axis])
+            order = np.lexsort((pos, row))
+            left, right = order[1:-1:2], order[2::2]
+            gap = pos[right] - pos[left]
+            valid = (row[left] == row[right]) & (gap > pitch*1e-10)
+            left, right = left[valid], right[valid]
+            mid = (pos[left]+pos[right])*.5
+            col = np.searchsorted(along, mid) - 1
+            inside = (col >= 0) & (col < len(along)-1)
+            left, right, c = left[inside], right[inside], col[inside]
+            r = row[left]
+            hit = mask[r,c] & mask[r,c+1] & ~blocked[r,c]
+            if unresolved is not None:
+                # Keep the existing power-block / weak-signal warning contract
+                # for distinct islands already flagged as unresolved.
+                flags = unresolved.T if axis else unresolved
+                different = owner[ring[idx[left]]] != owner[ring[idx[right]]]
+                hit &= ~(different & (flags[r,c] | flags[r,c+1]))
+            if not hit.any():
+                continue
+            r, c = r[hit], c[hit]
+            flat = np.unique(r * blocked.shape[1] + c)
+            blocked[r, c] = True
+            removed += flat.size
+            if cuts is not None:
+                inherited = cuts[axis+1].T if axis else cuts[axis+1]
+                inherited[r,c] = True
+                # A grey centre inside a slit must not bridge the step where
+                # an oblique barrier changes columns. Preserve raw coverage.
+                for cell in (c, c+1):
+                    outside = ((along[cell] >= pos[left[hit]]) &
+                               (along[cell] <= pos[right[hit]]))
+                    rr, cc = r[outside], cell[outside]
+                    mask[rr,cc] = False
+                    (cuts[0].T if axis else cuts[0])[rr,cc] = True
+    return removed
+
+
 def _label_plane(foil, blocked_x, blocked_y, output):
     """Subdivide a blocked-edge plane without materializing a pixel graph.
 
@@ -454,7 +571,7 @@ class RasterTopology:
         source = copper.CopperSource.of(problem)
         return cls(problem, artwork=artwork) if source is not None else None
 
-    def __init__(self, problem, artwork=None, *, inherited=None):
+    def __init__(self, problem, artwork=None, *, inherited=None, vector_copper=None):
         artwork = artwork or {}
         source = copper.CopperSource.of(problem)
         if source is None:
@@ -521,6 +638,23 @@ class RasterTopology:
                     dst[k] = src[k].repeat(scale, axis=0).repeat(scale, axis=1)
                 self.foil[k] &= ~self.cut_pixels[k]
             self._apply_bridge_rules(artwork, rings_mm, sampled=sampled)
+        if vector_copper is not None and self.has_vector:
+            from shapely.affinity import translate
+            from signal_integrity.geometry_artwork import islands
+            bounds = artwork['board_box_mm']
+            for k, layer in enumerate(artwork['gerber_layers']):
+                if not self.foil[k].any():
+                    continue
+                try:
+                    parts = islands(layer, shapely_box(*bounds), Polygon(), draw=_foil_primitive)
+                except (ValueError, shapely.errors.GEOSException) as exc:
+                    raise ValueError(f'第 {k+1} 层无法核实铜皮间隙，请将特殊光圈转为标准区域轮廓') from exc
+                metal = translate(shapely.MultiPolygon(parts), -bounds[0], -bounds[1])
+                vector_copper[k] = metal
+                self.spurious_connections_removed += cut_reentrant_gaps(
+                    metal, self.x, self.y, self.foil[k], self.blocked_x[k], self.blocked_y[k],
+                    unresolved=self.unresolved_mask[k],
+                    cuts=(self.cut_pixels[k], self.cut_blocked_x[k], self.cut_blocked_y[k]))
         self.labels = self._labels_from_foil(self.foil)
         self.has_vector = bool(artwork.get('gerber_layers') and artwork.get('board_box_mm') is not None and
                                len(artwork.get('gerber_layers')) == board.layers)

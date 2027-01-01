@@ -99,10 +99,16 @@ def _sides(mesh):
             (cell[outer], side[outer], mesh.xy[a[outer]], mesh.xy[b[outer]]))
 
 
-def _rims(case, outer):
-    """Match entire mesh sides to the actual drill chords, including compact rims."""
+def _rims(case, outer, mesh=None):
+    """Match boundary ownership on the CAD chords before measuring physical arcs."""
     cell, side, a, b = outer
+    curves = getattr(mesh, 'curves', None)
+    specs = getattr(case, 'curved_rims', None) or {}
+    foil = getattr(curves, 'foil', None)
+    bore_count = 0 if curves is None else (len(curves.cell) if foil is None
+                                           else np.count_nonzero(~foil))
     if not len(case.vias):
+        require(not specs and not bore_count, '曲面边界缺少对应的镀孔')
         return (np.empty(0, int), cell[:0], side[:0], np.empty(0), np.empty(0))
     holes = [ring for p in s.get_parts(case.domain) for ring in p.interiors]
     centers = np.asarray(case.vias)[:, :2]
@@ -111,8 +117,11 @@ def _rims(case, outer):
             '镀孔与混合网格内孔未能一一匹配')
     rims = np.asarray(holes)[j[np.argsort(i)]]
     bounds = s.bounds(rims)
-    require(np.max(abs((bounds[:, :2]+bounds[:, 2:])*.5-centers)) <= 1.e-7
-            and np.allclose(bounds[:, 2:]-bounds[:, :2], np.asarray(case.vias)[:, 2:], rtol=.05),
+    curved = np.array([tuple(c) in specs for c in centers], bool)
+    diameter = np.asarray(case.vias)[:, 2]
+    require(curved.sum() == len(specs), '曲面边界缺少对应的镀孔')
+    require(np.all(abs(((bounds[:, :2]+bounds[:, 2:])*.5-centers)[~curved]) <= 1.e-7)
+            and np.allclose((bounds[:, 2:]-bounds[:, :2])[~curved], diameter[~curved, None], rtol=.05),
             '孔壁轮廓与钻孔位置或直径不符')
     # GEOS may have rounded an endpoint by half the mesh precision grid.
     edge, via = s.STRtree(rims).query(s.points((a+b)*.5), predicate='dwithin', distance=2.e-8)
@@ -123,7 +132,43 @@ def _rims(case, outer):
             and np.all(s.dwithin(rims[via], s.points(b[edge]), 2.e-8))
             and np.allclose(np.bincount(via, length, minlength=len(rims)), perimeter,
                             rtol=1.e-6, atol=2.e-8), '混合电网未完整解析镀孔边界')
-    return via, cell[edge], side[edge], length, perimeter
+    rim, local = cell[edge], side[edge]
+    if curved.any() or bore_count:
+        # Match each tagged *side*, not just its triangle. A triangle at a
+        # cut can also touch another boundary. Preserve the CAD ownership.
+        selected = curved[via]
+        arcs = np.flatnonzero(selected)
+        require(curves is not None and len(arcs) == bore_count and len(arcs) > 0,
+                '曲面镀孔缺少完整的单元边界')
+        radii, counts = np.asarray([specs[tuple(c)] for c in centers[curved]]).T
+        require(np.allclose(2*radii, diameter[curved], rtol=0, atol=2.e-8) and
+                np.array_equal(np.bincount(via[arcs], minlength=len(rims))[curved], counts),
+                '曲面镀孔直径或单元边数不符')
+        tag = 4*curves.cell + curves.side
+        order = np.argsort(tag)
+        keys = 4*rim[arcs]+local[arcs]
+        index = np.searchsorted(tag[order], keys)
+        require(np.all(index < len(tag)) and np.array_equal(tag[order[index]], keys),
+                '曲面镀孔与电网格边归属不一致')
+        ii, vv = edge[arcs], via[arcs]
+        u, w = a[ii]-centers[vv], b[ii]-centers[vv]
+        radius = diameter[vv]/2.
+        # Exterior sides of a CCW conductor element traverse an inner rim
+        # clockwise. Independent angle checks catch swapped arc metadata.
+        theta = np.arctan2(u[:, 1]*w[:, 0]-u[:, 0]*w[:, 1], np.sum(u*w, axis=1))
+        tags = order[index]
+        require(foil is None or not foil[tags].any(), '铜边不可替代孔壁')
+        arc_length = curves.length[tags]
+        require(np.allclose(curves.center[tags], centers[vv], atol=2.e-8, rtol=0)
+                and np.allclose(np.linalg.norm(u, axis=1), radius, atol=2.e-8, rtol=0)
+                and np.allclose(np.linalg.norm(w, axis=1), radius, atol=2.e-8, rtol=0)
+                and np.all(theta > 0) and np.allclose(arc_length, theta*radius, rtol=1.e-7, atol=2.e-8),
+                '曲面镀孔半径或接触弧长不符')
+        length[arcs] = arc_length
+        perimeter[curved] = np.pi*diameter[curved]
+        require(np.allclose(np.bincount(via, length, minlength=len(rims))[curved],
+                            perimeter[curved], rtol=1.e-7, atol=2.e-8), '曲面镀孔周长未闭合')
+    return via, rim, local, length, perimeter
 
 
 class _Layout:
@@ -133,8 +178,12 @@ class _Layout:
         self.case, self.heat = case, heat
         mesh = heat.integration_mesh
         self.xy = heat.op.mean @ mesh.xy
+        self.cad_areas = heat.op.areas
+        if getattr(mesh, 'curves', None) is not None:
+            from adaptive.hybrid_bores import chord_areas
+            self.cad_areas = chord_areas(mesh, heat.op.areas)
         self.edges, outer = _sides(mesh)
-        self.rims = _rims(case, outer)
+        self.rims = _rims(case, outer, mesh)
         self.indices = list(getattr(case, 'via_indices', range(len(case.vias))))
         require(len(self.indices) == len(case.vias) == len(set(self.indices)), '过孔序号不唯一')
         via, rim, _, _, _ = self.rims
@@ -178,7 +227,7 @@ class _Layout:
         cells = np.flatnonzero(self.heat.fill[k] & s.contains_xy(pad, *self.xy.T))
         region = pad.intersection(self.case.copper[k]).intersection(self.case.domain)
         _connected(region.area > 0., '选区未命中有效铜面，请检查层号及坐标')
-        require(len(cells) and abs(self.heat.op.areas[cells].sum()-region.area) < 2.e-8*region.length + 1.e-14,
+        require(len(cells) and abs(self.cad_areas[cells].sum()-region.area) < 2.e-8*region.length + 1.e-14,
                 '混合网格未沿电极轮廓剖分')
         ids = np.unique(self.labels[k, cells])
         _connected(len(ids) == 1, '选区跨越多个电气网络，请缩小区域')
@@ -221,7 +270,12 @@ class _Layout:
         n, nodes = sp.csgraph.connected_components(graph, directed=False)
         rep = np.empty(n, int)
         rep[nodes] = np.arange(len(nodes))
-        mesh = Mesh(source.xy[vertices[rep]], nodes[:3*nt].reshape(-1, 3), nodes[3*nt:].reshape(-1, 4))
+        options = {}
+        if getattr(source, 'curves', None) is not None:
+            from adaptive.hybrid_bores import subset_curves
+            options['curves'] = subset_curves(source, cell[:nt])
+        mesh = Mesh(source.xy[vertices[rep]], nodes[:3*nt].reshape(-1, 3), nodes[3*nt:].reshape(-1, 4),
+                    **options)
         return mesh, np.repeat(layer, size)[rep], local, layer, cell
 
 
@@ -854,11 +908,21 @@ class MixedDC:
     def mesh_geometry(self):
         """The same zero-based foil numbering before and after the solve."""
         offsets = np.cumsum([0, *(m.n for m in self.members[:-1])])
+        curved_edges = {}
+        tri_offset = 0
+        for member in self.members:
+            if getattr(member.mesh, 'curves', None) is not None:
+                from adaptive.hybrid_bores import curve_payload
+                for name, rows in curve_payload(member.mesh).items():
+                    curved_edges.setdefault(name, []).extend(
+                        [tri_offset+cell, side, x, y] for cell, side, x, y in rows)
+            tri_offset += len(member.mesh.tri)
         def elements(key):
             return np.vstack([getattr(m.mesh, key)+start for m, start in zip(self.members, offsets)]).tolist()
         return dict(xy=np.vstack([m.mesh.xy for m in self.members]).tolist(),
                     tri=elements('tri'), quad=elements('quad'),
-                    layer=np.concatenate([m.layer for m in self.members]).tolist())
+                    layer=np.concatenate([m.layer for m in self.members]).tolist(),
+                    **curved_edges)
 
     def view(self):
         """Node layer and network IDs are zero-based. Via currents run top to bottom."""
@@ -931,9 +995,62 @@ def _samples(n, triangle):
             yield np.column_stack(((1-u)*(1-v), u*(1-v), u*v, (1-u)*v))
 
 
+def _curved_sample(net, ids, basis):
+    """Map bounded batches into physical copper and recover its sheet field."""
+    from adaptive.hybrid_bores import curved_forward
+    nodes = net.mesh.tri[ids]
+    point, grad, det = curved_forward(net.mesh, np.repeat(ids, len(basis)),
+                                      np.tile(basis, (len(ids), 1)))
+    voltage = net.voltage[nodes]
+    dv = voltage-voltage[:, :1]
+    grad = grad.reshape(len(ids), len(basis), 3, 2)
+    current = np.einsum('ev,epvd->epd', dv, grad) * (-.001/net.foil_rho[ids, None, None])
+    measure = det.reshape(len(ids), len(basis))
+    magnitude2 = np.einsum('epd,epd->ep', current, current)
+    return point.reshape(len(ids), len(basis), 2), current, measure, magnitude2
+
+
+def _raster_curved(net, accum, origin, pitch, nx, ny, ids, n, electrode):
+    # Normalize area and |J|² separately to the accepted element area and
+    # Joule integral. The barrel load on a contacting cell is area-distributed.
+    points = n*n
+    batch = max(1, 65536//points)
+    for off in range(0, len(ids), batch):
+        cells = ids[off:off+batch]
+        nodes = net.mesh.tri[cells]
+        if points > 65536:
+            area_sum = np.zeros((len(cells), 1))
+            loss_sum = np.zeros_like(area_sum)
+            for basis in _samples(n, True):
+                _, _, measure, magnitude2 = _curved_sample(net, cells, basis)
+                area_sum += measure.sum(axis=1, keepdims=True)
+                loss_sum += (measure*magnitude2).sum(axis=1, keepdims=True)
+        for basis in _samples(n, True):
+            xy, current, measure, magnitude2 = _curved_sample(net, cells, basis)
+            loss = measure*magnitude2
+            if points <= 65536:
+                area_sum = measure.sum(axis=1, keepdims=True)
+                loss_sum = loss.sum(axis=1, keepdims=True)
+            fraction = measure/area_sum
+            area = net.op.areas[cells, None]*fraction
+            loss_fraction = np.divide(loss, loss_sum, out=fraction.copy(), where=loss_sum > 0)
+            foil = net.foil_loss[cells, None]
+            watts = foil*loss_fraction + (net.power[cells, None]-foil)*fraction
+            ix, iy = np.floor((xy-origin)/pitch).astype(int).transpose(2, 0, 1)
+            pixels = (net.layer[nodes[:, :1]]*ny + iy.clip(0, ny-1))*nx + ix.clip(0, nx-1)
+            drop = (net.source_V-net.voltage[nodes] @ basis.T)*1000
+            for channel, values in zip(accum, (area, area*np.sqrt(magnitude2), area*drop, watts)):
+                np.add.at(channel, pixels, values)
+            if electrode is not None:
+                np.add.at(accum[4], pixels, area*current[:, :, 0])
+                np.add.at(accum[5], pixels, area*current[:, :, 1])
+                np.add.at(accum[6], pixels, electrode[nodes].any(axis=1)[:, None])
+
+
 def _raster(net, accum, origin, pitch, nx, ny):
-    """Deposit equal-area samples per element. Even subpixel cells retain their watts."""
+    """Deposit physical samples per element. Even subpixel cells retain their watts."""
     start = 0
+    electrode = None
     if len(accum) > 4:
         from adaptive.current_sections import _flow
         electrode = np.isin(net.groups[:net.n], net.terminals)
@@ -944,8 +1061,20 @@ def _raster(net, accum, origin, pitch, nx, ny):
         # reference coordinates is area preserving for P1 and rectangular Q1.
         extent = np.ptp(net.mesh.xy[part], axis=1)
         counts = np.maximum(1, np.ceil(extent.max(axis=1)/pitch-1.e-7).astype(int))
+        curves = getattr(net.mesh, 'curves', None)
+        curved = None
+        if part.shape[1] == 3 and curves is not None:
+            curved = np.zeros(len(part), bool)
+            curved[curves.cell] = True
         for n in np.unique(counts):
             ij = np.flatnonzero(counts == n)
+            if curved is not None:
+                arcs = curved[ij]
+                if arcs.any():
+                    _raster_curved(net, accum, origin, pitch, nx, ny, ij[arcs], n, electrode)
+                ij = ij[~arcs]
+                if not len(ij):
+                    continue
             for weights in _samples(n, part.shape[1] == 3):
                 batch = 65536//len(weights)
                 for off in range(0, len(ij), batch):

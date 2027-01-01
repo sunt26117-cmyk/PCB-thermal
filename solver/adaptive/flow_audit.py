@@ -53,7 +53,7 @@ def relaxed_vias(case, pitch, preset, cfg, protected):
     return eligible
 
 
-def measure(system, theta):
+def measure(system, theta, *, sink_rise=0.):
     """Signed top-to-bottom and absolute strip exchange on each physical cut.
 
     A strip bypassing non-contact layers crosses every intervening cut without
@@ -83,5 +83,7 @@ def measure(system, theta):
     top = [dict(via_index=int(ids[i]), upper_layer=int(exchange[:,i].argmax())+1,
                 max_absolute_W=float(maximum[i])) for i in np.argsort(-maximum, kind='stable')[:10]
            if maximum[i] > 0.]
-    pads = float(heat.pad_g[0] @ t[0] + heat.pad_g[1] @ t[-1])
+    # The same TIM goes to ambient on an open board and to the inner
+    # shell on an enclosed board. Keep signed backflow if the wall is hotter.
+    pads = float(heat.pad_g[0] @ t[0] + heat.pad_g[1] @ t[-1] - sink_rise*heat.pad_g.sum())
     return dict(sections=sections, vias=vias, top_vias=top, pad_W=pads)

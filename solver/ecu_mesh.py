@@ -194,6 +194,62 @@ def rotated_areas(start, stop, axes, row, corner, delta):
     return area
 
 
+class MixedContacts:
+    """One-shot sparse integration of PCB element x TIM x wall tile areas."""
+    def __init__(self, heat):
+        from adaptive.hybrid_mesh import element_geometry
+        from adaptive.mixed_backend import _budget
+        import shapely
+        self.mean = heat.mean
+        _budget('step_contact_index', 1024*self.mean.shape[0])
+        self.tree = shapely.STRtree(element_geometry(heat.integration_mesh))
+
+    def project(self, rect, plate, axes):
+        import shapely
+        from scipy import sparse
+        from adaptive.mixed_backend import _budget
+        x, y, w, h = rect
+        low = np.array([[x-w/2, y-h/2]])
+        high = low + [w, h]
+        # Enumerate just the tiles under this pad, including oblique cases.
+        _, ids, reference = intersect(low, high, np.array([w*h]), rect, plate, axes)
+        origin, delta, shape = plate
+        corner = origin + np.column_stack((ids % shape[0], ids // shape[0])) * delta
+        vertices = corner[:, None] + np.array([[0,0],[1,0],[1,1],[0,1]])*delta
+        if axes is not None:
+            vertices = vertices @ axes.T
+        tiles = shapely.intersection(shapely.polygons(vertices), shapely.box(*low[0], *high[0]))
+        # Limit candidate pairs before the GEOS tree allocates its result.
+        count = 0
+        pairs = []
+        batch_size = max(1, 2000000 // self.mean.shape[0])
+        for first in range(0, len(tiles), batch_size):
+            pair = self.tree.query(tiles[first:first+batch_size])
+            count += pair.shape[1]
+            require(count <= 2000000, '板壳混合网格接触映射过大')
+            pair[0] += first
+            pairs.append(pair)
+        require(count > 0, '导热垫未接触板面')
+        _budget('step_contact', 256*count + 32*sum(self.mean.shape))
+        rows, elems = np.concatenate(pairs, axis=1)
+        del pairs
+        area = np.empty(len(rows))
+        for start in range(0, len(rows), 32768):
+            batch = slice(start, start+32768)
+            pieces = shapely.intersection(tiles[rows[batch]], self.tree.geometries[elems[batch]])
+            area[batch] = shapely.area(pieces)
+        # Same P1/Q1 lumping (including sliver constraints) as the pad
+        # diagonal being replaced. Never normalize a missing piece of board.
+        overlap = sparse.csr_matrix((area, (rows, elems)), shape=(len(ids), self.mean.shape[0]))
+        overlap.eliminate_zeros()
+        projected = (overlap @ self.mean).tocoo()
+        require(np.all(projected.data >= 0.) and
+                np.allclose(np.bincount(projected.row, projected.data, minlength=len(ids)),
+                            reference, rtol=1.e-9, atol=1.e-9),
+                '导热垫跨越板外或孔槽，板壳投影面积不守恒')
+        return projected.col, ids[projected.row], projected.data
+
+
 def intersect(lo, hi, areas, rect, plate, axes=None):
     """Exact board cell × pad × equivalent wall tile intersections in mm².
 

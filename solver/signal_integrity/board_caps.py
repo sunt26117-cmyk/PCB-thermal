@@ -184,7 +184,8 @@ def _matrix(mesh,gaps,thickness,er,count):
     _guard('si_field_matrix',total*730+(32<<20))
     marks = np.full((len(dz)+1,n),-1,np.int32)
     marks[sheets] = planes
-    marks[sheets[0]:sheets[-1]+1,via>=0] = via[via>=0]
+    # On single-sided boards the through-wall reaches the bare rear face.
+    marks[sheets[0]:end+1,via>=0] = via[via>=0]
     free = marks<0
     m = int(free.sum())
     marks[~free] += m

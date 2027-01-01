@@ -59,11 +59,25 @@ test('completed board diagnostics use phase totals and measured threads without 
   assert.equal(report.detail[2], '瞬态主步 CG 累计 5892 次，最大残差 2.00e-12 W');
   assert.match(report.detail[3], /31.12 s.*350 次/);
   assert.match(report.detail[4], /主步 CPU 线性求解 152.30 s/);
+  assert.match(report.detail[5], /混合网格回退原因 金属化槽壁/);
   assert.doesNotMatch(JSON.stringify(report), /准备中|SuperLU|328 次|183.42 s/);
   assert.equal((report.detail.join().match(/AMGCL 28 次/g) || []).length, 1);
   // No aliasing between a completed report and a subsequent run.
   transient.cg_iterations = 22;
   assert.match(report.detail[2], /5892 次/);
+});
+
+test('completed pure thermal fallback uses the reported solver of the accepted mesh', () => {
+  const adaptive_mesh = {mode:'quadtree', solver:'direct'};
+  const mixed_mesh = {active:false, reason:'混合网格校验失败'};
+  const quad = completedSolverReport({adaptive_mesh, mixed_mesh,
+    window_decision:{reason:'整板四叉树通过检查'}})!;
+  assert.equal(quad.backend, '整板四叉树 · CPU · 直接法');
+  assert.deepEqual(quad.detail, ['混合网格回退原因 混合网格校验失败', '整板四叉树通过检查']);
+  const fine = completedSolverReport({adaptive_mesh:{mode:'full_fine'}, mixed_mesh,
+    window_decision:{reason:'四叉树加密过密'}})!;
+  assert.equal(fine.backend, '整板规则细网格 · CPU 稀疏直接法');
+  assert.match(fine.detail.join(' · '), /混合网格校验失败.*四叉树加密过密/);
 });
 
 test('mixed board diagnostics report heat and electrical methods without a quadtree label', () => {
@@ -102,6 +116,8 @@ test('copper defect corrections are separate from accepted heat solves', () => {
   assert.match(details(thermal)[1], /冻结分解复用 25 次.*残差修正 44 次.*放弃复用 1 次/);
   assert.equal(details({...thermal,frozen_reuses:0,frozen_corrections:0,frozen_rejections:0}).length,1);
   assert.equal(details({...thermal,frozen_rejections:undefined}).length,1);
+  assert.match(details({...thermal,direct_budget_reason:'预计 2.5 GB，预算 2 GB',pardiso_peak_bytes:440814592})[0],
+    /预算 2 GB.*符号分析.*0.441 GB/);
 });
 
 test('direct, GPU and older solver snapshots do not acquire unmeasured transient work', () => {
@@ -246,6 +262,8 @@ test('smart auto plan is checked at runtime, keeps CPU-only modes and never requ
   const probe = { ...quadtree, auto_plan:{ routes:['amgcl','cudss','cpu_cg'], threads:8 } };
   assert.equal(recommendSolver(project(), probe, caps).title, '多核 CPU 8 线程 → GPU · cuDSS → 常规 CPU 迭代');
   assert.equal(solverRouteLabel({ routes:['toString', '<br>', 'schur'], threads:99 }), '外壳 Schur');
+  assert.equal(solverRouteLabel({ routes:['diagonal_omp', 'cpu_cg'], threads:8 }),
+    '前置稳态 Jacobi 8 线程 → 常规 CPU 迭代');
 });
 
 test('automatic smart pulse enables opted-in net coarsening on CPU without activating unavailable options', () => {
@@ -1075,6 +1093,47 @@ test('pulse results distinguish steady reference samples from actual main-step k
   assert.doesNotMatch(old, /主瞬态.*4 线程/);
   assert.match(label({...reference, fallback:'cpu_thread_limit'}), /主瞬态.*回退常规 CPU.*线程不足/);
   assert.match(label({...pulse,main_min_observed_threads:1,main_amg_threads:1}), /主瞬态.*最低 1 线程.*AMGCL 1 线程/);
+});
+
+test('low-memory pulse reference and main step report their own verified solves and teams', () => {
+  const native_amg = { threads:8, calls:0, steady_calls:0, schur_border:3, memory_pauses:1,
+    fallback:'enclosure Schur host budget', fallback_code:'memory_budget',
+    pre_steady_diagonal_calls:5, pre_steady_diagonal_samples:4, pre_steady_diagonal_threads:4,
+    steady_team_samples:4, steady_min_observed_threads:4, diagonal_calls:7, diagonal_active:true,
+    main_team_samples:7, main_min_observed_threads:2, main_diagonal_threads:2 };
+  const acceleration = { requested:'gpu', actual:'cpu', cpu_calls:12, fallback:'bordered_matrix' };
+  const transient = { native_amg, acceleration };
+  const result = { electrical:{ thermal_mesh:'quadtree', performance:{trials:[transient]},
+    cg_preconditioner:{method:'diagonal_omp', threads:4, fallback:'budget'} }, nonlinear_log:{transient} };
+  const report = completedSolverReport(result)!;
+  assert.match(report.backend, /CPU.*带边界扩展矩阵/);
+  assert.match(report.detail[0], /稳态参考 低内存 Jacobi PCG 5 次（线程采样 4 次，请求 8 线程，最低 4 线程）/);
+  assert.match(report.detail[0], /主瞬态.*最低 2 线程.*低内存 Jacobi PCG（2 线程） 7 次/);
+  assert.doesNotMatch(report.detail[0], /12 次|回退常规 CPU|主瞬态.*4 线程/);
+
+  const only = {...native_amg, diagonal_calls:0, diagonal_active:false, main_team_samples:0};
+  assert.equal(adaptiveResultSolver(result.electrical, transient), report.detail[0]);
+  const noMain = adaptiveResultSolver({cg_preconditioner:result.electrical.cg_preconditioner}, {native_amg:only});
+  assert.match(noMain, /稳态参考 低内存 Jacobi PCG 5 次.*主瞬态.*未测到线程样本.*回退常规 CPU/);
+  assert.equal(noMain.match(/Jacobi PCG/g)?.length, 1);
+  assert.doesNotMatch(noMain, /主瞬态.*4 线程/);
+});
+
+test('a recovered reference cannot lend its AMGCL threads to low-memory PCG', () => {
+  const run = { threads:8, calls:7, steady_calls:2, steady_team_samples:5, steady_min_observed_threads:2,
+    pre_steady_diagonal_calls:4, pre_steady_diagonal_samples:3, pre_steady_diagonal_threads:4,
+    main_team_samples:5, main_min_observed_threads:8, main_amg_threads:8 };
+  const label = actualAmgRoute([run]);
+  assert.match(label, /稳态参考.*线程采样 5 次.*最低 2 线程.*AMGCL 2 次.*低内存 Jacobi PCG 4 次（线程采样 3 次.*最低 4 线程/);
+  assert.match(label, /主瞬态.*AMGCL 8 线程.*5 次/);
+  for (const pre_steady_diagonal_samples of [0, undefined, -1, 5]) {
+    const output = actualAmgRoute([{...run, pre_steady_diagonal_samples}]);
+    assert.match(output, /Jacobi PCG 4 次（未/);
+    assert.doesNotMatch(output, /Jacobi PCG.*4 线程/);
+  }
+  for (const pre_steady_diagonal_calls of [undefined, 0, -1, 0.5, '3']) {
+    assert.doesNotMatch(actualAmgRoute([{...run, pre_steady_diagonal_calls}]), /Jacobi PCG/);
+  }
 });
 
 test('automatic direct and native thread limits report known causes without echoing project text', () => {

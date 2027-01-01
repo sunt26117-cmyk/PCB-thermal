@@ -4,6 +4,7 @@
 import { createDefaultElectrical, normalizeElectrical } from './electrical-utils.js';
 import { normalizeHybridQuality } from './hybrid-quality.js';
 import { validatePackagePaths } from './source-pads.js';
+import { powerUnitScale } from './power-units.js';
 
 export const STACKUP_TEMPLATES = {
   1: { name: '单面板 (1L)', ratios: [], labels: [] },
@@ -338,18 +339,46 @@ function sortedPowerPoints(points) {
   return points;
 }
 
+const temperatureColumn = /^(?:temperature|temp|t|温度)(?:_?C|\s*\((?:°?C|℃)\)|℃)?$/i;
+const powerColumn = /^(power|p|功耗|功率)(?=$|[_\s(\[])/i;
+
+// Only the field name is case-insensitive. Keep the complete unit for validation.
+function wattColumn(headers, name, slope = false) {
+  let index = -1, scale = 1;
+  for (const [i, header] of headers.entries()) {
+    const field = header.match(name);
+    if (!field) continue;
+    if (index !== -1) throw Error(`功耗表头重复：${headers[index]}、${header}`);
+    index = i;
+    const suffix = header.slice(field[0].length).trim();
+    if (!suffix) continue;
+    let unit = suffix.replace(/^_(.*)$|^\((.*)\)$|^\[(.*)\]$/, '$1$2$3').trim();
+    if (slope) unit = unit.match(/^(.+?)(?:_per_|\/)(?:K|°C|℃)$/i)?.[1];
+    if (!unit) throw Error(`不支持的单位：${header}，请使用${slope ? ' W/K 或 mW/K' : ' W 或 mW'}`);
+    scale = powerUnitScale(unit);
+  }
+  return { index, scale };
+}
+
 /** Two columns for a single component, as pasted from a spreadsheet. */
 export function parsePowerTable(text) {
   const points = [];
+  let scale = 1, first = true;
   for (const raw of String(text || '').split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
-    const parts = line.split(/\s*[,;，]\s*|\s+/);
-    if (!points.length && parts.length === 2 && /^(temperature_c|temp_c|t_c|温度)/i.test(parts[0])
-        && /^(power_w|p_w|功率|功耗)/i.test(parts[1])) continue;
+    const parts = /[,;，\t]/.test(line) ? line.split(/[,;，\t]/).map(s => s.trim()) : line.split(/\s+/);
+    if (first && parts.length === 2 && temperatureColumn.test(parts[0])) {
+      const power = wattColumn([parts[1]], powerColumn);
+      if (power.index < 0) throw Error(`未识别功耗表头或单位：${parts[1]}`);
+      scale = power.scale;
+      first = false;
+      continue;
+    }
+    first = false;
     if (parts.length !== 2 || !parts.every(v => v && Number.isFinite(Number(v))))
       throw Error('每行请填写温度 (°C) 和功耗 (W)，用逗号或制表符分隔');
-    points.push(parts.map(Number));
+    points.push([Number(parts[0]), Number(parts[1]) * scale]);
   }
   return sortedPowerPoints(points);
 }
@@ -365,13 +394,34 @@ export function lookupPower(points, temperature) {
   return { watts: x + (y - x) * ((temperature - a) / (b - a)), clamped: false };
 }
 
-export function totalHeatPower(data, deviceCount) {
+export function totalHeatPower(data, deviceCount, mode, caseIndex = 0) {
+  if (mode === 'unit') return data.power_W?.[caseIndex] ?? null;
   const loads = data.nonlinear_log?.final_powers_W;
+  // Whole-board thermal Q sums retain full precision in archived results
+  // whose component diagnostics were rounded. Submodels store one value
+  // per source and coupled loads have their own copper accounting below.
+  if (!data.electrical && !data.submodel && data.power_W?.length === 1)
+    return data.power_W[0];
   // Coupled Picard appends one distributed copper load after all components.
   // Older snapshots may report it only under electrical.copper_W.
   const sum = (loads || data.power_W || []).reduce((a, b) => a + b, 0);
   if (loads?.length > deviceCount) return sum;
   return sum + Number(data.electrical?.copper_W || 0);
+}
+
+export function snapshotHeatPower(snapshot, caseIndex = 0) {
+  const {data, snapshotInputs: inputs, snapshotSummary: summary} = snapshot;
+  if (!data?.power_W?.length && !data?.nonlinear_log?.final_powers_W?.length) return summary?.totalP;
+  return totalHeatPower(data, inputs?.sources?.length ?? snapshot.snapshotSources?.length ?? 0,
+                        inputs?.mode, caseIndex);
+}
+
+export function formatHeatPower(value, digits = 2) {
+  if (!Number.isFinite(value)) return '—';
+  const magnitude = Math.abs(value);
+  if (!magnitude || magnitude >= .01) return value.toFixed(digits) + ' W';
+  return magnitude >= 1e-3 ? Number((value*1e3).toPrecision(4)) + ' mW'
+    : Number((value*1e6).toPrecision(4)) + ' µW';
 }
 
 /**
@@ -384,8 +434,9 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
   if (!cleaned.trim()) return { format: 'empty', models: {}, warnings: ['CSV 内容为空'] };
 
   const lines = cleaned
-    .split(/\r?\n/)
-    .filter((l) => l.trim() && !l.trimStart().startsWith('#'));
+    .split(/\r\n?|\n/)
+    .map((line, i) => ({ line, row: i + 1 }))
+    .filter(({ line }) => line.trim() && !line.trimStart().startsWith('#'));
   if (lines.length < 2) {
     return { format: 'invalid', models: {}, warnings: ['CSV 至少需要表头与一行数据'] };
   }
@@ -393,21 +444,28 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
   // Keep empty fields, including leading and trailing tabs. Collapsing
   // delimiters turns an absolute W/K slope into a relative coefficient.
   const splitRow = (line) => line.split(/[,\t;，]/).map((s) => s.trim());
-  const headers = splitRow(lines[0]).map((h) => h.toLowerCase());
-
-  const findCol = (aliases) => {
-    const exact = headers.findIndex(h => aliases.includes(h));
-    if (exact >= 0) return exact;
-    return headers.findIndex(h => aliases.some(a => h.startsWith(a)) && !/^tempnode/.test(h));
-  };
+  const headers = splitRow(lines[0].line);
+  const findCol = (aliases) => headers.findIndex(h => aliases.includes(h.toLowerCase()));
+  let power, base, slope;
+  try {
+    power = wattColumn(headers, powerColumn);
+    base = wattColumn(headers, /^(p0|pref)(?=$|[_\s(\[])/i);
+    slope = wattColumn(headers, /^(slope|beta|斜率)(?=$|[_\s(\[])/i, true);
+  } catch (err) {
+    return { format: 'invalid', models: {}, warnings: [err.message] };
+  }
 
   const refIdx = findCol(['ref', 'name', '器件', '热源', 'designator']);
-  const tempIdx = findCol(['temperature_c', 'temp_c', 't_c', 'temp', '温度']);
-  const powerIdx = findCol(['power_w', 'power', 'p_w', '功耗', '功率']);
-  const p0Idx = findCol(['p0_w', 'p0', 'pref']);
+  const tempIdx = headers.findIndex(h => temperatureColumn.test(h));
+  const powerIdx = power.index;
+  const p0Idx = base.index;
   const trefIdx = findCol(['tref_c', 'tref']);
   const alphaIdx = findCol(['alpha_per_k', 'alpha', '温漂系数']);
-  const slopeIdx = findCol(['slope_w_per_k', 'beta', 'slope', '斜率']);
+  const unsupported = headers.find((h, i) =>
+    (/^tref[_\s(\[]/i.test(h) && i !== trefIdx) ||
+    (/^(?:alpha|温漂系数)[_\s(\[]/i.test(h) && i !== alphaIdx));
+  if (unsupported) return { format: 'invalid', models: {}, warnings: [`表头重复或单位不支持：${unsupported}，请使用 Tref_C 和 Alpha_per_K`] };
+  const slopeIdx = slope.index;
   const nodeIdx = findCol(['tempnode', 'node', '反馈节点']);
 
   const warnings = [];
@@ -420,26 +478,33 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
 
   // Format A: Parameter table
   if (refIdx >= 0 && p0Idx >= 0 && (alphaIdx >= 0 || slopeIdx >= 0)) {
-    for (let i = 1; i < lines.length; i++) {
-      const cols = splitRow(lines[i]);
+    const firstRows = new Map();
+    for (const { line, row } of lines.slice(1)) {
+      const cols = splitRow(line);
       const ref = cols[refIdx];
-      const p0 = Number(cols[p0Idx]);
+      if (ref && firstRows.has(ref)) {
+        delete models[ref];
+        warnings.push(`${ref} 在第 ${firstRows.get(ref)} 行和第 ${row} 行重复填写参数，已跳过该器件的全部参数`);
+        continue;
+      }
+      if (ref) firstRows.set(ref, row);
+      const p0 = Number(cols[p0Idx]) * base.scale;
+      const beta = Number(cols[slopeIdx]) * slope.scale;
       const tRef = cols[trefIdx] ? Number(cols[trefIdx]) : 25.0;
       const tempNode = readNode(cols[nodeIdx]);
       if (!tempNode) {
-        warnings.push(`第 ${i + 1} 行 (${ref}) 反馈节点仅支持 Pad 或 Junction，已跳过`);
+        warnings.push(`第 ${row} 行 (${ref}) 反馈节点仅支持 Pad 或 Junction，已跳过`);
         continue;
       }
       if (!ref || !cols[p0Idx] || !Number.isFinite(p0) || p0 < 0 || !Number.isFinite(tRef)) {
-        warnings.push(`第 ${i + 1} 行 (${ref}) 数值无效已跳过`);
+        warnings.push(`第 ${row} 行 (${ref}) 数值无效已跳过`);
         continue;
       }
-      if (!!cols[alphaIdx] === !!cols[slopeIdx] || !Number.isFinite(Number(cols[alphaIdx] || cols[slopeIdx]))) {
-        warnings.push(`第 ${i + 1} 行 (${ref}) 请填写且只填写 α 或 β 中的一项有效数值，已跳过`);
+      if (!!cols[alphaIdx] === !!cols[slopeIdx] || !Number.isFinite(cols[alphaIdx] ? Number(cols[alphaIdx]) : beta)) {
+        warnings.push(`第 ${row} 行 (${ref}) 请填写且只填写 α 或 β 中的一项有效数值，已跳过`);
         continue;
       }
       if (cols[slopeIdx]) {
-        const beta = Number(cols[slopeIdx]);
         models[ref] = {
           enabled: true,
           kind: 'beta',
@@ -466,16 +531,16 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
   if (refIdx >= 0 && tempIdx >= 0 && powerIdx >= 0) {
     const groups = new Map();
     const rejected = new Set();
-    for (let i = 1; i < lines.length; i++) {
-      const cols = splitRow(lines[i]);
+    for (const { line, row } of lines.slice(1)) {
+      const cols = splitRow(line);
       const ref = cols[refIdx];
       const T = Number(cols[tempIdx]);
-      const P = Number(cols[powerIdx]);
+      const P = Number(cols[powerIdx]) * power.scale;
       if (!ref || !cols[tempIdx] || !cols[powerIdx] || !Number.isFinite(T) || !Number.isFinite(P) || P < 0) {
         if (measuredMode === 'table' && ref) {
           rejected.add(ref);
-          warnings.push(`第 ${i + 1} 行数据无效，已跳过 ${ref} 的整张表`);
-        } else warnings.push(`第 ${i + 1} 行数据格式无效已跳过`);
+          warnings.push(`第 ${row} 行数据无效，已跳过 ${ref} 的整张表`);
+        } else warnings.push(`第 ${row} 行数据格式无效已跳过`);
         continue;
       }
       if (!groups.has(ref)) groups.set(ref, []);
@@ -519,6 +584,8 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
       const tRef = 25.0;
       const p0 = meanP + beta * (tRef - meanT);
 
+      // Scale both sums equally before squaring, keeping maxRes in watts.
+      const scale = pts.reduce((m, [, p]) => Math.max(m, Math.abs(p - meanP)), 0) || 1;
       let ssTot = 0;
       let ssRes = 0;
       let maxRes = 0;
@@ -530,10 +597,13 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
         const pred = p0 + beta * (T - tRef);
         const err = Math.abs(P - pred);
         maxRes = Math.max(maxRes, err);
-        ssRes += (P - pred) ** 2;
-        ssTot += (P - meanP) ** 2;
+        ssRes += ((P - pred) / scale) ** 2;
+        ssTot += ((P - meanP) / scale) ** 2;
       }
-      const r2 = ssTot < 1e-12 ? 1.0 : Math.max(0, 1.0 - ssRes / ssTot);
+      // The variance is in W². A fixed cutoff makes the same curve look
+      // perfect merely by scaling the power from watts to microwatts.
+      const constant = pts.every(([, p]) => p === pts[0][1]);
+      const r2 = constant ? 1 : Math.max(0, 1 - ssRes / ssTot);
       if (r2 < 0.98) {
         warnings.push(`${ref} 线性拟合 R²=${r2.toFixed(4)} < 0.98，建议改用分段 Rds(on)-Tj 曲线`);
       }
@@ -547,7 +617,7 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
         alpha: p0 > 0 ? beta / p0 : 0,
         tempNode,
         r2: round5(r2),
-        maxResidual: round4(maxRes),
+        maxResidual: maxRes,
         validMinC: round2(minT),
         validMaxC: round2(maxT),
         pointsCount: n,
@@ -559,7 +629,7 @@ export function parsePowerCsv(text, measuredMode = 'fit') {
   return {
     format: 'invalid',
     models: {},
-    warnings: ['未识别表头，请使用 (Ref,P0_W,Tref_C,Alpha_per_K,TempNode) 或 (Ref,Temperature_C,Power_W)'],
+    warnings: [`未识别表头或单位（${headers.join(',')}），请使用 (Ref,P0_W,Tref_C,Alpha_per_K,TempNode) 或 (Ref,Temperature_C,Power_W)`],
   };
 }
 
@@ -892,15 +962,12 @@ export function extractFieldSlice(fieldData, meta, momentIdx, caseIdx, layerIdx)
   return fieldData.subarray(offset, offset + strideLayer);
 }
 
-/**
- * Compute min/max temperature (°C) and rise (K) across either a single layer or all layers,
- * optionally including a fine local submodel field so peak hotspots are never clipped.
- */
 export function localFieldMetadata(result) {
   return result?.window_fields_meta?.length ? result.window_fields_meta
     : result?.submodel_fields_meta ? [result.submodel_fields_meta] : [];
 }
 
+// Keep measured extrema exact, including uniform fields. Null means no valid reading.
 export function computeFieldBounds(
   fieldData,
   meta,
@@ -911,8 +978,8 @@ export function computeFieldBounds(
   fillLayers = null,
   subMeta = null
 ) {
-  if (!fieldData || !meta) {
-    return { minC: ambientC, maxC: ambientC + 1, minRise: 0, maxRise: 1 };
+  if (!fieldData || !meta || !Number.isFinite(ambientC)) {
+    return { minC: null, maxC: null, minRise: null, maxRise: null };
   }
   const layersToScan =
     layerIdxOrAll === 'all'
@@ -962,15 +1029,23 @@ export function computeFieldBounds(
     }
   }
   if (!Number.isFinite(minRise) || !Number.isFinite(maxRise)) {
-    return { minC: ambientC, maxC: ambientC + 1, minRise: 0, maxRise: 1 };
+    return { minC: null, maxC: null, minRise: null, maxRise: null };
   }
-  if (maxRise - minRise < 1e-4) maxRise = minRise + 0.1;
   return {
     minC: ambientC + minRise,
     maxC: ambientC + maxRise,
     minRise,
     maxRise,
   };
+}
+
+// Only the color lookup table needs a nonzero span.
+export function computeFieldColorRange(...args) {
+  const bounds = computeFieldBounds(...args);
+  if (bounds.minRise !== null && bounds.maxRise - bounds.minRise < 1e-4) {
+    return { ...bounds, maxRise: bounds.minRise + 0.1, maxC: bounds.minC + 0.1 };
+  }
+  return bounds;
 }
 
 /**
@@ -1130,8 +1205,8 @@ export function findTopHotspots(
         candidates.push({
           ix: i,
           iy: j,
-          xMm: round2((i + 0.5) * dx),
-          yMm: round2((j + 0.5) * dy),
+          xMm: (i + 0.5) * dx,
+          yMm: (j + 0.5) * dy,
           riseK: v,
           tempC: ambientC + v,
           layer: layerIdx + 1,
@@ -1651,10 +1726,11 @@ export function validateEnclosureClearance(env, boardThickMm) {
   if (!env || env.mode === 'bare') return { ok: true, message: '', innerHeightMm: null };
   const h = Number(env.height || 0);
   const wall = Number(env.wall || 0);
-  const topGap = Number(env.topGap ?? 0);
-  const botGap = Number(env.botGap ?? 0);
   const thick = Number(boardThickMm || 1.6);
   const innerH = h - 2 * wall;
+  const free = innerH - thick;
+  const topGap = Number(env.topGap ?? (env.botGap == null ? free / 2 : free - Number(env.botGap)));
+  const botGap = Number(env.botGap ?? (free - topGap));
   if (innerH <= thick) {
     return {
       ok: false,
@@ -1662,8 +1738,14 @@ export function validateEnclosureClearance(env, boardThickMm) {
       message: `壳体净高 ${innerH.toFixed(2)} mm 不大于板厚 ${thick.toFixed(2)} mm`,
     };
   }
+  if (!Number.isFinite(topGap) || !Number.isFinite(botGap)) {
+    return { ok: false, innerHeightMm: round2(innerH), message: '请填写有效的顶净空与底净空' };
+  }
   if (topGap < 0 || botGap < 0) {
     return { ok: false, innerHeightMm: round2(innerH), message: '顶净空与底净空不能为负数' };
+  }
+  if (Math.min(topGap, botGap) <= 1e-12) {
+    return { ok: false, innerHeightMm: round2(innerH), message: '顶净空和底净空必须大于零。接触面请单独定义导热垫或接触热阻，不能用零净空空气层代替。' };
   }
   const needed = topGap + thick + botGap;
   if (needed > innerH + 0.001) {
@@ -1720,8 +1802,8 @@ export function findActiveTopHotspots(
     for (const h of localHits) {
       candidates.push({
         layer: h.layer,
-        xMm: round2(subMeta.x0_mm + h.xMm),
-        yMm: round2(subMeta.y0_mm + h.yMm),
+        xMm: subMeta.x0_mm + h.xMm,
+        yMm: subMeta.y0_mm + h.yMm,
         riseK: h.riseK,
         tempC: h.tempC,
         source: 'submodel',
@@ -2308,10 +2390,12 @@ export function extractPointTimeSeries(
   fieldData,
   resultData,
   point,
-  { caseIdx = 0, ambientC = 25, wMm = 100, hMm = 72, label = '' } = {}
+  { caseIdx: requestedCaseIdx = 0, caseLabel = '', ambientC = 25, wMm = 100, hMm = 72, label = '' } = {}
 ) {
   if (!fieldData || !resultData?.fields_meta || !point) return null;
   const nMoments = Number(resultData.fields_meta.moments || 0);
+  const nCases = Number(resultData.fields_meta.cases || 1);
+  const caseIdx = Math.max(0, Math.min(nCases - 1, requestedCaseIdx | 0));
   const layer = Math.max(1, Math.round(Number(point.layer || 1)));
   const layerIdx = layer - 1;
   const xMm = Number(point.xMm);
@@ -2368,15 +2452,18 @@ export function extractPointTimeSeries(
   }
 
   if (!times.length && steadyC === null) return null;
-  const rx = round2(xMm);
-  const ry = round2(yMm);
-  const id = `L${layer}_${rx.toFixed(1)}_${ry.toFixed(1)}`;
+  // Use micrometre precision for identity; sample and store the original coordinates.
+  const x = xMm.toFixed(3);
+  const y = yMm.toFixed(3);
+  const excitation = caseLabel ? ` · 1W #${caseIdx + 1} ${caseLabel}`
+    : nCases > 1 ? ` · 激励 #${caseIdx + 1}` : '';
   return {
-    id,
-    label: label || `点 L${layer}(${rx.toFixed(1)},${ry.toFixed(1)})`,
+    id: `L${layer}_${x}_${y}_C${caseIdx}`,
+    label: `${label || '点'} L${layer}(${x},${y})${excitation}`,
+    caseIdx,
     layer,
-    xMm: rx,
-    yMm: ry,
+    xMm,
+    yMm,
     source,
     cellMm,
     times,

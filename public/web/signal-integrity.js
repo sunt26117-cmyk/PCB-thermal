@@ -8,6 +8,7 @@ import { selectionForScreen, setupFromScreen, boardTab, createOutlineQueue } fro
 import { initScreen, cellEvidence } from './signal-integrity-screen.js';
 import { initReturns } from './signal-integrity-returns.js';
 import { renderLocalField } from './si-local-field.js';
+import { dielectricAdvice, dielectricLabel, nearDistanceAdvice, returnGeometryAdvice } from './si-board-advice.js';
 import { formValues, restoreForm, resolveBoardInputs, signalSummary, validateSignalDraft } from './si-project.js';
 
 const NET_ROLES = [
@@ -77,7 +78,7 @@ function buildDialog() {
   dialog.setAttribute('aria-labelledby', 'si-title');
   dialog.innerHTML =
     '<header class="si-header">' +
-      '<div><h2 id="si-title">信号完整性</h2><p>PWM 大电流对弱信号的耦合筛查</p></div>' +
+      '<div><h2 id="si-title">信号完整性</h2><p>当前 PCBA 的回流与 PWM 耦合筛查</p></div>' +
       '<div class="si-control-group">' +
         '<button type="button" id="si-cancel" class="si-button" hidden>取消求解</button>' +
         '<button type="button" id="si-close" class="si-button si-close" title="返回板卡视图" aria-label="关闭">×</button>' +
@@ -102,7 +103,8 @@ function buildDialog() {
         '</div>' +
         '<div id="si-net-legend" aria-label="高亮网络"></div>' +
         '<div class="si-map-stage"><canvas id="si-board-canvas" aria-label="PCB 铜面、网名焊盘和端口定位"></canvas>' +
-          '<div class="si-overlay" id="si-board-empty"></div></div>' +
+          '<div class="si-overlay" id="si-board-empty"></div>' +
+          '<div id="si-return-legend" class="si-return-legend" hidden></div></div>' +
         '<div class="si-map-foot"><span>滚轮缩放，拖动平移。</span><span id="si-board-coordinate"></span></div>' +
         '<div class="si-notice" id="si-inspect-status" role="status"></div><div id="si-inspect-warnings"></div>' +
       '</section>' +
@@ -127,13 +129,17 @@ function buildDialog() {
           NET_ROLES.slice(0, 2).map(netField).join('') +
           '<div class="si-fields">' +
             '<label class="si-field"><span>近邻距离 <small>mm</small></span>' +
-            '<input id="si-distance" type="number" step="any" min="0.00001" max="50" value="1.5" required></label>' +
+            '<input id="si-distance" type="number" step="any" min="0.00001" max="50" value="1.5" required>' +
+            '<small id="si-distance-advice" class="si-help"></small></label>' +
             '<label class="si-field"><span>相邻层参考网</span><select id="si-reference"></select></label>' +
           '</div>' +
+          '<button type="button" class="si-button" id="si-distance-auto">恢复推荐距离</button>' +
+          '<details class="si-chain" id="si-reference-splits" hidden><summary></summary><div></div></details>' +
           '<details class="si-section-options" id="si-section-options"><summary id="si-section-title">局部互容与互感</summary>' +
             '<p id="si-stack-preview" class="si-help"></p>' +
             '<div class="si-fields"><label class="si-field"><span>相对介电常数 Dk</span>' +
-              '<input id="si-er" type="number" min="1" max="30" step="any" placeholder="按目标频段填写"></label>' +
+              '<input id="si-er" type="number" min="1" max="30" step="any" placeholder="按目标频段填写">' +
+              '<small id="si-er-advice" class="si-help"></small></label>' +
               '<label class="si-field"><span>两支路正向</span><select id="si-direction">' +
                 '<option value="">未知 · 只看幅值</option><option value="1">同向 · +M</option>' +
                 '<option value="-1">反向 · −M</option></select></label></div>' +
@@ -278,7 +284,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     selection: { aggressor: '', victim: '', ground: '' },
     ports: {}, copperPoints: {}, supplemental: [],
     pair: null, closest: null, overlay: null, ground: null,
-    sectionIndex: null, refreshSection: null, tool: 'paths',
+    sectionIndex: null, refreshSection: null, tool: 'paths', distanceAuto: true,
   };
   function discard(kind) {
     if (working?.kind === kind) cancelWork();
@@ -320,7 +326,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   }
   const screen = initScreen({
     transfer: useScreenInputs,
-    pane: id('screen-pane'), run: solve, changed: screenChanged, openPair: openScreenPair,
+    pane: id('screen-pane'), run: solve, changed: screenChanged, openPair: openScreenPair, getProject,
     pick(role) {
       id('pick').value = 'screen-' + role;
       setStatus('inspect', '在板图点选后加入清单，点击「多网筛查」查看或移除。');
@@ -349,7 +355,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
 
   const map = find('.si-board-panel');
   const transient = createBoardTransient({
-    pane: id('view-transient'), map, getProject, redraw: drawBoard,
+    pane: id('view-transient'), map, getProject, redraw: drawBoard, switchLayer, getLayer: () => state.layer,
     navigate: tab => tab === 'board' ? matrixMode(null) : setTab(tab),
     edit() {
       if (working?.kind === 'transient' && working.action === 'board_transient') cancelWork();
@@ -378,6 +384,33 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   }
   const nets = () => state.board?.nets ?? [];
   const getNet = name => nets().find(net => net.name === name);
+  function recommendDistance() {
+    const a = getNet(state.selection.aggressor)?.layers ?? [];
+    const b = getNet(state.selection.victim)?.layers ?? [];
+    const layers = a.filter(layer => b.includes(layer));
+    const advice = nearDistanceAdvice(getProject?.(), state.board, layers);
+    if (state.distanceAuto) id('distance').value = advice.value;
+    id('distance-advice').textContent = '推荐 ' + fmt(advice.value, 'mm', 4) + ' · ' + advice.basis;
+  }
+
+  function recommendDk(segment, fill) {
+    const k = Number.isInteger(segment?.reference_layer) && Math.abs(segment.layer - segment.reference_layer) === 1 ?
+      Math.min(segment.layer, segment.reference_layer) : null;
+    const advice = dielectricAdvice(getProject?.(), k);
+    id('er-advice').textContent = dielectricLabel(advice);
+    if (fill && advice) id('er').value = advice.value;
+  }
+
+  function showSplitNets(board) {
+    const details = id('reference-splits');
+    const nets = Object.entries(board?.split ?? {});
+    details.hidden = !nets.length;
+    details.open = false;
+    details.querySelector('summary').textContent = '同名网分离铜岛 · ' + nets.length + ' 个网';
+    const names = details.querySelector('div');
+    names.replaceChildren();
+    if (nets.length) appendWarning(names, nets.map(([name, count]) => name + ' · ' + count + ' 个分离铜岛，需核对原板连通性。'));
+  }
   let highlightCache = [];
   function refreshHighlights() {
     const layerNets = new Map();
@@ -453,6 +486,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     state.layer = layer;
     id('layer').value = String(layer);
     id('layer').title = layerName(layer);
+    transient.layerChanged();
     drawBoard();
   }
 
@@ -522,7 +556,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
         const chip = actionButton(name, () => locateCopper(name));
         chip.classList.add('si-net-chip', 'si-' + role);
         const elsewhere = !net.layers.includes(state.layer);
-        const roleName = { aggressor: '施扰', victim: '受扰', ground: '参考' }[role];
+        const roleName = { aggressor: '施扰', victim: '受扰', ground: '参考', candidate: '候选' }[role];
         chip.textContent = roleName + ' · ' + name;
         if (elsewhere) chip.textContent += ' · L' + (net.layers[0] + 1);
         chip.title = (NET_ROLES.find(([key]) => key === role)?.[1] || '网络') + ' · ' + name +
@@ -531,6 +565,13 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       }
     }
     outlines.select([...roles.keys()]);
+    const heatLegend = id('return-legend');
+    heatLegend.hidden = !view.returnGrid;
+    if (view.returnGrid) {
+      const { max, frequency, layer } = view.returnGrid;
+      heatLegend.textContent = 'L' + (layer + 1) + ' · ' + fmt(frequency / 1000, 'kHz', 6) +
+        ' · 1 A 激励下的回流面电流幅值 · 0 – ' + fmt(max, 'A/m', 6) + '（各层独立色标）';
+    }
     boardPainter({ ...state, ...view, preview: getBoard?.(), highlights: highlightCache });
   }
 
@@ -538,7 +579,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     if (!state.board) return;
     const { selection } = panelDrawing();
     const selected = [...new Set(Object.values(selection))].map(getNet).filter(Boolean);
-    const ground = new Set(Object.entries(selection).filter(([key]) => key.startsWith('ground')).map(([,name]) => name));
+    const ground = new Set(Object.entries(selection).filter(([key]) => /^(ground|candidate)/.test(key)).map(([,name]) => name));
     const signal = selected.filter(n => !ground.has(n.name));
     const paths = signal.length ? signal : selected;
     if (!paths.length) return;
@@ -577,6 +618,8 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     fillSelect(reference, [['', '不检查参考覆盖'], ...candidates], previous);
     reference.disabled = !candidates.length;
     id('distance').disabled = !choices.length;
+    id('distance-auto').disabled = !choices.length || state.distanceAuto;
+    recommendDistance();
 
     const ground = getNet(state.selection.ground);
     for (const [role] of GROUND_ROLES) {
@@ -604,6 +647,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     state.sectionIndex = null;
     state.refreshSection = null;
     id('er').value = '';
+    recommendDk(null, false);
     id('direction').value = '';
     id('stack-confirmed').checked = false;
     id('section-title').textContent = '局部互容与互感';
@@ -612,6 +656,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
 
   function clearBoard() {
     state.board = null;
+    showSplitNets(null);
     id('screen-origin').replaceChildren();
     outlines.reset();
     lastLegend = '';
@@ -628,7 +673,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     });
     id('board-coordinate').textContent = '';
     id('pick').value = 'aggressor';
-    id('distance').value = '1.5';
+    state.distanceAuto = true;
     const project = getProject?.();
     const thicknesses = values => Array.isArray(values) && values.length ? values.join(' / ') : '未填';
     id('stack-preview').textContent = '铜厚 ' + thicknesses(project?.cu) +
@@ -706,6 +751,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
         throw new Error('没有可显示的铜层。请检查 Gerber 配置。');
       }
       state.board = data;
+      showSplitNets(data);
       refreshHighlights();
       fitBoard();
       setStatus('inspect', nets().length
@@ -762,7 +808,9 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     setNet('aggressor', cell.aggressor);
     setNet('victim', cell.victim);
     id('reference').value = cfg.reference;
+    state.distanceAuto = false;
     id('distance').value = String(cfg.distance_mm);
+    id('distance-auto').disabled = false;
     edited();
     id('pick').value = 'aggressor';
     const origin = id('screen-origin');
@@ -888,6 +936,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       const eligible = s.grade === 'uniform' && !s.restricted;
       state.sectionIndex = eligible ? selector.selectedIndex : null;
       for (const key of ['er', 'direction', 'stack-confirmed']) id(key).disabled = !eligible;
+      recommendDk(s, !dirty && eligible && !id('er').value);
       id('section-title').textContent = '局部互容与互感' + (eligible ?
         ' · 第 ' + (state.sectionIndex+1) + ' 段 · L' + (s.layer+1) + ' / L' + (s.reference_layer+1) : '');
       const p = !dirty && eligible && state.sectionIndex === x.section_index ? s.parasitics : null;
@@ -956,7 +1005,10 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       id('stack-confirmed').checked = false;
       state.refreshSection();
       if (state.sectionIndex === null) setStatus('pair');
-      else id('section-options').open = true;
+      else {
+        recommendDk(current(), true);
+        id('section-options').open = true;
+      }
       state.overlay = null;
       drawBoard();
       edited();
@@ -1007,6 +1059,35 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
         actionButton(fmt(item.gap_mm2, 'mm²', 4), () =>
           showGeometry(item.victim_layer, item.gap_rings, null, '参考覆盖缺口 · ' + data.reference)),
       ]));
+      const hints = document.createElement('details');
+      hints.className = 'si-chain';
+      const title = document.createElement('summary');
+      title.textContent = '参考层开口、缺口和缝合过孔';
+      hints.append(title);
+      const radius = Math.min(2, Math.max(.3, nearDistanceAdvice(getProject?.(), state.board).value));
+      for (const row of data.coverage) {
+        const advice = returnGeometryAdvice(row, state.board, getNet(data.reference), radius);
+        if (!advice) continue;
+        const line = document.createElement('p');
+        const description = advice.slots.length ? '参考缺口触及 ' + advice.slots.length + ' 处实体槽孔' :
+          advice.absent ? '信号在相邻层没有参考铜投影覆盖' : '信号投影横跨局部参考铜缺口';
+        const viaCount = advice.vias.length;
+        line.textContent = 'L' + (row.victim_layer + 1) + ' / L' + (row.reference_layer + 1) + ' · ' + description +
+          (advice.geometry && advice.hasViaData ? ' · 缺口 ' + fmt(radius, 'mm', 3) +
+            ' 内发现 ' + viaCount + ' 个同网跨层过孔' : ' · 缺少可定位的缺口或过孔数据');
+        hints.append(line);
+        const via = advice.vias[0];
+        if (via) hints.append(actionButton('定位最近跨层过孔 · ' + fmt(via.distance, 'mm', 3), () => {
+          const { x, y } = via;
+          showGeometry(row.reference_layer, null, [[[x-.22, y], [x+.22, y]], [[x, y-.22], [x, y+.22]]],
+            data.reference + ' · 候选缝合过孔');
+        }));
+      }
+      if (hints.childElementCount > 1) {
+        hints.open = true;
+        appendWarning(hints, ['跨层过孔位置用于核对缝合与绕行路径，实际回流及分层需通过闭合回路计算。']);
+        output.append(hints);
+      }
     }
     if (data.coverage?.length || data.same_layer?.some(item => Object.keys(item.between ?? {}).length)) {
       appendWarning(output, ['穿越铜面及相邻层参考覆盖描述几何关系。屏蔽效果和实际回流需结合叠层、接地与回路验证。']);
@@ -1025,7 +1106,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       ['驱动回路', fmt(data.drive_mOhm, 'mΩ', 5)],
       ['求解网格', finite(data.triangles) ? formatValue(data.triangles, 0) + ' 三角形' : '—'],
     ]);
-    appendWarning(output, ['直流结果基于导入的铜图和钻孔。器件、外部线束及手动补孔需另外评估。', ...(data.warnings ?? [])]);
+    appendWarning(output, ['直流结果基于当前 PCBA 的导入铜图和钻孔。', ...(data.warnings ?? [])]);
   }
 
   function boardView() {
@@ -1164,7 +1245,20 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   for (const select of list('[data-net]')) select.onchange = () => setNet(select.dataset.net, select.value);
   for (const select of list('[data-port]')) select.onchange = () => setPort(select.dataset.port, select.value);
   for (const control of list('[data-locate]')) control.onclick = () => locateNet(control.dataset.locate);
-  id('reference').onchange = id('distance').oninput = () => { invalidate('pair'); edited(); };
+  id('reference').onchange = () => { invalidate('pair'); edited(); };
+  id('distance').oninput = () => {
+    state.distanceAuto = false;
+    id('distance-auto').disabled = false;
+    invalidate('pair');
+    edited();
+  };
+  id('distance-auto').onclick = () => {
+    state.distanceAuto = true;
+    id('distance-auto').disabled = true;
+    recommendDistance();
+    invalidate('pair');
+    edited();
+  };
   id('pair-output').addEventListener('input', event => {
     if (event.target.matches('input')) edited();
   });
@@ -1252,7 +1346,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       layer: state.layer, camera: state.camera && { ...state.camera, w: state.board.width_mm, h: state.board.height_mm },
       matrix: id('matrices').hidden ? null : id('screen-pane').hidden ? 'returns' : 'screen',
       selection: state.selection, ports: state.ports, copperPoints: state.copperPoints,
-      reference: id('reference').value, distance: id('distance').value,
+      reference: id('reference').value, distance: id('distance').value, distanceAuto: state.distanceAuto,
       sectionIndex: state.sectionIndex, er: id('er').value, direction: id('direction').value,
       localField, screen: screen.getDraft(), returns: returns.getDraft(), transient: transient.getDraft(),
     };
@@ -1260,10 +1354,11 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
 
   function restoreBoard(saved, restoreView) {
     const { selection, reference, ports, copperPoints, unmatched } = resolveBoardInputs(saved, state.board);
-    Object.assign(state, { selection, ports, copperPoints });
+    const distanceAuto = typeof saved.distanceAuto === 'boolean' ? saved.distanceAuto : saved.distance == null;
+    Object.assign(state, { selection, ports, copperPoints, distanceAuto });
     renderBoardControls();
     id('reference').value = reference;
-    id('distance').value = saved.distance ?? '1.5';
+    if (!state.distanceAuto) id('distance').value = saved.distance ?? '1.5';
     if (!unmatched) {
       state.sectionIndex = Number.isInteger(saved.sectionIndex) ? saved.sectionIndex : null;
       id('er').value = saved.er ?? '';

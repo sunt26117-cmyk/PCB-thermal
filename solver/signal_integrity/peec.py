@@ -1,0 +1,279 @@
+"""Opt-in frequency sweep and periodic transfer. Legacy results survive failures."""
+import json
+import math
+
+import numpy as np
+
+import progress
+from . import peec_model as model, waveform
+from .ground import _check
+
+
+def coefficients(pulse, harmonics):
+    """Complex Fourier coefficients of the specified trapezoid, including phase."""
+    n = np.asarray(harmonics, dtype=float)
+    tr, tf, delay, width = (float(x/pulse.period) for x in
+                            (pulse.rise, pulse.fall, pulse.delay, pulse.width))
+    w = 2j*math.pi*n
+    edges = np.exp(-w*(delay+tr/2))*np.sinc(n*tr) - np.exp(-w*(delay+width+tf/2))*np.sinc(n*tf)
+    return pulse.amplitude*np.where(n == 0, width+(tf-tr)/2, edges/np.where(n == 0, 1., w))
+
+
+def _spectrum(pulse):
+    _check(pulse.amplitude != 0., '换流电流为零，无法按 PWM 电流频谱选择 PEEC 频点')
+    base = 1e9/float(pulse.period)
+    edge = 1e9/min(float(pulse.rise), float(pulse.fall))
+    # The upper anchor extends past the first edge knee. Never extrapolate
+    # beyond the solved band. Include at least one higher harmonic.
+    last = max(3, math.ceil(1.5*edge/base))
+    _check(last <= 200000 and last*base <= 5e8, '边沿所需频带超出 PEEC 预算（20 万次或 500 MHz）')
+    n = np.arange(last+1)
+    harmonics = coefficients(pulse, n)
+    peak = np.abs(harmonics)*2
+    peak[0] *= .5
+    indices = {0, 1, last}
+    # Each logarithmic band contributes its strongest non-DC current line.
+    # Include an edge-band line weighted for induced voltage (dI/dt).
+    cuts = np.rint(np.geomspace(2, last, 5)).astype(int)
+    for lo,hi in zip(cuts,cuts[1:]):
+        if hi > lo:
+            indices.add(int(lo+np.argmax(peak[lo:hi])))
+    knee = max(1., .35*edge/base)
+    lo,hi = max(1, int(.8*knee)), min(last+1, math.ceil(1.2*knee)+1)
+    indices.add(int(lo+np.argmax((peak*n)[lo:hi])))
+    return [dict(harmonic=h, frequency_Hz=h*base, current_peak_A=float(peak[h]),
+                 current_phase_deg=float(np.angle(harmonics[h], deg=True))) for h in sorted(indices)]
+
+
+def _cut(drive, sol, masks, strip_masks, layers):
+    """Net flux across the plane halfway between the two return contacts."""
+    (start,_), (end,_) = drive.extra[:2]
+    axis = max((1,2), key=lambda i:abs(end[i]-start[i]))
+    if end[axis] == start[axis]:
+        return None
+    direction = 1 if end[axis] > start[axis] else -1
+    index = (end[axis]+start[axis])//2
+    total = branches = 0j
+    for k,row in enumerate(layers):
+        currents = sol.I_x[k] if axis == 1 else sol.I_y[k]
+        signed = direction*np.take(currents*strip_masks[k][axis-1], index, axis=axis-1).sum()
+        row.update(cut_real_A=float(signed.real), cut_imag_A=float(signed.imag))
+        total += signed
+    for b,value in zip(drive.stack.branches, sol.I_branch):
+        if masks[b.a[0]][b.a[1:]]:
+            branches += direction*value*(int(b.b[axis] > index)-int(b.a[axis] > index))
+    error = float(abs(total+branches-1))
+    _check(error < 1.e-4, f'PEEC 截面回流守恒残差 {error:g} A 超限')
+    return dict(axis='x' if axis == 1 else 'y', direction=direction,
+                at_mm=float((index+.5)*drive.stack.d*1000), error_A=error,
+                branch_real_A=float(branches.real), branch_imag_A=float(branches.imag))
+
+
+def _frame(drive, probes, masks, strip_masks, frame, mutual):
+    stack = drive.stack
+    sol = drive.solve(frame['frequency_Hz'])
+    currents = sol.state_for(stack)[:stack.nb]
+    residual = stack.A.T @ currents
+    for index, amps in drive.injections:
+        residual[index] -= amps
+    error = float(np.max(np.abs(residual)))
+    _check(math.isfinite(error) and error < 1e-4, f'PEEC 节点电流残差 {error:g} A 超过限制')
+    fractions = sol.layer_share(strip_masks)
+    layers = []
+    for k, layer in enumerate(stack.layers):
+        density = sol.sheet_current(k, layer.grid.d, copper=True)
+        sheet = np.where(masks[k], density, 0.)
+        layers.append(dict(name=layer.name, index=k, share_pct=float(100*fractions[k]),
+                           sheet_A_m=sheet.T.ravel().round(7).tolist()))
+    branches = [dict(name=b.name, kind=b.kind, real_A=float(value.real), imag_A=float(value.imag))
+                for b,value in zip(stack.branches, sol.I_branch)]
+    transfers = []
+    for (name, probe), m in zip(probes, mutual, strict=True):
+        z = model.transfer(probe, sol, currents, m)
+        transfers.append(dict(receiver=name, real_mOhm=z.real, imag_mOhm=z.imag))
+    return dict(frame, iterations=int(sol.iterations), kcl_error_A=error,
+                cut=_cut(drive, sol, masks, strip_masks, layers),
+                layers=layers, branches=branches, transfers=transfers)
+
+
+def _sweep(p, d, board, settings, opts, pulses):
+    spectra = [_spectrum(i) for _,i in pulses]
+    count = sum(map(len, spectra))
+    progress.emit_now(message='GroundTruth 正在核对 PEEC 铜网、逐层钻孔与跨接')
+    dc, ac, contact, masks, strips, info = model.build(p, d, board, settings, opts, count)
+    def loops(stack, rows):
+        return [(r['net'], model.excitation(p, stack, contact, r, settings['closure_mm'])) for r in rows]
+    drives = loops(dc, settings['sources'])
+    probes = loops(dc, settings['receivers'])
+    ac_probes = [(name, probe.on(ac)) for name,probe in probes] if ac is not dc else probes
+    results, index = [], 0
+    for (name, drive), spectrum in zip(drives, spectra):
+        ac_drive = drive.on(ac) if ac is not dc else drive
+        mutual = [model.closure_mutual(drive, probe) for _, probe in probes]
+        frames = []
+        for frame in spectrum:
+            index += 1
+            hz = frame['frequency_Hz']
+            progress.emit_now(message=f'PEEC {name} · {hz:g} Hz （{index}/{count}）')
+            frames.append(_frame(ac_drive if hz else drive, ac_probes if hz else probes,
+                                 masks, strips, frame, mutual))
+        results.append(dict(source=name, frequencies=frames))
+    return dict(info, drives=results, revision=model.REVISION)
+
+
+def _transfer(drive, receiver, pulse, poles):
+    # A passive receiver sees the full complex loop transfer. No second
+    # reference resistance or M*dI/dt enters here or in the capacitive solve.
+    frames = drive['frequencies']
+    h = np.array([f['harmonic'] for f in frames])
+    z = [frame['transfers'][receiver] for frame in frames]
+    n = np.arange(h[-1]+1)
+    x = np.log(n[1:])
+    real = np.interp(x, np.log(h[1:]), [v['real_mOhm'] for v in z[1:]])
+    imag = n[1:]*np.interp(x, np.log(h[1:]), np.array([v['imag_mOhm'] for v in z[1:]])/h[1:])
+    impedance = np.r_[z[0]['real_mOhm'], real+1j*imag]
+    s = 2j*math.pi*n/float(pulse.period)
+    gain = sum(k/(1+s*tau) for tau,_,k in poles)
+    return coefficients(pulse,n)*impedance*gain
+
+
+def _metrics(t, y, limit):
+    # Integrate |v| > limit over each linear chart interval, including the
+    # two crossings when successive samples lie beyond opposite thresholds.
+    peak = int(np.argmax(np.abs(y)))
+    over, first = 0., None
+    for sign in (-1.,1.):
+        a, b = sign*y[:-1]-limit, sign*y[1:]-limit
+        edge = (a>0) != (b>0)
+        cross = np.divide(a, a-b, out=np.zeros_like(a), where=edge)
+        span = np.where(a>0, np.where(b>0, 1., cross), np.where(b>0, 1.-cross, 0.))
+        over += float(np.sum(span*np.diff(t)))
+        hits = np.flatnonzero(span>0)
+        if len(hits):
+            i = hits[0]
+            start = float(t[i] if a[i]>0 else t[i]+cross[i]*(t[i+1]-t[i]))
+            first = min(first, start) if first is not None else start
+    return dict(peak_abs_mV=float(abs(y[peak])), peak_mV=float(y[peak]), peak_ns=float(t[peak]),
+                min_mV=float(y.min()), max_mV=float(y.max()), over_limit_ns=min(over, float(t[-1])),
+                first_exceeded_ns=first)
+
+
+def _receiver(row, data, pulses, info, breaks, drives, receiver, size):
+    period = float(breaks[-1])
+    uniform = np.linspace(0., period, size+1)
+    times = np.union1d(row['time_ns'], uniform)
+    sample = int(np.searchsorted(times, row['sample_ns']))
+    caps = []
+    for link in data['couplings']:
+        ratio = link.get('coupling_before_pct', 100.)/100.
+        caps.append((link['cm_pF']*ratio,link['cm_pF']*(1-ratio)))
+    loading = tuple(map(math.fsum, zip(*caps)))
+    shunts = (data.get('filter_pF', 0.), data.get('filter_extra_pF', 0.))
+    if data.get('filter_cap_side') != 'source':
+        shunts = shunts[::-1]
+    total_c, total_z = np.zeros(len(times)), np.zeros(len(times))
+    contributions = []
+    for (v, current), source, drive, cap in zip(pulses, info, drives, caps):
+        poles = waveform._poles(data['receiver_ohm'], data['input_pF'], cap,
+                                data.get('filter_ohm', 0.), shunts, loading)
+        # Re-evaluate the original closed-form Cm response at every new
+        # sample, retaining the adaptive time points near RC transitions.
+        cm = np.zeros(len(times))
+        for modes in waveform._cycle(poles, breaks, v, current, 0., 0., True):
+            span = modes[0][0]
+            lo = np.searchsorted(times, float(span.start))
+            hi = np.searchsorted(times, float(span.stop), side='right')
+            elapsed = times[lo:hi]-float(span.start)
+            cm[lo:hi] = sum(np.exp(-elapsed/s.tau)*y[0] - np.expm1(-elapsed/s.tau)*s.drive[0]
+                            for s,y in modes)
+        response = _transfer(drive, receiver, current, poles)
+        spectrum = np.zeros(size//2+1, complex)
+        spectrum[np.arange(len(response))*source['cycles']] = response
+        values = np.fft.irfft(spectrum, n=size)*size
+        shifted = np.interp(times, uniform, np.r_[values, values[0]])
+        total_c += cm
+        total_z += shifted
+        signal = cm+shifted
+        peak = int(np.argmax(abs(signal)))
+        contributions.append(dict(source, signal_mV=signal.tolist(), peak_abs_mV=float(abs(signal[peak])),
+                                  peak_ns=float(times[peak]), sample_mV=float(signal[sample])))
+    total = total_c+total_z
+    _check(np.isfinite(total).all(), '频域重建存在非有限值')
+    # The board endpoint already returns the actual unloaded baseline
+    # separately. Do not leave Cm-only baseline fields on the new trace.
+    result = {k:v for k,v in row.items() if not k.startswith('baseline_') and k != 'peak_reduction_pct'}
+    result.update(_metrics(times, total, data['limit_mV']))
+    result.update(time_ns=times.tolist(), capacitive_mV=total_c.tolist(), peec_mV=total_z.tolist(),
+                  inductive_mV=[0.]*len(times), common_mV=[0.]*len(times),
+                  total_mV=total.tolist(), contributions=contributions, sample_mV=float(total[sample]),
+                  warnings=['PEEC 频域带限重建，峰值按采样点估算，超限区间按相邻点线性插值。'])
+    return result
+
+
+def _replace(cfg, loads, report, schedule):
+    pulses, info, breaks, _, _ = schedule
+    last = max(s['cycles']*d['frequencies'][-1]['harmonic'] for s,d in zip(info,report['drives']))
+    size = max(1024, last*16)
+    _check(size <= 131072 and size*len(loads)*(len(pulses)+3) <= 600000,
+           '联合周期超出 PEEC 波形采样预算，请缩短联合周期或放缓边沿')
+    inputs = [dict(r, couplings=[dict(c, mutual_nH=0., transfer_mOhm=0.) for c in r['couplings']])
+              for r in loads]
+    base = waveform.solve_waveform(dict(frequency_kHz=cfg['frequency_kHz'], periodic=True,
+                                        sources=cfg['sources'], receivers=inputs), board=True)
+    base['receivers'] = [_receiver(row, r, pulses, info, breaks, report['drives'], i, size)
+                         for i,(row,r) in enumerate(zip(base['receivers'], inputs))]
+    base.update(warnings=['互容保持原解析模型，PEEC 复数转移阻抗替换共地电阻与互感。'],
+                peec_applied=True, fft_samples=size)
+    return base
+
+
+def apply(d, board, cfg, settings, loaded, receivers, output):
+    opts = cfg.get('peec')
+    mode = opts.get('mode') if isinstance(opts, dict) else None
+    notes = []
+    report = dict(backend='GroundTruth fb4bde8', status='fallback', mode=mode, applied=False, warnings=notes)
+    try:
+        _check(isinstance(opts, dict) and mode in ('preview', 'replace')
+               and not set(opts)-{'mode','mesh_mm','branches'}, 'PEEC 配置无效')
+        _check(cfg.get('engine', 'analytic') == 'analytic', 'PEEC 只支持解析周期 PWM，未改动 ngspice')
+        schedule = waveform._schedule(cfg, cfg['sources'], cfg['receivers'], True, True)
+        p = model.backend()
+        from threadpoolctl import threadpool_limits
+        with threadpool_limits(limits=1, user_api='blas'), p.thread_budget(1):
+            solved = _sweep(p, d, board, settings, opts, schedule[0])
+        json.dumps(solved, allow_nan=False)
+        report.update(solved, status='estimated')
+        for issue in solved['mesh_fragments']:
+            notes.append(f"{issue['net']} 栅格产生 {issue['islands']} 个无端口或过孔的孤立铜区，"
+                         f"共 {issue['nodes']} 个节点，仅保留感应电流。请细化 PEEC 网格复核。")
+        notes.append('云图和支路按每源 1 A 求解。分层占比为参考铜条带电流幅值之和的相对值，含环流。截面净电流按回程方向取正，另计跨截面支路。')
+        notes.append('只计所列铜网，端口与孔沿按单点接触，跨接为集中支路。未计平面间位移电流、孔壁间互感、跨接几何互感和未选铜屏蔽。请用更细网格复核。')
+        if mode == 'replace':
+            result = _replace(cfg, loaded, report, schedule)
+            baseline = _replace(cfg, receivers, report, schedule) if output['baseline'] else None
+            # Atomic replacement after all sources, receivers and baselines succeed.
+            output.update(waveform=result, baseline=baseline)
+            report.update(applied=True)
+            notes.append('波形已用 PEEC Z(f) 整体替换旧互感和共地电阻。原矩阵、直流及闭合敏感度仅作对照。')
+            notes.append('按对数频率插值 Re Z 与 Im Z/f，带外截断。窄带谐振和快速尖峰可能漏检，不能据此判定达标。')
+        else:
+            notes.append('仅预览 PEEC，瞬态仍用原算法，附加跨接未进入波形。')
+    except Exception as exc:
+        # Third-party solver or model failures must not replace a valid legacy waveform.
+        report.update(status='fallback', applied=False)
+        reason = str(exc).strip()[:300] or type(exc).__name__
+        notes.insert(0, f'PEEC 降级，保留原瞬态算法，附加跨接未进入波形。{reason}')
+    if report['applied']:
+        # Omitted legacy magnetic terms no longer enter the waveform. Missing
+        # capacitances still make the result partial and keep its warning.
+        report['legacy_omitted'] = output['omitted']
+        output['omitted'] = [v for v in output['omitted'] if v['term'] == 'cm_pF']
+        output['known_terms_only'] = bool(output['omitted'])
+        if len(report['legacy_omitted']) > len(output['omitted']):
+            notes.append('原矩阵有未解析的互感，波形已改用 PEEC 复数转移阻抗。')
+            if not output['omitted']:
+                output['warnings'] = [w for w in output['warnings'] if not w.startswith('仅计算已知项，')]
+        output['warnings'] = [('旧矩阵对照 · ' + w if w.startswith(('全板静电场', '参考网分别', '跨网回程',
+                               '按两回路', '串阻两侧', '线束按板图')) else w) for w in output['warnings']]
+    output['peec'] = report
+    output['warnings'] = notes+output['warnings']

@@ -3,7 +3,7 @@ from bisect import bisect_right
 from operator import itemgetter
 import numpy as np
 from scipy.sparse import issparse
-from pcbthermal.geometry import coverage_fraction
+from pcbthermal.geometry import tim_fraction
 
 SIGMA_SB = 5.670374419e-8  # Stefan-Boltzmann constant W/(m^2*K^4)
 
@@ -58,9 +58,20 @@ def h_natural_vertical(T_s_C, T_amb_C, height_m):
 def h_radiation(T_s_C, T_r_C, emissivity=0.9):
     """Linearized radiative heat transfer coefficient h_rad = eps * sigma * (Ts+Tr)*(Ts^2+Tr^2)."""
     eps = max(0.0, min(1.0, float(emissivity)))
-    Ts = max(200.0, float(T_s_C) + 273.15)
-    Tr = max(200.0, float(T_r_C) + 273.15)
+    Ts = max(0., float(T_s_C) + 273.15)
+    Tr = max(0., float(T_r_C) + 273.15)
     return float(eps * SIGMA_SB * (Ts + Tr) * (Ts * Ts + Tr * Tr))
+
+
+def local_radiation_h(surface_C, reference_C, config):
+    """Secant of radiative flux for each surface and its facing wall."""
+    rad = config.get('radiation') or {}
+    if config.get('convectionInputMode') != 'conv_only' or not rad.get('enabled'):
+        return np.zeros_like(surface_C, dtype=float)
+    eps = max(0., min(1., float(rad.get('emissivity', .9))))
+    ts = np.maximum(0., np.asarray(surface_C, dtype=float) + 273.15)
+    tr = np.maximum(0., np.asarray(reference_C, dtype=float) + 273.15)
+    return eps * SIGMA_SB * (ts + tr) * (ts * ts + tr * tr)
 
 
 def copper_k_at_temp(T_C, k_ref=398.0, a_k=-0.13, t_ref=25.0):
@@ -244,7 +255,6 @@ def build_tim_occlusion_masks(net, d):
         from ecu_mesh import tim_masks
         return tim_masks(net, d)
     ny, nx = net.ny, net.nx
-    dx, dy = net.dx, net.dy
     L = net.problem.board.layers
     top_occ = np.zeros((ny, nx), dtype=float)
     bot_occ = np.zeros((ny, nx), dtype=float)
@@ -261,7 +271,7 @@ def build_tim_occlusion_masks(net, d):
             [x + a / 2, y + c / 2],
             [x - a / 2, y + c / 2],
         ]) * 0.001
-        cov = coverage_fraction(poly, nx, ny, dx, dy, samples=4)
+        cov = tim_fraction(poly, net)
         if l == 1:
             top_occ = np.minimum(1.0, top_occ + cov)
         elif l == L:
@@ -311,7 +321,8 @@ def active_config(d):
     return {'deductTimOcclusion': bool(cfg.get('deductTimOcclusion', False))}
 
 
-def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, master_board=None, air_C=None):
+def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, master_board=None,
+                          air_C=None, state_C=None):
     """Update net.S, net.g_top, net.g_bottom, net.g_side, net.g_amb and reassemble net.K."""
     b = net.problem.board
     L = b.layers
@@ -319,6 +330,13 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
     nl_cfg = active_config(d)
     amb = float(d['ambient'])
     env_mode = (d.get('environment') or {}).get('mode', 'bare')
+    # Some callers specify an isothermal initialization on copper planes only.
+    # Its unique through-thickness continuation also covers dielectric faces.
+    if (T_layers_C.shape != net.C.shape and nl_cfg.get('convectionInputMode') == 'conv_only'
+            and (nl_cfg.get('radiation') or {}).get('enabled')):
+        if T_layers_C.shape != (L, ny, nx) or not np.all(T_layers_C == T_layers_C[0]):
+            raise ValueError('逐格辐射需要完整的铜层和介质层温度场')
+        T_layers_C = np.broadcast_to(T_layers_C[:1], net.C.shape)
 
     # 1. Copper k(T) update
     cu_cfg = nl_cfg.get('copperK') or {}
@@ -328,7 +346,7 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
         t_ref = float(cu_cfg.get('tRef', 25.0))
         level = int(cu_cfg.get('level', 1))
         if level == 2:
-            k_grid = copper_k_at_temp(T_layers_C, k_ref, a_k, t_ref)
+            k_grid = copper_k_at_temp(T_layers_C[:L], k_ref, a_k, t_ref)
         else:
             layer_means = np.array([
                 float(T_layers_C[k][net.active].mean()) if net.active.any() else amb
@@ -357,8 +375,10 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
             net._lateral = None
 
     deduct_tim = bool(d.get('ecu') or nl_cfg.get('deductTimOcclusion', True))
+    # Single-copper boards expose the last laminate node on the underside.
+    bottom = net.laminate_layers[-1] if L == 1 and net.laminate_layers else L-1
     T_top_mean = float(T_layers_C[0][net.active].mean()) if net.active.any() else amb
-    T_bot_mean = float(T_layers_C[L - 1][net.active].mean()) if net.active.any() else amb
+    T_bot_mean = float(T_layers_C[bottom][net.active].mean()) if net.active.any() else amb
     target = float(shell_in_C) if env_mode != 'bare' and shell_in_C is not None else amb
     h_top_conv, h_bot_conv, h_side_conv, h_rad_top, h_rad_bot, h_rad_side = film_coefficients(
         b, nl_cfg, T_top_mean, T_bot_mean, amb if air_C is None else air_C, target, master_board)
@@ -373,8 +393,13 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
     side_area = base_state['side_area']
     net.flux_geometry = (nl_cfg, master_board, cell_area*top_open,
                          cell_area*bot_open, side_area)
+    if rad_on:
+        mapping = getattr(getattr(net, 'ecu', None), 'radiation', None)
+        if mapping is not None and state_C is not None:
+            target = state_C[mapping].reshape(T_layers_C.shape)
+        h_rad_side = local_radiation_h(T_layers_C, target, nl_cfg)
+        h_rad_top, h_rad_bot = h_rad_side[0], h_rad_side[bottom]
 
-    bottom = net.laminate_layers[-1] if L == 1 and net.laminate_layers else L-1
     net.g_top[:] = 0.0
     net.g_bottom[:] = 0.0
     g_rad_shell = np.zeros_like(net.g_top)
@@ -387,7 +412,7 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
         net.g_bottom[bottom] = h_bot_conv * cell_area * bot_open
         if rad_on:
             g_rad_shell[0] = h_rad_top * cell_area * top_open
-            g_rad_shell[bottom] = h_rad_bot * cell_area * bot_open
+            g_rad_shell[bottom] += h_rad_bot * cell_area * bot_open
 
     net.g_side = side_area * h_side_conv
     if env_mode == 'bare':
@@ -396,6 +421,14 @@ def apply_nonlinear_state(net, base_state, T_layers_C, d, shell_in_C=None, maste
         g_rad_shell += side_area * h_rad_side
 
     net.g_rad_shell = g_rad_shell
+    if rad_on:
+        # Diagnostics only. The assembled conductances retain their local values.
+        def mean_film(h, area):
+            total = area.sum()
+            return float((h * area).sum() / total) if total > 0 else 0.
+        h_rad_top = mean_film(h_rad_top, net.flux_geometry[2])
+        h_rad_bot = mean_film(h_rad_bot, net.flux_geometry[3])
+        h_rad_side = mean_film(h_rad_side, side_area)
     net.g_amb = net.g_top + net.g_bottom + net.g_heatsink + net.g_side + net.g_block + g_rad_shell + net.g_pin
     net.K = net._assemble()
     return dict(

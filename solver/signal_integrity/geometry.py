@@ -240,6 +240,7 @@ def _build(d):
                 _drill_groups={i:root(ids[0]) for i,ids in rims.items() if ids},
                 _declared_part_pins=declared, _drill_index=drill_tree,
                 _drill_layers={i: {level[j] for j in ids} for i,ids in rims.items()},
+                _slot_drills=[(i, bool(h.plated)) for i,h in enumerate(holes) if h.is_slot],
                 _slot_rims=[(owners[i],translate(discs[i].exterior,-x0,-y0),h.diameter)
                             for i,h in enumerate(holes) if h.is_slot and h.plated],
                 slots=slots, _slot_thickness_mm=d.get('thick'),
@@ -275,7 +276,22 @@ def inspect(board, cfg):
     if not isinstance(names,list) or not all(isinstance(n,str) for n in names):
         raise ValueError('高亮网络须为网名列表')
     result['highlights'] = _highlights(board,dict.fromkeys(names),notes)
+    result['slots'] = []
+    budget = 20000
+    for i, plated in board.get('_slot_drills', ()):
+        opening = board['_drill_index'].geometries[i].simplify(.01, preserve_topology=True)
+        budget -= s.get_num_coordinates(opening)
+        if budget < 0:
+            notes.append('槽孔显示超过 2 万点，已省略槽孔轮廓，计算保留原始开口。')
+            result['slots'] = []
+            break
+        x0, y0 = board['origin_mm']
+        rings = [s.get_coordinates(r).round(5).tolist()
+                 for poly in s.get_parts(translate(opening, -x0, -y0)) for r in s.get_rings(poly)]
+        result['slots'].append(dict(plated=plated, rings=rings))
     result['nets'] = [dict(name=n,pins=board['pins'][n],via_count=len(board['vias'][n]),
+                           vias=[dict(x=x, y=y, diameter=diameter, layers=list(indices))
+                                 for (x,y,diameter), indices in zip(board['vias'][n], board['via_layers'][n])],
                            slot_count=len(board.get('slots', {}).get(n, ())),
                            slots=[dict(drill_index=v.index, center_mm=list(v.center),
                                        width_mm=v.liner.diameter*1000, perimeter_mm=float(v.liner.perimeter*1000),

@@ -9,6 +9,8 @@ import {
 } from './physics-utils.js';
 import { useEcuSettings, validateEcu } from './ecu-model.js';
 import { serializeElectricalConfig } from './electrical-utils.js';
+import { packClouds, unpackClouds } from './project-clouds.js';
+import { boardMask, thermalPoint } from './thermal-geometry.js';
 
 export function createInitialState() {
   return {
@@ -281,14 +283,17 @@ export class StateStore {
       this.clearNetworkHighlight();
     }
     if (this.state.result.data) {
+      const r = this.state.result;
+      r.powerOnlyEdits = reason === 'source-power' && (!r.stale || r.powerOnlyEdits === true);
       this.state.result.stale = true;
+      if (!thermalPoint(this.state, this.state.view.lastPick)) this.state.view.lastPick = null;
     }
     if (rt.data) {
       rt.stale = true;
       rt.decodedMaps = null;
       this.state.view.fieldOverlayMode = 'temperature';
     }
-    this.emit(keepGuide ? 'project' : reason);
+    this.emit(keepGuide ? 'project' : reason === 'source-power' ? 'geometry' : reason);
   }
 
   /**
@@ -317,13 +322,8 @@ export class StateStore {
   addPickedCurve(curve) {
     if (!curve || !curve.id) return false;
     const list = this.state.view.pickedCurves || [];
-    const idx = list.findIndex((c) => c.id === curve.id);
-    if (idx >= 0) {
-      list[idx] = curve;
-    } else {
-      list.push(curve);
-    }
-    this.state.view.pickedCurves = list;
+    if (list.some((c) => c?.id === curve.id)) return true;
+    this.state.view.pickedCurves = [...list, curve];
     this.emit('view');
     return true;
   }
@@ -360,6 +360,7 @@ export class StateStore {
 
   setBoardPreview(board) {
     this.state.board = board;
+    if (!thermalPoint(this.state, this.state.view.lastPick)) this.state.view.lastPick = null;
     if (board && this.state.view.activeLayer >= board.layers) {
       this.state.view.activeLayer = 0;
       this.state.view.view3d.soloLayer = -1;
@@ -374,11 +375,13 @@ export class StateStore {
       fieldData: fieldData || null,
       stale: false,
       solvedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      snapshotAmbient: Number(this.state.project.ambient ?? 25),
+      snapshotAmbient: Number(inputs?.ambient ?? this.state.project.ambient ?? 25),
       snapshotTime: new Date().toISOString(),
-      snapshotProbes: this.state.project.probes.map((row) => row[0]),
-      snapshotCases: this.state.project.mode === 'unit' ? this.state.project.sources.map((row) => row[0]) : ['同时发热'],
+      snapshotProbes: (inputs?.probes ?? this.state.project.probes).map(row => row[0]),
+      snapshotCases: (inputs?.mode ?? this.state.project.mode) === 'unit'
+        ? (inputs?.sources ?? this.state.project.sources).map(row => row[0]) : ['同时发热'],
       snapshotInputs: inputs,
+      snapshotMask: fieldData ? boardMask(this.state.board) : undefined,
       snapshotSummary: summary,
       previousSummary: prevSummary,
     };
@@ -475,7 +478,13 @@ export class StateStore {
     this.emit('result-cleared');
   }
 
-  loadProject(rawObj) {
+  async loadArchive(rawObj) {
+    // Verify and expand before replacing any part of the current workspace.
+    const fields = await unpackClouds(rawObj);
+    this.loadProject(rawObj, fields);
+  }
+
+  loadProject(rawObj, fields = {}) {
     const savedSim = rawObj && typeof rawObj === 'object' ? rawObj.savedSimulation : null;
     const migrated = migrateProjectV061(rawObj);
     if (migrated.ecu) {
@@ -495,22 +504,26 @@ export class StateStore {
     this.clearResult({ clearBoard: true });
     this.state.view.timelineSyncBound = Boolean(migrated.timelineSyncBound);
     if (savedSim && typeof savedSim === 'object' && savedSim.data) {
-      this.restoreSavedSimulation(savedSim);
+      this.restoreSavedSimulation(savedSim, fields);
     }
     const saved = rawObj?.savedElectrical;
     if (['dc', 'ampacity'].includes(saved?.action) && saved.data && typeof saved.data === 'object') {
       Object.assign(this.state.electricalRuntime, {
-        action: saved.action, data: electricalSnapshot(saved.data),
+        action: saved.action, data: { ...electricalSnapshot(saved.data), ...fields.standalone },
+        meshView: fields.standaloneHybrid ? { data: {
+          auto_hybrid: fields.standaloneHybrid, mixed_mesh: saved.data.mixed_mesh,
+        } } : null,
+        decodedMaps: saved.stale ? null : fields.standaloneMaps ?? null,
         stale: Boolean(saved.stale), solvedAt: saved.solvedAt || '已加载',
       });
     }
     this.emit('project-loaded');
   }
 
-  restoreSavedSimulation(savedSim) {
+  restoreSavedSimulation(savedSim, fields = {}) {
     if (!savedSim || !savedSim.data) return false;
-    let fieldData = null;
-    if (typeof savedSim.fieldDataB64 === 'string' && savedSim.fieldDataB64.length > 0) {
+    let fieldData = fields.temperature ?? null;
+    if (!fieldData && typeof savedSim.fieldDataB64 === 'string' && savedSim.fieldDataB64.length > 0) {
       try {
         fieldData = decodeFloat32Base64(savedSim.fieldDataB64);
       } catch {
@@ -518,25 +531,30 @@ export class StateStore {
       }
     }
     const cleanData = { ...savedSim.data };
+    if (fields.hybrid) cleanData.auto_hybrid = fields.hybrid;
+    if (fields.coupled) cleanData.electrical = { ...cleanData.electrical, ...fields.coupled };
     delete cleanData.fieldData;
     this.state.result = {
       data: cleanData,
       fieldData,
       stale: Boolean(savedSim.stale),
       solvedAt: savedSim.solvedAt || '已加载',
-      snapshotAmbient: Number(savedSim.snapshotAmbient ?? this.state.project.ambient ?? 25),
+      snapshotAmbient: Number(savedSim.snapshotAmbient ?? savedSim.snapshotInputs?.ambient ??
+        savedSim.snapshotSummary?.ambient ?? this.state.project.ambient ?? 25),
       snapshotTime: savedSim.snapshotTime || new Date().toISOString(),
       snapshotProbes: Array.isArray(savedSim.snapshotProbes)
         ? savedSim.snapshotProbes
-        : this.state.project.probes.map((row) => row[0]),
+        : (savedSim.snapshotInputs?.probes ?? []).map(row => row[0]),
       snapshotCases: Array.isArray(savedSim.snapshotCases) ? savedSim.snapshotCases : ['同时发热'],
       snapshotInputs: savedSim.snapshotInputs || null,
+      snapshotMask: savedSim.snapshotMask,
       snapshotSummary: savedSim.snapshotSummary || null,
       previousSummary: null,
     };
     if (cleanData.electrical && typeof cleanData.electrical === 'object') {
       Object.assign(this.state.electricalRuntime, {
         action: 'coupled', data: cleanData.electrical, stale: this.state.result.stale,
+        decodedMaps: this.state.result.stale ? null : fields.coupledMaps ?? null,
         solvedAt: this.state.result.solvedAt,
       });
     }
@@ -566,7 +584,12 @@ export class StateStore {
     return true;
   }
 
-  projectSnapshot({ includeSimulation = false, maxFieldBytes = 24 * 1024 * 1024 } = {}) {
+  archiveProject() {
+    const raw = this.projectSnapshot({ includeSimulation: true, deferClouds: true });
+    return packClouds(raw, this.state.result, this.state.electricalRuntime);
+  }
+
+  projectSnapshot({ includeSimulation = false, maxFieldBytes = Infinity, deferClouds = false } = {}) {
     const out = {
       ...this.state.project,
       electrical: serializeElectricalConfig(this.state.project.electrical),
@@ -598,6 +621,7 @@ export class StateStore {
         snapshotProbes: res.snapshotProbes,
         snapshotCases: res.snapshotCases,
         snapshotInputs: res.snapshotInputs,
+        snapshotMask: res.snapshotMask,
         snapshotSummary: res.snapshotSummary,
         momentIdx: this.state.view.momentIdx,
         scaleMode: this.state.view.scaleMode,
@@ -608,7 +632,7 @@ export class StateStore {
         hiddenSeriesKeys: Array.isArray(this.state.view.hiddenSeriesKeys) ? this.state.view.hiddenSeriesKeys : [],
         fieldOmittedReason: !includeField && f32 ? 'exceeded_size_cap' : null,
         data: cleanData,
-        fieldDataB64: includeField ? encodeFloat32Base64(f32) : '',
+        fieldDataB64: includeField && !deferClouds ? encodeFloat32Base64(f32) : '',
       };
     }
     return out;

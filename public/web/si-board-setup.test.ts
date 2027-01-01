@@ -1,10 +1,32 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { referenceHint, referenceOptions } from './si-board-routing.js';
 import { bindSetup, missingNetMessage, newPath, newSetup, receiverShunts, resistors, reversePath, shunts, transientConfig, validateSetup } from './si-board-setup.js';
 
 function net(name: string, ...ids: string[]) {
   return { name, pins: ids.map(id => ({ id, layer: 0 })) };
 }
+
+test('reference candidates preserve distinct verified multilayer nets and never change the setup', () => {
+  const setup = { ...newSetup(), reference: 'AGND', sources: [{ name: 'PWM' }], receivers: [{ name: 'ADC', series: { other_net: 'FB' } }] };
+  const names = ['GND', 'PGND', 'AGND', 'PWM', 'ADC', 'FB'];
+  const board = { nets: names.map(name => ({ ...net(name), layers: [0, 2, 3] })),
+    suggestions: { reference: ['PGND', 'GND', 'GND', 'PWM', 'FB', 'unknown'].map(net => ({ net })) } };
+  const before = structuredClone(setup);
+  assert.deepEqual(referenceOptions(board, setup).map(n => n.name), ['PGND', 'GND', 'AGND']);
+  assert.deepEqual(setup, before);
+  assert.deepEqual(referenceOptions(null, newSetup()), []);
+});
+
+test('reference pad hints prefer same part and leave coincident picks for explicit review', () => {
+  const ref = { pins: [{ id: 'R2_1', x: 2, y: 0 }, { id: 'U10_4', x: 7, y: 0 }] };
+  assert.equal(referenceHint({ id: 'U10_1', x: 2, y: 1 }, ref)?.pin.id, 'U10_4');
+  for (const id of ['P7_1', 'Q6_4']) {
+    assert.equal(referenceHint({ id, x: 1, y: 1 }, ref)?.pin.id, 'R2_1');
+  }
+  assert.equal(referenceHint(null, ref), null);
+  assert.equal(referenceHint({ id: 'X_1', x: 0, y: 0 }, { pins: [] }), null);
+});
 
 function path(name: string, start: string, end: string, ref_start = 'J1_1', ref_end = 'J1_2') {
   return { name, port: { start, end, ref_start, ref_end } };

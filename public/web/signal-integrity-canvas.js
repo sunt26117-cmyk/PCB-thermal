@@ -5,7 +5,7 @@ import {
 
 const boardColors = {
   aggressor: '#ffb368', victim: '#6acaff', after: '#6acaff', ground: '#c7a2ff', other: '#629e94',
-  source: '#ffc578', sink: '#ff967f', positive: '#91d6ff', negative: '#d4b3ff',
+  source: '#ffc578', sink: '#ff967f', positive: '#91d6ff', negative: '#d4b3ff', candidate: '#5fe1c7',
 };
 
 function surface(canvas) {
@@ -75,7 +75,8 @@ export function createBoardPainter(canvas) {
   let cachedPreview = null;
   const rasters = new Map();
   const paths = new WeakMap();
-  return ({ selection, board, preview, layer, camera, highlights, closest, contacts, links = [], overlay }) => {
+  const returnRasters = new WeakMap();
+  return ({ selection, board, preview, layer, camera, highlights, closest, contacts, links = [], overlay, returnGrid }) => {
     const draw = surface(canvas);
     if (!draw || !board || !camera) return;
     const { ctx, width, height } = draw;
@@ -115,12 +116,13 @@ export function createBoardPainter(canvas) {
     }
 
     const layers = highlights.filter(item => item.layer === layer);
+    const hasReturnGrid = returnGrid?.layer === layer;
     const netRole = name => {
       const role = Object.keys(selection).find(key => selection[key] === name);
       return role?.split('_')[0] || 'other';
     };
     // Draw the selected traces above reference pours and unselected copper.
-    const order = item => ({ other: 0, ground: 1 })[netRole(item.net)] ?? 2;
+    const order = item => ({ other: 0, ground: 1, candidate: 1 })[netRole(item.net)] ?? 2;
     layers.sort((a, b) => order(a) - order(b));
     for (const item of layers) {
       if (!paths.has(item)) {
@@ -134,18 +136,46 @@ export function createBoardPainter(canvas) {
         paths.set(item, path);
       }
       const role = netRole(item.net);
+      const dimReference = hasReturnGrid && role === 'ground';
       ctx.save();
       ctx.translate(...screen(0, 0));
       ctx.scale(scale, -scale);
       ctx.fillStyle = boardColors[role];
       ctx.strokeStyle = boardColors[role];
-      ctx.globalAlpha = role === 'other' ? 0.16 : role === 'ground' ? 0.42 : 0.78;
+      ctx.globalAlpha = dimReference ? .14 : role === 'other' ? 0.16 : order(item) === 1 ? 0.42 : 0.78;
       ctx.fill(paths.get(item), 'evenodd');
       if (role !== 'other') {
-        ctx.lineWidth = (role === 'ground' ? 1.1 : 1.8) / scale;
-        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = (order(item) === 1 ? 1.1 : 1.8) / scale;
+        ctx.globalAlpha = dimReference ? .45 : .85;
         ctx.stroke(paths.get(item));
       }
+      ctx.restore();
+    }
+
+    if (hasReturnGrid) {
+      const { cells, nx, ny, pitch, box, max } = returnGrid;
+      if (!returnRasters.has(cells)) {
+        const raster = document.createElement('canvas');
+        raster.width = nx;
+        raster.height = ny;
+        const ink = raster.getContext('2d');
+        const image = ink.createImageData(nx, ny);
+        for (let y = 0; y < ny; y++) {
+          for (let x = 0; x < nx; x++) {
+            const value = cells[y * nx + x];
+            if (value <= 0) continue;
+            const t = value / max;
+            const k = ((ny - y - 1) * nx + x) * 4;
+            image.data.set([40 + 215 * t, 190 - 40 * t, 240 - 185 * t, 245 * Math.sqrt(t)], k);
+          }
+        }
+        ink.putImageData(image, 0, 0);
+        returnRasters.set(cells, raster);
+      }
+      const [x, y] = screen(box[0] - pitch / 2, box[1] + (ny - .5) * pitch);
+      ctx.save();
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(returnRasters.get(cells), x, y, nx * pitch * scale, ny * pitch * scale);
       ctx.restore();
     }
 

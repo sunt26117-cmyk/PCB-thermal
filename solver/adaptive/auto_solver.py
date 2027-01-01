@@ -19,7 +19,7 @@ def requested(data):
             and os.getenv('PCB_THERMAL_NATIVE_64BIT') == '1')
 
 
-def _native_candidate(data, net, matrix, border, fixed, plan):
+def _native_candidate(data, net, matrix, border, fixed, plan, *, direct_ok):
     cfg = data['electrical']
     disabled = cfg.get('cpu_opt_out') or ()
     large = native.large_requested(data, net.K)
@@ -53,20 +53,31 @@ def _native_candidate(data, net, matrix, border, fixed, plan):
     else:
         cost = native.required_bytes(matrix)
     plan['native_bytes'] = int(cost)
-    if not memory.check_desktop_budget('amg_auto', cost)[0]:
+    low_memory = not memory.check_desktop_budget('amg_auto', cost)[0]
+    if low_memory:
         plan['cpu_skip'] = 'memory_budget'
-        return None
+        # Leave a viable direct solve alone. When CG is required, budget
+        # the much smaller pre-pulse kernel separately from the hierarchy.
+        if not pulse or direct_ok:
+            return None
+        plan['diagonal_bytes'] = native.diagonal_required_bytes(matrix)
+        if not memory.check_desktop_budget('diagonal_cg', plan['diagonal_bytes'])[0]:
+            return None
     try:
         lib = native._load_library()
     except (ImportError, OSError, AttributeError, ValueError):
         plan['cpu_skip'] = 'load_failed'
         return None
-    if ((large and not all(hasattr(lib, key) for key in
+    if ((low_memory and not all(hasattr(lib, key) for key in ('solve_diagonal_steady', 'last_kernel_threads')))
+            or (large and not all(hasattr(lib, key) for key in
                            ('solve_current', 'solve_diagonal_short', 'last_kernel_threads')))
             or (not fixed and not hasattr(lib, 'solve_border_current' if border else 'solve_current'))):
         plan['cpu_skip'] = 'old_library'
         return None
     plan['threads'] = int(threads)
+    if low_memory:
+        plan['amg_skip'] = plan.pop('cpu_skip')
+        return 'diagonal_omp'
     return ('schur' if fixed else 'block_pcg') if border else 'amgcl'
 
 
@@ -108,9 +119,9 @@ def choose(data, net, matrix, border, *, cg_ok, direct_ok):
                 and os.getenv('PCB_THERMAL_DISABLE_GPU') != '1'
                 and os.getenv('CUDA_VISIBLE_DEVICES', 'auto').strip() not in ('', '-1')):
             routes.append('cudss')
-        cpu = _native_candidate(data, net, matrix, border, fixed, plan)
+        cpu = _native_candidate(data, net, matrix, border, fixed, plan, direct_ok=direct_ok)
         if cpu:
-            if routes and _prefer_gpu(data, plan):
+            if routes and (cpu == 'diagonal_omp' or _prefer_gpu(data, plan)):
                 routes.append(cpu)
             else:
                 routes.insert(0, cpu)

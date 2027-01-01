@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { moveHybridView, automaticHybridRequest, automaticHybridSummary, cutProfile, hybridPatchReport, initAutomaticHybrid, patchConfig } from './hybrid-patch.js';
+import { moveHybridView, automaticHybridRequest, automaticHybridSummary, cutProfile, drawHybridMesh, hybridPatchReport, initAutomaticHybrid, patchConfig } from './hybrid-patch.js';
 import { StateStore } from './state.js';
 
 test('hybrid patch only sends the load-driven option when checked and preserves independent pitches', () => {
@@ -19,6 +19,15 @@ test('hybrid patch only sends the load-driven option when checked and preserves 
     heaters: [{ layer: 0, bounds_mm: [2,3,3,4], power_W: 2 }],
   };
   assert.deepEqual(patchConfig(fields), thermal);
+  const project = {topH:8, botH:5, pads:[[1,2,3,1,1,500]], nonlinear:{deductTimOcclusion:true}};
+  const inherited = {...fields, projectSurface:{checked:true}};
+  const cfg = patchConfig(inherited, project);
+  assert.equal(cfg.h, undefined);
+  assert.deepEqual(cfg.project_surface, {top:8, bottom:5, pads:project.pads, heatsinkBlocks:[], deductTimOcclusion:true});
+  for (const extra of [{ecu:{enabled:true}}, {environment:{mode:'metal'}},
+    {nonlinear:{enabled:true, convectionInputMode:'conv_only', radiation:{enabled:true}}}]) {
+    assert.throws(() => patchConfig(inherited, {...project, ...extra}), /不支持/);
+  }
   fields.loadAdaptive.checked = true;
   assert.deepEqual(patchConfig(fields), { ...thermal, load_adaptive: true });
   fields.minEdge.valueAsNumber = 0;
@@ -126,12 +135,69 @@ test('automatic report labels local and board values and states when local heat 
     thermal_nodes: 35, vias: 2, heater_W: 1, cut_W: .56, convection_W: .5, storage_W: 0, balance_W: 0 }, true);
   assert.match(report, /0\.2 s 工况的窗内峰温 42\.500 °C/);
   assert.match(report, /沿用热子模型逐层切边温度/);
+  const manual = hybridPatchReport({ peak_C: 32, peak_layer:0, peak_xy_mm:[1,1], history:[],
+    mapped_cut:true, import_s:0, build_s:0, solve_s:0, heater_W:0, cut_W:0, convection_W:0,
+    storage_W:0, balance_W:0, surface_boundary:{mode:'manual', top:10, bottom:10, ambient_C:25} });
+  assert.match(manual, /独立局部复核.*未耦合外壳/);
+  assert.match(manual, /仅约束切边/);
+  assert.match(manual, /上表面 10.*下表面 10/);
   assert.match(report, /MKL PARDISO × 1  \/  SuperLU × 2/);
   assert.match(report, /窗内热源功率 1\.000 W/);
   assert.match(report, /窗内封装结温  Q1 45\.100 °C  ·  Q2 41\.120 °C/);
   assert.match(report, /混合网格 · 精细  ·  热网格步长 0\.125 mm  ·  三角短边目标 0\.02 mm/);
   assert.match(report, /0\.50000 W（整板） · 末态投影铜耗 0\.060000 W（窗内）/);
   assert.match(report, /整板铜耗采样电流 2 \/ 3 A\n跨层铜网/);
+});
+
+test('pure mesh review and independent STEP shell are opt-in and survive load', () => {
+  const store = new StateStore();
+  store.loadProject({ submodel: { enabled: true, smart_mesh: true, pause_after_mesh:true, ecu_smart_board:true } });
+  const p = store.state.project;
+  assert.equal(automaticHybridRequest(p, null, true).pause_after_mesh, true);
+  assert.equal(automaticHybridRequest(p, {action:'coupled',thermal_mode:'smart'}, true).pause_after_mesh, undefined);
+  const shell = {...p, ecu:{enabled:true, pitch_mm:5}};
+  assert.deepEqual(automaticHybridRequest(shell, null, true), {
+    thermal_smart_board:true, pause_after_mesh:true, auto_hybrid:true, hybrid_primary:true, hybrid_quality:'balanced',
+  });
+  assert.deepEqual(automaticHybridRequest({...shell, hybrid_primary:false}, null, true),
+    {thermal_smart_board:true, pause_after_mesh:true});
+  assert.deepEqual(automaticHybridRequest({...shell, submodel: {...shell.submodel, ecu_smart_board:false}}, null, true), {});
+  assert.deepEqual(automaticHybridRequest(shell, null, false), {});
+  const data = {adaptive_mesh:{mode:'quadtree', xy_leaves:764, ecu_pitch_mm:5}, window_decision:{reason:'通过检查'}};
+  assert.match(automaticHybridSummary({data}).text, /整板四叉树.*764.*5 mm.*通过检查/);
+  assert.equal(automaticHybridSummary({data, stale:true}), null);
+});
+
+test('reports the STEP shell nodes and pitch for a completed mixed PCB solve', () => {
+  const mixed_mesh = {active:true, enclosure:{model:'distributed', mode:'ecu', pitch_mm:4, nodes:193}};
+  const auto_hybrid = {active:true, scope:'board', windows:[{scope:'board', bounds_mm:[0,0,2,2],
+    thermal:{temperature_C:[[45]], tri:[[0,1,2]], quad:[]}, thermal_nodes:250, backend:{thermal:{actual:'superlu'}}}]};
+  const summary = automaticHybridSummary({data:{mixed_mesh, auto_hybrid}});
+  assert.match(summary.text, /STEP 外壳独立网格 4 mm.*193 个节点/);
+  const noFields = automaticHybridSummary({data:{mixed_mesh:{...mixed_mesh, backend:{thermal:{actual:'superlu'}}}}});
+  assert.match(noFields!.text, /整板混合网格.*STEP 外壳独立网格 4 mm.*193 个节点.*SuperLU/);
+  assert.equal(noFields!.windows.length, 0);
+});
+
+test('STEP smart fallback reports the accepted PCB mesh, solver and both mesh decisions', () => {
+  const mixed_mesh = {active:false, reason:'STEP 接触投影未通过检查'};
+  const adaptive_mesh = {mode:'quadtree', solver:'cg', xy_leaves:612, ecu_pitch_mm:4};
+  const quad = { mixed_mesh, adaptive_mesh, cg_iterations:18, cg_preconditioner:{method:'jacobi'},
+    window_decision:{reason:'整板四叉树通过检查'} };
+  assert.match(automaticHybridSummary({data:quad})!.text,
+    /整板四叉树.*612 个平面格.*STEP 外壳独立网格 4 mm.*CPU.*CG \+ Jacobi.*STEP 接触投影未通过检查.*整板四叉树通过检查/);
+  const fine = { mixed_mesh, adaptive_mesh:{mode:'full_fine', grid_shape:[30,40], ecu_pitch_mm:4},
+    window_decision:{reason:'四叉树建网超过内存预算，采用整板规则细网格'} };
+  assert.match(automaticHybridSummary({data:fine})!.text,
+    /整板规则细网格.*1,200 个平面格.*STEP 外壳独立网格 4 mm.*CPU 稀疏直接法.*STEP 接触投影未通过检查.*四叉树建网超过内存预算/);
+  assert.doesNotMatch(automaticHybridSummary({data:{mixed_mesh}})!.text, /实际网格|实际求解|原网格/);
+});
+
+test('cold DC fallback reports the raster circuit and its own mesh failure', () => {
+  const electrical = {nodes:301, mixed_mesh:{active:false, reason:'端口拓扑不适用'}};
+  const fallback = automaticHybridSummary({data:{mixed_mesh:electrical.mixed_mesh}}, 'dc', electrical);
+  assert.match(fallback!.text, /栅格电网.*301 个电节点.*CPU.*端口拓扑不适用/);
+  assert.doesNotMatch(fallback!.text, /热网格|四叉树/);
 });
 
 test('mixed backend and local comparison choice follow the project and expose a fallback', () => {
@@ -165,6 +231,26 @@ test('whole-board report distinguishes pilot refinement, measured barrel flow an
   assert.match(text, /L2 \/ L3 截面绝对换热 3.000 mW/);
 });
 
+test('board mesh audit reports the actual triangles, fitted rims and area units', () => {
+  const q = { min_angle_deg: 3.72, min_area_mm2: .00000125, min_angle_xy_mm:[1, 2],
+    acute_triangles: 3, tiny_triangles: 1, target_angle_deg: 5, target_area_ratio: .0001 };
+  const text = hybridPatchReport({scope:'board', peak_xy_mm:[2, 3], peak_C:52, peak_layer:0,
+    quality:{preset:'balanced', pitch_mm:.16, triangle_mm:.0256}, thermal_nodes:20,
+    thermal_xy_tri:12, thermal_xy_quad:10, vias:1, backend:{}, build_s:.5, solve_s:.2, warnings:[],
+    geometry:{...q, fitted_drills:1, max_rim_shift_mm:.0004, integration_quality:q,
+      loaded_fits:2, foil_arc_edges:9, shared_fits:1, shared_removed_vertices:90,
+      shared_arc_sides:7, shared_integrated:4,
+      curved_vias:1, curved_segments:{8:1}, via_capacity_J_K:.00016255857}});
+  assert.match(text, /通电铜边 · 简化 2 处 · 双侧圆弧积分 5 条共边/);
+  assert.match(text, /跨层轮廓共用 · 1 处 · 减少 90 个轮廓点 · 双侧圆弧积分 4\/7 条候选边/);
+  assert.match(text, /重采样镀孔 1 个 · 边界偏差上限 0.4 µm/);
+  assert.match(text, /圆弧积分 · 1 个镀孔 · 8 段 × 1 孔/);
+  assert.match(text, /镀铜孔壁总热容 · 0.16256 mJ\/K/);
+  assert.match(text, /最小角 3.72°（1.000, 2.000 mm） · 最小面积 1.25 µm²/);
+  assert.match(text, /积分网格 · 最小角/);
+  assert.match(text, /小于 5° 的三角形 3 个 · 小于局部步长平方 0.01% 的三角形 1 个/);
+});
+
 test('mesh zoom preserves the cursor point, pans in screen pixels and resets exactly', () => {
   const bounds = [10, 20, 20, 25], fit = { zoom: 1, x: 0, y: 0 };
   const move = (c, change) => moveHybridView(c, bounds, 1024, 552, change);
@@ -177,6 +263,38 @@ test('mesh zoom preserves the cursor point, pans in screen pixels and resets exa
   const edge = move(zoom, {factor:1e6, dx:1e9, dy:-1e9});
   assert.deepEqual(edge, {zoom:128, x:5, y:-2.5});
   assert.deepEqual(move(edge, {factor:.001}), fit);
+});
+
+test('hybrid window fills and strokes the same clockwise via arc at high zoom', t => {
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { value: { devicePixelRatio: 2 }, configurable: true });
+  t.after(() => oldWindow ? Object.defineProperty(globalThis, 'window', oldWindow)
+    : Reflect.deleteProperty(globalThis, 'window'));
+  let path: unknown[][] = [];
+  const draws: unknown[][][] = [];
+  const scales: number[][] = [];
+  const ctx = {
+    scale: (...args: number[]) => scales.push(args),
+    save() {}, restore() {}, translate() {}, rect() {}, clip() {}, fillText() {},
+    beginPath() { path = []; }, closePath() { path.push(['close']); },
+    moveTo(...args: number[]) { path.push(['move', ...args]); },
+    lineTo(...args: number[]) { path.push(['line', ...args]); },
+    arc(...args: unknown[]) { path.push(['arc', ...args]); },
+    fill() { draws.push(path); }, stroke() { draws.push(path); },
+  };
+  const canvas = { getBoundingClientRect: () => ({ width: 200, height: 200 }), getContext: () => ctx };
+  const thermal = { xy: [[3,2],[2.8,3],[3,4]], tri: [[0,1,2]], quad: [], curved_edges: [[0,2,2,3]] };
+  const result = { bounds_mm: [0,0,6,6], thermal };
+  drawHybridMesh(canvas, result, '0', true, false, 0, { zoom: 30, x: -.4, y: 0 });
+  assert.deepEqual(scales, [[2,2],[740,-740]]);
+  assert.equal(draws.length, 2);
+  assert.equal(draws[0], draws[1]);
+  assert.deepEqual(draws[0], [['move',3,2],['line',2.8,3],['line',3,4],
+    ['arc',2,3,Math.SQRT2,Math.PI/4,-Math.PI/4,true],['close']]);
+  draws.length = 0;
+  drawHybridMesh(canvas, { ...result, thermal: { ...thermal, curved_edges: undefined } },
+    '0', true, false, 0, { zoom: 30, x: -.4, y: 0 });
+  assert.deepEqual(draws, []);
 });
 
 test('restored standalone summaries cannot open the previous thermal windows', () => {

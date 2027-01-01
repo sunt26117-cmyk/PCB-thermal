@@ -30,6 +30,7 @@ function measurements(lines, node, start, end, sample) {
 // All timing arguments are in ns until written, capacitances in pF, Rt in
 // milliohms. Use only the saved extraction and waveform, never live form data.
 export function boardSpiceDeck(result, receiverIndex) {
+  if (result.peec?.applied) throw Error('集中参数网表不支持多频 PEEC 转移阻抗。');
   if (result.known_terms_only || result.omitted?.length) throw Error('缺少耦合项，不能导出完整电路');
   const cfg = result.provenance.conditions;
   const rx = cfg.receivers[receiverIndex];

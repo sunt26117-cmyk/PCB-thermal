@@ -358,13 +358,13 @@ class Board:
                  face is the face term of `laminate.face_terms` and the series film of a one-layer board, not this one). The cell coefficient is `f h_eff + (1 - f) h`.
                  For 35 um of copper at 10 W/m2K the change is 5e-7 of `h`. The 3D solid does not use this: it keeps one cell through each copper slab and already puts half of it in series with the film (`solid3d.face_g`).
                  `docs/theory.md` 1.2.
-        @param h Film coefficient of the face in W/m2K (scalar, 0 gives 0).
+        @param h Film coefficient of the face in W/m2K (scalar or array, 0 gives 0).
         @param layer Index of the copper layer that carries the face (0 top, layers - 1 bottom).
         @param fill Copper fill of the layer, in [0, 1] (scalar or array); 1 for a full plane.
-        @return numpy.ndarray or float in W/m2K, shaped like `fill`.
+        @return numpy.ndarray or float in W/m2K, broadcast from `h` and `fill`.
         """
         r_half = float(np.asarray(self.copper_thickness, dtype=float)[layer]) / (2.0 * self.materials.k_copper)
-        h = float(h)
+        h = float(h) if np.isscalar(h) else np.asarray(h, dtype=float)
         return h * (fill / (1.0 + h * r_half) + (1.0 - fill))
 
     def slab_thicknesses(self):

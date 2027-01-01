@@ -92,7 +92,11 @@ class Board(unittest.TestCase):
         self.assertTrue(len(heat.mesh.tri) and len(heat.mesh.quad))
         self.assertEqual(system.case.via_indices, [0])
         self.assertEqual(len(system.case.domain.interiors), 1)
-        self.assertAlmostEqual(heat.op.areas.sum(), system.case.domain.area, places=7)
+        from adaptive.hybrid_bores import chord_areas
+        self.assertIsNotNone(heat.integration_mesh.curves)
+        self.assertAlmostEqual(chord_areas(heat.integration_mesh, heat.op.areas).sum(),
+                               system.case.domain.area, places=7)
+        self.assertAlmostEqual(heat.op.areas.sum(), 24.*16.-np.pi*.3**2, places=10)
         through = system.project(np.ones_like(heat.C), 12, 10)
         np.testing.assert_allclose(through, 1.)
         # No side film on the plated rim.

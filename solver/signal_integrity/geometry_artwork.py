@@ -71,12 +71,12 @@ def polygons(shape):
             yield from polygons(item)
 
 
-def islands(layer, domain, cut):
+def islands(layer, domain, cut, *, draw=primitive):
     if 'Negative' in layer.attributes.get('FilePolarity', ()) and not layer.negative:
         raise ValueError('文件标有负极性，请导出正片铜层再分析')
     copper = s.Polygon()
     for dark, ops in itertools.groupby(layer.ops, key=lambda op: op[1]):
-        group = s.union_all([primitive(op) for op in ops])
+        group = s.union_all([draw(op) for op in ops])
         copper = copper.union(group) if dark else copper.difference(group)
     copper = domain.difference(copper) if layer.negative else domain.intersection(copper)
     return list(polygons(copper.difference(cut)))

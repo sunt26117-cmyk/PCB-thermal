@@ -3,11 +3,13 @@ import { references, checkRouteDraft, readRoute, checkLinkDraft, readReferenceLi
 import { readLadder } from './si-ladder.js';
 import { validateStimulus, readStimulus } from './si-board-stimulus.js';
 import { WAVE_FIELDS } from './signal-integrity-core.js';
+import { checkPeecDraft, readPeec } from './si-peec-settings.js';
 
 export const SOURCE = ['swing_V', 'current_A', 'rise_ns', 'fall_ns', 'current_rise_ns',
   'current_fall_ns', 'duty_pct', 'delay_ns', 'phase_deg'];
 export const RECEIVER = ['receiver_ohm', 'input_pF', 'limit_mV', 'sample_ns'];
 export const CAPACITORS = ['component', 'extra_component'];
+export const PCBA_CLOSURE_MM = 1;
 export const SETTINGS = ['frequency_kHz', 'er', 'pitch_mm', 'mesh_mm', 'temperature_C', 'contact_mm', 'closure_mm'];
 export const FIELDS = new Map([...WAVE_FIELDS,
   ['duration_ns', '仿真时长', 'ns', 50000, .01, 1e9],
@@ -19,7 +21,7 @@ export const FIELDS = new Map([...WAVE_FIELDS,
   ['mesh_mm', '回路网格', 'mm', 1, 0.25, 1.5],
   ['contact_mm', '接触直径', 'mm', 0.35, 0.05, 5],
   ['temperature_C', '铜温', '°C', 20, -50, 200],
-  ['closure_mm', '板外闭合高度', 'mm', 1],
+  ['closure_mm', '端部闭合高度', 'mm', PCBA_CLOSURE_MM],
   ['value_ohm', '串联电阻', 'Ω', '', 1e-6, 1e7],
   ['value_pF', '并联电容', 'pF', '', 1e-5, 1e7],
 ].map(row => [row[0], row]));
@@ -28,6 +30,15 @@ export const blankPort = () => ({ start: '', end: '', ref_start: '', ref_end: ''
 export const newPath = source => ({ name: '', port: blankPort(), ...defaults(source ? SOURCE : RECEIVER) });
 export function newSetup() {
   return { reference: '', ...defaults(SETTINGS), engine: 'auto', ...defaults(['duration_ns', 'step_ns']), sources: [newPath(true)], receivers: [newPath(false)] };
+}
+
+export function legacyClosurePaths(setup) {
+  return [...setup.sources, ...setup.receivers].filter(row =>
+    ['start', 'end'].some(side => row.harness?.[side]?.length));
+}
+
+export function usesLegacyClosure(setup) {
+  return legacyClosurePaths(setup).length > 0 || Number(setup.closure_mm) !== PCBA_CLOSURE_MM;
 }
 
 export function needsSpice(s) {
@@ -132,6 +143,7 @@ export function validateSetup(s) {
     paths(s.sources, SOURCE) && paths(s.receivers, RECEIVER), '板图瞬态的网络、端口或器件配置不完整');
   for (const row of [...s.sources, ...s.receivers]) checkRouteDraft(row);
   checkLinkDraft(s.reference_link);
+  checkPeecDraft(s.peec);
   assert(s.engine === undefined || ['auto', 'ngspice'].includes(s.engine), '不支持的板图求解器');
   for (const key of ['duration_ns', 'step_ns']) {
     assert(s[key] === undefined || editable(s, [key]), '瞬态时间设置无效');
@@ -215,6 +227,15 @@ export function bindSetup(saved, board) {
   };
   s.sources = saved.sources.map(r => restore(r, SOURCE));
   s.receivers = saved.receivers.map(r => restore(r, RECEIVER));
+  if (saved.peec) {
+    s.peec = structuredClone(saved.peec);
+    for (const row of s.peec.branches) {
+      for (const [net, pad] of [['net', 'pad'], ['other_net', 'other_pad']]) {
+        row[net] = keep(row[net], nets.has(row[net]));
+        row[pad] = keep(row[pad], nets.get(row[net])?.has(row[pad]));
+      }
+    }
+  }
   return { setup: s, lost };
 }
 
@@ -277,13 +298,15 @@ export function transientConfig(s, board, confirmed, partial) {
   const config = { action: 'board_transient', periodic: true, reference, ...read(rowSet, keys),
     sources: rowSet.sources.map(r => path(r, SOURCE)), receivers: rowSet.receivers.map(r => path(r, RECEIVER)) };
   if (link) config.reference_link = link;
+  const peec = readPeec(rowSet, board);
+  if (peec) config.peec = peec;
   if (rowSet.engine === 'ngspice' || needsSpice(rowSet)) {
     Object.assign(config, { engine: 'ngspice', periodic: false }, read(rowSet, ['duration_ns', 'step_ns']));
     assert(config.step_ns <= config.duration_ns && config.duration_ns / config.step_ns <= 500000,
       '最大步长不得超过仿真时长，预计步数上限为 50 万');
     assert(config.receivers.every(r => r.sample_ns <= config.duration_ns), '采样时刻超出仿真时长');
   }
-  assert([.5, 1, 1.5].includes(config.closure_mm), '板外闭合高度请选择 0.5、1 或 1.5 mm');
+  assert([.5, PCBA_CLOSURE_MM, 1.5].includes(config.closure_mm), '端部闭合高度须为 0.5、1 或 1.5 mm');
   assert(confirmed === true, '请先确认叠层、端口方向、闭合假设和实际工况');
   return { ...config, confirmed: true, known_terms_only: partial === true };
 }

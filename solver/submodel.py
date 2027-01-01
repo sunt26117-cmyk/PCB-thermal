@@ -1501,8 +1501,7 @@ def _linear_factors():
         fvm._close_factor(previous)
 
 
-def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
-                            forced_seg_waveforms=None, theta_init_global=None, snap_targets=None):
+def _check_window_steps(d):
     steps = int(d.get('steps', 12))
     mode = d.get('runMode', 'pulse')
     count = steps if mode == 'pulse' else min(steps, 12)
@@ -1510,6 +1509,12 @@ def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
                 for seg in _build_segment_schedule(d, []))
     if total > MAX_SUBMODEL_TIMESTEPS:
         raise ValueError(f'瞬态总时间步数 {total} 超过上限 {MAX_SUBMODEL_TIMESTEPS}')
+
+
+def _run_global_coarse_pass(d, g_ctx, windows, forced_steady_powers=None,
+                            forced_seg_waveforms=None, theta_init_global=None, snap_targets=None):
+    _check_window_steps(d)
+    mode = d.get('runMode', 'pulse')
     net = g_ctx['net']
     children = []
     for w in windows:
@@ -1564,7 +1569,7 @@ def _run_local_submodel_pass(
 
     native = 'native_mesh' in sub_ctx
     if not native and (nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion')):
-        T0_layers = np.full((b_f.layers, net_f.ny, net_f.nx), amb, dtype=float)
+        T0_layers = np.full(net_f.C.shape, amb, dtype=float)
         apply_nonlinear_state(net_f, base_state_f, T0_layers, sub_d, master_board=master_board)
 
     def assemble_blocks():
@@ -1639,7 +1644,7 @@ def _run_local_submodel_pass(
             if native:
                 K_II, K_IB, amb_g, local_film = op.blocks(cur_full)
             else:
-                T_layers_C = T_vec_C[:size_f].reshape(net_f.nl, net_f.ny, net_f.nx)[:b_f.layers]
+                T_layers_C = T_vec_C[:size_f].reshape(net_f.nl, net_f.ny, net_f.nx)
                 local_film = apply_nonlinear_state(
                     net_f, base_state_f, T_layers_C, sub_d, master_board=master_board,
                     shell_in_C=shell_in_steady_C, air_C=amb + global_res['steady_aux'].get('Air', 0.0)
@@ -2093,6 +2098,12 @@ def _resolve_window_strategy(cfg):
     return 'adaptive' if (cfg or {}).get('adaptive') else 'fixed'
 
 
+def _check_window_controls(cfg, margin_mm):
+    if not all(np.isfinite(float(x)) and float(x) >= 0 for x in
+               (margin_mm, cfg.get('flux_tol_pct', 5), cfg.get('seam_tol_K', 1))):
+        raise ValueError('Invalid window margin or consistency tolerances')
+
+
 def _window_bounds_signature(infos):
     return tuple(
         (int(info['c_left']), int(info['c_right']), int(info['r_bot']), int(info['r_top']))
@@ -2128,9 +2139,7 @@ def _run_submodel_impl(d, margin_mm=20., fine_cell_mm=.5, target_names=None, bid
     cpu_started = _time.process_time() if _NATIVE_64 else None
     phases = {'coarse': {}, 'local': {}}
     cfg = d.get('submodel') or {}
-    if not all(np.isfinite(float(x)) and float(x) >= 0 for x in
-               (margin_mm, cfg.get('flux_tol_pct', 5), cfg.get('seam_tol_K', 1))):
-        raise ValueError('Invalid window margin or consistency tolerances')
+    _check_window_controls(cfg, margin_mm)
     strategy = _resolve_window_strategy(cfg)
     cache = submodel_cache.begin(d, _NATIVE_64 and cfg.get('reuse_cache') is True)
     ctx = _prepare_global_network(d, cache)
@@ -2703,6 +2712,29 @@ def _run_submodel_ui_pure(d, sub_cfg):
 
     if _NATIVE_64 and 'reuse_cache' not in sub_cfg:
         d = dict(d, submodel=dict(sub_cfg, reuse_cache=True))
+    choice = None
+    if (sub_cfg.get('smart_mesh') is True and sys.platform != 'emscripten'
+            and np.dtype(np.intp).itemsize == 8):
+        from adaptive.thermal_board import attempt
+        _check_window_controls(sub_cfg, margin_mm)
+        strategy = _resolve_window_strategy(sub_cfg)
+        choice = dict(strategy=strategy, selected='window')
+
+        def plan(ctx):
+            _check_window_steps(d)
+            margin = max(ctx['w'], ctx['h']) if strategy == 'full_board' else margin_mm
+            return _plan(d, ctx, margin, fine_cell_mm, target_names)
+
+        with copper.parallel_rasters():
+            result = attempt(d, plan, choice, MAX_SUBMODEL_CELLS)
+        if result is not None:
+            return result
+        if d.get('pause_after_mesh') is True:
+            import progress
+            message = choice['reason']+'。细窗流程不支持整板网格暂停检查。'
+            choice.update(reason=message, pause_unavailable=True)
+            progress.emit_now(message=message)
+            progress.publish_mesh(dict(mesh='fallback', reason=message))
     raw = run_submodel(
         d,
         margin_mm=margin_mm,
@@ -2713,6 +2745,10 @@ def _run_submodel_ui_pure(d, sub_cfg):
     others = raw.pop('_additional_windows', [])
     problem = raw['_global_ctx']['prob']
     main = _pack_window(d, raw)
+    if choice is not None:
+        main['window_decision'] = choice
+        if choice.get('pause_unavailable'):
+            main['notes'].append(choice['reason'])
 
     def finish():
         if sub_cfg.get('smart_mesh') is True and sys.platform != 'emscripten':
@@ -2829,7 +2865,7 @@ def _pack_window(d, raw, include_global=True):
         f_snaps = local_res.get('snap_frames') or []
         if run_mode != 'steady' and g_snaps and len(g_snaps) == len(f_snaps):
             key_marks = local_res.get('snap_key_marks') or {}
-            total_s = float(g_snaps[-1][0]) if g_snaps else 0.0
+            from snapshot_times import frame_label
             heat_s = float(d.get('heat', 0.0))
             best_idx = 1
             best_peak = -1.0
@@ -2841,18 +2877,13 @@ def _pack_window(d, raw, include_global=True):
                 g_moments.append(g_arr)
                 f_moments.append(f_arr)
                 flux_moments.append([_eng._compute_boundary_flux(net_g, gv, b_g, amb, global_res['aux_map'])])
-                lbl = _fmt_sub_time(tg)
-                for km_t, km_name in key_marks.items():
-                    if abs(tg - km_t) <= max(1e-6, 1e-4 * max(1.0, total_s)):
-                        lbl = f'{lbl} ({km_name})'
-                        break
-                moment_labels.append(lbl)
-                moment_times_s.append(float(round(tg, 6)))
+                moment_labels.append(frame_label(tg, key_marks))
+                moment_times_s.append(float(tg))
                 cur_mx = max(float(np.max(g_arr)) if g_arr.size else 0.0, float(np.max(f_arr)) if f_arr.size else 0.0)
                 if cur_mx > best_peak:
                     best_peak = cur_mx
                     best_idx = idx
-                if run_mode == 'pulse' and abs(tg - heat_s) <= max(1e-6, 1e-4 * max(1.0, total_s)):
+                if run_mode == 'pulse' and tg == heat_s:
                     heat_end_idx = idx
             default_moment_idx = heat_end_idx if heat_end_idx is not None else best_idx
         elif run_mode != 'steady':
@@ -2904,7 +2935,7 @@ def _pack_window(d, raw, include_global=True):
         for nm in aux_names
     ]
 
-    t_list = local_res['t'] if local_res['t'] else (global_res['t'] if global_res['t'] else [0.0])
+    t_list = local_res['t'] or global_res['t']
     z_merged = []
     aux_merged = []
     n_t = len(t_list)
@@ -2962,7 +2993,7 @@ def _pack_window(d, raw, include_global=True):
             rel_dP_pct=max(log['rel_dP_pct'] for log in logs),
             balance_pct=100 * abs(budget['error_W']) / max(abs(budget['input_W']), 1e-6),
             eff_h=global_res.get('eff_h_steady') or {},
-            final_powers_W=[round(v, 4) for v in final_powers],
+            final_powers_W=[float(v) for v in final_powers],
         )
         lookups = {**global_res.get('table_feedback', {}), **local_res['picard'].get('table_feedback', {})}
         if lookups:
@@ -3009,6 +3040,8 @@ def _pack_window(d, raw, include_global=True):
         layers=L,
         nodes=raw['mesh']['local_matrix_nodes'],
         ports=ports,
+        runMode=run_mode,
+        time_kind='steady' if run_mode == 'steady' else 'transient',
         t=t_list,
         z=z_merged,
         steady=[steady_probes_merged],
@@ -3022,7 +3055,7 @@ def _pack_window(d, raw, include_global=True):
         boundary_flux=flux_moments,
         balance=float(raw['steady_energy_balance_W']),
         transient_balance_W=float(raw['max_transient_balance_W']) if local_res['t'] else None,
-        power_W=[round(v, 4) for v in final_powers],
+        power_W=[float(v) for v in final_powers],
         nonlinearMode=bool(is_nl),
         nonlinear_log=nl_log,
         notes=raw['notes'],

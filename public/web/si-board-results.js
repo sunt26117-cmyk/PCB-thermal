@@ -7,6 +7,7 @@ import { downloadResult } from './result-export.js';
 import { describeElement } from './si-ladder.js';
 import { references } from './si-board-routing.js';
 import { boardSpiceDeck } from './si-board-spice.js';
+import { usesLegacyClosure } from './si-board-setup.js';
 
 const SOURCE_COLORS = ['#64b3ff', '#f6c976', '#c99fff', '#84d887', '#ff979a', '#9db6c7'];
 const CAP_TERMS = [['cm_pF', 'Cm', 'pF']];
@@ -17,6 +18,15 @@ const TERM_LABELS = {
   mutual_nH: '互感 M', transfer_mOhm: '回流转移电阻 Rt', drive_mOhm: '驱动端电阻',
 };
 const fmt = (value, unit, digits = 4) => finite(value) ? formatValue(value, digits) + ' ' + unit : '—';
+
+function pcbaClosureNote(message) {
+  return message
+    .replace(/按两回路各 ([\d.]+) mm 的板外高度闭合，无折点时按直连。/, '各回路端点按 $1 mm 等效高度直连闭合。')
+    .replace('的互感随板外闭合高度变号，请核对接线和回流方向。', '的互感随端部等效闭合高度变号，请核对已选端点和回流方向。')
+    .replace('有网对的板外连接积分项超过总互感绝对值的一半，实际布线可能改变符号。',
+      '有网对的端部等效闭合项超过总互感绝对值的一半，互感对该闭合假设敏感。')
+    .replace('其他器件、跨网支路或线束。', '其他器件或跨网支路。');
+}
 
 export function boardPairTerms(pair, series) {
   const capacitive = series ? SERIES_CAP_TERMS : CAP_TERMS;
@@ -46,9 +56,9 @@ export function boardFilterNotes(receiver, baseline) {
       ' · 信号焊盘 ' + component.pad + ' → 参考焊盘 ' + component.ground_pad);
   }
   if (receiver.ladder?.length) {
-    notes.push('外接电路从 ' + receiver.port.end + ' 到输入电容，测量末端电压。');
+    notes.push('接收端等效电路从 ' + receiver.port.end + ' 接至输入电容，测量末端电压。');
     receiver.ladder.forEach((part, i) => notes.push((i + 1) + '. ' + describeElement(part)));
-    notes.push('基线移除外接电路、短接板上串阻并去掉附加并联电容。');
+    notes.push('基线移除接收端等效电路、短接板上串阻并去掉附加并联电容。');
   } else if (baseline) notes.push(series ? '未滤波基线短接串联电阻，无附加并联电容。' : '未滤波基线无附加并联电容。');
   return notes;
 }
@@ -76,8 +86,14 @@ export function boardReceiverChart(row, baseline, partial = false) {
     chart[key] = onAxis(row.time_ns, source.signal_mV);
     return [key, '源 ' + source.name, SOURCE_COLORS[index]];
   });
-  const components = partial ? [] : WAVE_SERIES.slice(1).filter(([key]) => Array.isArray(row[key]));
+  const withPeec = Array.isArray(row.peec_mV);
+  const components = partial ? [] : WAVE_SERIES.slice(1).filter(([key]) => Array.isArray(row[key]) &&
+    (!withPeec || key === 'capacitive_mV'));
   for (const [key] of components) chart[key] = onAxis(row.time_ns, row[key]);
+  if (withPeec && !partial) {
+    chart.peec_mV = onAxis(row.time_ns, row.peec_mV);
+    extra.unshift(['peec_mV', 'PEEC 转移阻抗分量', '#f89ce0']);
+  }
   const series = [WAVE_SERIES[0], ...(baseline ? [BASELINE_SERIES] : []), ...components, ...extra];
   return { chart, extra, series };
 }
@@ -462,8 +478,11 @@ export function createBoardResults(root, { onLocate, onSelect }) {
     }
     result = data;
     cfg = config;
+    const legacy = usesLegacyClosure(cfg);
     reference.textContent = '默认参考网 ' + cfg.reference + ' · Cm 互容 · M 有向互感 · Rt 有向回流转移电阻。' +
       '选择矩阵单元在板图定位对应端口。' + (data.extraction_reused ? '本次复用已提取的耦合参数。' : '');
+    reference.textContent += legacy ? ' 本次使用旧工程保存的端部闭合设定。' : ' 本次使用当前 PCBA 端点等效直连。';
+    if (data.peec?.applied) reference.textContent += ' 本次波形的 M/R 项由 PEEC 转移阻抗替换，矩阵内的原 M/R 供对照。';
     if (cfg.reference_link) {
       const l = cfg.reference_link;
       reference.textContent += ' 单点跨接 ' + route(l.net + ' / ' + l.pad, l.other_net + ' / ' + l.other_pad) +
@@ -489,17 +508,19 @@ export function createBoardResults(root, { onLocate, onSelect }) {
     const warnings = data.warnings ?? [];
     const critical = new Set([...(data.critical_warnings ?? []),
       ...warnings.filter(message => /变号|改变符号|极性|未通过.*复核/.test(message))]);
-    if (critical.size) notes.append(warningList(critical));
+    const display = items => legacy ? [...items] : [...items].map(pcbaClosureNote);
+    if (critical.size) notes.append(warningList(display(critical)));
     const assumptions = warnings.filter(message => !critical.has(message));
-    if (assumptions.length) notes.append(warningDetails('板上提取假设与限制', assumptions));
+    if (assumptions.length) notes.append(warningDetails('板上提取假设与限制', display(assumptions)));
     downloads.replaceChildren(createSignalDownloads(config, { ...data, action: 'board_transient' }));
     const advanced = data.waveform.engine === 'ngspice';
     const tooLarge = advanced && !data.known_terms_only && !data.waveform.deck;
-    spice.disabled = Boolean(tooLarge || data.known_terms_only || data.omitted?.length);
+    spice.disabled = Boolean(tooLarge || data.known_terms_only || data.omitted?.length || data.peec?.applied);
     spice.textContent = advanced ? '导出整组 ngspice 网表' : '导出当前通道 ngspice 网表';
     spiceHelp.textContent = (spice.disabled ? '当前结果存在耦合缺项，补齐后可导出。' : '') +
       '网表用于独立电路复核，需使用外部 ngspice。';
-    if (tooLarge) spiceHelp.textContent = '网表超过导出上限，可缩短时窗后重算。';
+    if (data.peec?.applied) spiceHelp.textContent = '当前多频转移阻抗波形可导出 CSV，集中参数网表无法复现该回流模型。';
+    else if (tooLarge) spiceHelp.textContent = '网表超过导出上限，可缩短时窗后重算。';
     else if (advanced && !spice.disabled) spiceHelp.textContent =
       'CSV 为图上采样点。复算网表可用 ngspice -n -b -r trace.raw SI-board.cir';
     windowButtons.get('cycle').textContent = advanced ? '全时窗' : data.waveform.mixed_frequency ? '全联合周期' : '全周期';

@@ -34,7 +34,8 @@ from scipy.sparse import csgraph
 
 from . import copper, memory, blocks, laminate, viawell, thickness
 from .geometry import (edge_length_per_cell, cover_centroids, part_weights, edge_length_on_board, nearest_active_cell, coverage_fraction, cell_index_of_point, polygon_centroid, zone_fill,
-                       face_apertures, rings_face_apertures, rings_edge_lengths, signed_distance_to_outline)
+                       face_apertures, rings_face_apertures, rings_edge_lengths, signed_distance_to_outline,
+                       axis_aligned_rectangle, tim_fraction)
 from .results import SteadyResult, TransientResult
 from .numfmt import num
 
@@ -42,6 +43,11 @@ try:
     from pypardiso import PyPardisoSolver as _PyPardisoSolver
 except Exception:
     _PyPardisoSolver = None
+
+try:
+    from pypardiso.pardiso_wrapper import PyPardisoError as _NativePardisoError
+except Exception:
+    _NativePardisoError = ()
 
 # Column ordering of the sparse LU: the thermal matrices are symmetric, and the symmetric minimum-degree ordering gives about half
 # the fill and 40 % less time than the default COLAMD (measured on the example board at 1 and 0.5 mm)
@@ -166,7 +172,7 @@ def _upper_canonical(A_csr, mtype):
 class _PardisoFactor:
     """SPD (mtype=2) PyPardisoSolver adapter with phase=11 symbolic reuse and safe phase=-1 release."""
 
-    def __init__(self, A_csr, mtype=2):
+    def __init__(self, A_csr, mtype=2, *, pardiso_guard=None):
         self.physical_refinements = None
         # mtype=2: real symmetric positive definite; mtype=11: real unsymmetric
         self._mtype = int(mtype)
@@ -180,9 +186,17 @@ class _PardisoFactor:
                 dummy = np.zeros(self._A.shape[0], dtype=np.float64)
                 self._phase(11, dummy)
                 _PARDISO_STATS["symbolic_runs"] += 1
+                if pardiso_guard is not None:
+                    # oneMKL in-core peak in KiB (one-based IPARM 15..17).
+                    peak, retained, numeric = (self._iparm(i) for i in (15, 16, 17))
+                    if not all(v is not None and v > 0 for v in (peak, retained, numeric)):
+                        raise MemoryError('Pardiso 符号分析未返回有效内存需求')
+                    pardiso_guard(1024*max(peak, retained + numeric))
                 self._phase(22, dummy)
                 _PARDISO_STATS["numerical_runs"] += 1
             else:
+                if pardiso_guard is not None:
+                    raise MemoryError('当前 Pardiso 不支持分阶段内存检查')
                 self._solver.factorize(self._A)
                 _PARDISO_STATS["symbolic_runs"] += 1
                 _PARDISO_STATS["numerical_runs"] += 1
@@ -244,7 +258,10 @@ class _PardisoFactor:
                 solver.set_iparm(8, 1)
                 if self._iparm(8) != 1:
                     raise RuntimeError("Cannot set PARDISO refinement limit for the reference RHS")
-            result = solver._call_pardiso(self._A, rhs)
+            try:
+                result = solver._call_pardiso(self._A, rhs)
+            except _NativePardisoError as exc:
+                raise RuntimeError(f'Pardiso phase {phase}: {exc}') from exc
             if phase == 33:
                 iterations = self._iparm(7)  # Actual steps from this RHS, 1-based PyPardiso API.
                 if purpose == 'physical':
@@ -370,13 +387,16 @@ def _accepted_factor(factor, rows, reused=False):
     return factor
 
 
-def lu_factor(A, *, reuse=None):
+def lu_factor(A, *, reuse=None, pardiso_guard=None):
     """!
     @brief Sparse direct factorisation of a thermal matrix (MKL Pardiso SPD on large matrices/symbolic reuse, else SuperLU symmetric mode).
     @param A Square sparse matrix in W/K, any format.
     @param reuse Optional previous factor object; if it is a _PardisoFactor with identical sparsity structure, phase=11 is reused.
+    @param pardiso_guard Require fresh SPD analysis and admit its peak bytes before numeric work. No SuperLU fallback.
     @return Factor object with a solve(b) method.
     """
+    if pardiso_guard is not None and (not SYMMETRIC_LU or not USE_PARDISO or reuse is not None or not A.shape[0]):
+        raise MemoryError('需要独立的 Pardiso 符号分析')
     A = A.tocsc()
     if not np.isfinite(A.data).all() or np.any(A.diagonal() <= 0):
         _close_factor(reuse)
@@ -395,7 +415,8 @@ def lu_factor(A, *, reuse=None):
                         pf = reuse.refactorize(A)
                     else:
                         _close_factor(reuse)
-                        pf = _PardisoFactor(A, mtype=2)
+                        pf = (_PardisoFactor(A, mtype=2) if pardiso_guard is None else
+                              _PardisoFactor(A, mtype=2, pardiso_guard=pardiso_guard))
                     x0 = 1.0 + np.arange(A.shape[0], dtype=float) / A.shape[0]
                     b0 = A @ x0
                     trial = solve_tagged(pf, b0, 'self_check')
@@ -403,14 +424,21 @@ def lu_factor(A, *, reuse=None):
                     if np.isfinite(rel) and rel <= SYMMETRIC_LU_TOLERANCE:
                         return _accepted_factor(pf, A.shape[0], can_reuse_pardiso and pf._use_phases)
                     _PARDISO_STATS["fallbacks"] += 1
+                    if pardiso_guard is not None:
+                        raise RuntimeError(f'Pardiso 自检残差未通过（{rel:.3g}）')
                     log.warning("Pardiso SPD residual %.2e too large; falling back to SuperLU", rel)
                     _close_factor(pf)
                 except Exception as exc:
+                    if pardiso_guard is not None:
+                        _close_factor(pf)
+                        raise
                     _PARDISO_STATS["fallbacks"] += 1
                     log.warning("Pardiso SPD failed (%s); falling back to SuperLU", exc)
                     _close_factor(pf if pf is not None else reuse)
             else:
                 _close_factor(reuse)
+                if pardiso_guard is not None:
+                    raise MemoryError('矩阵不满足分阶段 Pardiso 条件')
             if is_spd:
                 lu = spla.splu(A, permc_spec=ORDERING, diag_pivot_thresh=0.0, options={"SymmetricMode": True})
                 # The probe is a ramp, so that the residual tests the whole factor and not one eigenvector
@@ -421,6 +449,8 @@ def lu_factor(A, *, reuse=None):
                     return _accepted_factor(lu, A.shape[0])
                 log.warning("Symmetric LU residual %.2e too large; using the default factorisation", rel)
         except (RuntimeError, ValueError, MemoryError) as exc:
+            if pardiso_guard is not None:
+                raise
             log.warning("Symmetric LU failed (%s); using the default factorisation", exc)
         lu = None                                  # Release a rejected factor before the default one is built (peak memory of one factorisation)
     else:
@@ -596,7 +626,8 @@ class Network:
         for s in problem.heatsinks:
             if s.is_block() and with_blocks:
                 continue                               # A metal block is a layer of its own (below)
-            cov = coverage_fraction(s.polygon, nx, ny, dx, dy, samples=4)
+            cov = (tim_fraction(s.polygon, self) if axis_aligned_rectangle(s.polygon)
+                   else coverage_fraction(s.polygon, nx, ny, dx, dy, samples=4))
             self.g_heatsink[s.layer] += s.h_extra * cell * cov
         self.g_block = np.zeros((L, ny, nx))
         # The laminate ladder also partitions the exposed edge. At zero

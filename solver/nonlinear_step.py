@@ -506,9 +506,9 @@ class PicardStepper:
         net = self.net
         if self.system is None or not self.fixed_matrix:
             if not hasattr(net, 'mesh'):
-                layers = temp[:self.unit.shape[0]].reshape(net.nl, net.ny, net.nx)[:net.problem.board.layers]
+                layers = temp[:self.unit.shape[0]].reshape(net.nl, net.ny, net.nx)
                 apply_nonlinear_state(
-                    net, self.base, layers, self.data, master_board=self.master,
+                    net, self.base, layers, self.data, master_board=self.master, state_C=temp,
                     shell_in_C=(net.ecu.mean_inside(temp) if hasattr(net, 'ecu') else
                                 temp[self.aux['Shell_in']] if 'Shell_in' in self.aux else None),
                     air_C=temp[self.aux['Air']] if 'Air' in self.aux else None)

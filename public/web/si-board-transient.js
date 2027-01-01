@@ -3,10 +3,13 @@ import { node, button } from './signal-integrity-screen.js';
 import { stimulusEditor } from './si-board-stimulus.js';
 import { ladderEditor } from './si-ladder.js';
 import { needsSpice, newSetup, newPath, bindSetup, missingNetMessage, reversePath, blankPort, receiverShunts, resistors, terminalNet,
-  transientConfig, SOURCE, RECEIVER, CAPACITORS, SETTINGS, FIELDS } from './si-board-setup.js';
-import { references, readReferenceLink } from './si-board-routing.js';
+  transientConfig, legacyClosurePaths, usesLegacyClosure, PCBA_CLOSURE_MM, SOURCE, RECEIVER, CAPACITORS, SETTINGS, FIELDS } from './si-board-setup.js';
+import { references, referenceOptions, referenceHint, readReferenceLink } from './si-board-routing.js';
 import { routePanel, linkPanel } from './si-board-routing-editor.js';
 import { createBoardResults } from './si-board-results.js';
+import { dielectricAdvice, dielectricLabel } from './si-board-advice.js';
+import { peecEditor, readPeec } from './si-peec-settings.js';
+import { createPeecResults } from './si-peec-results.js';
 
 const roles = ['sources', 'receivers'];
 const label = { sources: '施扰', receivers: '受扰' };
@@ -43,14 +46,15 @@ function check(text) {
   return { el, item };
 }
 
-export function createBoardTransient({ pane, map, getProject, run, edit, redraw, locate, navigate }) {
+export function createBoardTransient({ pane, map, getProject, run, edit, redraw, locate, navigate, switchLayer, getLayer }) {
   const form = node('form', null, 'si-board-options si-tr-setup');
   form.noValidate = true;
   const fields = node('fieldset', null, 'si-tr-fields');
   const status = node('div', '', 'si-notice');
   status.id = 'si-transient-status';
   status.setAttribute('role', 'status');
-  const confirm = check('已核实叠层、工况、回流方向及板外闭合假设');
+  const pcbaConfirmation = '已核实叠层、工况、回流方向及端部等效闭合假设';
+  const confirm = check(pcbaConfirmation);
   const partial = check('仅计算已知项，保留缺项提示');
   const start = node('button', '运行分析', 'si-button si-primary');
   start.type = 'submit';
@@ -67,6 +71,8 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   form.append(editor, actions);
 
   const output = block('si-tr-output');
+  const peecPanel = node('section', null, 'si-panel si-peec-results');
+  const peecResults = createPeecResults({ host: peecPanel, redraw, switchLayer, getLayer });
   const back = button('← 返回工况与滤波', () => navigate('conditions'));
   const toBoard = button('选网与回流', () => navigate('board'));
   const resNav = block('si-tr-results-nav', back, toBoard);
@@ -74,7 +80,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     node('h4', '尚无瞬态耦合结果'),
     node('p', '完成选网与激励配置后，点击「运行分析」查看耦合矩阵与受扰端波形。', 'si-help'),
     button('前往「工况与滤波」运行分析 →', () => navigate('conditions'), 'si-button si-primary'));
-  const resultsView = block('si-tr-view', resNav, emptyCta, output);
+  const resultsView = block('si-tr-view', resNav, emptyCta, peecPanel, output);
   resultsView.hidden = true;
   function setResultAvailable(available) {
     show.hidden = resNav.hidden = output.hidden = !available;
@@ -107,6 +113,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   // the project and in solver requests.
   const searches = new WeakMap();
   let preview = null;
+  const visibility = new Map();
   const visibleReference = () => preview?.role === 'reference' ? preview.name : setup.reference;
   const visibleRow = role => preview?.role === role ? { name: preview.name, port: blankPort() } : current(role);
   const getSelection = () => ({ aggressor: visibleRow('sources').name,
@@ -120,6 +127,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     if (selected.receivers === i && selected.sources === j) return;
     selected.receivers = i;
     selected.sources = j;
+    peecResults.selectSource(j);
     target = 'sources.name';
     render();
   }
@@ -150,6 +158,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   function invalidate() {
     revision++;
     if (!show.hidden) results.clear();
+    peecResults.present(null);
     setResultAvailable(false);
     confirm.el.checked = false;
     filterTarget = '';
@@ -180,6 +189,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     searches.delete(setup);
     const previous = setup.reference;
     if (name === previous) return;
+    visibility.delete(name);
     setup.reference = name;
     for (const role of roles) for (const row of setup[role]) {
       // Importing one screening pair must not rebind another loop's ground pads.
@@ -246,6 +256,10 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     const isR = key === 'r_pad' || key === 'other_pad';
     const expected = terminalNet(row, key, setup.reference);
     if (id && !pin(expected, id)) return message('请点选 ' + (expected || '已选网络') + ' 上的焊盘。', 'warn');
+    if (id && key.startsWith('ref_') && id === row.port[key === 'ref_start' ? 'ref_end' : 'ref_start']) {
+      render();
+      return message('两端不能共用同一参考脚，请核实另一端的实际回流焊盘。', 'warn');
+    }
     if (isR) row.series[key === 'r_pad' ? 'pad' : 'other_pad'] = id;
     else if (isCap) row[capKey][pad] = id;
     else row.port[key] = id;
@@ -268,7 +282,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     if (role === 'reference' || key === 'name') return changeNet(role, hit.net);
     if (key === 'series') {
       const row = current('receivers');
-      const part = resistors(board, row.name, references(row, setup.reference).end).find(r => [r.pad, r.other_pad].includes(hit.pin));
+      const part = seriesCandidates(row).find(r => [r.pad, r.other_pad].includes(hit.pin));
       if (!part) return message('请选择连接受扰网与另一独立信号网的两端电阻焊盘。', 'warn');
       return setSeries(row, part);
     }
@@ -287,17 +301,6 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   function pick(layer, x, y, tolerance) {
     const armed = pickTarget();
     if (busy || !board?.nets.length || !armed) return;
-    const [role, key] = armed.split('.');
-    if (key?.startsWith('harness_')) {
-      const side = key.slice(8), row = current(role);
-      row.harness ??= {};
-      const points = row.harness[side] ??= [];
-      if (points.length >= 16 || Math.max(Math.abs(x), Math.abs(y)) > 1000)
-        return message('线束每端最多 16 个点，坐标范围为 ±1000 mm。', 'warn');
-      points.push([+x.toFixed(3), +y.toFixed(3)]);
-      change();
-      return;
-    }
     const pageVisit = visit, draftRevision = revision;
     const stillArmed = () => pageVisit === visit && draftRevision === revision && armed === pickTarget();
     candidates.replaceChildren();
@@ -394,29 +397,55 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
   function number(obj, key) {
     const [, title, unit, , min, max] = FIELDS.get(key);
     const override = key === 'frequency_kHz' && obj !== setup;
-    const el = key === 'closure_mm' ? select([.5, 1, 1.5].map(v => [v, String(v)]), obj[key], value => {
-      obj[key] = value;
+    const el = node('input');
+    el.type = 'number';
+    el.step = 'any';
+    el.required = !override;
+    if (override) el.placeholder = '留空沿用公共频率';
+    if (min != null) el.min = min;
+    if (max != null) el.max = max;
+    el.value = obj[key] ?? '';
+    el.oninput = () => {
+      obj[key] = el.value;
       invalidate();
-    }) : node('input');
-    if (key !== 'closure_mm') {
-      el.type = 'number';
-      el.step = 'any';
-      el.required = !override;
-      if (override) el.placeholder = '留空沿用公共频率';
-      if (min != null) el.min = min;
-      if (max != null) el.max = max;
-      el.value = obj[key] ?? '';
-      el.oninput = () => {
-        obj[key] = el.value;
-        invalidate();
-        if (key === 'value_ohm' || key === 'value_pF') redraw();
-      };
-    }
+      if (key === 'value_ohm' || key === 'value_pF') redraw();
+    };
     const extraCap = key === 'value_pF' && obj === current('receivers').extra_component;
     el.dataset.setting = override ? 'source_frequency_kHz' : extraCap ? 'extra_value_pF' : key;
     const caption = override ? '本路频率' : key === 'frequency_kHz' ? '公共 PWM 频率' :
       key === 'current_A' ? '开关沿电流变化量' : title;
     return field((extraCap ? '第二颗电容' : caption) + (unit ? ' (' + unit + ')' : ''), el);
+  }
+  function referencePanel() {
+    const panel = block('si-panel', netField('reference'));
+    const options = referenceOptions(board, setup);
+    const assigned = new Set(Object.entries(selectedNets()).filter(([key]) => key.startsWith('ground')).map(([, name]) => name));
+    for (const name of visibility.keys()) if (!options.some(n => n.name === name)) visibility.delete(name);
+    if (options.length) panel.append(node('p', '参考网候选与已选网 · 点击层号查看该层铜面。同一连通网跨层只选一次。', 'si-help'));
+    for (const n of options) {
+      const visible = check('高亮');
+      visible.el.setAttribute('aria-label', '高亮参考铜 ' + n.name);
+      visible.el.checked = visibility.get(n.name) ?? assigned.has(n.name);
+      visible.el.onchange = () => { visibility.set(n.name, visible.el.checked); redraw(); };
+      const use = button(n.name === setup.reference ? '已默认' : '设为默认', () => changeNet('reference', n.name));
+      use.disabled = n.name === setup.reference && !searches.has(setup);
+      const name = node('strong', n.name);
+      name.title = n.name + ' · ' + n.pins.length + ' 个焊盘 · ' + (n.via_count ?? 0) + ' 个过孔';
+      const layers = block('si-control-group');
+      for (const k of n.layers) {
+        const layer = button('L' + (k + 1), () => {
+          visible.el.checked = true;
+          visibility.set(n.name, true);
+          switchLayer(k);
+        });
+        layer.title = '查看 ' + n.name + ' · ' + board.layers[k];
+        layers.append(layer);
+      }
+      panel.append(block('si-tr-reference', name, layers, visible.item, use));
+    }
+    panel.append(node('p', '各回路可用不同参考网。高亮仅显示铜网，箭头示意端点方向，不代表逐频回流电流分布。', 'si-help'),
+      linkPanel(board, setup, change, number));
+    return panel;
   }
   function padField(role, key, title, name, value) {
     const choices = (net(name)?.pins ?? []).map(p => [p.id, p.id + ' · L' + (p.layer + 1)]);
@@ -424,7 +453,30 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     el.dataset.pad = role + '.' + key;
     const pickButton = arm(role + '.' + key, label[role] + title);
     el.disabled = pickButton.disabled = !name;
-    return block('si-tr-pad', field(title, el), pickButton);
+    const box = block('si-tr-pad', field(title, el), pickButton);
+    if (!key.startsWith('ref_') || !name) return box;
+    const row = current(role);
+    const side = key.slice(4);
+    const signal = pin(terminalNet(row, side, setup.reference), row.port[side]);
+    const hint = referenceHint(signal, net(name));
+    const point = pin(name, value) ?? hint?.pin;
+    pickButton.title += ' · ' + name;
+    if (point) {
+      const armPick = pickButton.onclick;
+      pickButton.onclick = () => { armPick(); locate(signal ? [point, signal] : [point]); };
+    }
+    if (!value && hint) {
+      const { pin, samePart, distance } = hint;
+      if (pin.id === row.port[side === 'start' ? 'ref_end' : 'ref_start']) {
+        box.append(node('span', pin.id + ' 已用于另一端，请另选', 'si-tr-pin-note'));
+      } else {
+        const suggest = button((samePart ? '同器件 ' : '邻近 ') + pin.id + ' · ' + distance.toFixed(2) + ' mm',
+          () => choosePad(role, key, pin.id), 'si-button si-tr-pin-hint');
+        suggest.title = '确认选用 ' + name + ' · ' + pin.id + ' · L' + (pin.layer + 1) + '。距离为板面投影。';
+        box.append(suggest);
+      }
+    }
+    return box;
   }
   function setSeries(row, series) {
     if (series) row.series = series;
@@ -450,10 +502,25 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     render();
   }
 
+  function seriesCandidates(row) {
+    const refs = new Set([setup.reference, ...Object.values(references(row, setup.reference))]);
+    return resistors(board, row.name, references(row, setup.reference).end).filter(r => !refs.has(r.other_net));
+  }
+
+  function partLocation(a, b) {
+    const pad = point => point ? point.id + ' · L' + (point.layer + 1) : '待指定焊盘';
+    return pad(a) + ' ↔ ' + pad(b);
+  }
+
+  function locatePart(part, ...points) {
+    return button('板上定位 ' + part.ref, () => locate(points.filter(Boolean)));
+  }
+
   function seriesPanel(row) {
-    const list = resistors(board, row.name, references(row, setup.reference).end);
+    const list = seriesCandidates(row);
     const r = row.series;
-    const menu = select([['', '不跨接串阻'], ...list.map(item => [item.ref, item.ref + ' → ' + item.other_net]),
+    const menu = select([['', '不跨接串阻'], ...list.map(item => [item.ref, item.ref + ' → ' + item.other_net + ' · ' +
+      partLocation(pin(row.name, item.pad), pin(item.other_net, item.other_pad))]),
       ['@virtual', '虚拟串阻 · 跨两个独立铜网']], r?.virtual ? '@virtual' : r?.ref ?? '', v => {
       if (v !== '@virtual') return setSeries(row, list.find(item => item.ref === v));
       let i = 1;
@@ -472,6 +539,9 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       group.append(block('si-tr-pad', field('串阻后端网络', other), arm('receivers.other_net', '后端网')),
         block('si-fields', padField('receivers', 'r_pad', r.ref + ' 前端脚', row.name, r.pad),
           padField('receivers', 'other_pad', '后端脚', r.other_net, r.other_pad)));
+    } else {
+      const a = pin(row.name, r.pad), b = pin(r.other_net, r.other_pad);
+      group.append(locatePart(r, a, b));
     }
     group.append(node('p', '入口在 ' + row.name + '，测量点在 ' +
       (r.other_net || '后端网') + '。在「工况与滤波」填写阻值。', 'si-help'));
@@ -497,7 +567,11 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     const list = availableCaps(row, key);
     const c = row[key];
     const side = extra && row.component.side !== 'source' ? 'source' : 'input';
-    const menu = select([['', '不装电容'], ...list.map(item => [item.ref, item.ref + ' · ' + item.pad + ' ↔ ' + item.ground_pad]),
+    const ref = references(row, setup.reference).end;
+    const signal = part => part.side === 'input' ? row.series.other_net : row.name;
+    const menu = select([['', '不装电容'], ...list.map(item => [item.ref, item.ref + ' · ' +
+      (item.side === 'source' ? '串阻前' : item.side === 'input' ? '串阻后' : '接收端') + ' · ' +
+      partLocation(pin(signal(item), item.pad), pin(ref, item.ground_pad))]),
       ['@virtual', '虚拟电容 · 指定两焊盘']], c?.virtual ? '@virtual' : c?.ref ?? '', v => {
       if (v !== '@virtual') return setCap(row, key, list.find(item => item.ref === v));
       let i = 1;
@@ -521,6 +595,13 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     if (c?.virtual) group.append(block('si-fields',
       padField('receivers', pad, c.ref + ' 信号脚', terminalNet(row, pad, setup.reference), c.pad),
       padField('receivers', extra ? 'extra_ground_pad' : 'ground_pad', '参考脚', references(row, setup.reference).end, c.ground_pad)));
+    if (c && !c.virtual) {
+      const a = pin(terminalNet(row, pad, setup.reference), c.pad), b = pin(ref, c.ground_pad);
+      const receiver = pin(terminalNet(row, 'end', setup.reference), row.port.end);
+      if (a && receiver) group.append(node('p', '距测量点 ' + Math.hypot(a.x - receiver.x, a.y - receiver.y).toFixed(2) +
+        ' mm（板面投影）', 'si-help'));
+      group.append(locatePart(c, a, b));
+    }
     if (c) group.append(number(c, 'value_pF'),
       node('p', (row.series ? (c.side === 'source' ? '串阻前' : '串阻后') : '接收端') +
         '并联，Cin 请扣除这颗电容。计算同时给出未装基线。', 'si-help'));
@@ -594,17 +675,15 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       conditions.append(block('si-fields', ...keys.map(k => number(row, k))));
       if (source) conditions.append(node('p', '本路频率留空时沿用公共 PWM 频率。请按实际开关沿填写电流变化量，不能直接沿用电热直流值。', 'si-help'));
     }
-    const routing = routePanel(board, row, setup.reference, role, {
-      arm, change, edit: () => { invalidate(); redraw(); },
-      onReference(key, name) {
-        const before = references(row, setup.reference);
-        if (name) row[key] = name;
-        else delete row[key];
-        syncRefs(row, before);
-        change();
-      },
+    const routing = routePanel(board, row, setup.reference, (key, name) => {
+      const before = references(row, setup.reference);
+      if (name) row[key] = name;
+      else delete row[key];
+      syncRefs(row, before);
+      change();
     });
-    const ports = page('board', block('si-tr-ports', netField(role), routing, paths));
+    const ports = page('board', block('si-tr-ports', netField(role), routing, paths,
+      node('p', '入口参考脚接信号起点的地，出口参考脚接信号终点的地。回流从出口参考脚到入口参考脚。点选可定位，候选需核实。', 'si-help')));
     const inputs = page('conditions', block('si-tr-inputs', conditions));
     if (!source) {
       const r = row.series;
@@ -617,8 +696,9 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
         });
         inputs.append(block('si-control-group', editSeries,
           node('span', r ? r.ref + ' · ' + (r.pad || '前端脚') + ' → ' + (r.other_pad || '后端脚') : '未跨接串阻')));
+        if (r && !r.virtual) inputs.append(locatePart(r, pin(row.name, r.pad), pin(r.other_net, r.other_pad)));
         if (r) inputs.append(number(r, 'value_ohm'),
-          node('p', '测量点在 ' + (r.other_net || '后端网') + '。基线短接串阻，去掉附加电容及外接电路。', 'si-help'));
+          node('p', '测量点在 ' + (r.other_net || '后端网') + '。基线短接串阻，去掉附加电容及接收端等效电路。', 'si-help'));
         if (!r || r.other_net) inputs.append(componentPanel(row));
         if (r?.other_net && row.component) inputs.append(componentPanel(row, 'extra_component'));
       } else inputs.append(node('p', '请先选择受扰网和参考网，再绑定板上电阻与电容。', 'si-help'));
@@ -641,15 +721,34 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     const box = block('si-tr-clock', field('瞬态求解器', engine));
     if (forced || setup.engine === 'ngspice') {
       box.append(block('si-fields', number(setup, 'duration_ns'), number(setup, 'step_ns')),
-        node('p', '按初始直流工作点启动，统计整个时窗。自定义激励或外接电路自动使用 ngspice。', 'si-help'));
+        node('p', '按初始直流工作点启动，统计整个时窗。自定义激励或接收端等效电路自动使用 ngspice。', 'si-help'));
     }
     return box;
   }
+
+  function legacyClosurePanel(tab) {
+    const paths = legacyClosurePaths(setup);
+    const names = paths.map(row => row.name).filter(Boolean);
+    const pathsLabel = names.length === paths.length ? names.join('、') : paths.length + ' 条回路';
+    const notice = node('p', '此旧工程保留自定义端部设定。按原设定运行将使用保存的闭合高度 ' +
+      (setup.closure_mm || '待核实') + ' mm' + (paths.length ? '，并采用 ' + pathsLabel + ' 的已保存折线。' : '。'), 'si-notice');
+    notice.dataset.tone = 'warn';
+    notice.setAttribute('role', 'status');
+    const reset = button('改用 PCBA 默认闭合', () => {
+      for (const row of [...setup.sources, ...setup.receivers]) delete row.harness;
+      setup.closure_mm = PCBA_CLOSURE_MM;
+      change();
+      message('已改用 1 mm 等效高度直连闭合。请重新确认工况。');
+    });
+    return page(tab, block('si-panel si-tr-legacy-closure', notice, reset));
+  }
+
   function render() {
     preview = null;
     const linkOpen = fields.querySelector('.si-tr-link')?.open;
     const routeOpen = [...fields.querySelectorAll('.si-tr-route')].map(el => el.open);
     const ladderOpen = fields.querySelector('.si-ladder')?.open ?? false;
+    const peecOpen = fields.querySelector('.si-peec-settings')?.open ?? Boolean(setup.peec);
     const open = [...fields.querySelectorAll('.si-tr-conditions')].map(d => d.open);
     const nets = node('datalist');
     nets.id = 'si-tr-nets';
@@ -660,18 +759,27 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     const project = getProject?.();
     const unit = a => Array.isArray(a) && a.length ? a.join(' / ') : '待核实';
     const dielectric = board?.layers?.length === 1 ? '' : ' · 介质 ' + unit(project?.gaps) + ' mm';
-    settings.append(node('summary', '叠层、网格与板外闭合'),
+    settings.append(node('summary', '叠层、网格与端部等效闭合'),
       node('p', '铜厚 ' + unit(project?.cu) + ' µm' + dielectric + ' · 板厚 ' +
         (project?.thick ?? '待核实') + ' mm · 孔铜 ' + (project?.viaWall ?? '待核实') + ' µm', 'si-help'),
-      block('si-fields', ...SETTINGS.slice(2).map(key => number(setup, key))),
-      node('p', '板外线束按所选高度闭合。回流从出口参考脚流向入口参考脚。', 'si-help'));
-    const common = block('si-fields');
+      block('si-fields', ...SETTINGS.slice(2).filter(key => key !== 'closure_mm').map(key => number(setup, key))));
+    const common = block('si-fields si-tr-common');
     if (!setup.sources.every(row => row.stimulus)) common.append(number(setup, 'frequency_kHz'));
-    common.append(number(setup, 'er'));
+    const er = number(setup, 'er');
+    const advice = dielectricAdvice(project);
+    er.append(node('small', dielectricLabel(advice), 'si-help'));
+    common.append(er);
+    const legacy = usesLegacyClosure(setup);
+    const closureInfo = legacy ? '本次使用旧工程保存的端部闭合设定。' :
+      '在当前 PCBA 的回路模型中，每端信号脚与参考脚按 ' + PCBA_CLOSURE_MM + ' mm 等效高度直连闭合。';
+    confirm.item.lastChild.textContent = legacy ? '已核实叠层、工况、回流方向，并确认沿用旧工程的端部闭合设定' : pcbaConfirmation;
+    const peec = peecEditor(setup, board, { change, update: invalidate, open: peecOpen,
+      needsSpice: needsSpice(setup) || setup.engine === 'ngspice' });
     fields.replaceChildren(nets,
-      page('board', block('si-panel', netField('reference'), linkPanel(board, setup, change, number))),
-      page('conditions', block('si-panel', common, settings)),
-      ...roles.map(pathPanel), page('conditions', block('si-panel', simulation())));
+      ...(legacy ? [legacyClosurePanel('board'), legacyClosurePanel('conditions')] : []),
+      page('board', referencePanel()),
+      page('conditions', block('si-panel', common, node('p', closureInfo, 'si-help'), settings)),
+      ...roles.map(pathPanel), page('conditions', block('si-panel', simulation(), peec)));
     fields.querySelector('.si-tr-link').open = !!linkOpen;
     fields.querySelectorAll('.si-tr-route').forEach((d, i) => { d.open = routeOpen[i] ?? false; });
     fields.querySelector('.si-ladder').open = ladderOpen;
@@ -738,6 +846,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
     if (setup.reference) {
       try { readReferenceLink(setup, refs); } catch (error) { issues.push(error.message); }
     }
+    try { readPeec(setup, board); } catch (error) { issues.push(error.message); }
     for (const key of SETTINGS) {
       if (key === 'frequency_kHz' && setup.sources.every(row => row.stimulus)) continue;
       if (empty(setup[key])) issues.push('填写' + FIELDS.get(key)[1]);
@@ -786,6 +895,8 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
         const project = getProject?.();
         results.show(data, { ...config, stack: { copper_um: project?.cu, gaps_mm: project?.gaps,
           board_mm: project?.thick, via_um: project?.viaWall } }, selected.receivers);
+        peecResults.present(data.peec, config.peec);
+        peecResults.selectSource(selected.sources);
         setResultAvailable(true);
         if (pageVisit === visit) navigate('results');
         else if (active === 'results') results.paint();
@@ -795,15 +906,18 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
 
   function reset(data, saved) {
     revision++;
+    visibility.clear();
     filterTarget = '';
     board = data;
     selected = { sources: 0, receivers: 0 };
     const bound = bindSetup(saved, board);
     setup = bound.setup;
+    if (data && setup.er === '') setup.er = dielectricAdvice(getProject?.())?.value ?? '';
     advanced = false;
     target = 'sources.name';
     setResultAvailable(false);
     results.clear();
+    peecResults.present(null);
     confirm.el.checked = partial.el.checked = false;
     candidates.replaceChildren();
     message(data ? '' : '请先导入 PCB，再读取当前板的网络和焊盘。');
@@ -864,10 +978,18 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       const a = pin(l.net, l.pad), b = pin(l.other_net, l.other_pad);
       if (a && b && l.net !== l.other_net) links.push({ a, b, type: 'return', role: 'ground', name: '参考网跨接' });
     }
-    return { selection: selectedNets(), contacts, links, closest: null, overlay: null };
+    const selection = selectedNets();
+    for (const [key, name] of Object.entries(selection))
+      if (key.startsWith('ground') && visibility.get(name) === false) delete selection[key];
+    let index = 0;
+    for (const [name, show] of visibility)
+      if (show && !Object.values(selection).includes(name)) selection['candidate_' + index++] = name;
+    return { selection, contacts, links, closest: null, overlay: null,
+      returnGrid: active === 'results' ? peecResults.drawing() : null };
   }
   return {
-    activate, selectPair, getSelection, commitSearch, pick, reset, setBusy, drawing, getDraft: () => structuredClone(setup),
+    activate, selectPair, getSelection, commitSearch, pick, reset, setBusy, drawing,
+    layerChanged: peecResults.layerChanged, getDraft: () => structuredClone(setup),
     paint() { if (!resultsView.hidden) results.paint(); },
   };
 }

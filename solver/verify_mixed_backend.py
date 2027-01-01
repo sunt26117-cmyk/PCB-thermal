@@ -52,6 +52,76 @@ class Native:
 
 
 class MixedBackend(unittest.TestCase):
+    @unittest.skipUnless(mixed.fvm.USE_PARDISO and mixed.sys.platform == 'win32', 'native MKL')
+    def test_symbolic_budget_recheck_on_real_mkl(self):
+        a = matrix(18000)
+        b = a @ np.linspace(1., 3., a.shape[0])
+        backend = mixed.Backend('auto')
+        check = mixed.memory.check_desktop_budget
+        stages = []
+
+        def deny_direct(stage, required):
+            stages.append(stage)
+            if stage == 'mixed_direct':
+                return False, dict(budget_bytes=123000000)
+            return check(stage, required)
+
+        with patch.object(mixed.memory, 'check_desktop_budget', side_effect=deny_direct), \
+                patch.object(mixed.sp.linalg, 'splu', side_effect=AssertionError('unbudgeted LU')):
+            factor = backend.factor(a)
+            x = factor.solve(b)
+        np.testing.assert_allclose(a @ x, b, rtol=1e-12)
+        self.assertEqual(factor.actual, 'pardiso')
+        self.assertIn('mixed_symbolic', stages)
+        self.assertIn('mixed_numeric', stages)
+        self.assertGreater(backend.stats['thermal']['pardiso_peak_bytes'], 0)
+        backend.close()
+
+    def test_auto_layered_direct_denial_keeps_mesh_and_tries_multicore(self):
+        a = matrix()
+        b = np.ones(a.shape[0])
+        backend = mixed.Backend('auto')
+        with patch.object(mixed.sys, 'platform', 'win32'):
+            routes = backend._routes(315680, layered=True)
+            self.assertEqual(routes[:2], ['direct', 'amgcl'])
+            opt_out = mixed.Backend('auto', dict(cpu_opt_out=['fast_pulse_cpu']))
+            self.assertNotIn('amgcl', opt_out._routes(315680, layered=True))
+        factor = backend.factor(a)
+        factor.routes = routes
+        check = mixed.memory.check_desktop_budget
+
+        def deny_direct(stage, required):
+            if stage == 'mixed_direct':
+                return False, dict(budget_bytes=123000000)
+            return check(stage, required)
+
+        with patch.object(mixed.memory, 'check_desktop_budget', side_effect=deny_direct), \
+                patch.object(mixed, 'FixedAMG', Native):
+            x = factor.solve(b)
+        np.testing.assert_allclose(a @ x, b, rtol=1e-12)
+        self.assertEqual(factor.actual, 'amgcl')
+        self.assertIn('预算 0.123 GB', backend.stats['thermal']['fallbacks'][0])
+        backend.close()
+
+    def test_real_layer_count_guard_before_operators(self):
+        backend = mixed.Backend('auto')
+        check = mixed.memory.check_desktop_budget
+        counts = []
+
+        def tight(stage, required, **kw):
+            if stage == 'mixed_layer_nodes':
+                counts.append(required)
+                return False, dict(budget_bytes=10000)
+            return check(stage, required, **kw)
+
+        with patch.object(mixed.memory, 'check_desktop_budget', side_effect=tight), \
+                patch('adaptive.hybrid_heat.operators', side_effect=AssertionError('assembled')):
+            with self.assertRaisesRegex(MemoryError, '叠层.*预算'):
+                build_heat(box(0, 0, 2, 2), 1., [box(0, 0, 2, 2)]*4, thickness_um=[35]*4,
+                           dielectric_mm=[.4]*3, h=5., ambient_C=25., cut_C=None,
+                           full_board=True, backend=backend)
+        self.assertEqual(counts, [4*9*4800])
+
     def test_failed_routes_identify_physics_and_preserve_first_cause(self):
         backend = mixed.Backend('direct')
         a = matrix()

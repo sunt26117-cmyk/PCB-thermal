@@ -1,6 +1,8 @@
 // Pure-JS power-profile importer for TXT / CSV / TSV / Excel (.xlsx & HTML-table .xls)
 // Zero external dependencies: works in browsers, single-file HTML, PyWebView, and Node.
 
+import { powerUnitScale } from './power-units.js';
+
 const XML_ENTITIES = {
   amp: '&',
   lt: '<',
@@ -382,10 +384,11 @@ export function parseDelimitedRows(text) {
 
   const lines = cleaned
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'));
-  if (!lines.length) return [];
+    .filter((l) => l.trim() && !l.trimStart().startsWith('#') && !l.trimStart().startsWith('//'));
+  return parseDelimitedLines(lines);
+}
 
+export function parseDelimitedLines(lines) {
   const delim = detectDelimiter(lines);
   return lines.map((line) => {
     if (delim === 'whitespace') {
@@ -447,50 +450,48 @@ function parseFiniteNum(cell) {
   return Number.isFinite(n) ? n : NaN;
 }
 
+const TIME_SCALE = { s:1, ms:1e-3, us:1e-6, ns:1e-9, min:60 };
 function detectTimeUnitFromHeader(headerCell) {
-  const h = String(headerCell || '').toLowerCase();
-  if (/\bms\b|\(ms\)|\[ms\]|（ms）|毫秒/.test(h)) return 'ms';
-  if (/\bmin\b|\(min\)|\[min\]|（min）|分钟/.test(h)) return 'min';
-  return 's';
-}
-
-function timeUnitFactor(unit) {
-  if (unit === 'ms') return 0.001;
-  if (unit === 'min') return 60;
-  return 1;
+  const label = String(headerCell || '').trim().replace(/[µμ]/g,'u');
+  const unit = label.replace(/^(?:elapsed[\s_-]*)?(?:time|时间|时刻|t)(?=$|[\s_(（[/\-])/i,'')
+    .replace(/[\s_()[\]（）/\-]/g, '');
+  if (!unit || /^(s|sec|seconds?|秒)$/i.test(unit)) return 's';
+  if (/^(ms|msec|milliseconds?|毫秒)$/.test(unit)) return 'ms';
+  if (/^(us|usec|microseconds?|微秒)$/.test(unit)) return 'us';
+  if (/^(ns|nsec|nanoseconds?|纳秒)$/.test(unit)) return 'ns';
+  if (/^(min|minutes?|分钟|分)$/i.test(unit)) return 'min';
+  throw Error('无法确定时间列“' + label + '”的单位，请使用 time_s、time_ms、time_us、time_ns 或 time_min');
 }
 
 function normalizeColName(str) {
-  return String(str || '')
-    .replace(/\([^)]*\)|\[[^\]]*\]|（[^）]*）/g, '')
-    .replace(/[\s_\-]+/g, '')
-    .toLowerCase();
+  return str.replace(/[\s_\-]+/g, '').toLowerCase();
 }
 
-function buildColumnMapping(dataHeaders, sources) {
-  const sourceNames = (sources || []).map((s) => String(s[0]));
-  const normSourceMap = new Map();
-  sourceNames.forEach((n) => normSourceMap.set(normalizeColName(n), n));
+function powerHeader(raw) {
+  const header = String(raw ?? '').trim();
+  const bracket = header.match(/^(.*?)[(（[]\s*([^()（）[\]]+?)\s*[)）\]]$/);
+  const suffix = header.match(/^(.*?)[\s_\/-]+([^\s_\/-]*[Ww])$/);
+  const standalone = /^(?:[muµμkM]?W)$/.test(header);
+  const name = (bracket?.[1] ?? suffix?.[1] ?? (standalone ? '' : header)).trim();
+  const unit = bracket?.[2] ?? suffix?.[2] ?? (standalone ? header : null);
+  const scale = powerUnitScale(unit ?? 'W');
+  return { name, scale, unit };
+}
 
+function buildColumnMapping(dataHeaders, sourceNames, targets) {
   const used = new Set();
-  return dataHeaders.map((rawH, idx) => {
-    const exact = sourceNames.find((n) => n === String(rawH || '').trim());
-    if (exact && !used.has(exact)) {
-      used.add(exact);
-      return { colIdx: idx + 1, header: rawH || `列${idx + 2}`, target: exact, matched: true };
-    }
-    const byNorm = normSourceMap.get(normalizeColName(rawH));
-    if (byNorm && !used.has(byNorm)) {
-      used.add(byNorm);
-      return { colIdx: idx + 1, header: rawH || `列${idx + 2}`, target: byNorm, matched: true };
-    }
-    // Sequential fallback to unused source
-    const fallback = sourceNames.find((n) => !used.has(n)) || null;
-    if (fallback) {
-      used.add(fallback);
-      return { colIdx: idx + 1, header: rawH || `列${idx + 2}`, target: fallback, matched: false };
-    }
-    return { colIdx: idx + 1, header: rawH || `列${idx + 2}`, target: null, matched: false };
+  return dataHeaders.map((header, idx) => {
+    const { name, scale, unit } = powerHeader(header);
+    const exact = sourceNames.includes(name);
+    const candidates = exact ? [name] : name ? sourceNames.filter(ref =>
+      normalizeColName(ref) === normalizeColName(name)) : [];
+    const detected = candidates.length === 1 ? candidates[0] : null;
+    const target = targets?.[idx] ?? detected;
+    const conflict = target && used.has(target);
+    const matched = Boolean(target && !conflict && sourceNames.includes(target));
+    if (matched) used.add(target);
+    return {colIdx:idx+1, header:header || '列' + (idx+2), name, unit, scale,
+      target:matched ? target : null, matched, conflict};
   });
 }
 
@@ -498,85 +499,119 @@ function peakTotalPower(entry) {
   return Object.values(entry.powers || {}).reduce((acc, v) => acc + Math.max(0, Number(v || 0)), 0);
 }
 
-/**
- * Decimate a sorted multistage schedule down to <= maxPoints while preserving:
- *  - first point (t=0) and final point (total duration)
- *  - global peak total power point
- *  - significant power transitions / corners
- */
-export function decimateMultistage(schedule, maxPoints = 40, relTol = 0.02) {
-  if (!Array.isArray(schedule) || schedule.length <= maxPoints) {
-    return Array.isArray(schedule) ? schedule.map((st) => ({ t: st.t, powers: { ...st.powers } })) : [];
+// The solver holds row i on [t_i, t_{i+1}). The final row is a boundary.
+// Integrate each source separately, including sources absent from the first row.
+function heldStats(rows, keys) {
+  const joules = keys.map(() => 0);
+  const compensation = keys.map(() => 0);
+  let peak = 0;
+  for (let i = 0; i + 1 < rows.length; i++) {
+    const dt = rows[i + 1].t - rows[i].t;
+    if (!Number.isFinite(dt) || dt <= 0) throw Error('多段功耗的时间节点必须严格递增');
+    let total = 0;
+    keys.forEach((key, j) => {
+      const power = Number(rows[i].powers[key] ?? 0);
+      total += power;
+      const term = dt * power - compensation[j];
+      const sum = joules[j] + term;
+      compensation[j] = (sum - joules[j]) - term;
+      joules[j] = sum;
+    });
+    peak = Math.max(peak, total);
   }
-  const targetMax = Math.max(2, Math.round(maxPoints));
-  const items = schedule.map((st) => ({ t: st.t, powers: { ...st.powers } }));
-  const totals = items.map(peakTotalPower);
-  const maxP = Math.max(1e-6, ...totals);
+  return { joules, peak, total: joules.reduce((a, b) => a + b, 0) };
+}
 
-  let peakIdx = 0;
-  for (let i = 1; i < totals.length; i++) {
-    if (totals[i] > totals[peakIdx]) peakIdx = i;
-  }
+export function powerProfileStats(schedule) {
+  const keys = [...new Set(schedule.flatMap(row => Object.keys(row.powers)))];
+  const stats = heldStats(schedule, keys);
+  return { energyJ: stats.total, appliedPeakW: stats.peak };
+}
 
-  const protectedIdx = new Set([0, items.length - 1, peakIdx]);
-  const kept = items.map((_, i) => i);
+function reduceHeldProfile(schedule, maxPoints, relTol) {
+  const keys = [...new Set(schedule.flatMap(row => Object.keys(row.powers)))];
+  const before = heldStats(schedule, keys);
+  const last = schedule.length - 1;
+  const target = Math.max(2, Math.round(maxPoints));
+  let rows = schedule.map(row => ({t:row.t, powers:{...row.powers}}));
 
-  // First pass: drop near-flat interior points within relTol * maxP
-  const keys = Object.keys(items[0].powers || {});
-  const pointError = (idxPrev, idxCurr, idxNext) => {
-    const pPrev = items[idxPrev].powers;
-    const pCurr = items[idxCurr].powers;
-    const pNext = items[idxNext].powers;
-    const t0 = items[idxPrev].t;
-    const t1 = items[idxCurr].t;
-    const t2 = items[idxNext].t;
-    const alpha = t2 > t0 ? (t1 - t0) / (t2 - t0) : 0.5;
-    let maxErr = 0;
-    for (const k of keys) {
-      const interp = (pPrev[k] ?? 0) + alpha * ((pNext[k] ?? 0) - (pPrev[k] ?? 0));
-      maxErr = Math.max(maxErr, Math.abs((pCurr[k] ?? 0) - interp));
-    }
-    // Also consider step delta relative to previous point so sharp jumps stay protected
-    let stepErr = 0;
-    for (const k of keys) {
-      stepErr = Math.max(stepErr, Math.abs((pCurr[k] ?? 0) - (pPrev[k] ?? 0)));
-    }
-    return Math.min(maxErr, stepErr);
-  };
-
-  if (relTol > 0) {
-    let i = 1;
-    while (i < kept.length - 1 && kept.length > targetMax) {
-      const curr = kept[i];
-      if (!protectedIdx.has(curr)) {
-        const err = pointError(kept[i - 1], curr, kept[i + 1]);
-        if (err <= relTol * maxP) {
-          kept.splice(i, 1);
-          continue;
+  if (rows.length > target) {
+    const peaks = keys.map(() => 0);
+    const peakIndices = keys.map(() => 0);
+    let totalPeak = 0;
+    for (let i = 0; i < last; i++) {
+      if (peakTotalPower(rows[i]) > peakTotalPower(rows[totalPeak])) totalPeak = i;
+      keys.forEach((k, j) => {
+        if (rows[i].powers[k] > peaks[j]) {
+          peaks[j] = rows[i].powers[k];
+          peakIndices[j] = i;
         }
-      }
-      i++;
+      });
     }
-  }
-
-  // Second pass: iteratively remove the interior point with minimum approximation error
-  while (kept.length > targetMax) {
-    let bestPos = -1;
-    let bestScore = Infinity;
-    for (let pos = 1; pos < kept.length - 1; pos++) {
-      const curr = kept[pos];
-      if (protectedIdx.has(curr)) continue;
-      const err = pointError(kept[pos - 1], curr, kept[pos + 1]);
-      if (err < bestScore) {
-        bestScore = err;
-        bestPos = pos;
+    // Protect both boundaries of the peak interval whenever the budget allows.
+    const locked = new Set([rows[0].t, rows[last].t]);
+    for (const i of [totalPeak, 0, ...peakIndices]) {
+      if (locked.size + Number(!locked.has(rows[i].t)) + Number(!locked.has(rows[i + 1].t)) <= target) {
+        locked.add(rows[i].t);
+        locked.add(rows[i + 1].t);
       }
     }
-    if (bestPos < 0) break;
-    kept.splice(bestPos, 1);
-  }
 
-  return kept.map((i) => ({ t: items[i].t, powers: { ...items[i].powers } }));
+    // Rank disjoint adjacent merges by the increase in duration-weighted
+    // squared error. Normalise per source so a small channel is not invisible.
+    while (rows.length > target) {
+      const candidates = [];
+      for (let i = 1; i < rows.length - 1; i++) {
+        if (locked.has(rows[i].t)) continue;
+        const left = rows[i].t - rows[i - 1].t;
+        const right = rows[i + 1].t - rows[i].t;
+        let cost = 0, jump = 0;
+        keys.forEach((k, j) => {
+          const diff = ((rows[i].powers[k] ?? 0) - (rows[i - 1].powers[k] ?? 0)) / (peaks[j] || 1);
+          cost += diff * diff;
+          jump = Math.max(jump, Math.abs(diff));
+        });
+        candidates.push({ i, sharp: Number(jump > relTol), cost: cost * left * right / (left + right) });
+      }
+      candidates.sort((a,b) => a.sharp - b.sharp || a.cost - b.cost);
+      const removed = new Set();
+      for (const {i} of candidates) {
+        if (rows.length - removed.size <= target) break;
+        if (removed.has(i-1) || removed.has(i+1)) continue;
+        const start = rows[i-1], end = rows[i+1];
+        const f = (end.t - rows[i].t) / (end.t - start.t);
+        for (const k of keys) {
+          const a = start.powers[k] ?? 0, b = rows[i].powers[k] ?? 0;
+          // Do not round the mean. For falling edges use the duration of the
+          // nonzero side explicitly to avoid subtracting almost equal numbers.
+          const left = (rows[i].t - start.t) / (end.t - start.t);
+          start.powers[k] = a <= b ? a + (b - a) * f : b + (a - b) * left;
+        }
+        removed.add(i);
+      }
+      rows = rows.filter((_, i) => !removed.has(i));
+    }
+  }
+  const after = heldStats(rows, keys);
+  keys.forEach((k,j) => {
+    if (!Number.isFinite(after.joules[j]) ||
+        Math.abs(before.joules[j] - after.joules[j]) > 1e-11 * Math.abs(before.joules[j])) {
+      throw Error(`热源 ${k} 的分段能量校验失败，请保留原始节点`);
+    }
+  });
+  let maxDeltaW = 0;
+  for (let i = 0, j = 0; i < last; i++) {
+    if (rows[j+1].t <= schedule[i].t) j++;
+    for (const k of keys) {
+      maxDeltaW = Math.max(maxDeltaW, Math.abs((schedule[i].powers[k] ?? 0) - (rows[j].powers[k] ?? 0)));
+    }
+  }
+  return {schedule:rows, energyJ:after.total, appliedPeakW:after.peak, originalPeakW:before.peak, maxDeltaW};
+}
+
+export function decimateMultistage(schedule, maxPoints = 40, relTol = 0.02) {
+  if (!Array.isArray(schedule)) return [];
+  return reduceHeldProfile(schedule, maxPoints, relTol).schedule;
 }
 
 /**
@@ -600,17 +635,21 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
   const bodyRows = hasHeader ? nonEmpty.slice(1) : nonEmpty;
 
   const detectedUnit = hasHeader ? detectTimeUnitFromHeader(headers[0]) : 's';
-  const timeUnit = ['s', 'ms', 'min'].includes(opts.timeUnit) ? opts.timeUnit : detectedUnit;
-  const tScale = timeUnitFactor(timeUnit);
+  const timeUnit = opts.timeUnit ?? detectedUnit;
+  if (!Object.hasOwn(TIME_SCALE, timeUnit)) throw Error('请选择有效时间单位');
+  const tScale = TIME_SCALE[timeUnit];
 
   const numericRows = [];
-  for (const r of bodyRows) {
+  const dataCols = Math.max(headers.length, bodyRows.reduce((n, r) => Math.max(n, r.length), 0)) - 1;
+  for (const [i,r] of bodyRows.entries()) {
+    const line = i + (hasHeader ? 2 : 1);
     const tRaw = parseFiniteNum(r[0]);
-    if (!Number.isFinite(tRaw)) continue;
+    if (!Number.isFinite(tRaw * tScale)) throw Error('第 ' + line + ' 行时间为空或无效');
     const vals = [];
-    for (let c = 1; c < r.length; c++) {
+    for (let c = 1; c <= dataCols; c++) {
       const v = parseFiniteNum(r[c]);
-      vals.push(Number.isFinite(v) ? v : NaN);
+      if (!Number.isFinite(v)) throw Error('第 ' + line + ' 行第 ' + (c+1) + ' 列功耗为空或无效');
+      vals.push(v);
     }
     if (vals.length >= 1 && vals.some((v) => Number.isFinite(v))) {
       numericRows.push({ t: tRaw * tScale, vals });
@@ -621,9 +660,9 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
     throw new Error('有效数值行少于 2 行，无法生成时间-功率曲线');
   }
 
-  const dataCols = Math.max(...numericRows.map((r) => r.vals.length));
   const isTwoCol = dataCols === 1;
   const sourceNames = sources.map((s) => String(s[0]));
+  if (new Set(sourceNames).size !== sourceNames.length) throw Error('工程中存在重复热源名称，请先改名');
   const ratedPowers = sources.map((s) => Math.max(0, Number(s[6] || 0)));
   const ratedSum = ratedPowers.reduce((a, b) => a + b, 0);
 
@@ -639,23 +678,43 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
       clampedCount++;
       return 1000;
     }
-    return Math.round(n * 1000) / 1000;
+    return n;
   };
 
-  let columnMapping = [];
-  const twoColMode = String(opts.twoColMode || 'proportional');
-
-  if (!isTwoCol) {
-    const dataHeaders = Array.from({ length: dataCols }, (_, i) => headers[i + 1] || '');
-    columnMapping = buildColumnMapping(dataHeaders, sources);
+  const dataHeaders = Array.from({ length: dataCols }, (_, i) => headers[i + 1] || '');
+  const columnMapping = buildColumnMapping(dataHeaders, sourceNames, opts.columnTargets);
+  const first = columnMapping[0];
+  const generic = /^(?:(?:total[\s_-]*)?(?:p|power)|val(?:ue)?|load|总?功率|总?功耗|倍率|scale|factor)?$/i;
+  const defaultMode = first.target ? 'target:' + first.target : /^(倍率|scale|factor)$/i.test(first.name)
+    ? 'scale' : generic.test(first.name) ? 'proportional' : '';
+  const twoColMode = String(opts.twoColMode ?? defaultMode);
+  const problems = [];
+  if (isTwoCol) {
+    if (twoColMode === 'scale' && first.unit) problems.push('有功率单位的列不能作为无量纲倍率');
+    if (!['scale','proportional'].includes(twoColMode) &&
+        !(twoColMode.startsWith('target:') && sourceNames.includes(twoColMode.slice(7)))) {
+      problems.push('请选择功耗列“' + first.header + '”的分配方式');
+    }
+  } else {
+    for (const m of columnMapping) {
+      if (!m.matched) problems.push('第 ' + (m.colIdx + 1) + ' 列“' + m.header + '”' +
+        (m.conflict ? '重复指定同一热源' : '未匹配热源'));
+    }
   }
+  if (problems.length && !opts.preview) throw Error(problems.join('，'));
+  if (timeUnit !== detectedUnit && hasHeader) warnings.push('已手动覆盖文件时间单位 ' + detectedUnit + ' → ' + timeUnit);
+  for (const m of columnMapping) {
+    if (m.scale !== 1) warnings.push(m.header + ' 按 ' + m.unit + ' 换算为 W');
+  }
+  if (problems.length) return {isTwoCol, detectedUnit, timeUnit, twoColMode, columnMapping, dataCols,
+    rawRowCount:numericRows.length, warnings:[...problems,...warnings], blocked:true, schedule:[]};
 
   const rawSchedule = numericRows.map(({ t, vals }) => {
     const powers = {};
     for (const name of sourceNames) powers[name] = 0;
 
     if (isTwoCol) {
-      const val = Number.isFinite(vals[0]) ? vals[0] : 0;
+      const val = vals[0] * first.scale;
       if (twoColMode === 'scale') {
         const scale = Math.max(0, val);
         sourceNames.forEach((name, idx) => {
@@ -663,11 +722,7 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
         });
       } else if (twoColMode.startsWith('target:')) {
         const tgt = twoColMode.slice('target:'.length);
-        if (sourceNames.includes(tgt)) {
-          powers[tgt] = clampW(val);
-        } else {
-          powers[sourceNames[0]] = clampW(val);
-        }
+        powers[tgt] = clampW(val);
       } else {
         // proportional total power distribution
         if (ratedSum > 0) {
@@ -683,30 +738,32 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
       }
     } else {
       columnMapping.forEach((map, idx) => {
-        if (!map.target) return;
-        powers[map.target] = clampW(vals[idx]);
+        powers[map.target] = clampW(vals[idx] * map.scale);
       });
     }
 
-    return { t: Math.round(t * 1e6) / 1e6, powers };
+    return { t, powers };
   });
 
   // Sort ascending by t and deduplicate identical timestamps (keep last)
   rawSchedule.sort((a, b) => a.t - b.t);
   const deduped = [];
   for (const item of rawSchedule) {
-    if (deduped.length && Math.abs(deduped[deduped.length - 1].t - item.t) <= 1e-9) {
+    if (deduped.length && deduped[deduped.length - 1].t === item.t) {
       deduped[deduped.length - 1] = item;
     } else {
       deduped.push(item);
     }
   }
 
+  if (deduped.length !== rawSchedule.length) {
+    warnings.push(`有 ${rawSchedule.length - deduped.length} 个重复时刻，已采用各时刻最后一行`);
+  }
   let prependedZero = false;
   if (opts.rebaseZero && deduped[0].t > 0) {
     const t0 = deduped[0].t;
     for (const item of deduped) {
-      item.t = Math.round((item.t - t0) * 1e6) / 1e6;
+      item.t -= t0;
     }
   } else if (deduped[0].t > 0) {
     const zeroPowers = {};
@@ -717,7 +774,7 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
   } else if (deduped[0].t < 0) {
     const t0 = deduped[0].t;
     for (const item of deduped) {
-      item.t = Math.round((item.t - t0) * 1e6) / 1e6;
+      item.t -= t0;
     }
     warnings.push('检测到负时间戳，已自动平移至 t=0 s 起点');
   }
@@ -727,14 +784,22 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
   }
 
   const rawRowCount = deduped.length;
-  const maxPoints = Number.isFinite(opts.maxPoints) ? opts.maxPoints : 40;
+  if (rawRowCount < 2) throw Error('多段功耗至少需要两个不同的时间节点');
+  const maxPoints = Number.isFinite(opts.maxPoints) ? Math.max(2, Math.round(opts.maxPoints)) : 40;
   const shouldDecimate = Boolean(opts.decimate) && deduped.length > maxPoints;
-  const schedule = shouldDecimate ? decimateMultistage(deduped, maxPoints, opts.relTol ?? 0.02) : deduped;
+  const profile = shouldDecimate
+    ? reduceHeldProfile(deduped, maxPoints, opts.relTol ?? 0.02)
+    : { schedule:deduped, ...powerProfileStats(deduped), maxDeltaW:0 };
+  const { schedule, energyJ, appliedPeakW, maxDeltaW } = profile;
+  if (maxDeltaW > 0) {
+    warnings.push(`缩点已保持每个热源的输入能量，单源瞬时功率最大变化 ${Number(maxDeltaW.toPrecision(5))} W。短脉冲与峰温可能改变，核对峰温时请保留原始点`);
+  }
 
   return {
     schedule,
     headers,
     columnMapping,
+    twoColMode,
     dataCols,
     isTwoCol,
     detectedUnit,
@@ -746,6 +811,9 @@ export function buildMultistageFromTable(rows, sources, opts = {}) {
     prependedZero,
     warnings,
     totalDurationS: schedule.length ? schedule[schedule.length - 1].t : 0,
-    peakTotalW: schedule.length ? Math.max(...schedule.map(peakTotalPower)) : 0,
+    energyJ, appliedPeakW, maxDeltaW,
+    originalPeakW: profile.originalPeakW ?? appliedPeakW,
+    // File statistic including the end marker, kept for older callers.
+    peakTotalW: Math.max(appliedPeakW, peakTotalPower(schedule.at(-1))),
   };
 }

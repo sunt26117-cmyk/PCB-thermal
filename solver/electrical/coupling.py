@@ -470,7 +470,7 @@ def _run_electrical_impl(project, fine=False, probe=False, *, _verification=None
         from physics_nonlinear import apply_nonlinear_state
         net = ctx['net']
         if not hasattr(net, 'mesh'):
-            t0 = np.full((net.problem.board.layers, net.ny, net.nx), float(d['ambient']))
+            t0 = np.full(net.C.shape, float(d['ambient']))
             apply_nonlinear_state(net, ctx['base_state'], t0, d)
         matrix, cap, _, _, _, border = extend(net, d, ctx['Q_unit_board'].copy(), ctx['info'])
         if border and getattr(net, 'auto_cpu_skip', None) == 'macro_nodes':

@@ -16,7 +16,7 @@ from nonlinear_step import (
     is_fuse_status,
     evaluate_verdict,
 )
-from thermal_ports import extend, Bordered
+from thermal_ports import extend, Bordered, contacts
 from pcbthermal import fvm, gerber, copper, memory
 import progress
 from pcbthermal.geometry import part_weights, exact_coverage, part_board_share
@@ -307,24 +307,24 @@ def _compute_boundary_flux(net, state, b, amb, aux=None):
         q_bot = float((net.g_bottom[bottom]*(T3[bottom]-air)).sum())
         q_side = float((net.g_side*(T3-air)).sum())
     else:
-        from physics_nonlinear import film_coefficients
+        from physics_nonlinear import film_coefficients, local_radiation_h
         cfg, master, top_area, bot_area, side_area = geometry
-        t_film_bottom = t_bot_mean if bottom==L-1 else float(T3[L-1][net.active].mean()+amb)
         ht,hb,hs,rt,rb,rs = film_coefficients(
-            b,cfg,t_top_mean,t_film_bottom,amb+air,amb+wall,master)
-        q_top = float((top_area*(ht*(T3[0]-air)+rt*(T3[0]-wall))).sum())
-        q_bot = float((bot_area*(hb*(T3[bottom]-air)+rb*(T3[bottom]-wall))).sum())
-        q_side = float((side_area*(hs*(T3-air)+rs*(T3-wall))).sum())
+            b,cfg,t_top_mean,t_bot_mean,amb+air,amb+wall,master)
+        q_top = float((top_area * ht * (T3[0]-air)).sum())
+        q_bot = float((bot_area * hb * (T3[bottom]-air)).sum())
+        q_side = float((side_area * hs * (T3-air)).sum())
+        if rt or rb or rs:
+            target = state[ecu.radiation].reshape(T3.shape) if ecu is not None and ecu.radiation is not None else wall
+            flux = local_radiation_h(T3+amb, target+amb, cfg) * (T3-target)
+            q_top += float((top_area * flux[0]).sum())
+            q_bot += float((bot_area * flux[bottom]).sum())
+            q_side += float((side_area * flux).sum())
     q_hs = float((net.g_heatsink*(T3-wall)).sum())
     for block, ids, g in getattr(net,'block_contacts',()):
         q_hs += float(g @ (state[ids]-state[block]))
     if ecu is not None:
         q_hs = ecu.sink(state)
-        if geometry is not None:
-            rtile = T3 if ecu.radiation is None else state[ecu.radiation].reshape(T3.shape)
-            q_top = float((top_area*(ht*(T3[0]-air)+rt*(T3[0]-rtile[0]))).sum())
-            q_bot = float((bot_area*(hb*(T3[bottom]-air)+rb*(T3[bottom]-rtile[bottom]))).sum())
-            q_side = float((side_area*(hs*(T3-air)+rs*(T3-rtile))).sum())
     return dict(
         top_W=round(q_top, 4),
         bottom_W=round(q_bot, 4),
@@ -469,12 +469,13 @@ def check_budget(problem, d, layers, nx, ny, extra=0, *, steady_cg=False, isolat
     limit = min(memory.limit_bytes(), (available if available is not None else 8e9) * 0.8)
     if np.dtype(np.intp).itemsize == 4:
         limit = min(limit, 1_600_000_000)
-    check(estimate < limit, f'预计 {nodes} 个矩阵节点，内存 {estimate/1e9:.2f} GB 超出预算 {limit/1e9:.2f} GB，请调粗网格')
+    if not estimate < limit:
+        raise memory.MemoryGuardError(f'预计 {nodes} 个矩阵节点，内存 {estimate/1e9:.2f} GB 超出预算 {limit/1e9:.2f} GB，请调粗网格')
     return int(estimate)
 
 
 def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0, _steady_reference=None,
-            isolated_fvm=False, _network_factory=None):
+            isolated_fvm=False, _network_factory=None, _thermal_candidate=None):
     # This object is supplied by the in-process verifier only, never a request key.
     use_cg = _steady_reference is not None
     if use_cg:
@@ -525,10 +526,22 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
                 and not d.get('focus') and not (d.get('nonlinear') or {}).get('enabled')
                 and not (d.get('electrical') or {}).get('enabled'))
     budget_options = dict(steady_cg=use_cg, isolated_fvm=isolated)
+    regular_refusal = None
+    smart_ecu = _thermal_candidate is not None and d.get('thermal_smart_board') is True and d.get('ecu')
     if circuit is None:
         check(w * h / cell ** 2 * b.layers < 650000, '网格过密，请增大单元尺寸')
-        check_budget(p, d, b.layers, nx, ny, extra_bytes, **budget_options)
-        n, L, nx, ny = fvm.unknowns(p, cell)
+        try:
+            check_budget(p, d, b.layers, nx, ny, extra_bytes, **budget_options)
+        except memory.MemoryGuardError as exc:
+            if not smart_ecu:
+                raise
+            # The uniform LU estimate is not a precondition for a tree.
+            # Do not construct even the regular laminate map on this branch.
+            regular_refusal = str(exc)
+        if regular_refusal is None:
+            n, L, nx, ny = fvm.unknowns(p, cell)
+        else:
+            n, L = nx*ny*b.layers, b.layers
     else:
         n, L = nx*ny*b.layers, b.layers
     info = dict(
@@ -592,7 +605,14 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
             info['stackup_templates'] = {}
         return info
 
-    estimate = check_budget(p, d, L, nx, ny, extra_bytes, **budget_options) if circuit is None else 0
+    estimate = 0
+    if circuit is None and regular_refusal is None:
+        try:
+            estimate = check_budget(p, d, L, nx, ny, extra_bytes, **budget_options)
+        except memory.MemoryGuardError as exc:
+            if not smart_ecu:
+                raise
+            regular_refusal = str(exc)
     info['estimated_bytes'] = estimate
 
     src_rows = d.get('sources') or []
@@ -613,23 +633,20 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
                 p.add_heater(int(layer), 1, rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2), name=name)
 
     mark_envelopes(p, d)
-    seenpads = []
-    static_pads = list(d.get('pads', []))
-    for blk in d.get('heatsinkBlocks', []):
-        if not blk.get('dynamic') and blk.get('pads'):
-            for pad in blk['pads']:
-                static_pads.append(pad)
-    for l, x, y, a, c, extra in static_pads:
-        check(
-            l in (1, b.layers) and a > 0 and c > 0 and 0 <= x - a / 2 < x + a / 2 <= w
-            and 0 <= y - c / 2 < y + c / 2 <= h and extra > 0,
-            '检查散热接触区域、外层层号与附加换热系数',
-        )
-        for old in seenpads:
-            m, u, v, w0, h0 = old
-            check(m != l or abs(x - u) >= (a + w0) / 2 - 1e-7 or abs(y - v) >= (c + h0) / 2 - 1e-7, '同层散热区重叠，请核对，避免重复计热导')
-        seenpads.append((l, x, y, a, c))
-        p.add_heatsink(int(l), extra, rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2))
+    for owner, layer, x, y, a, c, extra in contacts(d, b, check_profile=True):
+        if owner is None:
+            p.add_heatsink(layer + 1, extra, rect=(x - a / 2, y - c / 2, x + a / 2, y + c / 2))
+
+    if _thermal_candidate is not None:
+        # A desktop smart-thermal candidate needs validated geometry and
+        # ports, but no assembled coarse matrix or electrical circuit.
+        if regular_refusal is not None:
+            info['regular_budget_refusal'] = regular_refusal
+        candidate = _thermal_candidate(p, info, artwork)
+        if candidate is not None:
+            return candidate
+        if regular_refusal is not None:
+            raise memory.MemoryGuardError(regular_refusal)
 
     if circuit is not None:
         from adaptive.coupled import prepare as prepare_adaptive
@@ -783,6 +800,13 @@ def run(d, preview=False):
         return run_submodel_ui(d)
     task_type = 'thermal_steady' if d.get('runMode', 'pulse') == 'steady' else 'thermal_transient'
     with progress.task_scope(task_type):
+        if (d.get('thermal_smart_board') is True and sys.platform != 'emscripten'
+                and not d.get('auditOnly') and not d.get('checkOnly')):
+            from adaptive.thermal_board import run_ecu
+            if d.get('hybrid_primary') is True:
+                from adaptive.mixed_primary import dispatch
+                return dispatch(d, lambda: run_ecu(d))
+            return run_ecu(d)
         if isinstance(d.get('thermal_rom'), dict) and d['thermal_rom'].get('enabled') is True:
             from thermal_rom_cache import regular_context
             context, reused = regular_context(
@@ -1111,7 +1135,10 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     estimate = context['estimate']
     dx, dy = context['w'] / nx, context['h'] / ny
     joule = context.get('joule')
-    is_nl = joule is not None or has_nonlinear(d)
+    nonlinear_physics = joule is not None or has_nonlinear(d)
+    # Hanging faces need deferred flux iterations even on a linear board.
+    # The direct regular and conforming FEM paths have no such correction.
+    is_nl = nonlinear_physics or getattr(net, 'correction', None) is not None
     run_mode = d.get('runMode', 'pulse')
     size = net.K.shape[0]
     base_state = context['base_state']
@@ -1120,7 +1147,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     adaptive = hasattr(net, 'mesh')
     board_size = getattr(net, 'board_size', b.layers * nx * ny)
     if not adaptive and (nl_cfg.get('enabled') or nl_cfg.get('deductTimOcclusion') or d.get('ecu')):
-        T0_layers = np.full((b.layers, ny, nx), float(d['ambient']), dtype=float)
+        T0_layers = np.full(net.C.shape, float(d['ambient']), dtype=float)
         apply_nonlinear_state(net, base_state, T0_layers, d)
 
     compact_pulse = (context.get('compact_pulse') and native_stats and native_stats.get('large_board')
@@ -1344,12 +1371,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             if adaptive:
                 K, ambient_g, eff_h_step, hanging, signature = net.boundary.system(base_matrix, base_ground, cur_theta[:, 0])
             else:
-                T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)[:b.layers]
+                T_layers_C = T_vec_C[:size].reshape(net.nl, ny, nx)
                 shell_in_C = float(T_vec_C[aux_map['Shell_in']]) if 'Shell_in' in aux_map else None
                 if hasattr(net, 'ecu'):
                     shell_in_C = net.ecu.mean_inside(T_vec_C)
                 eff_h_step = apply_nonlinear_state(
-                    net, base_state, T_layers_C, d, shell_in_C=shell_in_C,
+                    net, base_state, T_layers_C, d, shell_in_C=shell_in_C, state_C=T_vec_C,
                     air_C=T_vec_C[aux_map['Air']] if 'Air' in aux_map else None,
                 )
             powers, fb_t, f_warns = eval_component_powers(
@@ -1385,6 +1412,10 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                     if native_stats and (native_stats.get('krylov_history') or native_stats.get('steady_history')):
                         adaptive_factor.history_step = dict(stage='steady', iteration=_it, start=None,
                                                             dt=None, weight=None, scale=None)
+                    # Only this full pre-pulse operator has the steady graph
+                    # contract. Transient factors and event probes are distinct.
+                    adaptive_factor.pre_steady = (run_mode == 'pulse' and joule is not None
+                                                  and observer is None and native_stats is not None)
                     theta_new = adaptive_factor.solve(K, Q, signature, cur_theta)
                     if (d.get('electrical') or {}).get('save_stage_data') is True:
                         from stage_archive import current
@@ -1506,7 +1537,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             max_dT_K=round(last_dT, 5),
             rel_dP_pct=round(last_dP * 100.0, 4),
             balance_pct=100 * float(np.max(np.abs(ambient_g @ steady - Q.sum(0)))) / q_sum,
-            final_powers_W=[round(x, 5) for x in final_powers],
+            final_powers_W=[float(x) for x in final_powers],
             feedback_temps_C=[round(float(x), 3) for x in fb_temps],
             eff_h=eff_h_info,
         )
@@ -1537,7 +1568,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         steady=(W @ steady).T.tolist(),
         balance=float(np.max(abs(ambient_g @ steady - Q.sum(0)))),
         runMode=run_mode,
-        nonlinearMode=is_nl,
+        time_kind='steady' if run_mode == 'steady' else 'transient',
+        nonlinearMode=nonlinear_physics,
     )
 
     if hasattr(net, 'ecu'):
@@ -1579,8 +1611,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             return None, None
         if not np.isfinite(req_step) or req_step <= 0:
             return None, None
-        max_frames = max(4, min(200, int(d.get('snapshotMaxFrames', 120))))
-        max_bytes = 64 * 1024 * 1024
+        window_clock = context.get('window_clock')
+        max_frames = max(4, min(60 if window_clock else 200, int(d.get('snapshotMaxFrames', 120))))
+        max_bytes = (48 if window_clock else 64) * 1024 * 1024
         mem_cap = max(4, int(max_bytes // max(1, bytes_per_frame)) - 1)
         cap = max(4, min(max_frames, mem_cap))
 
@@ -1653,9 +1686,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             joule.capture(steady[:, 0], None, aux_map, powered=True)
         info.update(_build_verdict_meta(peak_board_rise, info['aux_steady'], steady_conv, steady_reason, steady_fuse))
         info.update(
-            t=[0.0, 1.0],
-            z=[[[0.0] * len(d['probes']) for _ in range(Q.shape[1])], info['steady']],
-            aux=[[[0.0] * len(aux) for _ in range(Q.shape[1])], info['aux_steady']],
+            # Static values live in steady and aux_steady. No time steps were taken.
+            t=[], z=[], aux=[],
+            # Keep the numeric alias for existing balance checks.
             transient_balance_W=info['balance'],
             moment_labels=moment_labels,
             moment_times_s=moment_times_s,
@@ -1728,12 +1761,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     snap_peak_val = -1.0
     snap_heat_end_idx = None
 
-    def _label_for_time(t_val):
-        base_lbl = _fmt_moment_time(t_val)
-        for km_t, km_name in key_marks.items():
-            if abs(t_val - km_t) <= max(1e-6, 1e-4 * max(1.0, total_dur_s)):
-                return f'{base_lbl} ({km_name})'
-        return base_lbl
+    from snapshot_times import frame_label
 
     def _record_snap_frame(t_val, state_vec):
         nonlocal snap_peak_idx, snap_peak_val, snap_heat_end_idx
@@ -1743,13 +1771,13 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         idx = len(field_moments)
         field_moments.append(arr_s)
         flux_moments.append(flux_s)
-        moment_labels.append(_label_for_time(t_val))
-        moment_times_s.append(float(round(t_val, 6)))
+        moment_labels.append(frame_label(t_val, key_marks))
+        moment_times_s.append(float(t_val))
         cur_mx = float(np.max(arr_s)) if arr_s.size else 0.0
         if cur_mx > snap_peak_val:
             snap_peak_val = cur_mx
             snap_peak_idx = idx
-        if run_mode == 'pulse' and abs(t_val - float(d['heat'])) <= max(1e-6, 1e-4 * max(1.0, total_dur_s)):
+        if run_mode == 'pulse' and t_val == float(d['heat']):
             snap_heat_end_idx = idx
 
     if snap_targets:
@@ -1844,7 +1872,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         err = (C / dt_val) @ (after - before) + 0.5 * (out + sink) - src_col.sum(axis=0)
         return sink, float(np.max(abs(err)))
 
+    # One owner per transient. Never share a live numeric factor with the
+    # steady reference, another solve, or nonlinear event probes.
+    stage_factor = None
+
     def advance_segment(duration, Q_seg, n_steps, is_first_seg=False, seg_power_scale=None):
+        nonlocal stage_factor
         nonlocal x, loss, energy_error, snap_cursor, peak_tr_rise, peak_time, peak_state, lin_steps
         if duration <= 0:
             return
@@ -1856,7 +1889,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         start = time[-1]
         if observer is not None:
             observer.start(start, x[:, 0])
-        snap_dt_cap = snap_meta['effective_step_s'] if snap_meta else None
+        # A smart window and its whole-board alternative share the original
+        # geometric time grid. Snapshot requests only interpolate that grid.
+        snap_dt_cap = snap_meta['effective_step_s'] if snap_meta and not context.get('window_clock') else None
         clock = None
         if auto_time:
             from adaptive_time import ThermalClock
@@ -1882,11 +1917,19 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             dt = stage_dur / stage_steps
             lu = None
             B = None
-            if not is_nl and rom is None:
-                D = sp.diags(C / dt)
-                lu = factor((D + 0.5 * K).tocsc(), border)
-                B = (D - 0.5 * K).tocsr()
             try:
+                if not is_nl and rom is None:
+                    D = sp.diags(C / dt)
+                    A_step = (D + 0.5 * K).tocsc()
+                    if stage_factor is None:
+                        lu = factor(A_step, border)
+                    else:
+                        # prepare checks the graph and refreshes numeric factors
+                        # and shell responses for the actual C/dt.
+                        lu = stage_factor
+                        lu.prepare(A_step)
+                    del A_step
+                    B = (D - 0.5 * K).tocsr()
                 if clock is not None:
                     stage_end = start + duration * ((2 ** (stage+1))-1) / ((2 ** count)-1)
                     intervals = clock.intervals(time[-1], stage_end, dt, snap_dt_cap)
@@ -1959,6 +2002,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                             frames_done=(len(field_moments) - 1 if snap_targets else None),
                         )
             finally:
+                if hasattr(lu, 'retain_linear_stage'):
+                    if lu.retain_linear_stage():
+                        stage_factor = lu
+                    else:
+                        lu.close()
+                        stage_factor = None
                 lu = None
                 B = None
         time[-1] = start + duration
@@ -2034,6 +2083,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         LAST_FIELD_BYTES = None
         raise
     finally:
+        if stage_factor is not None:
+            stage_factor.close()
         if stepper is not None:
             stepper.close()
 

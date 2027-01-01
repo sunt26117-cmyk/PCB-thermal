@@ -82,6 +82,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: python -m pip install -r desktop/requirements.txt zstandard==0.23.0
+      - run: npm run test:engineering
       - name: Exercise the pinned Windows circuit simulator
         shell: pwsh
         run: |

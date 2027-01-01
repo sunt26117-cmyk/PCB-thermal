@@ -231,6 +231,8 @@ def _frozen_materials(case, d, result, raw, info, horizon):
         b.h_top, b.h_bottom = eff.get('h_top_eff', ht+rt), eff.get('h_bot_eff', hb+rb)
         b.h_side = eff.get('h_side_eff', hs+rs)
         info['warnings'].append('局部换热系数按全板末态冻结')
+        if rt or rb or rs:
+            info['warnings'].append('自动局部复核采用每面的等效辐射系数，未在窗内逐格迭代热点辐射。请以整板非线性求解为准。')
 
 
 def _timeline(d, horizon, load):

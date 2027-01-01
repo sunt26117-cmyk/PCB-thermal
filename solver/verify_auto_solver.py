@@ -73,6 +73,16 @@ def choices():
     with patch.object(memory, 'check_desktop_budget', return_value=(False, {})):
         assert plan() == ['cudss', 'cpu_cg']
         assert plan(auto_cudss=False) == ['direct', 'cpu_cg']
+        assert plan(790566, direct=False, border=3) == ['cpu_cg']
+    with patch.object(memory, 'check_desktop_budget', side_effect=lambda stage, cost: (stage != 'amg_auto', {})):
+        # Legacy library has no steady certificate, so never use its transient kernel.
+        assert plan(790566, direct=False, border=3) == ['cpu_cg']
+        with patch.object(native_amg._load_library(), 'solve_diagonal_steady', 1, create=True):
+            assert plan(direct=False) == ['cudss', 'diagonal_omp', 'cpu_cg']
+            assert plan(790566, direct=False, border=3) == ['diagonal_omp', 'cpu_cg']
+            assert plan(790566, direct=False, cpu_opt_out=['fast_pulse_cpu']) == ['cpu_cg']
+            assert plan(790566, direct=False, steady=True) == ['cpu_cg']
+            assert plan(790566) == ['direct', 'cpu_cg']
     with patch.dict(os.environ, PCB_THERMAL_DISABLE_GPU='1'):
         assert plan() == ['amgcl', 'cpu_cg']
     assert not auto_solver.requested(dict(request(), electrical={'action':'coupled'}))

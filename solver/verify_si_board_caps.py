@@ -115,6 +115,39 @@ def synthetic():
           f"{no_guard:.6f} -> {with_guard:.6f} pF")
 
 
+def single_layer_barrels():
+    from signal_integrity import board_caps
+    top = foil("top.GTL", [("U",13.5,25.,2.4,2.4), ("H_A",16.5,25.,2.4,2.4),
+                           ("GND",15.,21.,8.,1.)])
+    hits = "X14.0Y25.0\nX16.0Y25.0"
+    slots = "\n".join(f"G00X{x}Y24.6\nM15\nG01X{x}Y25.4\nM16" for x in (14.,16.))
+    for moves, plated in ((hits, True), (slots, True), (hits, False)):
+        drill = dict(name="holes.drl", plated=plated,
+                     text=f"M48\nMETRIC,LZ,0000.00000\nT01C0.80000\n%\nG90\nT01\n{moves}\nM30\n")
+        d = dict(files=[top], edge=dict(text=EDGE), cu=[35], plate=20., thick=.7, drill=drill)
+        b = board_for(d)
+        out = run(d,b,pitch_mm=.1,margin_mm=1.)
+        assert cell(out)["status"] == "estimated", cell(out)
+        # Each wall fixes the top, mid-board and rear nodes, leaving air free.
+        # The top electrode already includes some of the same wall pixels.
+        dz, sheets, end = board_caps._layers([], d["thick"])
+        for grid in out["meshes"]:
+            mesh = board_caps._mesh(b, {"U":1, "H_A":2}, grid["pitch_mm"], 1., "GND")
+            w, _, _, planes, wall, conflicts = mesh
+            assert not conflicts and set(wall) == ({-1,1,2} if plated else {-1})
+            fixed = ((planes[0]>=0) | (wall>=0)).sum() + (end-sheets[0])*(wall>=0).sum()
+            expected = len(w)*(len(dz)+1) - fixed
+            assert grid["unknowns"] == expected, (grid["unknowns"], expected)
+        # An empty rear sheet across a 0.7 mm dielectric gives the same two
+        # 0.35 mm slabs and should make no change to the electrostatic problem.
+        ref = dict(d, files=[top,foil("bottom.GBL",[])], cu=[35,35], thick=.77, gaps=[.7])
+        control = run(ref,board_for(ref),pitch_mm=.1,margin_mm=1.)
+        assert cell(control)["status"] == "estimated", cell(control)
+        for key in ("coarse_pF","fine_pF"):
+            assert math.isclose(cell(out)[key],cell(control)[key],rel_tol=1e-8)
+    print("Single-layer plated holes, slots and unplated holes agree with empty rear sheet")
+
+
 def must_reject(data, board, *, cfg=None):
     from signal_integrity.board_caps import extract
     try:
@@ -195,6 +228,7 @@ if __name__ == "__main__":
     parser.add_argument("--bldc", action="store_true", help="Also exercise the budget-limited real Gerber board")
     args = parser.parse_args()
     synthetic()
+    single_layer_barrels()
     rejections()
     if args.bldc:
         real()

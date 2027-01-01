@@ -173,7 +173,7 @@ def check_spice_download(page, spice_dir, filename, result, ngspice):
 
 
 
-def check_advanced(page, run, screenshots, spice_dir):
+def check_advanced(page, run, screenshots, spice_dir, calls):
     # Isolate the virtual ladder at B's outlet so that the baseline measures
     # precisely the effect of the ordered R and C added in the editor.
     page.select_option('[data-component="shunt"]', '')
@@ -184,6 +184,21 @@ def check_advanced(page, run, screenshots, spice_dir):
     source.locator('[data-stimulus-channel="voltage"]').select_option('pwl')
     csv = 'Time(ns),Probe(mV)\n0,0\n12,0\n32,5000\n312,5000\n332,0\n980,0'
     source.get_by_label('原始幅值单位').select_option('mV')
+    bad_csv = '0e+,2e-\n12,5000\n32,0'
+    source.locator('input[type=file]').set_input_files(
+        {'name': 'malformed-voltage.csv', 'mimeType': 'text/csv', 'buffer': bad_csv.encode()})
+    preview = source.get_by_role('status')
+    preview.filter(has_text=re.compile(r'\S')).wait_for()
+    assert '第 1 行' in preview.inner_text(), preview.inner_text()
+    calls_before = len(calls)
+    page.locator('.si-tr-submit input[type=checkbox]').last.check()
+    page.click('#si-transient-run')
+    status = page.locator('#si-transient-status').inner_text()
+    assert '电压激励' in status and '第 1 行' in status, status
+    assert len(calls) == calls_before
+    if screenshots:
+        preview.scroll_into_view_if_needed()
+        page.screenshot(path=screenshots / 'advanced-invalid-csv.png')
     source.locator('input[type=file]').set_input_files(
         {'name': 'scope-voltage.csv', 'mimeType': 'text/csv', 'buffer': csv.encode()})
     source.get_by_text('6 点 · 0 至 980 ns').wait_for()
@@ -288,7 +303,8 @@ def check_advanced(page, run, screenshots, spice_dir):
     restored_cfg, restored = run()
     assert restored_cfg == cfg
     assert math.isclose(restored['waveform']['receivers'][0]['peak_abs_mV'], active['peak_abs_mV'], rel_tol=1e-9)
-    print('PASS board UI, measured voltage CSV, sinusoidal current, virtual RC, missing ngspice,',
+    print('PASS board UI, malformed CSV rejected at line 1 before solve, measured voltage CSV,',
+          'sinusoidal current, virtual RC, missing ngspice,',
           'ngspice recovery, baseline and draft re-run;',
           'peak mV', active['peak_abs_mV'], 'baseline mV', baseline['peak_abs_mV'])
 
@@ -304,20 +320,13 @@ def check_routes(page, run, screenshots):
         assert page.input_value(f'[data-pad="{role}.ref_end"]') == ''
         page.select_option(f'[data-pad="{role}.ref_end"]', 'JD_2')
     source = page.locator('.si-tr-sources .si-tr-route')
-    point = page.locator('[data-target="sources.harness_start"]')
-    point.click()
-    canvas = page.locator('#si-board-canvas')
-    box = canvas.bounding_box()
-    canvas.click(position={'x': box['width'] / 2, 'y': box['height'] / 2})
-    assert abs(float(source.locator('[data-waypoint="start.0.0"]').input_value()) - 5) < .05
-    for i, xy in enumerate(((-1, 1), (0, 8))):
-        if i:
-            source.get_by_role('button', name='添加坐标').first.click()
-        for axis, value in enumerate(xy):
-            source.locator(f'[data-waypoint="start.{i}.{axis}"]').fill(str(value))
+    assert source.get_by_text('切换参考网', exact=False).is_visible()
+    assert not page.locator('[data-target*="harness"], [data-waypoint], .si-tr-legacy-closure').count()
     tab(page, 'conditions')
     assert page.input_value('[data-component="shunt"]') == ''
     page.locator('.si-tr-physics summary').click()
+    assert page.get_by_text('按 1 mm 等效高度直连闭合', exact=False).is_visible()
+    assert not page.locator('[data-setting="closure_mm"]').count()
     page.fill('[data-setting="mesh_mm"]', '.5')
     page.fill('[data-setting="contact_mm"]', '.3')
     page.locator('.si-tr-submit input').last.check()
@@ -345,13 +354,13 @@ def check_routes(page, run, screenshots):
     cell = res['matrix'][0][0]
     assert cell['source_end_reference'] == cell['receiver_end_reference'] == 'D'
     assert cell['transfer_mOhm'] < -12.5 and cell['mutual_nH'] > 0
-    sensitivity = cell['harness_sensitivity']
-    assert math.isclose(cell['mutual_nH'] - sensitivity['direct_mutual_nH'], sensitivity['delta_nH'])
-    assert cfg['sources'][0]['harness']['start'] == [[-1, 1], [0, 8]]
+    assert 'harness_sensitivity' not in cell and 'harness' not in cfg['sources'][0]
+    assert cfg['closure_mm'] == 1
     assert cfg['reference_link']['resistance_mOhm'] == 12.5
     view = page.locator('.si-board-results:visible')
     assert 'D / JD_2' in view.locator('.si-screen-table').inner_text()
-    assert '线束 ΔM' in view.locator('.si-screen-table').inner_text()
+    assert 'PCBA 端点等效直连' in view.inner_text()
+    assert '线束 ΔM' not in view.locator('.si-screen-table').inner_text()
     assert '单点跨接 R / JR_2 → D / JD_1' in view.inner_text()
     if screenshots:
         assert view.evaluate('el => el.scrollWidth <= el.clientWidth + 1')
@@ -362,15 +371,31 @@ def check_routes(page, run, screenshots):
         page.screenshot(path=screenshots / 'linked-waveform.png')
     view.locator('.si-grid-cell').first.click()
     saved = page.evaluate('panel.getDraft()')
+    saved['board']['transient']['sources'][0]['harness'] = {'start': [[-1, 1], [0, 8]]}
+    saved['board']['transient']['closure_mm'] = 1.5
     page.evaluate('saved => panel.restoreDraft(saved)', saved)
     wait_ready(page)
     tab(page, 'conditions')
+    notice = page.locator('.si-tr-legacy-closure:visible')
+    assert '1.5 mm' in notice.inner_text() and 'A 的已保存折线' in notice.inner_text()
     assert page.evaluate('panel.getDraft().board.transient') == saved['board']['transient']
     assert not page.locator('.si-tr-submit input').last.is_checked()
+    old_cfg, old_result = run()
+    old_cell = old_result['matrix'][0][0]
+    sensitivity = old_cell['harness_sensitivity']
+    assert old_cfg['sources'][0]['harness']['start'] == [[-1, 1], [0, 8]] and old_cfg['closure_mm'] == 1.5
+    assert math.isclose(old_cell['mutual_nH'] - sensitivity['direct_mutual_nH'], sensitivity['delta_nH'])
+    assert '线束 ΔM' in view.locator('.si-screen-table').inner_text()
+    tab(page, 'conditions')
+    notice.get_by_role('button', name='改用 PCBA 默认闭合').click()
+    assert not page.locator('.si-tr-legacy-closure').count()
+    assert not page.locator('.si-tr-submit input').last.is_checked()
+    reset = page.evaluate('panel.getDraft().board.transient')
+    assert reset['closure_mm'] == 1 and 'harness' not in reset['sources'][0]
     again_cfg, again = run()
     assert cfg == again_cfg and again['matrix'][0][0]['mutual_nH'] == cell['mutual_nH']
-    print('PASS two reference nets, bound star jumper, board-picked harness, signed coupling and draft re-run',
-          'M nH', cell['mutual_nH'], 'direct nH', sensitivity['direct_mutual_nH'], 'Rt mOhm', cell['transfer_mOhm'])
+    print('PASS PCBA endpoint closure, two reference nets, star jumper, preserved legacy routes and one-click reset',
+          'M nH', cell['mutual_nH'], 'legacy M nH', old_cell['mutual_nH'], 'Rt mOhm', cell['transfer_mOhm'])
 
 
 def check_save_controls(page, net, screenshots):
@@ -418,8 +443,82 @@ def check_save_controls(page, net, screenshots):
     print('PASS focused exact net names A and AD through Ctrl+S and independent reference, common ground and return matrix')
 
 
+def check_peec(page, screenshots, calls, baseline):
+    assert 'peec' not in calls[-1][0]
+    tab(page, 'board')
+    page.click('#si-pair-mode')
+    assert float(page.input_value('#si-distance')) != 1.5
+    page.fill('#si-distance', '2.3')
+    assert page.input_value('#si-distance') == '2.3'
+    page.click('#si-distance-auto')
+    assert float(page.input_value('#si-distance')) != 2.3
+    page.select_option('#si-reference', 'GND')
+    page.click('#si-pair')
+    page.locator('#si-pair-output .si-metrics').first.wait_for(timeout=30000)
+    coverage = calls[-1][1]['coverage']
+    assert coverage and any(row['gap_mm2'] > 0 for row in coverage)
+    assert '同网跨层过孔' in page.locator('#si-pair-output').inner_text()
+    page.click('#si-open-screen')
+    assert '估算，缺板厂数据' in page.locator('#si-screen-er-advice').inner_text()
+    page.fill('#si-screen-distance', '2.4')
+    assert page.input_value('#si-screen-distance') == '2.4'
+    page.click('#si-screen-distance-auto')
+    assert page.input_value('#si-screen-distance') != '2.4'
+
+    def run(mode, mesh):
+        tab(page, 'conditions')
+        section = page.locator('.si-peec-settings')
+        if section.get_attribute('open') is None:
+            section.locator('summary').click()
+        page.select_option('#si-peec-mode', mode)
+        page.fill('#si-peec-mesh', mesh)
+        page.locator('.si-tr-submit input[type=checkbox]').last.check()
+        page.click('#si-transient-run')
+        page.wait_for_selector('.si-board-results .si-grid-cell', timeout=180000)
+        req, result = calls[-1]
+        assert req['peec']['mode'] == mode and req['peec']['mesh_mm'] == float(mesh)
+        return result
+
+    preview = run('preview', '.6')
+    assert preview['peec']['status'] == 'estimated', preview['peec']['warnings']
+    assert not preview['peec']['applied'] and preview['waveform'] == baseline['waveform']
+    assert page.locator('#si-return-legend').is_hidden()
+    canvas = page.locator('#si-board-canvas')
+    camera = page.evaluate('panel.getDraft().board.camera')
+    layer = max(preview['peec']['drives'][0]['frequencies'][0]['layers'], key=lambda row: row['share_pct'])['index']
+    page.select_option('#si-peec-layer', str(layer))
+    before = canvas_image(page)
+    page.check('#si-peec-overlay')
+    page.locator('#si-return-legend').wait_for()
+    assert '1 A 激励' in page.locator('#si-return-legend').inner_text()
+    assert canvas_image(page) != before
+    assert page.evaluate('panel.getDraft().board.camera') == camera
+    page.select_option('#si-peec-frequency', index=1)
+    hz = preview['peec']['drives'][0]['frequencies'][1]['frequency_Hz']
+    frequency_text = page.locator('#si-return-legend').inner_text().split(' · ')[1]
+    assert math.isclose(float(frequency_text.split()[0]), hz / 1000, rel_tol=1e-5)
+    assert page.input_value('#si-layer') == page.input_value('#si-peec-layer')
+    page.get_by_text('复转移阻抗 Zt（mΩ）', exact=True).click()
+    assert page.locator('.si-peec-results details table').get_by_text('H_A', exact=True).is_visible()
+    assert '截面' in page.locator('.si-peec-results').inner_text()
+    if screenshots:
+        page.screenshot(path=screenshots / 'bldc-peec-return.png')
+    assert canvas.evaluate('el => window.originalSiCanvas === el')
+    applied = run('replace', '.6')
+    assert applied['peec']['status'] == 'estimated' and applied['peec']['applied'], applied['peec']['warnings']
+    assert 'peec_mV' in applied['waveform']['receivers'][0]
+    assert page.get_by_text('PEEC 转移阻抗分量', exact=True).is_visible()
+    assert page.locator('[data-si-spice]').is_disabled()
+    assert page.evaluate('panel.getDraft().board.transient.peec.mode') == 'replace'
+    fallback = run('replace', '.05')
+    assert fallback['peec']['status'] == 'fallback' and fallback['waveform'] == baseline['waveform']
+    assert '已降级' in page.locator('#si-peec-status').inner_text()
+    assert page.locator('#si-peec-overlay').is_hidden() and page.locator('#si-return-legend').is_hidden()
+    print('PASS BLDC Edge dielectric and distance advice, preview overlay, frequency/layer, Zt, replacement and fallback')
+
+
 def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False,
-          bldc_pwm=False, save_controls=False):
+          bldc_pwm=False, save_controls=False, peec=False):
     if bldc or bldc_pwm:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -570,6 +669,7 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
             page.screenshot(path=screenshots / 'bldc-source-highlight.png')
         net('receivers', 'H_A')
         page.select_option('[data-component="series"]', 'R3')
+        assert 'R3_1 · L1' in page.locator('[data-component="series"] option:checked').inner_text()
         for role, terminals in [('sources', ('P7_1', 'Q6_4', 'P4_2', 'R2_1')),
                                 ('receivers', ('P1_1', 'P5_1', 'C11_1', 'C6_1'))]:
             for key, value in zip(('start', 'end', 'ref_start', 'ref_end'), terminals):
@@ -577,6 +677,8 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         tab(page, 'conditions')
         page.fill('[data-setting="value_ohm"]', '100')
         page.select_option('[data-component="shunt"]', 'C6')
+        assert '串阻前' in page.locator('[data-component="shunt"] option:checked').inner_text()
+        assert page.get_by_role('button', name='板上定位 C6').is_visible()
         page.fill('[data-setting="value_pF"]', '1000')
         for role in ('sources', 'receivers'):
             box = page.locator(f'.si-tr-{role} .si-tr-conditions')
@@ -635,6 +737,9 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         if screenshots:
             page.screenshot(path=screenshots / 'bldc-result-located.png')
         print('PASS BLDC W → H_A → R3, C6 on source side, peak mV', peak)
+        if peec:
+            check_peec(page, screenshots, calls, res)
+            assert not failures, failures
         return
 
     pick('sources.name', 4, 1)
@@ -667,7 +772,7 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         return
 
     if advanced:
-        check_advanced(page, run, screenshots, spice_dir)
+        check_advanced(page, run, screenshots, spice_dir, calls)
         assert not failures, failures
         return
 
@@ -803,10 +908,11 @@ if __name__ == '__main__':
     parser.add_argument('--spice-dir', type=Path, help='Save the checked ngspice download to this directory')
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument('--metadata', action='store_true', help='Check a board exported without net or pin metadata')
-    scenario.add_argument('--routes', action='store_true', help='Use split reference nets, a single jumper and a routed harness')
+    scenario.add_argument('--routes', action='store_true', help='Check PCBA reference jumper, legacy path retention and one-click reset')
     scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
     scenario.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
     scenario.add_argument('--bldc-pwm', action='store_true', help='Check the real BLDC PWMUH partial extraction')
+    scenario.add_argument('--peec', action='store_true', help='Check live PEEC preview, replacement and fallback on the BLDC board')
     scenario.add_argument('--save-controls', action='store_true', help='Check saving focused net names and ground independence')
     args = parser.parse_args()
     if args.screenshots:
@@ -817,8 +923,8 @@ if __name__ == '__main__':
         browser = pw.chromium.launch(**(dict(executable_path=args.browser) if args.browser else dict(channel='msedge')))
         page = browser.new_page(viewport=dict(width=1366, height=768 if args.routes else 850))
         try:
-            smoke(page, args.screenshots, args.bldc, args.spice_dir, args.ngspice,
-                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls)
+            smoke(page, args.screenshots, args.bldc or args.peec, args.spice_dir, args.ngspice,
+                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

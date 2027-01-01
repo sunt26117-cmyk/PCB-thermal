@@ -622,6 +622,7 @@ class _ProcessRuntime:
 
     def __init__(self):
         self.serial = threading.Lock()
+        self.library = project_library.LibraryLocation()
         self.state = threading.Lock()
         self.worker = self.pipe = self._resume_writer = self.active = None
         self.closed = False
@@ -1075,10 +1076,10 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path.startswith("/api/projects/"):
                 op = parsed.path[len("/api/projects/"):]
-                raw = self._read_body(MAX_BODY_BYTES if op == 'save' else 64 * 1024,
-                                      "工程库请求过大，请减少附带的仿真数据")
+                raw = self._read_body(512 * 1024**2 if op == 'save' else 64 * 1024,
+                                      "压缩工程超出传输预算，未覆盖原工程" if op == 'save' else "工程库请求过大")
                 if raw is not None:
-                    status, reply = project_library.handle_request(op, raw)
+                    status, reply = project_library.handle_request(op, raw, runtime.library)
                     self._send_bytes(status, reply, "application/json; charset=utf-8")
                 return
             if not parsed.path.startswith("/api/solve/"):
@@ -1333,7 +1334,7 @@ def main() -> None:
             # workbench's project/report exports use Blob downloads, so keep
             # that setting enabled for the native window.
             webview.settings['ALLOW_DOWNLOADS'] = True
-            webview.create_window(
+            window = webview.create_window(
                 f"BLDC PCB Thermal CAE {BUILD_LABEL} — 原生 64 位高速求解版",
                 url,
                 width=1480,
@@ -1341,6 +1342,10 @@ def main() -> None:
                 min_size=(1100, 720),
                 text_select=True,
             )
+            def choose_project_directory():
+                folders = window.create_file_dialog(webview.FileDialog.FOLDER)
+                return folders[0] if folders else None
+            runtime.library.pick = choose_project_directory
             webview.start()
             server.shutdown()
             return

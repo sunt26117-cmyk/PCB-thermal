@@ -4,12 +4,12 @@
 import {
   localFieldMetadata,
   buildColormapLUT,
-  computeFieldBounds,
+  computeFieldColorRange,
   computeFocusViewForPoint,
   computeZoomAtCursor,
   extractFieldSlice,
-  sampleActiveThermalAtMM,
 } from './physics-utils.js';
+import { sampleBoardTemperature, thermalGeometry } from './thermal-geometry.js';
 import { copperPath, paintCopper } from './copper-artwork.js';
 import { nearbyVias } from './via-inspector.js';
 import { drawThermalMesh } from './thermal-mesh.js';
@@ -633,20 +633,10 @@ export class PCBEditor2D {
           let cellTempC = null;
           let cellMm = null;
           let source = null;
-          const res = standaloneElectricalView(this.stateRef) ? null : this.stateRef.result;
-          if (res?.fieldData && res?.data?.fields_meta) {
-            const s = sampleActiveThermalAtMM(
-              res.fieldData,
-              res.data,
-              this.stateRef.view.momentIdx,
-              this.stateRef.view.caseIdx,
-              this.stateRef.view.activeLayer,
-              xMm,
-              yMm,
-              w,
-              h,
-              res.snapshotAmbient
-            );
+          if (!standaloneElectricalView(this.stateRef)) {
+            const s = sampleBoardTemperature(this.stateRef, {
+              layer: this.stateRef.view.activeLayer + 1, xMm, yMm,
+            });
             if (s) {
               tempC = s.bilinearTempC;
               riseK = s.bilinearRiseK;
@@ -708,7 +698,7 @@ export class PCBEditor2D {
           this.onSelectComponent(comp);
         } else {
           if (this.onSelect) this.onSelect(null);
-          if (this.stateRef.result?.fieldData && !standaloneElectricalView(this.stateRef)) {
+          if (thermalGeometry(this.stateRef) && !standaloneElectricalView(this.stateRef)) {
             this._emitPick(ds.xMm, ds.yMm);
           }
         }
@@ -761,35 +751,21 @@ export class PCBEditor2D {
     const st = this.stateRef;
     const w = st.board?.w || st.project.w;
     const h = st.board?.h || st.project.h;
-    if (xMm < 0 || xMm > w || yMm < 0 || yMm > h) return;
-    const res = standaloneElectricalView(st) ? {} : st.result;
-    let sample = null;
-    if (res?.fieldData && res?.data?.fields_meta) {
-      sample = sampleActiveThermalAtMM(
-        res.fieldData,
-        res.data,
-        st.view.momentIdx,
-        st.view.caseIdx,
-        st.view.activeLayer,
-        xMm,
-        yMm,
-        w,
-        h,
-        res.snapshotAmbient
-      );
-    }
+    if (!Number.isFinite(xMm) || !Number.isFinite(yMm) || xMm < 0 || xMm > w || yMm < 0 || yMm > h) return;
+    const sample = standaloneElectricalView(st) ? null :
+      sampleBoardTemperature(st, { layer: st.view.activeLayer + 1, xMm, yMm });
     if (this.onPickTemp) {
       this.onPickTemp({
         layer: st.view.activeLayer + 1,
-        xMm: Math.round(xMm * 100) / 100,
-        yMm: Math.round(yMm * 100) / 100,
+        xMm,
+        yMm,
         tempC: sample ? sample.bilinearTempC : null,
         riseK: sample ? sample.bilinearRiseK : null,
         cellTempC: sample ? sample.tempC : null,
         bilinearTempC: sample ? sample.bilinearTempC : null,
         cellMm: sample ? sample.cellMm : null,
         source: sample ? sample.source : null,
-        momentLabel: res?.data?.moment_labels?.[st.view.momentIdx] || '预览',
+        momentLabel: (sample && st.result.data.moment_labels?.[st.view.momentIdx]) || '预览',
       });
     }
   }
@@ -913,7 +889,8 @@ export class PCBEditor2D {
     }
 
     // 2. Active Physical Field Overlay: Temperature OR Current Density (J_A_mm2) OR Voltage Drop (drop_mV)
-    const res = standaloneElectricalView(st) ? {} : st.result;
+    const geometry = !standaloneElectricalView(st) && thermalGeometry(st);
+    const res = geometry ? st.result : {};
     const localFields = localFieldMetadata(res?.data);
     const overlayMode = st.view.fieldOverlayMode || 'temperature';
     const elMaps = st.electricalRuntime?.decodedMaps;
@@ -988,14 +965,14 @@ export class PCBEditor2D {
         } else {
           const scope = st.view.scaleMode === 'layer' ? layerIdx : 'all';
           const momentArg = st.view.scaleMode === 'timeline' ? 'timeline' : st.view.momentIdx;
-          const b = computeFieldBounds(
+          const b = computeFieldColorRange(
             res.fieldData,
             meta,
             momentArg,
             st.view.caseIdx,
             scope,
             amb,
-            st.board?.fill,
+            geometry.fill,
             localFields
           );
           minRise = b.minRise;
@@ -1012,7 +989,7 @@ export class PCBEditor2D {
 
         for (let y = 0; y < meta.ny; y++) {
           const sy = meta.ny - 1 - y;
-          const fRow = fillGrid ? fillGrid[sy] : null;
+          const fRow = geometry.fill?.[layerIdx]?.[sy];
           for (let x = 0; x < meta.nx; x++) {
             const o = (y * meta.nx + x) * 4;
             if (fRow && fRow[x] < 0) {
@@ -1020,6 +997,7 @@ export class PCBEditor2D {
               continue;
             }
             const val = slice[sy * meta.nx + x];
+            if (!Number.isFinite(val) || minRise === null) continue;
             const idx = Math.max(0, Math.min(255, Math.round(((val - minRise) / span) * 255))) * 4;
             d[o] = lut[idx];
             d[o + 1] = lut[idx + 1];
@@ -1053,7 +1031,7 @@ export class PCBEditor2D {
               for (let x = 0; x < subMeta.nx; x++) {
                 const o = (y * subMeta.nx + x) * 4;
                 const val = subSlice[sy * subMeta.nx + x];
-                if (!Number.isFinite(val)) {
+                if (!Number.isFinite(val) || minRise === null) {
                   sd[o + 3] = 0;
                   continue;
                 }

@@ -7,6 +7,7 @@ import {
   parseDelimitedRows,
   parseProfileFile,
   parseXlsxBuffer,
+  powerProfileStats,
 } from './profile-import.js';
 
 const SOURCES = [
@@ -191,4 +192,112 @@ test('decimation reduces 300-point waveform to <= 40 preserving endpoints, peak,
   for (let i = 1; i < dec.length; i++) {
     assert.ok(dec[i].t > dec[i - 1].t);
   }
+});
+
+type Stage = { t: number, powers: Record<string, number> };
+
+test('units are applied before clipping, named single columns stay on that MOS', () => {
+  const sources = [['Q1',1,1,2,3,4,1], ['Q2',1,1,2,3,4,3]];
+  const read = text => buildMultistageFromTable(parseDelimitedRows(text), sources);
+  const single = read('time_ms,Q1(mW)\n0,500\n1000,0');
+  assert.equal(single.detectedUnit, 'ms');
+  assert.equal(single.totalDurationS, 1);
+  assert.deepEqual(single.schedule[0].powers, {Q1:.5,Q2:0});
+  assert.equal(single.energyJ,.5);
+  const mixed = read('time_ms,Q2[W],Q1_mW\n0,3,2500\n1000,0,0');
+  assert.deepEqual(mixed.schedule[0].powers, {Q1:2.5,Q2:3});
+  assert.equal(mixed.clampedCount, 0);
+  assert.deepEqual(read('t_min,Power_mW\n0,500\n1,0').schedule[0].powers, {Q1:.125,Q2:.375});
+  assert.equal(read('时间（毫秒）,Q1(µW)\n0,1000000\n1000,0').energyJ, 1);
+  assert.throws(() => read('time_h,Q1(W)\n0,1\n1,0'), /单位/);
+  assert.throws(() => read('time_ms,Q1(MW)\n0,1\n1,0'), /单位/);
+  assert.throws(() => read('time_ms,Q1(W),Q2(W)\n0,,5\n1,0,0'), /为空/);
+});
+
+test('unknown and duplicate columns never steal a named component, preview requires explicit mapping', () => {
+  const sources = [['Q1',1,1,2,3,4,1], ['Q2',1,1,2,3,4,3]];
+  const raw = parseDelimitedRows('time_s,unknown,Q1(W)\n0,99,2\n1,0,0');
+  assert.throws(() => buildMultistageFromTable(raw, sources), /unknown/);
+  const preview = buildMultistageFromTable(raw, sources, {preview:true});
+  assert.equal(preview.blocked,true);
+  assert.deepEqual(preview.columnMapping.map(m => m.target), [null,'Q1']);
+  assert.deepEqual(preview.schedule,[]);
+  const mapped = buildMultistageFromTable(raw, sources, {columnTargets:['Q2']});
+  assert.deepEqual(mapped.schedule[0].powers,{Q1:2,Q2:99});
+  assert.throws(() => buildMultistageFromTable(raw, sources, {columnTargets:['Q1']}), /重复/);
+  assert.throws(() => buildMultistageFromTable([['0','1','2'],['1','0','0']],sources), /未匹配/);
+});
+
+// Independent reference for the solver's left-endpoint hold on each retained span.
+function joules(rows: Stage[], key: string, from = 0, to = rows.at(-1)!.t) {
+  let sum = 0;
+  for (let i = 0; i + 1 < rows.length; i++) {
+    const dt = Math.min(to, rows[i + 1].t) - Math.max(from, rows[i].t);
+    if (dt > 0) sum += dt * (rows[i].powers[key] ?? 0);
+  }
+  return sum;
+}
+
+function near(actual: number, expected: number) {
+  assert.ok(Math.abs(actual - expected) <= 1e-12 * Math.abs(expected), `${actual} != ${expected}`);
+}
+
+test('41 alternating samples at 100 ms keep 2 J after reduction to 40 rows', () => {
+  const rows = [['Time(ms)', 'W'], ...Array.from({ length: 41 }, (_, i) => [String(i * 100), String(i % 2)])];
+  const result = buildMultistageFromTable(rows, SOURCES, { decimate: true, twoColMode: 'target:Rs' });
+  assert.equal(result.rawRowCount, 41);
+  assert.equal(result.schedule.length, 40);
+  assert.equal(result.totalDurationS, 4);
+  near(joules(result.schedule, 'Rs'), 2);
+  near(result.energyJ, 2);
+  near(result.maxDeltaW, 0.5);
+  assert.ok(result.warnings.length > 0);
+});
+
+test('opposing channels conserve energy independently in every retained interval', () => {
+  const rows = Array.from({ length: 41 }, (_, i) => ({
+    t: i / 10, powers: { A: i % 2, B: 1 - i % 2 },
+  }));
+  const original = structuredClone(rows);
+  for (const budget of [41, 40, 7, 3, 2]) {
+    const out = decimateMultistage(rows, budget);
+    assert.equal(out.length, budget);
+    assert.equal(out[0].t, 0);
+    assert.deepEqual(out.at(-1), original.at(-1));
+    for (const key of ['A', 'B']) {
+      near(joules(out, key), 2);
+      for (let i = 0; i + 1 < out.length; i++) {
+        const dt = out[i + 1].t - out[i].t;
+        assert.ok(dt > 0);
+        near(out[i].powers[key] * dt, joules(original, key, out[i].t, out[i + 1].t));
+      }
+    }
+    out[0].powers.A = 99;
+    out.at(-1).powers.B = 99;
+    assert.deepEqual(rows, original);
+  }
+});
+
+test('sub-microsecond, sub-milliwatt pulse survives merging with a long idle interval', () => {
+  const rows = parseDelimitedRows('Time(ms),W\n0,0.0002\n0.0001,0\n1000000,1000');
+  for (const decimate of [false, true]) {
+    const result = buildMultistageFromTable(rows, SOURCES, { decimate, maxPoints: 2, twoColMode: 'target:Rs' });
+    assert.equal(result.schedule.length, decimate ? 2 : 3);
+    near(joules(result.schedule, 'Rs'), 2e-11);
+    near(result.energyJ, 2e-11);
+    near(result.originalPeakW, 0.0002);
+    near(result.appliedPeakW, decimate ? 2e-14 : 0.0002);
+    assert.equal(result.schedule.at(-1).powers.Rs, 1000);
+    assert.equal(result.peakTotalW, 1000);
+  }
+});
+
+test('late source and its two peak boundaries survive an unrelated high end marker', () => {
+  const rows = [0, 1, 3, 4, 6, 10].map(t => ({ t, powers: t === 3 ? { A: 8 } : t === 10 ? { A: 999 } : {} }));
+  const out = decimateMultistage(rows, 4);
+  assert.deepEqual(out.map(row => row.t), [0, 3, 4, 10]);
+  assert.deepEqual(powerProfileStats(out), { energyJ: 8, appliedPeakW: 8 });
+  const minimal = decimateMultistage(rows, 2);
+  near(joules(minimal, 'A'), 8);
+  assert.deepEqual(minimal.at(-1), rows.at(-1));
 });

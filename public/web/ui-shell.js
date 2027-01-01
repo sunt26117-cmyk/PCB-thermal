@@ -102,24 +102,24 @@ export function initUiShell(ctx) {
   } = ctx;
 
   // -----------------------------------------------------------------
-  // 1. Theme Switcher (Precision Dark Slate default / Light option)
+  // 1. Follow the system until the user explicitly picks an appearance.
   // -----------------------------------------------------------------
-  const applyTheme = (theme) => {
-    const next = theme === 'light' ? 'light' : 'dark';
+  const systemLight = window.matchMedia('(prefers-color-scheme: light)');
+  let preference;
+  try { preference = localStorage.getItem(THEME_KEY); } catch { /* file:// */ }
+  if (!['dark', 'light'].includes(preference)) preference = null;
+  const applyTheme = () => {
+    const next = preference ?? (systemLight.matches ? 'light' : 'dark');
     const root = document.documentElement;
     root.classList.add('theme-switching');
     root.dataset.theme = next;
     void root.offsetHeight;
     requestAnimationFrame(() => root.classList.remove('theme-switching'));
-    try {
-      localStorage.setItem(THEME_KEY, next);
-    } catch {
-      // Ignore storage failures in restricted file:// contexts
-    }
     const btn = el('btnThemeToggle');
     if (btn) {
       btn.setAttribute('aria-pressed', next === 'light' ? 'true' : 'false');
-      btn.title = next === 'dark' ? '切换浅色银白主题' : '切换深色石墨主题';
+      btn.title = (next === 'dark' ? '切换浅色银白主题' : '切换深色石墨主题') +
+        (preference ? ' · Shift + 单击恢复跟随系统' : ' · 当前跟随系统');
       const sun = btn.querySelector('.icon-sun');
       const moon = btn.querySelector('.icon-moon');
       if (sun && moon) {
@@ -132,17 +132,19 @@ export function initUiShell(ctx) {
     renderResultTabs?.();
   };
 
-  let savedTheme = 'dark';
-  try {
-    savedTheme = localStorage.getItem(THEME_KEY) || 'dark';
-  } catch {
-    savedTheme = 'dark';
-  }
-  applyTheme(savedTheme);
+  applyTheme();
+  systemLight.addEventListener('change', () => {
+    if (!preference) applyTheme();
+  });
   const themeBtn = el('btnThemeToggle');
   if (themeBtn) {
-    themeBtn.onclick = () => {
-      applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+    themeBtn.onclick = event => {
+      preference = event.shiftKey ? null : document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+      try {
+        if (preference) localStorage.setItem(THEME_KEY, preference);
+        else localStorage.removeItem(THEME_KEY);
+      } catch { /* Keep this window's choice in restricted file:// contexts. */ }
+      applyTheme();
     };
   }
 

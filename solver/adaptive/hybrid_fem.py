@@ -57,11 +57,15 @@ def operators(mesh):
         if not np.all(np.isfinite(det) & (det > 0)):
             raise ValueError("Invalid or inverted element")
         m = nodes.shape[1]
+        weights = np.full(nodes.shape, 1./m)
         if m == 3:
             # Linear barycentric gradients, up to a common 90 degree rotation.
             b = np.stack((q-p, -q, p), axis=1)
             local = (b @ b.transpose(0, 2, 1)) / (2*det[:, None, None])
             areas.append(det/2)
+            if mesh.curves is not None:
+                from .hybrid_bores import integrate
+                integrate(mesh, areas[-1], weights, local)
         else:
             # Exact tensor-product integral of the four bilinear basis functions.
             if (np.any(p[:, 0] <= 0) or np.any(q[:, 1] <= 0)
@@ -74,7 +78,7 @@ def operators(mesh):
             local = x*r + y/r
             areas.append(det)
         blocks.append((nodes, local))
-        means.append(sp.csr_matrix((np.full(nodes.size, 1/m), nodes.ravel(),
+        means.append(sp.csr_matrix((weights.ravel(), nodes.ravel(),
                                     np.arange(0, nodes.size+1, m)), shape=(len(nodes), len(mesh.xy))))
     if not blocks:
         raise ValueError("Empty local mesh")
@@ -87,6 +91,8 @@ def sampling(mesh, xy_mm):
     xy = np.asarray(xy_mm, float).reshape(-1, 2)
     if not np.all(np.isfinite(xy)):
         raise ValueError("Non-finite probe position")
+    if not len(xy):
+        return sp.csr_matrix((0, len(mesh.xy)))
     tree = s.STRtree(element_geometry(mesh))
     points = s.points(xy)
     if len(points) > 8192:
@@ -119,6 +125,24 @@ def _interpolate(mesh, xy, idx):
         u, w = np.linalg.solve(ab, (xy[i]-v[:, 0])[:, :, None])[:, :, 0].T
         weights = (np.column_stack((1-u-w, u, w)) if tri else
                    np.column_stack(((1-u)*(1-w), u*(1-w), u*w, (1-u)*w)))
+        if tri and mesh.curves is not None:
+            from .hybrid_bores import curved_samples
+            hit = np.isin(idx[i], mesh.curves.cell)
+            if hit.any():
+                at = i[hit]
+                mapped, _, inside = curved_samples(mesh, idx[at], xy[at])
+                if not inside.all() and mesh.curves.foil is not None:
+                    # The chord lookup can select the neighbouring side
+                    # of a curved copper interface. Invert its partner map.
+                    from .foil_arcs import partners
+                    swap = np.flatnonzero(~inside & mesh.curves.foil[mesh.curves.rows(idx[at])])
+                    if len(swap):
+                        other = partners(mesh, idx[at[swap]])
+                        mapped[swap], _, inside[swap] = curved_samples(mesh, other, xy[at[swap]])
+                        nodes[np.flatnonzero(hit)[swap]] = mesh.tri[other]
+                if not inside.all():
+                    raise ValueError('Probe inside a circular drill')
+                weights[hit] = mapped
         weights = np.maximum(weights, 0.)
         weights /= weights.sum(axis=1)[:, None]
         out += sp.csr_matrix((weights.ravel(), (np.repeat(i, nodes.shape[1]), nodes.ravel())),

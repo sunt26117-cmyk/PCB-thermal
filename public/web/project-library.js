@@ -6,9 +6,10 @@ import { validateProjectFile } from './project-tools.js';
 import { validateEcu } from './ecu-model.js';
 import { validateSignalDraft } from './si-project.js';
 import { downloadResult } from './result-export.js';
+import { unpackClouds } from './project-clouds.js';
 
 const modes = ['thermal', 'coupled', 'dc', 'ampacity', 'signal'];
-const key = item => ({ id: item.id, revision: item.revision });
+const key = item => ({ id: item.id, revision: item.revision, libraryToken: item.libraryToken });
 const metadata = item => ({
   name: item.name, category: item.category || '', notes: item.notes || '', favorite: Boolean(item.favorite),
 });
@@ -43,12 +44,14 @@ export function projectSummary(project, board, thumbnail) {
   const signal = project.workspace?.signal;
   const lastMode = project.workspace?.lastMode ?? mode(project);
   const status = heat?.stale || electric?.stale || signal?.stale ? 'stale'
-    : heat?.fieldDataB64 ? 'field' : heat?.data || solution || signal?.summary ? 'summary' : 'none';
+    : heat?.fieldDataB64 || heat?.temperatureGzip || heat?.mapsGzip || electric?.mapsGzip ||
+      heat?.hybridGzip || electric?.hybridGzip
+      ? 'field' : heat?.data || solution || signal?.summary ? 'summary' : 'none';
   const info = {
     types: tags(project), status, lastMode, w: project.w, h: project.h, layers: project.layers,
     sources: project.sources?.length, ambient: project.ambient,
     vias: board?.vias?.length ?? (project.drill ? undefined : project.vias?.length),
-    peakC: heat?.snapshotSummary?.maxBoardC ?? heat?.data?.transient_board_peak_C ?? solution?.board_peak_C,
+    peakC: heat?.data?.transient_board_peak_C ?? solution?.board_peak_C ?? heat?.snapshotSummary?.maxBoardC,
     totalW: heat?.snapshotSummary?.totalP,
     currentA: solution?.current_A ?? (project.electrical?.enabled && project.electrical.action !== 'ampacity'
       ? project.electrical.current_A : undefined),
@@ -92,7 +95,7 @@ function checkDocument(raw) {
   return raw;
 }
 
-export function createProjectLibrary({ store, request, createUI, panel, load, notify, onStatus, recover, thumbnail }) {
+export function createProjectLibrary({ store, request: send, createUI, panel, load, notify, onStatus, recover, thumbnail }) {
   let current = null;
   let suggested = '未命名工程';
   let dirty = false;
@@ -101,7 +104,21 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
   let loading = false;
   let types = [];
   const status = () => onStatus(current?.name || suggested, dirty, writing);
-  const list = () => request('list');
+  // Bind identity to the catalogue that supplied the row or opened the form.
+  // A second window may switch the host to an exact copy of the database.
+  let viewToken;
+  const activeItem = item => current && item.id === current.id && item.libraryToken === current.libraryToken;
+  async function request(op, payload) {
+    const result = await send(op, payload);
+    if (result.item) result.item.libraryToken = payload.libraryToken;
+    return result;
+  }
+  async function list() {
+    const result = await send('list');
+    viewToken = result.libraryToken;
+    for (const item of result.items) item.libraryToken = viewToken;
+    return result;
+  }
   const checkIdle = () => {
     if (store.state.busy || loading || writing) throw Error('请等待当前任务完成');
   };
@@ -125,18 +142,26 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
     if (inputs || newElectrical || ['result', 'mode', 'result-cleared'].includes(event)) changed();
   });
 
-  function snapshot(includeSimulation) {
-    const raw = store.projectSnapshot({ includeSimulation });
-    const signal = panel.getDraft();
+  function workspace(raw, signal = panel.getDraft()) {
     raw.workspace = { version: 1, types, lastMode: signal && panel.isOpen() ? 'signal' : mode(raw) };
     if (signal) raw.workspace.signal = signal;
     raw.workspace.types = tags(raw);
     return raw;
   }
 
+  function snapshot(includeSimulation) {
+    return workspace(store.projectSnapshot({ includeSimulation }));
+  }
+
+  async function archive() {
+    const signal = panel.getDraft();
+    return workspace(await store.archiveProject(), signal);
+  }
+
   async function edit(defaults, title, submitLabel) {
-    const { categories } = await list();
-    return ui.edit(defaults, { title, categories, submitLabel });
+    const { categories, libraryToken } = await send('list');
+    const value = await ui.edit(defaults, { title, categories, submitLabel });
+    return value && { ...value, libraryToken };
   }
 
   async function save(asCopy = false) {
@@ -144,6 +169,14 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
     writing = true;
     status();
     try {
+      if (current && !asCopy && ui.saveChoice) {
+        const { location, libraryToken } = await send('list');
+        if (libraryToken !== current.libraryToken)
+          throw Error('工程库已切换，请另存为新工程，或从原库重新打开');
+        const choice = await ui.saveChoice(current.name, location);
+        if (choice !== 'save' && choice !== 'copy') return false;
+        asCopy = choice === 'copy';
+      }
       const next = current && !asCopy ? current : await edit({
         name: current ? current.name.slice(0, 114) + ' 副本' : suggested,
         category: current?.category || '', notes: current?.notes || '', favorite: false,
@@ -151,17 +184,16 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
       if (!next) return false;
       if (store.state.busy) throw Error('请等当前任务结束后再保存');
       const stamp = changes;
-      const project = checkDocument(snapshot(true));
+      const project = checkDocument(await archive());
       const summary = projectSummary(project, store.state.board, thumbnail());
-      const payload = { ...metadata(next), project, summary };
+      const payload = { ...metadata(next), libraryToken: next.libraryToken, project, summary };
       if (current && !asCopy) Object.assign(payload, key(current));
       const { item } = await request('save', payload);
       current = item;
       types = summary.types;
       dirty = stamp !== changes;
-      const fields = project.savedSimulation?.fieldOmittedReason;
       notify(dirty ? '已保存快照，后续改动尚未保存' :
-        fields ? '工程已保存。温度场超过 24 MiB，已保留摘要与曲线，查看云图需重新求解。' : '已保存工程 · ' + item.name);
+        (summary.status === 'field' ? '工程和云图已无损保存 · ' : '已保存工程 · ') + item.name);
       return item;
     } finally {
       writing = false;
@@ -178,11 +210,11 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
   }
 
   // Only accept a new catalogue identity once the workbench has loaded it.
-  async function replace(raw, item, name, label, unsaved = false) {
+  async function replace(raw, item, name, label, unsaved = false, fields) {
     checkIdle();
     loading = true;
     try {
-      await load(raw, label);
+      await load(raw, label, fields ?? await unpackClouds(raw));
       current = item;
       suggested = name;
       types = raw?.workspace?.types ?? [];
@@ -198,7 +230,7 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
 
   async function open(item) {
     if (!await canLeave()) return false;
-    const response = await request('get', { id: item.id, opened: true });
+    const response = await request('get', { ...key(item), opened: true });
     if (response.item.deletedAt) throw Error('请先从回收站恢复该工程');
     return replace(checkDocument(response.project), response.item, response.item.name, '已打开 ' + response.item.name);
   }
@@ -211,14 +243,17 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
     const values = await edit({ ...metadata({ name }), category: info?.category || '', notes: info?.notes || '' },
       file ? '将工程导入本地库' : '新建空白工程', file ? '导入并打开' : '创建');
     if (!values) return false;
-    const { item } = await request('save', { ...metadata(values), project, summary: projectSummary(project) });
-    return replace(project, item, item.name, '已打开 ' + item.name);
+    const fields = await unpackClouds(project);
+    const { item } = await request('save', {
+      ...metadata(values), libraryToken: values.libraryToken, project, summary: projectSummary(project),
+    });
+    return replace(project, item, item.name, '已打开 ' + item.name, false, fields);
   }
 
   async function update(item, updates) {
     const result = await request('update', { ...key(item), ...updates });
     // Don't adopt a newer document from another window merely by changing its name.
-    if (item.id === current?.id && item.revision === current.revision) {
+    if (activeItem(item) && item.revision === current.revision) {
       current = result.item;
       status();
     }
@@ -227,14 +262,32 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
 
   const ui = createUI({
     list, open, update, currentId: () => current?.id,
+    async switchDirectory(useDefault) {
+      checkIdle();
+      loading = true;
+      try {
+        const result = await request(useDefault ? 'defaultDirectory' : 'chooseDirectory');
+        if (!result.changed) return false;
+        // An id and optimistic revision are valid only in their original catalogue.
+        if (current) {
+          suggested = current.name;
+          current = null;
+          dirty = true;
+        }
+        status();
+        return true;
+      } finally {
+        loading = false;
+      }
+    },
     create: () => create(), importFile: file => create(file), saveAs: () => save(true),
     async exportFile(item) {
-      const result = await request('get', { id: item.id });
+      const result = await request('get', key(item));
       exportDocument(result.project, result.item);
     },
     copy: (item, name) => request('copy', { ...key(item), name }),
     async trash(item) {
-      const active = current?.id === item.id;
+      const active = activeItem(item);
       if (active && dirty) throw Error('当前工程有未保存的改动。请先保存或另存为副本。');
       const result = await request('trash', key(item));
       if (active) {
@@ -246,11 +299,11 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
     },
     restore: item => request('restore', key(item)),
     purge: item => request('purge', key(item)),
-    category: name => request('category', { name }),
+    category: name => request('category', { name, libraryToken: viewToken }),
     async removeCategory(name) {
-      const tracking = current?.category === name ? key(current) : {};
-      const { item } = await request('removeCategory', { name, ...tracking });
-      if (item && item.id === current?.id && tracking.revision === current.revision) current = item;
+      const tracking = current?.category === name && current.libraryToken === viewToken ? key(current) : {};
+      const { item } = await request('removeCategory', { name, ...tracking, libraryToken: viewToken });
+      if (item && activeItem(item) && tracking.revision === current.revision) current = item;
     },
   });
   status();
@@ -259,7 +312,7 @@ export function createProjectLibrary({ store, request, createUI, panel, load, no
     show: ui.show, save, canLeave, changed, snapshot,
     create: () => create(),
     dirty: () => dirty || writing,
-    exportFile: () => exportDocument(snapshot(true), current),
+    exportFile: async () => exportDocument(await archive(), current),
     // Opening an external file or recovery must never overwrite its source.
     async external(raw, label, name = '未命名工程') {
       if (raw) checkDocument(raw);

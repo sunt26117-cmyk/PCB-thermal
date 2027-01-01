@@ -111,7 +111,7 @@ def _bind(lib):
     if hasattr(lib, 'solve_border_current'):
         lib.solve_border_current.argtypes = [ptr, integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
         lib.solve_border_current.restype = integer
-    for name in ('solve_diagonal', 'solve_diagonal_short'):
+    for name in ('solve_diagonal', 'solve_diagonal_short', 'solve_diagonal_steady'):
         if hasattr(lib, name):
             method = getattr(lib, name)
             method.argtypes = [integer, integer, integer, ptr, ptr, ptr, ptr, ptr]
@@ -218,10 +218,21 @@ def check_thermal_operator(matrix):
             raise InvalidThermalOperator('asymmetric thermal conductance')
 
 
-def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, stats=None, enclosure=False):
-    """Multicore PCG without a hierarchy. Only a borrowed transient CSR is admitted."""
+def diagonal_required_bytes(matrix):
+    # Native vectors, RHS, solution, independent residual and thread runtime.
+    # The steady forest is released before the PCG vectors are allocated.
+    return int(memory.process_rss_bytes() + 96*matrix.shape[0] + (64 << 20))
+
+
+def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, stats=None,
+                   enclosure=False, steady=False):
+    """Multicore PCG with independent steady and transient admission checks."""
     n = matrix.shape[0]
-    if (matrix.format != 'csr' or matrix.shape != (n, n) or matrix.dtype != np.float64
+    # The steady DLL proves exact symmetry before doing any CG work. It can
+    # therefore borrow CSC as rows of A.T, with no additional sparse copy.
+    # The independent residual below always uses the original operator.
+    formats = ('csr', 'csc') if steady else ('csr',)
+    if ((steady and short) or matrix.format not in formats or matrix.shape != (n, n) or matrix.dtype != np.float64
             or not supported_size(matrix, large=large) or matrix.nnz < n
             or matrix.indptr.dtype != np.int32 or matrix.indices.dtype != np.int32
             or matrix.indptr.size != n+1 or matrix.indices.size != matrix.nnz
@@ -230,22 +241,28 @@ def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, s
                        for v in (matrix.indptr, matrix.indices, matrix.data))
             or rhs.shape not in ((n,), (n, 1)) or threads not in ((2, 4, 8) if large else (4, 8))
             or (initial is not None and initial.shape != rhs.shape)):
-        raise ValueError('unsupported transient diagonal operator')
-    # 5 native FP64 vectors, RHS, solution, true residual and thread runtime.
-    required = memory.process_rss_bytes() + 96*n + (64 << 20)
+        raise ValueError('unsupported diagonal operator')
+    required = diagonal_required_bytes(matrix)
     if not memory.check_desktop_budget('diagonal_cg', required)[0]:
         raise MemoryError('diagonal CG host budget')
     _check_threads(threads)
-    matrix.check_format(full_check=True)
+    _validate_storage(matrix)
     b = np.require(rhs, dtype=np.float64, requirements=['C','A']).reshape(-1)
     x = np.zeros(n) if initial is None else np.array(initial, dtype=np.float64, order='C', copy=True).ravel()
     lib = _load_library()
-    solve = lib.solve_diagonal_short if short else lib.solve_diagonal
+    if steady:
+        solve = lib.solve_diagonal_steady  # absent on older DLLs, never substitute a transient call
+    else:
+        solve = lib.solve_diagonal_short if short else lib.solve_diagonal
     it = solve(threads, n, matrix.nnz, matrix.indptr.ctypes.data,
                matrix.indices.ctypes.data, matrix.data.ctypes.data,
                b.ctypes.data, x.ctypes.data)
     if it == -8:
         raise MemoryError('diagonal CG allocation failed')
+    if steady and it in (-4, -5, -9):
+        if it == -9:
+            raise InvalidThermalOperator('前置稳态矩阵无法确认正定，请检查孤立热区和散热路径')
+        raise InvalidThermalOperator('前置稳态热导矩阵或载荷未通过多核校验')
     if it == -5:
         # Standalone Jacobi additionally requires *strict* row dominance.
         # A valid, anchored graph may have only weakly dominant rows. If
@@ -264,9 +281,10 @@ def solve_diagonal(matrix, rhs, initial, threads, *, large=False, short=False, s
     residual = float(np.linalg.norm(error))
     if not np.isfinite(residual) or residual > 1e-10*(1+np.linalg.norm(b)):
         raise RuntimeError('diagonal CG solution rejected')
-    if enclosure and abs(error.sum()) > 1e-10*(1+np.linalg.norm(b, 1)):
-        raise RuntimeError('enclosure diagonal balance rejected')
-    _observe_team(lib, stats, 'short' if short else 'diagonal', it)
+    if (enclosure or steady) and abs(error.sum()) > 1e-10*(1+np.linalg.norm(b, 1)):
+        raise RuntimeError('diagonal heat balance rejected')
+    method = 'pre_steady_diagonal' if steady else 'short' if short else 'diagonal'
+    _observe_team(lib, stats, method, it)
     return x.reshape(rhs.shape), it, residual
 
 

@@ -1,7 +1,87 @@
+import { meshDensity, paintMeshDensity } from './mesh-density.js';
+
 // Shared thermal XY cells and per-layer electric cells, independent of display rasters.
 const MAX_LEAVES = 1_000_000;
 const BASE = 65536;
 const decoded = new WeakMap();
+const curvedMeshes = new WeakMap();
+const TAU = 2 * Math.PI;
+
+// The solver supplies circular boundary sides in physical, Y-up coordinates.
+// Both canvases reflect Y when they put these coordinates on the screen.
+export function curvedMeshTriangles(geometry) {
+  const { xy, tri, curved_edges, foil_arcs } = geometry;
+  if (!Array.isArray(tri) || !Array.isArray(xy) || (!curved_edges && !foil_arcs)) return null;
+  if (curvedMeshes.has(geometry)) return curvedMeshes.get(geometry);
+  const triangles = new Map();
+  addCurvedSides(triangles, xy, tri, curved_edges, false);
+  addCurvedSides(triangles, xy, tri, foil_arcs, true);
+  const result = triangles.size ? triangles : null;
+  curvedMeshes.set(geometry, result);
+  return result;
+}
+
+function addCurvedSides(triangles, xy, tri, rows, foil) {
+  if (!Array.isArray(rows) || rows.length > 3 * Math.min(tri.length, MAX_LEAVES)) return;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 4) continue;
+    const [index, side, cx, cy] = row;
+    if (!Number.isInteger(index) || index < 0 || index >= tri.length ||
+        !Number.isInteger(side) || side < 0 || side > 2 ||
+        !Number.isFinite(cx) || !Number.isFinite(cy)) continue;
+    const cell = tri[index];
+    if (!Array.isArray(cell) || cell.length !== 3) continue;
+    const a = xy[cell[side]], b = xy[cell[(side + 1) % 3]];
+    if (!Array.isArray(a) || a.length !== 2 || !a.every(Number.isFinite) ||
+        !Array.isArray(b) || b.length !== 2 || !b.every(Number.isFinite)) continue;
+    const ax = a[0]-cx, ay = a[1]-cy, bx = b[0]-cx, by = b[1]-cy;
+    const ra = Math.hypot(ax, ay), rb = Math.hypot(bx, by);
+    if (!(ra > 0 && rb > 0) || !Number.isFinite(ra) || !Number.isFinite(rb) ||
+        Math.abs(ra-rb) > Math.max(1e-8, 1e-6*Math.min(ra, rb))) continue;
+    // Both incidences of a foil interface must use the same circle, even
+    // after rounding its vertices. An electric mesh may retain only one.
+    const radius = foil ? ra/2+rb/2 : ra;
+    const start = Math.atan2(ay, ax), finish = Math.atan2(by, bx);
+    const delta = finish-start;
+    const turn = delta > Math.PI ? delta-TAU : delta < -Math.PI ? delta+TAU : delta;
+    // Drill walls always turn clockwise. Foil sides follow the directed
+    // minor arc; a diameter alone cannot select one of two semicircles.
+    const sweep = foil ? turn : -((start-finish+TAU) % TAU);
+    if (!sweep || (foil ? Math.abs(sweep) >= Math.PI : sweep < -Math.PI)) continue;
+    let info = triangles.get(index);
+    if (!info) {
+      info = { sides: [], x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+      triangles.set(index, info);
+    }
+    if (info.sides[side]) continue;
+    info.sides[side] = [cx, cy, radius, start, start+sweep, sweep < 0];
+    const startX = cx+radius*Math.cos(start), startY = cy+radius*Math.sin(start);
+    const endX = cx+radius*Math.cos(finish), endY = cy+radius*Math.sin(finish);
+    info.x0 = Math.min(info.x0, a[0], b[0], startX, endX);
+    info.y0 = Math.min(info.y0, a[1], b[1], startY, endY);
+    info.x1 = Math.max(info.x1, a[0], b[0], startX, endX);
+    info.y1 = Math.max(info.y1, a[1], b[1], startY, endY);
+    // Endpoints alone miss the extrema of an arc crossing a cardinal direction.
+    for (let k = 0; k < 4; k++) {
+      const angle = (k === 3 ? -1 : k)*Math.PI/2;
+      const distance = sweep < 0 ? start-angle : angle-start;
+      if ((distance+TAU) % TAU > Math.abs(sweep)) continue;
+      if (k === 0) info.x1 = Math.max(info.x1, cx+radius);
+      if (k === 1) info.y1 = Math.max(info.y1, cy+radius);
+      if (k === 2) info.x0 = Math.min(info.x0, cx-radius);
+      if (k === 3) info.y0 = Math.min(info.y0, cy-radius);
+    }
+  }
+}
+
+export function traceCurvedTriangle(path, xy, cell, sides) {
+  path.moveTo(...xy[cell[0]]);
+  for (let side = 0; side < 3; side++) {
+    if (sides[side]) path.arc(...sides[side]);
+    else if (side < 2) path.lineTo(...xy[cell[side+1]]);
+  }
+  path.closePath();
+}
 
 // Interleave coordinates into a Morton index. An aligned dyadic square occupies
 // one contiguous interval, so a single sorted pass rejects duplicates/overlaps
@@ -98,9 +178,18 @@ export function selectThermalMesh(state, probe) {
     return { raw, label: '正式求解 · 整板混合网格', reason: '缺少整板混合网格，请重新仿真。' };
   }
   if (!project.electrical?.enabled) {
+    const actual = data?.adaptive_mesh;
+    if (actual?.mode === 'quadtree' || data?.refinement_status === 'quadtree') {
+      return { raw: actual?.overlay ?? null, label: '正式求解 · 整板四叉树',
+        reason: '本次整板四叉树未返回网格线。温度云图的像素不能代替真实网格。' };
+    }
+    if (actual?.mode === 'full_fine' || data?.refinement_status === 'full_fine') {
+      const raw = preparedMeshOverlay({ mesh: 'full_fine', grid_shape: actual?.grid_shape ?? data.grid_shape ?? [data.nx, data.ny] }, previous);
+      return { raw, label: '正式求解 · 整板规则细网格', reason: '缺少整板细网格尺寸。' };
+    }
     const grid = data || (board?.grid_cell_mm === project.cell ? board : null);
     const raw = preparedMeshOverlay({ mesh: 'board', grid_shape: [grid?.nx, grid?.ny] }, previous);
-    return { raw, label: data ? '正式求解 · 整板基础网格' : '整板基础网格预览',
+    return { raw, label: data?.submodel ? '局部子模型 · 仅显示整板粗网格' : data ? '正式求解 · 整板基础网格' : '整板基础网格预览',
       reason: '当前没有可用的整板网格，请检查板框与网格设置并刷新预览。' };
   }
   const coupled = action !== 'ampacity' && rt.action === 'coupled' && !result.stale;
@@ -307,23 +396,33 @@ function appendVisible(path, runs, vertical, origin, step, extent) {
 // but cull by the bounds of ALL vertices, including long cells crossing a tile.
 function boardPaths(mesh, w, h) {
   const { xy, tri, quad, layer } = mesh.geometry;
+  const curved = curvedMeshTriangles(mesh.geometry);
   const n = mesh.count > 8192 ? 16 : 1;
   const paths = [];
   for (const cells of [tri, quad]) {
-    for (const cell of cells) {
+    const arcs = cells === tri ? curved : null;
+    for (let index = 0; index < cells.length; index++) {
+      const cell = cells[index], arc = arcs?.get(index);
       const k = cell[0], [x, y] = xy[k];
       const i = Math.min(n-1, Math.max(0, Math.floor(n*x/w)));
       const j = Math.min(n-1, Math.max(0, Math.floor(n*y/h)));
       const plane = paths[layer ? layer[k] : 0] ??= [];
       const box = plane[i + j*n] ??= { path:new Path2D(), x0:x, y0:y, x1:x, y1:y };
+      if (arc) {
+        box.x0 = Math.min(box.x0, arc.x0); box.x1 = Math.max(box.x1, arc.x1);
+        box.y0 = Math.min(box.y0, arc.y0); box.y1 = Math.max(box.y1, arc.y1);
+      }
       for (let p=0; p<cell.length; p++) {
         const [u, v] = xy[cell[p]];
         box.x0 = Math.min(box.x0, u); box.x1 = Math.max(box.x1, u);
         box.y0 = Math.min(box.y0, v); box.y1 = Math.max(box.y1, v);
-        if (p) box.path.lineTo(u, v);
-        else box.path.moveTo(u, v);
+        if (!arc) {
+          if (p) box.path.lineTo(u, v);
+          else box.path.moveTo(u, v);
+        }
       }
-      box.path.closePath();
+      if (arc) traceCurvedTriangle(box.path, xy, cell, arc.sides);
+      else box.path.closePath();
     }
   }
   return paths;
@@ -368,7 +467,8 @@ export function drawThermalMesh(ctx, state, view) {
       ox + w * scale < 0 || oy + h * scale < 0) return;
   const mesh = decodeThermalMesh(state.thermalMeshOverlay, w, h);
   if (!mesh) return;
-  const path = visiblePath(mesh, view, state.view?.activeLayer ?? 0);
+  const activeLayer = state.view?.activeLayer ?? 0;
+  const path = visiblePath(mesh, view, activeLayer);
   if (!path) return;
   const detail = Math.min(1, Math.min(...mesh.pitch_mm) * scale / 4);
   ctx.save();
@@ -385,4 +485,13 @@ export function drawThermalMesh(ctx, state, view) {
   ctx.lineWidth = .45 + .35 * detail;
   ctx.stroke(path);
   ctx.restore();
+  const source = mesh.geometry ?? (mesh.leaves ? mesh : null);
+  const dense = source && meshDensity(source, [0, 0, w, h], Math.max(...mesh.pitch_mm), activeLayer);
+  if (dense) {
+    ctx.save();
+    ctx.translate(ox, oy+h*scale);
+    ctx.scale(scale, -scale);
+    paintMeshDensity(ctx, dense, scale);
+    ctx.restore();
+  }
 }

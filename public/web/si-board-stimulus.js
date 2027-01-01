@@ -1,6 +1,6 @@
 // Board-specific finite-window drives. Preserve raw CSV and units in a draft,
 // send numeric ns/V/A to the solver, and retain independent channel time axes.
-import { parseDelimitedRows } from './profile-import.js';
+import { parseDelimitedLines } from './profile-import.js';
 import { node } from './signal-integrity-screen.js';
 
 const types = new Map(Object.entries({
@@ -32,10 +32,12 @@ const integerKeys = new Set(['seed', 'skipLines', 'timeColumn', 'valueColumn']);
 const MAX_TEXT = 256 * 1024;
 const MAX_POINTS = 8192;
 const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const timeLabel = /^(?:t|time(?:[\s_-]*stamp)?|(?:elapsed|absolute|relative|sample|sampling|record)[\s_-]*time|(?:采样|相对|绝对)?时间(?:戳)?|时刻|横轴|x(?:[\s_-]*axis)?)(?=$|[\s_./:\[(（［-])/i;
 const check = (ok, message) => { if (!ok) throw Error(message); };
 const editable = v => Number.isFinite(v) || (typeof v === 'string' && v.length <= 48);
 const own = (obj, key) => typeof key === 'string' && Object.hasOwn(obj, key);
 const baseUnit = key => key === 'voltage' ? 'V' : 'A';
+const normalizeMicro = s => s.replace(/[uμ]/g, 'µ');
 
 function number(key, raw) {
   const [label, min, max] = definitions[key];
@@ -53,14 +55,16 @@ function defaults(kind, key) {
   return spec;
 }
 
-function checkPoints(points) {
-  check(Array.isArray(points) && points.length >= 2 && points.length <= MAX_POINTS, 'PWL 须有 2 至 8192 个点');
+function checkPoints(points, lineNumbers) {
+  check(Array.isArray(points) && points.length <= MAX_POINTS, 'PWL 须有 2 至 8192 个点');
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
+    const location = lineNumbers ? `记录第 ${lineNumbers[i]} 行` : `PWL 第 ${i + 1} 个点`;
     check(Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Math.abs(p[0]) <= 1e12 &&
-      Number.isFinite(p[1]) && Math.abs(p[1]) <= 1e5, 'PWL 第 ' + (i + 1) + ' 个点超出范围或无效');
-    check(!i || p[0] > points[i - 1][0], 'PWL 第 ' + (i + 1) + ' 个时间须严格大于前一点');
+      Number.isFinite(p[1]) && Math.abs(p[1]) <= 1e5, location + '的时间或幅值超出范围或无效');
+    check(!i || p[0] > points[i - 1][0], location + '的时间须严格大于前一点');
   }
+  check(points.length >= 2, 'PWL 须有 2 至 8192 个点');
 }
 
 function checkChannel(spec, key) {
@@ -82,39 +86,45 @@ export function validateStimulus(stimulus) {
 
 // CSV headers may include a declared unit. Catch e.g. "Time (s)" accidentally
 // imported as nanoseconds, or an oscilloscope voltage channel used as amperes.
-function headerUnit(header, selected) {
-  const norm = s => s?.replace(/[uμ]/g, 'µ');
-  const label = norm(header.trim());
-  const declared = label.match(/[(\[]\s*([^()[\]]+)\s*[)\]]\s*$/)?.[1]?.trim() ||
+function headerUnit(header, selected, lineNumber) {
+  const label = normalizeMicro(header.trim());
+  const declared = label.match(/[(\[（［]\s*([^()[\]（）［］]+)\s*[)\]）］]\s*$/)?.[1]?.trim() ||
     label.match(/(?:^|[\s/_])(ns|µs|ms|s|mV|µV|V|mA|µA|A)$/)?.[1];
-  if (declared) check(declared === selected, '列标题标有 ' + declared + '，请核对所选单位 ' + selected);
+  if (declared) check(declared === selected, `记录第 ${lineNumber} 行列标题标有 ${declared}，请核对所选单位 ${selected}`);
 }
 
 function parsedRecord(spec) {
   const ti = number('timeColumn', spec.timeColumn) - 1, yi = number('valueColumn', spec.valueColumn) - 1;
   check(ti !== yi, '时间列与幅值列须不同');
   const skip = number('skipLines', spec.skipLines);
-  const body = spec.text.split(/\r\n?|\n/).slice(skip).join('\n');
-  const rows = parseDelimitedRows(body);
+  const lines = spec.text.replace(/^\uFEFF/, '').split(/\r\n?|\n/).slice(skip)
+    .map((text, index) => ({ text, number: skip + index + 1 }))
+    .filter(({ text }) => {
+      const trimmed = text.trim();
+      return (trimmed || text.includes('\t')) && !trimmed.startsWith('#') && !trimmed.startsWith('//');
+    });
+  const rows = parseDelimitedLines(lines.map(line => line.text));
   const first = rows[0];
-  // Recognize one optional text header, never skip a malformed numeric row.
-  const isLabel = s => typeof s === 'string' && /[A-Za-z\u4e00-\u9fff]/.test(s) &&
-    !decimal.test(s) && !/^[-+]?(?:nan|inf(?:inity)?)$/i.test(s);
-  const header = first && isLabel(first[ti]) && isLabel(first[yi]);
+  // Require a recognized time heading before treating the first row as a header.
+  const isTimeLabel = s => typeof s === 'string' && (timeLabel.test(s) || own(units.time, normalizeMicro(s)));
+  const isValueLabel = s => typeof s === 'string' && /^\p{L}/u.test(s) &&
+    !/^(?:nan|inf(?:inity)?|e[-+.\d]*)$/i.test(s);
+  const header = first && isTimeLabel(first[ti]) && isValueLabel(first[yi]);
   if (header) {
-    headerUnit(first[ti], spec.timeUnit);
-    headerUnit(first[yi], spec.valueUnit);
+    headerUnit(first[ti], spec.timeUnit, lines[0].number);
+    headerUnit(first[yi], spec.valueUnit, lines[0].number);
   }
   const start = header ? 1 : 0;
-  check(rows.length - start >= 2 && rows.length - start <= MAX_POINTS, '请导入 2 至 8192 个采样点');
+  check(rows.length - start <= MAX_POINTS, 'PWL 须有 2 至 8192 个点');
   let origin;
   const points = rows.slice(start).map((row, i) => {
-    check(decimal.test(row[ti]) && decimal.test(row[yi]), '记录第 ' + (i + 1) + ' 个数据行缺少十进制时间或幅值');
-    const t = Number(row[ti]);
+    const t = Number(row[ti]), y = Number(row[yi]);
+    check(decimal.test(row[ti]) && decimal.test(row[yi]) && Number.isFinite(t) && Number.isFinite(y),
+      `记录第 ${lines[start + i].number} 行须有有限的十进制时间和幅值`);
     if (i === 0) origin = spec.relative ? t : 0;
-    return [(t - origin) * units.time[spec.timeUnit], Number(row[yi]) * (units.voltage[spec.valueUnit] ?? units.current[spec.valueUnit])];
+    return [(t - origin) * units.time[spec.timeUnit], y * (units.voltage[spec.valueUnit] ?? units.current[spec.valueUnit])];
   });
-  checkPoints(points);
+  checkPoints(points, lines.slice(start).map(line => line.number));
   return points;
 }
 

@@ -30,7 +30,9 @@ def _edge_map(heat):
     own temperatures and material labels. The map is shared by all layers.
     """
     n = heat.C.shape[1]
-    metal = heat.fill.any(axis=0)
+    # A cell outside the electrical conductor may contain part of a foil
+    # on the original thermal artwork. Keep its stiffness stencil too.
+    metal = getattr(heat, 'thermal_fill', heat.fill).any(axis=0)
     keys, cells, values = [], [], []
     offset = 0
     for nodes, local in heat.op.blocks:
@@ -64,13 +66,14 @@ class CopperIncrement:
 
     def __init__(self, heat, board, local):
         self.heat, self.board = heat, board
+        self.fill = getattr(heat, 'thermal_fill', heat.fill)
         self.i, self.j, mapping = _edge_map(heat)
         self.mapping = mapping if local else None
         if not local:
             # Unit W/(m K) foil contribution for each layer. Release the
             # cell map when only the area-average temperature is requested.
             self.units = []
-            for t, fill in zip(board.copper_thickness, heat.fill):
+            for t, fill in zip(board.copper_thickness, self.fill):
                 edge = mapping @ (t*fill)
                 self.units.append((edge, self._diagonal(edge)))
         self.base = None
@@ -131,7 +134,7 @@ class CopperIncrement:
                 unit, diagonal = self.units[k]
                 edge, diag = unit*delta[0], diagonal*delta[0]
             else:
-                sheet = delta*self.heat.fill[k]*self.board.copper_thickness[k]
+                sheet = delta*self.fill[k]*self.board.copper_thickness[k]
                 edge = self.mapping @ sheet
                 diag = self._diagonal(edge)
             if film_change is not None:

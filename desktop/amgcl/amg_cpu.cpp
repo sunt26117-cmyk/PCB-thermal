@@ -313,7 +313,7 @@ bool overlaps(const void *a, size_t an, const void *b, size_t bn) {
 // previous global bound. Missing entries have the mathematical value zero.
 template<class Offset>
 bool symmetric_entry(const Offset *ptr, const int *col, const double *val,
-                     int i, int j, double v) {
+                     int i, int j, double v, bool exact=false) {
     int low=static_cast<int>(ptr[j]), high=static_cast<int>(ptr[j+1]);
     while (low<high) {
         const int mid=low+(high-low)/2;
@@ -321,7 +321,7 @@ bool symmetric_entry(const Offset *ptr, const int *col, const double *val,
         else high=mid;
     }
     const double mirror=(low<ptr[j+1] && col[low]==i) ? val[low] : 0.;
-    return v==mirror || std::abs(v-mirror) <= 1e-12*std::max(std::abs(v),std::abs(mirror));
+    return v==mirror || (!exact && std::abs(v-mirror) <= 1e-12*std::max(std::abs(v),std::abs(mirror)));
 }
 
 // Validate all row pointers before any indirect lookup. Setup and standalone
@@ -455,7 +455,7 @@ struct Diagonal {
 // sorted rows make this injective. Equal nonzero counts then exclude any
 // unmatched upper entries. Stored zeros still agree with implicit zeros.
 int check_border(int n, int nnz, const int *ptr, const int *col, const double *val,
-                 const double *rhs, const double *x) {
+                 const double *rhs, const double *x, bool exact=false) {
     if (ptr[0]!=0 || ptr[n]!=nnz) return -4;
     for (int i=0; i<n; ++i) if (ptr[i]>=ptr[i+1]) return -4;
     int invalid=0, balance=0;
@@ -473,12 +473,84 @@ int check_border(int n, int nnz, const int *ptr, const int *col, const double *v
             if (j==i) diag=v;
             else if (v!=0.) {
                 balance += j<i ? 1 : -1;
-                if (j<i && !symmetric_entry(ptr,col,val,i,j,v)) invalid=1;
+                if (j<i && !symmetric_entry(ptr,col,val,i,j,v,exact)) invalid=1;
             }
         }
         if (!(diag>0.)) invalid=1;
     }
     return invalid || balance ? -5 : 0;
+}
+
+// A steady operator has no C/dt. A row can have zero grounding, or a
+// small negative row sum from assembly roundoff. A tolerance alone cannot
+// prove positivity when two parts of the board share a very weak link.
+// Certify a lower bound K >= L(forest) + diag(slack) without changing K.
+int check_steady(int n, int nnz, const int *ptr, const int *col, const double *val,
+                 const double *rhs, const double *x, double *inv) {
+    const int status = check_border(n,nnz,ptr,col,val,rhs,x,true);
+    if (status) return status;
+    const double inf = std::numeric_limits<double>::infinity();
+    const double eps = std::numeric_limits<double>::epsilon();
+    std::vector<double> slack(n);
+    int invalid = 0;
+    #pragma omp parallel for reduction(|:invalid)
+    for (int i=0; i<n; ++i) {
+        double diag=0., sum=0., corr=0.;
+        for (int k=ptr[i]; k<ptr[i+1]; ++k) {
+            const double v=val[k];
+            if (col[k]==i) diag=v;
+            else if (v>0.) invalid=1;
+            // FastTwoSum with the larger addend first. Accumulate the
+            // low parts toward -infinity, including on long shell rows.
+            const double t=sum+v;
+            const double error=std::abs(sum)>=std::abs(v) ? (sum-t)+v : (v-t)+sum;
+            if (error!=0.) corr=std::nextafter(corr+error,-inf);
+            sum=t;
+        }
+        inv[i]=1./diag;
+        const double lower=corr==0. ? sum : std::nextafter(sum+corr,-inf);
+        const double noise=8.*eps*(ptr[i+1]-ptr[i])*diag;
+        if (!std::isfinite(inv[i]) || !std::isfinite(lower) || lower < -noise) invalid=1;
+        // Never count roundoff as an anchor or forgive a negative sum.
+        slack[i]=lower>noise ? lower : std::min(lower,0.);
+    }
+    if (invalid) return -5;
+
+    // Multi-source BFS retains only edges to parents. All omitted edges
+    // are positive semidefinite Laplacians. Stored zeros do not connect.
+    std::vector<int> parent(n,-1), edge(n), order(n);
+    int end=0;
+    for (int i=0; i<n; ++i) if (slack[i]>0.) order[end++]=i;
+    const int roots=end;
+    for (int t=0; t<end; ++t) {
+        const int i=order[t];
+        for (int k=ptr[i]; k<ptr[i+1]; ++k) {
+            const int j=col[k];
+            // If the child's own deficit already consumes this edge, it
+            // cannot have a positive pivot. Allow a later, stronger path.
+            if (slack[j]>val[k] && slack[j]<=0. && parent[j]<0) {
+                parent[j]=i;
+                edge[j]=k;
+                order[end++]=j;
+            }
+        }
+    }
+    if (end!=n) return -9;
+    // Eliminate leaves first. Removing a child with slack -d over edge w
+    // costs its parent d/(1-d/w). Round the cost up and the balance down.
+    for (int t=n-1; t>=roots; --t) {
+        const int j=order[t];
+        const double d=-slack[j];
+        if (d==0.) continue;
+        const double w=-val[edge[j]];
+        const double denominator=std::nextafter(1.-std::nextafter(d/w,inf),-inf);
+        if (!(denominator>0.)) return -9;
+        const double cost=std::nextafter(d/denominator,inf);
+        const int i=parent[j];
+        slack[i]=std::nextafter(slack[i]-cost,-inf);
+    }
+    for (int t=0; t<roots; ++t) if (!(slack[order[t]]>0.)) return -9;
+    return 0;
 }
 
 // Fixed SPD preconditioner for one PCG solve: one symmetric PCB V-cycle
@@ -535,7 +607,8 @@ struct BorderBlock {
 // Borrow the caller's current CSR for one solve. With no hierarchy only five
 // length-n vectors are allocated (inverse diagonal and AMGCL CG's r,s,p,q).
 int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const int *col,
-                  const double *val, const double *rhs, double *x, bool trial=false, int border=0) noexcept {
+                  const double *val, const double *rhs, double *x, bool trial=false, int border=0,
+                  bool steady=false) noexcept {
     kernel = {};
     try {
         if (!ptr || !col || !val || !rhs || !x || count<1 || count>64 ||
@@ -553,7 +626,8 @@ int solve_checked(Handle *h, int count, int n, int nnz, const int *ptr, const in
         ThreadScope threads(count);
         Diagonal diagonal(h ? 0 : n);
         BorderBlock block{h,border};
-        const int status = border ? check_border(n,nnz,ptr,col,val,rhs,x) :
+        const int status = steady ? check_steady(n,nnz,ptr,col,val,rhs,x,diagonal.inv.data()) :
+            border ? check_border(n,nnz,ptr,col,val,rhs,x) :
             h ? check_current(h->solver.system_matrix(),n,nnz,ptr,col,val,rhs,x) :
                 check_full(n,nnz,ptr,col,val,rhs,x,diagonal.inv.data());
         if (status) return status;
@@ -640,6 +714,11 @@ int solve_border_current(void *handle,int border,int n,int nnz,const int *ptr,co
 int solve_diagonal(int threads,int n,int nnz,const int *ptr,const int *col,
                    const double *val,const double *rhs,double *x) noexcept {
     return solve_checked(nullptr,threads,n,nnz,ptr,col,val,rhs,x);
+}
+
+int solve_diagonal_steady(int threads,int n,int nnz,const int *ptr,const int *col,
+                          const double *val,const double *rhs,double *x) noexcept {
+    return solve_checked(nullptr,threads,n,nnz,ptr,col,val,rhs,x,false,0,true);
 }
 
 // Match FrozenFactor's bounded Jacobi trial before constructing a hierarchy.

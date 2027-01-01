@@ -9,6 +9,38 @@ from pcbthermal import fvm
 
 
 class PardisoPhases(unittest.TestCase):
+    def test_symbolic_budget_denial_never_factors_or_uses_superlu(self):
+        events = []
+
+        class Wrapper:
+            def __init__(self, mtype):
+                self.iparm = np.zeros(64, dtype=np.int32)
+
+            def set_phase(self, phase):
+                self.phase = phase
+
+            def _call_pardiso(self, a, b):
+                events.append(self.phase)
+                self.iparm[14:17] = [300, 200, 400]
+                return b.copy()
+
+            def get_iparm(self, i):
+                return self.iparm[i-1]
+
+            def free_memory(self, everything):
+                events.append('closed')
+
+        def deny(peak):
+            events.append(peak)
+            raise MemoryError('numeric budget')
+
+        with patch.object(fvm, 'USE_PARDISO', True), patch.object(fvm, 'PARDISO_MIN_DOF', 1), \
+                patch.object(fvm, '_PyPardisoSolver', Wrapper), \
+                patch.object(fvm.spla, 'splu', side_effect=AssertionError('unbudgeted LU')):
+            with self.assertRaisesRegex(MemoryError, 'numeric budget'):
+                fvm.lu_factor(self.a, pardiso_guard=deny)
+        self.assertEqual(events, [11, 600*1024, 'closed'])
+
     def setUp(self):
         self.a = sp.diags([-.57, 1.2, -.57], [-1, 0, 1], shape=(47, 47), format='csr')
         self.b = np.linspace(.15, 1., self.a.shape[0])

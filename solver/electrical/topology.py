@@ -80,6 +80,88 @@ def _extract_polygons(geom):
     return out
 
 
+def _circle_crossings(shape, center, radius):
+    """Angles where straight copper boundary segments cut the drill circle."""
+    rings = shapely.get_rings(shapely.get_parts(shape))
+    xy, ring = shapely.get_coordinates(rings, return_index=True)
+    same = ring[:-1] == ring[1:]
+    a = xy[:-1][same] - center
+    d = np.diff(xy, axis=0)[same]
+    length = np.hypot(*d.T)
+    nz = length > 0
+    a, length = a[nz], length[nz]
+    unit = d[nz] / length[:, None]
+    along = -(a * unit).sum(axis=1)
+    foot = a + along[:, None] * unit
+    chord2 = radius**2 - (foot * foot).sum(axis=1)
+    distance = along[:, None] + np.sqrt(np.maximum(chord2, 0))[:, None] * [-1, 1]
+    # Constructing a rectangle from centre and width can move a tangent
+    # edge by a few coordinate ulps. Such an edge has no contact arc.
+    roundoff = 32 * np.spacing(max(radius, *abs(center))) * radius
+    edge, end = np.nonzero((chord2[:, None] > roundoff) & (distance >= 0) & (distance <= length[:, None]))
+    x, y = (a[edge] + distance[edge, end, None] * unit[edge]).T
+    return np.arctan2(y, x)
+
+
+def _gerber_wall(layer, points):
+    """Check candidate wall points in Gerber coordinates, without faceting apertures."""
+    from signal_integrity.geometry_artwork import primitive
+    left, bottom, right, top = layer.op_boxes().T
+    xmin, ymin = points.min(axis=0)
+    xmax, ymax = points.max(axis=0)
+    nearby = np.flatnonzero((left <= xmax) & (bottom <= ymax) & (right >= xmin) & (top >= ymin))
+    # Last covering operation wins. A dark flash can restore copper erased
+    # by an earlier clear flash. Apply image polarity only after compositing.
+    pending = np.ones(len(points), dtype=bool)
+    dark = np.zeros(len(points), dtype=bool)
+    x, y = points.T
+    for i in nearby[::-1]:
+        kind, polarity, args = layer.ops[i]
+        if kind == 'flash':
+            ap, cx, cy = args
+            hit = ap.inside(x-cx, y-cy)
+        elif kind == 'stroke' and args[0].kind == 'C':
+            ap, x0, y0, x1, y1 = args
+            line = shapely.LineString([(x0, y0), (x1, y1)])
+            hit = shapely.dwithin(line, shapely.points(points), ap.radius)
+        else:  # Regions and rectangular strokes already have straight edges.
+            hit = shapely.intersects_xy(primitive(layer.ops[i]), x, y)
+        dark[pending & hit] = polarity
+        pending &= ~hit
+        if not pending.any():
+            break
+    return dark ^ layer.negative
+
+
+def _arc_contacts(shape, center, radius, pixels, layer, origin):
+    """Certify a positive wall arc and an uninterrupted copper path to each pixel."""
+    delta = pixels - center
+    angles = np.arctan2(delta[:, 1], delta[:, 0])
+    order = np.argsort(angles)
+    bearings = angles[order]
+    # Split at pixel-sector boundaries and exact circle/polygon crossings.
+    # Include the bearings so a thin contact between two rays is tested too.
+    sectors = (bearings + np.r_[bearings[1:], bearings[0] + math.tau]) / 2
+    crossings = _circle_crossings(shape, center, radius)
+    cuts = np.unique(np.r_[bearings, sectors, crossings] % math.tau)
+    span = np.diff(np.r_[cuts, cuts[0] + math.tau])
+    mid = (cuts + .5 * span)[span > 1e-12] % math.tau
+    mid[mid > sectors[-1]] -= math.tau
+    pixel = order[np.searchsorted(sectors, mid)]
+    normal = np.column_stack((np.cos(mid), np.sin(mid)))
+    wall = center + radius * normal
+    rays = shapely.linestrings(np.stack((wall, pixels[pixel]), axis=1))
+    # Exclude point tangencies, lines that cut back through the drill, and
+    # paths that jump an etched clearance before reaching the pixel centre.
+    valid = ((delta[pixel] * normal).sum(axis=1) > radius)
+    valid &= shapely.contains_properly(shape, rays)
+    if layer is not None and valid.any():
+        valid[valid] = _gerber_wall(layer, wall[valid] + origin)
+    connected = np.zeros(len(pixels), dtype=bool)
+    connected[pixel[valid]] = True
+    return connected
+
+
 class Topology:
     """Four-neighbour foil islands connected only by drilled, plated barrel rims.
 
@@ -95,6 +177,7 @@ class Topology:
         self.width, self.height = board.width * 1000, board.height * 1000
         source = copper.CopperSource.of(problem)
         self.raster_topology = None
+        self._vector_copper = {}
         self._conflict_mask = None
         rings = board.rings()
         rings_mm = tuple(np.asarray(ring, dtype=float) * 1000.0 for ring in rings) if rings else ()
@@ -107,7 +190,7 @@ class Topology:
             # thermal mesh and the local submodel.
             from pcbthermal.raster_topology import RasterTopology
             guard_mask(*source.raster(source.layers[0]).shape)
-            rt = RasterTopology(problem, artwork)
+            rt = RasterTopology(problem, artwork, vector_copper=self._vector_copper)
             self.raster_topology = rt
             self.pitch = rt.pitch
             self.nx, self.ny = rt.nx, rt.ny
@@ -179,6 +262,11 @@ class Topology:
         labels, count = label_foil(foil, self.blocked_x, self.blocked_y)
 
         self.labels = labels
+        # Keep geometric rims for cross-resolution registration. Electrical
+        # contacts are layer-specific and use the final foil after all drilling.
+        self.via_contacts = [self._via_contacts(v, rim, artwork)
+                             for v, rim in zip(vias, self.rims)]
+        self._vector_copper.clear()
         self.parent = np.arange(count+1, dtype=np.int32)
         self.slot_contacts = []
         if getattr(board, 'plated_slots', ()):
@@ -192,9 +280,8 @@ class Topology:
                 root = self.root(adjacent[0])
                 for island in adjacent[1:]:
                     self.parent[self.root(island)] = root
-        for rim in self.rims:
-            if rim[0].size:
-                join_wall(labels[:, rim[0], rim[1]])
+        for pixels in self.via_contacts:
+            join_wall(labels[pixels])
         for wall in self.slot_contacts:
             join_wall(labels[wall.pixels])
         for n in range(1, count+1):
@@ -303,6 +390,7 @@ class Topology:
                 merged = merged.intersection(domain)
             if npth_union is not None:
                 merged = merged.difference(npth_union)
+            self._vector_copper[k] = merged
             islands = _extract_polygons(merged)
             if not islands:
                 foil[k] = False
@@ -350,11 +438,11 @@ class Topology:
                     severed_px[cy, cx] = True
                     severed_px[cy + 1, cx] = True
 
-            # A narrow slot or concave notch inside one vector island can
-            # pass between two pixel centres without putting either centre
-            # outside the copper.  The midpoint of such a centre-to-centre
-            # edge lies in the slot; sever it.  This is the same geometric
-            # rule the adaptive mesh uses, applied on the electrical grid.
+            # Test the full clearance, including off-centre slots. Retain
+            # the midpoint test below for tangencies at the contact face.
+            from pcbthermal.raster_topology import cut_reentrant_gaps
+            self.spurious_connections_removed += cut_reentrant_gaps(
+                merged, self.x, self.y, foil[k], self.blocked_x[k], self.blocked_y[k])
             if self.nx > 1:
                 both = foil[k, :, :-1] & foil[k, :, 1:]
                 rr, cc = np.nonzero(both)
@@ -704,11 +792,63 @@ class Topology:
         iy, ix = np.nonzero(ndimage.binary_dilation(disk) & ~disk)
         return iy+sy.start, ix+sx.start
 
+    def _raw_rim(self, k, rim, center, radius):
+        """Certify a vectorless pixel or pair of face neighbours cut by the wall."""
+        iy, ix = rim
+        raw = self.raster_topology.raw[k]
+        dx = np.maximum(abs(self.x[ix]-center[0]) - .5*self.pitch, 0)
+        dy = np.maximum(abs(self.y[iy]-center[1]) - .5*self.pitch, 0)
+        hit = np.hypot(dx, dy) < radius - 16*np.spacing(max(radius, *abs(center)))
+        ambiguous = np.zeros_like(hit)
+        for dr, dc in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+            row, col = np.clip(iy+dr, 0, self.ny-1), np.clip(ix+dc, 0, self.nx-1)
+            inside = np.hypot(self.x[col]-center[0], self.y[row]-center[1]) <= radius
+            hit |= inside & (raw[row, col] == 255)
+            ambiguous |= inside & (raw[row, col] > 0)
+        live = self.labels[k, iy, ix] > 0
+        require(not np.any(live & ((raw[iy, ix] != 255) | (~hit & ambiguous))),
+                '过孔附近存在灰度铜图，请提供原始 Gerber 核实孔壁接触')
+        return hit
+
+    def _via_contacts(self, via, rim, artwork):
+        iy, ix = rim
+        center = np.array([via.x, via.y]) * 1000
+        radius = via.diameter * 500
+        reach = radius + 2 * self.pitch
+        bounds = np.r_[center-reach, center+reach]
+        pixels = np.column_stack((self.x[ix], self.y[iy]))
+        live = self.labels[:, iy, ix] > 0
+        for k in np.flatnonzero(live.any(axis=1)):
+            shape = self._vector_copper.get(k)
+            if shape is None:
+                if self.raster_topology is not None:
+                    require(not self.raster_topology.has_vector, f'无法核实第 {k+1} 层孔壁铜面')
+                    live[k] &= self._raw_rim(k, rim, center, radius)
+                # Manual boards without zones are solid copper.
+                continue
+            shapely.prepare(shape)
+            if shapely.contains_properly(shape, shapely_box(*bounds)):
+                continue
+            local = shapely.clip_by_rect(shape, *bounds)
+            layer = origin = None
+            if self.raster_topology is not None and self.raster_topology.has_vector:
+                layer = artwork['gerber_layers'][k]
+                origin = artwork['board_box_mm'][:2]
+            live[k] &= _arc_contacts(local, center, radius, pixels, layer, origin)
+        k, i = np.nonzero(live)
+        return k, iy[i], ix[i]
+
+    def _via_layer(self, i, k, *, pick=False):
+        layers, iy, ix = self.via_contacts[i]
+        if pick and len(layers) and not np.any(layers == k):
+            k = layers[0]
+        return k, iy[layers == k], ix[layers == k]
+
     def contact(self, port, point=False):
         if 'via_index' in port:
             i = integer(port['via_index'], 0, len(self.rims)-1, '过孔序号')
             k = integer(port['layer'], 1, self.layers, '过孔接触层') - 1
-            iy, ix = self.rims[i]
+            k, iy, ix = self._via_layer(i, k)
         else:
             k, x, y, w, h = rectangle(port, self.layers, self.width, self.height)
             if w == 0:
@@ -724,12 +864,7 @@ class Topology:
                         break
                 for i, v in enumerate(self.problem.vias):
                     if math.hypot(x-v.x*1000, y-v.y*1000) <= v.diameter*500:
-                        iy, ix = self.rims[i]
-                        if not self.labels[k, iy, ix].any():
-                            for j in range(self.layers):
-                                if self.labels[j, iy, ix].any():
-                                    k = j
-                                    break
+                        k, iy, ix = self._via_layer(i, k, pick=True)
                         break
             else:
                 sx, sy = self.span(self.x, x, w), self.span(self.y, y, h)
@@ -748,7 +883,7 @@ class Topology:
         net = contacts[0][0]
         require(all(n == net for n, _ in contacts), '入口与出口未导通，请检查断线、反焊盘或缺少过孔')
         mask = self.parent[self.labels] == net
-        selected = [i for i, (iy, ix) in enumerate(self.rims) if ix.size and mask[:, iy, ix].any()]
+        selected = [i for i, pixels in enumerate(self.via_contacts) if mask[pixels].any()]
         return mask, [p for _, p in contacts], selected
 
     def describe(self, mask, selected):

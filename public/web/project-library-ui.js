@@ -161,6 +161,8 @@ function managerDialog() {
     </div>
     <footer class="pl-footer">
       <span id="plLocation"></span>
+      <button class="btn" id="plFolder" title="选择本地文件夹，原工程库保留在原处">选择保存位置…</button>
+      <button class="btn" id="plDefaultFolder" title="切换到当前用户的默认工程库">默认位置</button>
       <span id="plStatus" role="status"></span>
       <button class="pl-icon" id="plRefresh" aria-label="刷新工程列表" title="刷新工程列表">${icon('refresh')}</button>
     </footer>`);
@@ -437,6 +439,19 @@ export function createProjectLibraryUI(actions) {
     }
   }, true);
   $('plRefresh').onclick = () => run(refresh);
+  function switchDirectory(useDefault) {
+    return run(async () => {
+      const ok = await confirmChoice('切换工程库', '原库和工程保留在原目录。当前工作区会保留，切换后保存将新建工程。下次启动会使用所选位置。',
+        useDefault ? '切回默认位置' : '选择文件夹', { destructive: false });
+      if (ok !== 'save' || !await actions.switchDirectory(useDefault)) return;
+      items = []; categories = []; selected = null;
+      filter('all');
+      await refresh();
+      $('plStatus').textContent = '已切换工程库';
+    });
+  }
+  $('plFolder').onclick = () => switchDirectory(false);
+  $('plDefaultFolder').onclick = () => switchDirectory(true);
   $('plNew').onclick = () => run(actions.create);
   $('plSaveAs').onclick = () => run(() => change(actions.saveAs, '已保存副本', true));
   $('plImport').onclick = () => $('plFile').click();
@@ -525,6 +540,9 @@ export function createProjectLibraryUI(actions) {
     },
     hide,
     edit,
+    saveChoice: (name, location) => confirmChoice('保存工程',
+      '覆盖会替换原工程及结果。另存会保留原工程，并切换到新工程。',
+      '覆盖原工程', { saveCopy: { name, location }, destructive: false }),
     confirmLeave: () => confirmChoice('当前工程尚未保存', '要在离开前保存当前工程的更改吗？', '保存并继续', { leave: true }),
   };
 }

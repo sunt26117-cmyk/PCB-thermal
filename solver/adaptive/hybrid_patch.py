@@ -39,6 +39,9 @@ class Patch:
     device_count: int = 0
     contacts: tuple = ()
     slot_rims: tuple = ()  # (SI slot, board-local mm rim), whole board only
+    h_bottom: float | None = None
+    passive_vias: tuple = ()
+    curved_vias: bool = True
 
 
 def _box(bounds):
@@ -74,15 +77,16 @@ def geometry_patch(d, board, cfg):
     cu = d['cu']
     gaps = d.get('gaps') or ([(d['thick'] - sum(cu)*.001)/(len(cu)-1)]*(len(cu)-1)
                              if len(cu) > 1 else [])
-    vias = []
+    vias, passive = [], []
     tree = board['_drill_index']
     for i in tree.query(absolute, predicate='intersects'):
-        if board['_drill_owners'][i] == '' or len(board['_drill_layers'].get(i, ())) < 2:
+        if board['_drill_owners'][i] == '':
             continue
         a, b, c, e = tree.geometries[i].bounds
         if abs(c-a-(e-b)) > 1.e-7:
             raise ValueError('局部混合网格暂不支持金属化槽壁')
-        vias.append(((a+c)/2-x0, (b+e)/2-y0, c-a))
+        group = vias if len(board['_drill_layers'].get(i, ())) >= 2 else passive
+        group.append(((a+c)/2-x0, (b+e)/2-y0, c-a))
 
     sources = []
     for spec in cfg.get('heaters', []):
@@ -110,7 +114,8 @@ def geometry_patch(d, board, cfg):
     elif any(k in cfg for k in ('source', 'sink', 'current_A')):
         raise ValueError('电流与端口需要指定网络')
     return Patch(window.bounds, domain, copper, cu, gaps, d['plate'], d['thick'], vias, sources,
-                 layer, foil, src, dst)
+                 layer, foil, src, dst, passive_vias=tuple(passive),
+                 curved_vias=d.get('mixed_curved_vias', True) and d.get('hybrid_quality') != 'fine')
 
 
 def transfer(electric, heat, layer):
@@ -185,7 +190,20 @@ class CoupledPatch:
             if case.foil is not None:
                 grid_shape(case, ep)
             finest = min(pitch, ep) if case.foil is not None else pitch
-            case, walls, geometry = compact_rims(case, finest)
+            # An independent foil mesh still needs exact polygon-polygon
+            # overlap. Use circular integration only on a shared thermal mesh.
+            use_curves = bool(case.curved_vias and case.vias and case.foil is None)
+            protected = [region for _, region, _, _ in case.contacts]
+            reservations = {}
+            case, walls, geometry = compact_rims(case, finest, adaptive=use_curves,
+                                                protected=protected, reservations=reservations)
+            if reservations:
+                from .bore_plan import plan_bores
+                case.via_indices = list(range(len(case.vias)))
+                case.driven_vias = set()
+                case, walls, curves = plan_bores(case, walls, protected+[area for _, area, _ in case.sources],
+                                                  'balanced', {}, finest, geometry, reservations)
+                args['curved_rims'] = curves
             args.update(origin=case.bounds[:2], walls=walls)
             x, y, right, top = case.bounds
             coarse = max(finest, min(8*finest, (right-x)/5, (top-y)/5))
@@ -213,6 +231,7 @@ class CoupledPatch:
             i, j = np.clip(ij, 0, np.array(gradient.shape[::-1])-1).T
             threshold = min(.04, .2*pitch, max(.16*pitch, min_edge_mm))
             geometry['thermal_edge_target_mm'] = threshold
+            geometry['via_capacity_J_K'] = self.heat.via_capacity_J_K
             geometry['constrained_xy'] = self.heat.reduce_slivers(threshold, gradient[j, i])
             quality = [triangle_quality(self.heat.mesh, pitch)]
             if self.electric is not None:
@@ -226,14 +245,16 @@ class CoupledPatch:
         self.build_s = perf_counter() - start
 
     def _assemble(self, case, pitch, ep, *, h, ambient_C, cut_C, triangulate, origin=None,
-                  walls=None, heat_levels=None, electric_levels=None):
+                  walls=None, heat_levels=None, electric_levels=None, curved_rims=None):
         start = perf_counter()
         self.heat = build_heat(case.domain, pitch, case.copper, thickness_um=case.cu,
                                dielectric_mm=case.gaps, thickness_mm=case.thickness, h=h,
                                ambient_C=ambient_C, cut_C=cut_C, origin=origin, levels=heat_levels,
-                               vias=case.vias, plating_um=case.plating, walls=walls, triangulate=triangulate,
+                               vias=case.vias, passive_vias=case.passive_vias,
+                               curved_rims=curved_rims,
+                               plating_um=case.plating, walls=walls, triangulate=triangulate,
                                board_template=case.board_template, layer_k=case.layer_k,
-                               contacts=case.contacts, backend=self.backend)
+                               contacts=case.contacts, backend=self.backend, h_bottom=case.h_bottom)
         self.electric = None
         if case.foil is not None:
             self.electric = build_electric(case.foil, ep, case.source, case.sink, origin=origin,
@@ -334,6 +355,31 @@ def mapped_cut(case, profile):
     return interpolate
 
 
+def _project_surface(case, board, cfg):
+    """Apply only constant bare-board films and static contacts to this window."""
+    from types import SimpleNamespace
+    from thermal_ports import contacts
+    surface = cfg['project_surface']
+    allowed = {'top', 'bottom', 'pads', 'heatsinkBlocks', 'deductTimOcclusion'}
+    if not isinstance(surface, dict) or set(surface) - allowed or 'h' in cfg:
+        raise ValueError('局部复核仅支持项目裸板固定换热与静态 TIM，不支持叠加其他边界')
+    top = ground._number(surface.get('top'), 0, 1.e5, '上表面换热系数')
+    case.h_bottom = ground._number(surface.get('bottom'), 0, 1.e5, '下表面换热系数')
+    deduct = surface.get('deductTimOcclusion', True)
+    if type(deduct) is not bool:
+        raise ValueError('请检查 TIM 遮挡设置')
+    size = SimpleNamespace(layers=len(case.cu), width=board['width_mm']*.001, height=board['height_mm']*.001)
+    pads = []
+    for owner, k, x, y, w, h, extra in contacts(surface, size):
+        rect = s.box(x-w/2, y-h/2, x+w/2, y+h/2)
+        if rect.intersection(case.domain).area:
+            if owner is not None:
+                raise ValueError('局部复核不支持窗内动态散热块，请使用整板求解')
+            pads.append((k, rect, extra, deduct))
+    case.contacts = tuple(pads)
+    return top
+
+
 def run(d):
     """Explicit desktop /run request. Never overwrite a full-board result."""
     from signal_integrity import patch_geometry
@@ -364,6 +410,14 @@ def run(d):
     start = perf_counter()
     board, reused = patch_geometry(d)
     case = geometry_patch(d, board, cfg)
+    project = 'project_surface' in cfg
+    if project:
+        nl = d.get('nonlinear') or {}
+        if (d.get('ecu') or (d.get('environment') or {}).get('mode', 'bare') != 'bare'
+                or (nl.get('enabled') and (nl.get('autoNaturalConv')
+                    or (nl.get('convectionInputMode') == 'conv_only' and (nl.get('radiation') or {}).get('enabled'))))):
+            raise ValueError('局部复核不支持外壳耦合、自动自然对流或独立辐射模型，请使用整板求解')
+        h = _project_surface(case, board, cfg)
     from_field = 'cut_profile' in cfg
     if from_field:
         if dt is not None or 'cut_C' in cfg:
@@ -387,6 +441,16 @@ def run(d):
         result.update(solve_s=perf_counter()-start, import_s=import_s, history=history,
                       vias=len(case.vias), geometry_reused=reused, warnings=list(board['warnings']), bounds_mm=case.bounds,
                       layer=case.layer, cut_C=None if from_field else cut, mapped_cut=from_field, current_A=current)
+        heat = system.heat
+        result['surface_boundary'] = dict(mode='project' if project else 'manual',
+                                          top=h, bottom=heat.board.h_bottom, ambient_C=ambient,
+                                          tim_count=len(case.contacts), tim_W_K=float(heat.pad_g.sum()))
+        # The heat solver includes both films and contact losses in convection_W.
+        result['tim_W'] = float(np.sum(heat.pad_g * (T[[0, -1]] - ambient)))
+        result['convection_W'] -= result['tim_W']
+        result['warnings'].append('独立局部复核未耦合外壳、动态散热块或单独的辐射模型。'
+                                  + ('整板温度仅约束切边。' if from_field else '')
+                                  + ('' if project else '使用手动换热系数，未引入项目 TIM。'))
         if cfg.get('view') is True:
             add_view(result, system, T)
         return result
@@ -395,7 +459,9 @@ def run(d):
 def add_view(result, system, T):
     """Shared display format for manual and automatically selected patches."""
     def view(mesh):
-        return dict(xy=mesh.xy.tolist(), tri=mesh.tri.tolist(), quad=mesh.quad.tolist())
+        from .hybrid_bores import curve_payload
+        return dict(xy=mesh.xy.tolist(), tri=mesh.tri.tolist(), quad=mesh.quad.tolist(),
+                    **curve_payload(mesh))
     result['thermal'] = dict(view(system.heat.mesh), temperature_C=T.tolist())
     if system.electric is not None:
         result['electric'] = dict(view(system.electric.mesh), voltage_V=system.voltage_V.tolist())

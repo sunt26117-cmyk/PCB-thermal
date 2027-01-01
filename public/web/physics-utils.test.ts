@@ -145,6 +145,49 @@ Q1_UH,125,6.0`;
   assert.equal(r2.models.Q1_UH.validMaxC, 125);
 });
 
+test('power headers convert to watts before fitting, lookup and parameter calculations', () => {
+  const csv = 'Ref,Temperature_C,Power_mW\nQ,25,500\nQ,75,750';
+  const fit = parsePowerCsv(csv);
+  assert.equal(fit.models.Q.p0, .5);
+  assert.equal(fit.models.Q.beta, .005);
+  assert.deepEqual(parsePowerCsv(csv, 'table').models.Q.powerTable, [[25,.5],[75,.75]]);
+  for (const unit of ['uW', 'µW', 'μW']) {
+    assert.deepEqual(parsePowerTable(`温度,功耗 (${unit})\n25,500000\n75,750000`), [[25,.5],[75,.75]]);
+  }
+  assert.deepEqual(parsePowerTable('Temp_C,P_mW\n25,500\n75,750'), [[25,.5],[75,.75]]);
+  const params = parsePowerCsv('Ref,P0_mW,Slope_mW_per_K,Alpha_per_K\nQ,500,5,\nR,250,,.02');
+  assert.deepEqual(params.warnings, []);
+  assert.equal(params.models.Q.p0, .5);
+  assert.equal(params.models.Q.beta, .005);
+  assert.equal(params.models.Q.alpha, .01);
+  assert.equal(params.models.R.beta, .005);
+  assert.equal(parsePowerCsv('Ref,P0_kW,Beta [mW/K]\nQ,.001,5').models.Q.p0, 1);
+});
+
+test('unsupported units and ambiguous power columns cannot fall back to watts', () => {
+  for (const header of ['Power_MW','Power_mw','Power_WattHours','Power_W_extra','PowerFactor','P_dBm']) {
+    const result = parsePowerCsv(`Ref,Temp_C,${header}\nQ,25,1\nQ,75,2`);
+    assert.equal(result.format, 'invalid');
+    assert.match(result.warnings[0], /单位/);
+    assert.throws(() => parsePowerTable(`Temp_C,${header}\n25,1\n75,2`), /单位/);
+  }
+  for (const header of ['P0_MW,Beta','P0,Slope_mW_per_s','P0,Alpha_per_F','P0_W,P0_mW,Beta','P0,Tref_F,Beta']) {
+    const result = parsePowerCsv(`Ref,${header}\nQ,1,2,3`);
+    assert.equal(result.format, 'invalid');
+    assert.deepEqual(result.models, {});
+    assert.match(result.warnings[0], /单位|重复/);
+  }
+});
+
+test('repeated parameter rows remove the entire device and report physical line numbers', () => {
+  const csv = '# input\nRef,P0_W,Beta\nQ,1,.1\n\nR,2,.2\n# note\nQ,3,.3\nQ,4,.4';
+  const result = parsePowerCsv(csv);
+  assert.deepEqual(Object.keys(result.models), ['R']);
+  assert.match(result.warnings[0], /Q.*第 3 行.*第 7 行.*重复/);
+  assert.match(result.warnings[1], /Q.*第 3 行.*第 8 行.*重复/);
+  assert.deepEqual(parsePowerCsv('Ref,P0_W,Beta\nQ,1,.1\nQ,,.1').models, {});
+});
+
 test('absolute P(T) lookup keeps nonlinear points, node, nonmonotonic losses and endpoints', () => {
   const table = parsePowerTable('温度，功耗\n125，1.1\n25\t0.6\n85, 0.8\n150,0');
   assert.deepEqual(table, [[25,.6],[85,.8],[125,1.1],[150,0]]);
@@ -577,6 +620,12 @@ test('validateEnvironmentCombo rejects bare board with sealed_cavity and accepts
 });
 
 test('validateEnclosureClearance checks inner height against board thickness and top/bottom gaps', () => {
+  const cavity = { mode: 'metal', height: 10, wall: 2 };
+  for (const gaps of [{topGap: 0}, {botGap: 0}, {botGap: 4.4}, {topGap: 4.4}, {botGap: NaN}]) {
+    assert.equal(validateEnclosureClearance({...cavity, ...gaps}, 1.6).ok, false);
+  }
+  assert.equal(validateEnclosureClearance(cavity, 1.6).ok, true);
+  assert.equal(validateEnclosureClearance({...cavity, topGap: .001}, 1.6).ok, true);
   assert.equal(validateEnclosureClearance({ mode: 'bare', height: 2, wall: 1, topGap: 9, botGap: 9 }, 1.6).ok, true);
   const ok = validateEnclosureClearance({ mode: 'metal', height: 20, wall: 2, topGap: 6, botGap: 4 }, 1.6);
   assert.equal(ok.ok, true);

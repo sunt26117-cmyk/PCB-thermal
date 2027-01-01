@@ -7,7 +7,7 @@ from scipy.ndimage import binary_dilation
 import shapely
 from shapely import LineString, Point, STRtree, box as shapely_box
 from shapely.ops import nearest_points, unary_union
-from pcbthermal import copper, geometry
+from pcbthermal import copper, geometry, memory
 from pcbthermal.raster_topology import RasterTopology
 
 
@@ -573,7 +573,7 @@ def _balance(leaves, root, max_leaves, *, nx=None, ny=None, pitch=None, sub=1,
             faces = list(_neighbors(leaves, largest, nx=nx, ny=ny, balanced=True))
             return leaves, np.asarray(faces, dtype=np.intp).reshape(-1, 3)
         if max_leaves and len(leaves) + 3 * len(split) > max_leaves:
-            raise ValueError('四叉树平衡加密超出内存预算')
+            raise memory.MemoryGuardError('四叉树平衡加密超出内存预算')
         updated = {}
         for cell, material in leaves.items():
             if cell not in split:
@@ -711,9 +711,9 @@ def _split_pyramid(target, root, max_leaves):
         count -= 3 * (balanced.size - np.count_nonzero(balanced))
         side *= 2
     if max_leaves and requested > max_leaves:
-        raise ValueError('四叉树加密超出内存预算')
+        raise memory.MemoryGuardError('四叉树加密超出内存预算')
     if max_leaves and count > max_leaves:
-        raise ValueError('四叉树平衡加密超出内存预算')
+        raise memory.MemoryGuardError('四叉树平衡加密超出内存预算')
     return levels, count
 
 
@@ -1062,7 +1062,7 @@ def _build_at_level(problem, step_base, max_level, extra_level, halo, refine, ma
         for x in range(0, nx, block):
             tile(x, y)
             if max_leaves and len(leaves) > max_leaves:
-                raise ValueError('四叉树加密超出内存预算')
+                raise memory.MemoryGuardError('四叉树加密超出内存预算')
     if targets is not None:
         levels, count = _split_pyramid(targets, root, max_leaves)
         del targets

@@ -1,27 +1,30 @@
 """Local project catalogue. Only the desktop host may choose a storage path."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
+import tempfile
+import threading
 from uuid import uuid4
 
 # Keep the index and the possibly large artwork/field data on separate pages.
 # Renaming or moving a project never rewrites its payload.
 SCHEMA = (
-    """CREATE TABLE IF NOT EXISTS projects(
+    """CREATE TABLE projects(
        id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
        notes TEXT NOT NULL, favorite INTEGER NOT NULL, summary TEXT NOT NULL,
        revision INTEGER NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
        deletedAt TEXT, sizeBytes INTEGER NOT NULL, lastOpenedAt TEXT)""",
-    """CREATE TABLE IF NOT EXISTS documents(
+    """CREATE TABLE documents(
        id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, body BLOB NOT NULL)""",
-    "CREATE TABLE IF NOT EXISTS categories(name TEXT PRIMARY KEY)",
+    "CREATE TABLE categories(name TEXT PRIMARY KEY)",
 )
 OPS = {'list', 'get', 'save', 'update', 'copy', 'trash', 'restore', 'purge', 'category', 'removeCategory'}
 EDITABLE = {'name', 'category', 'notes', 'favorite'}
@@ -199,34 +202,100 @@ def _change(db, op, args, document):
     return {'item': _lookup(db, key)}
 
 
-def _run(op: str, args: dict) -> bytes:
+def _create_library(path):
+    # Publish a complete database without overwriting a file created by another
+    # instance. An existing zero-byte file may itself be a damaged catalogue.
+    if any(Path(str(path) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
+        raise LibraryError('目录中有残留的数据库文件，请先检查备份或另选文件夹')
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        fresh = Path(directory) / path.name
+        with closing(sqlite3.connect(fresh)) as db, db:
+            for sql in SCHEMA:
+                db.execute(sql)
+            db.execute('PRAGMA user_version=2')
+        try:
+            # Windows rename is exclusive, including on FAT/exFAT.
+            if os.name == 'nt':
+                fresh.rename(path)
+            else:
+                os.link(fresh, path)
+        except FileExistsError:
+            pass  # The winner must pass the same checks as any existing file.
+
+
+def _schema_sql(sql):
+    return re.sub(r'\s*([(),])\s*', r'\1', ' '.join(sql.split()))
+
+
+def _check_schema(db):
+    version = db.execute('PRAGMA user_version').fetchone()[0]
+    if version > 2:
+        raise LibraryError('本地工程库来自较新版本，请升级软件后再打开', HTTPStatus.CONFLICT)
+    # Both shipped schemas have fixed column order, constraints and no custom
+    # triggers or views. SQLite omits IF NOT EXISTS in stored CREATE statements.
+    expected = SCHEMA if version == 2 else (SCHEMA[0].replace(', lastOpenedAt TEXT', ''), *SCHEMA[1:])
+    if (version not in (1, 2) or db.execute('PRAGMA application_id').fetchone()[0] != 0
+            or {_schema_sql(r[0]) for r in db.execute('SELECT sql FROM sqlite_master WHERE sql IS NOT NULL')}
+            != {_schema_sql(sql) for sql in expected}):
+        raise LibraryError('同名数据库不是兼容的工程库，请检查备份或另选文件夹')
+    return version
+
+
+@contextmanager
+def _connect(path, read_only, allow_create):
+    if path.is_symlink():
+        raise LibraryError('无法使用链接文件作为工程库')
+    if allow_create and not path.exists():
+        _create_library(path)
+    uri = path.as_uri()
+    with closing(sqlite3.connect(uri + '?mode=ro', uri=True)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        try:
+            version = _check_schema(db)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, 'sqlite_errorname', None) != 'SQLITE_READONLY_ROLLBACK':
+                raise
+            # A crash left a hot rollback journal. Inspect only the main file
+            # before allowing SQLite to recover it under the normal write lock.
+            with closing(sqlite3.connect(uri + '?mode=ro&immutable=1', uri=True)) as main:
+                _check_schema(main)
+            version = None
+        if version == 2 and read_only:
+            yield db
+            return
+    # Do not recreate a disconnected drive's database. Check again under the
+    # writer lock in case the file changed since the read-only inspection.
+    with closing(sqlite3.connect(uri + '?mode=rw', uri=True)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('BEGIN IMMEDIATE')
+        if _check_schema(db) == 1:
+            db.execute('ALTER TABLE projects ADD COLUMN lastOpenedAt TEXT')
+            db.execute('PRAGMA user_version=2')
+        yield db
+
+
+def _run(op: str, args: dict, path: Path | None = None, *, library_token=None, allow_create=False) -> bytes:
     # Encode large uploads before taking the writer lock. Each HTTP handler
     # gets a separate connection. BEGIN IMMEDIATE serializes version checks
     # and writes even if two instances of the desktop program are running.
     document = _serialize_document(args) if op == 'save' else None
-    path = library_path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path, timeout=5)) as db, db:
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA foreign_keys=ON')
-        version = db.execute('PRAGMA user_version').fetchone()[0]
-        opened = op == 'get' and args.get('opened') is True
-        read_only = version == 2 and op in ('get', 'list') and not opened
-        db.execute('BEGIN' if read_only else 'BEGIN IMMEDIATE')
-        version = db.execute('PRAGMA user_version').fetchone()[0]
-        if version > 2:
-            raise LibraryError('本地工程库来自较新版本，请升级软件后再打开', HTTPStatus.CONFLICT)
-        if not version:
-            for sql in SCHEMA:
-                db.execute(sql)
-        elif version == 1:
-            db.execute('ALTER TABLE projects ADD COLUMN lastOpenedAt TEXT')
-        if version < 2:
-            db.execute('PRAGMA user_version=2')
+    if path is None or path == library_path():
+        path = library_path()
+        allow_create = True
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif not path.parent.is_dir():
+        raise LibraryError('工程库目录不可用，请重新连接磁盘或切换保存位置')
+    opened = op == 'get' and args.get('opened') is True
+    with _connect(path, op in ('get', 'list') and not opened, allow_create) as db:
         if op == 'list':
             items = [_item(r) for r in db.execute('SELECT * FROM projects ORDER BY updatedAt DESC,id')]
             categories = [r[0] for r in db.execute('SELECT name FROM categories ORDER BY name COLLATE NOCASE')]
-            return _json(dict(items=items, categories=categories, location=str(path.parent)))
+            result = dict(items=items, categories=categories, location=str(path.parent))
+            if library_token:
+                result['libraryToken'] = library_token
+            return _json(result)
         if op == 'get':
             item = _lookup(db, args.get('id'))
             row = db.execute('SELECT body FROM documents WHERE id=?', (item['id'],)).fetchone()
@@ -241,14 +310,75 @@ def _run(op: str, args: dict) -> bytes:
         return _json(_change(db, op, args, document))
 
 
-def handle_request(op: str, raw: bytes) -> tuple[int, bytes]:
+class LibraryLocation:
+    """One catalogue per running host. Only the native picker can supply a path."""
+    def __init__(self):
+        self.default = library_path()
+        self.settings = self.default.with_name('library-location.json')
+        self.pick = None
+        self.lock = threading.Lock()
+        self.token = uuid4().hex
+        self.path = self.default
+        if self.settings.exists():
+            try:
+                folder = Path(json.loads(self.settings.read_text(encoding='utf-8'))['folder'])
+                if not folder.is_absolute() or folder.anchor.startswith(('\\\\', '//')):
+                    raise ValueError
+                self.path = folder / self.default.name
+            except (OSError, ValueError, TypeError, KeyError):
+                self.path = None
+
+    def _switch(self, default):
+        path = self.default
+        if not default:
+            if self.pick is None:
+                raise LibraryError('请在桌面窗口中选择保存位置')
+            selected = self.pick()
+            if not selected:
+                return _json(dict(changed=False))
+            directory = Path(selected)
+            if not directory.is_absolute() or directory.anchor.startswith(('\\\\', '//')):
+                raise LibraryError('请选择本机磁盘上的文件夹')
+            path = directory / self.default.name
+        unchanged = path == self.path and path.is_file()
+        _run('list', {}, path, allow_create=True)
+        if unchanged:
+            return _json(dict(changed=False))
+        self.settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.settings.parent, delete=False) as f:
+            tmp = Path(f.name)
+        try:
+            tmp.write_bytes(_json(dict(folder=str(path.parent))))
+            os.replace(tmp, self.settings)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.path = path
+        # Copied databases can contain identical document ids and revisions.
+        # Invalidate old forms even after switching away and back again.
+        self.token = uuid4().hex
+        return _json(dict(changed=True, location=str(path.parent)))
+
+    def run(self, op, args):
+        with self.lock:
+            if op in ('chooseDirectory', 'defaultDirectory'):
+                if args:
+                    raise LibraryError('目录只能由本机对话框选择')
+                return self._switch(op == 'defaultDirectory')
+            if self.path is None or (self.path != self.default and not self.path.is_file()):
+                raise LibraryError('工程库不可用，请连接原磁盘或切换保存位置')
+            if op != 'list' and args.pop('libraryToken', None) != self.token:
+                raise LibraryError('工程库已切换，请刷新列表后重试，或将当前工程另存为副本', HTTPStatus.CONFLICT)
+            return _run(op, args, self.path, library_token=self.token)
+
+
+def handle_request(op: str, raw: bytes, location=None) -> tuple[int, bytes]:
     try:
-        if op not in OPS:
+        if op not in OPS and not (location and op in ('chooseDirectory', 'defaultDirectory')):
             raise LibraryError('未知的工程库操作', HTTPStatus.NOT_FOUND)
         args = json.loads(raw)
         if not isinstance(args, dict):
             raise LibraryError('工程库请求须为 JSON 对象')
-        return HTTPStatus.OK, _run(op, args)
+        return HTTPStatus.OK, location.run(op, args) if location else _run(op, args)
     except LibraryError as exc:
         return exc.status, _json({'error': str(exc)})
     except (ValueError, TypeError, RecursionError, OverflowError):

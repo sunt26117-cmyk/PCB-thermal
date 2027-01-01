@@ -1,6 +1,7 @@
 // Precision Engineering Charts: Transient Temperature Curves, Colorbar, & Thermal Coupling Matrix
 
 import { buildColormapLUT, formatTimeLabel } from './physics-utils.js';
+import { isUnitResponse, steadyOnly, temperatureSeries } from './thermal-response.js';
 
 const CURVE_PALETTE_DARK = [
   '#2dd4bf',
@@ -138,14 +139,18 @@ export function renderColorbar(canvas, ticksEl, colormapName, minC, maxC) {
  */
 export function renderTransientChart(
   host,
-  resultData,
-  project,
+  snapshot,
   view,
   measuredSeries = null,
   callbacks = {}
 ) {
   if (!host) return;
   const ct = getChartTheme();
+  const resultData = snapshot?.data;
+  if (resultData && steadyOnly(snapshot)) {
+    host.innerHTML = '<p class="note-hint">本次只计算了稳态温度。请在「热点与测点」查看稳态值，切换到脉冲或多段功耗并重新仿真可查看升温曲线。</p>';
+    return;
+  }
   if (!resultData || !Array.isArray(resultData.t) || resultData.t.length < 2) {
     host.innerHTML =
       `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:${ct.empty};font-size:12px;">点击右上角「开始仿真」后，此处将显示测点、结温、散热块与任意选点瞬态温升曲线</div>`;
@@ -153,58 +158,28 @@ export function renderTransientChart(
   }
 
   const t = resultData.t;
-  const amb = Number(resultData.snapshotAmbient ?? project.ambient ?? 25);
-  const cIdx = Math.max(0, Math.min((resultData.z?.[0]?.length || 1) - 1, view.caseIdx || 0));
-
+  const amb = snapshot.snapshotAmbient;
   const seriesPalette = isLightUiTheme() ? CURVE_PALETTE_LIGHT : CURVE_PALETTE_DARK;
   const pickedPalette = isLightUiTheme() ? PICKED_PALETTE_LIGHT : PICKED_PALETTE_DARK;
-  const series = [];
-  // Probe curves
-  (project.probes || []).forEach((probe, pIdx) => {
-    const vals = t.map((_, ti) => amb + Number(resultData.z?.[ti]?.[cIdx]?.[pIdx] || 0));
-    series.push({
-      name: probe[0],
-      times: t,
-      values: vals,
-      color: seriesPalette[series.length % seriesPalette.length],
-      dashed: false,
-      isPicked: false,
-    });
-  });
-
-  // Auxiliary nodes (Tj_*, HS_*, Shell_in, Air)
-  const auxNames = resultData.aux_names || [];
-  auxNames.forEach((aname, aIdx) => {
-    if (
-      aname.startsWith('Tj_') ||
-      aname.startsWith('HS_') ||
-      aname === 'Shell_in' ||
-      aname === 'Air'
-    ) {
-      const vals = t.map((_, ti) => amb + Number(resultData.aux?.[ti]?.[cIdx]?.[aIdx] || 0));
-      series.push({
-        name: aname,
-        times: t,
-        values: vals,
-        color: seriesPalette[series.length % seriesPalette.length],
-        dashed: aname.startsWith('Tj_') ? false : true,
-        isPicked: false,
-      });
-    }
-  });
+  const series = temperatureSeries(snapshot, view.caseIdx).map((s, i) => ({
+    ...s, color: seriesPalette[i % seriesPalette.length], isPicked: false,
+  }));
 
   const hideDefaults = Boolean(view?.hideDefaultCurves);
   const hiddenSet = new Set(Array.isArray(view?.hiddenSeriesKeys) ? view.hiddenSeriesKeys : []);
-  const defaultSeries = series.slice(0, 10);
-  const visibleDefaults = hideDefaults ? [] : defaultSeries.filter((s) => !hiddenSet.has(s.name));
+  // Saved projects may hide curves by name. A per-column toggle overrides that legacy state.
+  const seriesHidden = (s) => hiddenSet.has(s.key) !== hiddenSet.has(s.name);
+  const visibleDefaults = hideDefaults ? [] : series.filter((s) => !seriesHidden(s));
 
   // User picked-point time-series curves
   const pickedList = Array.isArray(view?.pickedCurves) ? view.pickedCurves : [];
+  const hasMultipleCases = (resultData.fields_meta?.cases ?? snapshot.snapshotCases?.length) > 1;
   const pickedSeries = pickedList
     .filter((pc) => Array.isArray(pc?.times) && pc.times.length >= 2)
     .map((pc, idx) => ({
       id: pc.id,
-      name: pc.label || `L${pc.layer}(${pc.xMm},${pc.yMm})`,
+      name: (pc.label || `L${pc.layer}(${pc.xMm},${pc.yMm})`) +
+        (hasMultipleCases && !Number.isInteger(pc.caseIdx) ? ' · 原激励未记录' : ''),
       times: pc.times,
       values: pc.tempsC,
       color: pickedPalette[idx % pickedPalette.length],
@@ -269,9 +244,9 @@ export function renderTransientChart(
 
   const W = Math.max(520, host.clientWidth || 720);
   const availH = host.clientHeight || 215;
-  const showLegendChips = defaultSeries.length > 0 && !hideDefaults;
+  const showLegendChips = series.length > 0 && !hideDefaults;
   const headerReserve =
-    (showLegendChips ? (defaultSeries.length > 6 ? 40 : 24) : 22) +
+    (showLegendChips ? (series.length > 6 ? 44 : 24) : 22) +
     (cursorT !== null ? 20 : 0) +
     (pickedList.length ? 26 : 0);
   const H = Math.max(120, availH - headerReserve);
@@ -345,25 +320,26 @@ export function renderTransientChart(
       const yv = interpSeriesAt(s.times, s.values, cursorT);
       if (yv !== null && Number.isFinite(yv)) {
         cursorSvg += `<circle cx="${cx.toFixed(1)}" cy="${sy(yv).toFixed(1)}" r="3.2" fill="${s.color}" stroke="${ct.pointStroke}" stroke-width="1.1"/>`;
-        items.push(`<span class="mono" style="color:${s.color};font-weight:600;">${escapeSvgText(s.name)} ${yv.toFixed(1)}°C</span>`);
+        items.push(`<span class="mono" style="color:${s.color};font-weight:600;">${escapeSvgText(s.label ?? s.name)} ${yv.toFixed(1)}°C</span>`);
       }
     }
     readoutHtml = `<span class="chart-cursor-readout mono">${isBound ? '联动' : '游标'} t=${formatTimeLabel(cursorT)}${items.length ? ' · ' + items.slice(0, 4).join(' · ') : ''}</span>`;
   }
 
-  const toggleBtnHtml = defaultSeries.length
-    ? `<button type="button" id="btnToggleDefaultCurves" class="btn btn-xs chart-toggle-defaults ${hideDefaults ? 'is-hidden' : ''}" aria-pressed="${hideDefaults ? 'true' : 'false'}" title="${hideDefaults ? '恢复显示测点与结温默认曲线' : '一键隐藏默认测点与结温曲线，突出显示选点曲线'}">${hideDefaults ? `显示默认曲线 (${defaultSeries.length})` : '隐藏默认曲线'}</button>`
+  const toggleBtnHtml = series.length
+    ? `<button type="button" id="btnToggleDefaultCurves" class="btn btn-xs chart-toggle-defaults ${hideDefaults ? 'is-hidden' : ''}" aria-pressed="${hideDefaults ? 'true' : 'false'}" title="${hideDefaults ? '恢复显示测点与结温默认曲线' : '一键隐藏默认测点与结温曲线，突出显示选点曲线'}">${hideDefaults ? `显示默认曲线 (${series.length})` : '隐藏默认曲线'}</button>`
     : '';
 
   const legendHtml = hideDefaults
-    ? `${toggleBtnHtml}<span style="font-size:11px;color:${ct.empty};margin-left:4px;">已隐藏 ${defaultSeries.length} 条默认曲线</span>`
-    : `${toggleBtnHtml}${defaultSeries
+    ? `<span style="font-size:11px;color:${ct.empty};margin-left:4px;">已隐藏 ${series.length} 条默认曲线</span>`
+    : series
         .map((s) => {
-          const isHidden = hiddenSet.has(s.name);
+          const isHidden = seriesHidden(s);
           const peakVal = Math.max(...s.values);
-          return `<button type="button" class="legend-item-btn ${isHidden ? 'is-hidden' : ''}" data-series-key="${escapeSvgText(s.name)}" aria-pressed="${isHidden ? 'false' : 'true'}" title="点击${isHidden ? '显示' : '隐藏'} ${escapeSvgText(s.name)}"><span class="legend-swatch" style="background:${s.color};"></span><span class="mono">${escapeSvgText(s.name)}: 峰 ${peakVal.toFixed(1)}°C</span></button>`;
+          const label = escapeSvgText(s.label);
+          return `<button type="button" class="legend-item-btn ${isHidden ? 'is-hidden' : ''}" data-series-key="${escapeSvgText(s.key)}" aria-pressed="${isHidden ? 'false' : 'true'}" title="点击${isHidden ? '显示' : '隐藏'} ${label}"><span class="legend-swatch" style="background:${s.color};"></span><span class="mono">${label}: 峰 ${peakVal.toFixed(1)}°C</span></button>`;
         })
-        .join('')}`;
+        .join('');
 
   const pickedChipsHtml = pickedSeries.length
     ? `<div class="picked-curves-bar">
@@ -386,9 +362,16 @@ export function renderTransientChart(
     ? '<span class="chart-sync-pill bound">已绑定联动 · 点击/拖动曲线同步云图</span>'
     : '<span class="chart-sync-pill">未绑定联动 · 仅曲线游标（点「绑定联动」可同步云图）</span>';
 
+  const oldLegend = host.querySelector('[data-series-legend]');
+  const legendScrollTop = oldLegend?.scrollTop ?? 0;
+  const focusedItem = globalThis.document?.activeElement;
+  const focusedKey = oldLegend?.contains(focusedItem) ? focusedItem.dataset.seriesKey : undefined;
   host.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;margin-bottom:2px;color:${ct.textSecondary};">
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;">${legendHtml}</div>
+      <div style="display:flex;align-items:center;gap:4px;max-width:100%;">
+        <div style="flex-shrink:0;">${toggleBtnHtml}</div>
+        <div data-series-legend style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;max-height:44px;overflow-y:auto;">${legendHtml}</div>
+      </div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${readoutHtml}${syncHint}</div>
     </div>
     ${pickedChipsHtml}
@@ -404,12 +387,15 @@ export function renderTransientChart(
   `;
 
   // Wire default-curve hide/show button & individual legend toggles
+  const legend = host.querySelector('[data-series-legend]');
+  if (legend) legend.scrollTop = legendScrollTop;
   const toggleBtn = host.querySelector('#btnToggleDefaultCurves');
   if (toggleBtn) {
     toggleBtn.onclick = () => callbacks.onToggleDefaultCurves?.();
   }
   host.querySelectorAll('.legend-item-btn').forEach((btn) => {
     btn.onclick = () => callbacks.onToggleSeries?.(btn.dataset.seriesKey);
+    if (btn.dataset.seriesKey === focusedKey) btn.focus({ preventScroll: true });
   });
 
   // Wire removable chips
@@ -466,19 +452,24 @@ export function renderTransientChart(
 /**
  * Render the steady-state or transient thermal coupling matrix Z_ij (K/W) or actual load response.
  */
-export function renderCouplingMatrix(container, resultData, project) {
+export function renderCouplingMatrix(container, snapshot) {
   if (!container) return;
+  const resultData = snapshot?.data;
   if (!resultData || !resultData.steady) {
     container.innerHTML =
       '<p class="matrix-note">完成仿真后此处展示热源与测点的热耦合矩阵。</p>';
     return;
   }
 
-  const isUnit = resultData.steady.length === project.sources.length && !resultData.nonlinearMode;
+  const isUnit = isUnitResponse(snapshot);
+  if (!isUnit && snapshot.snapshotInputs?.mode !== 'load' && !resultData.nonlinearMode && !resultData.electrical) {
+    container.innerHTML = '<p class="matrix-note">该结果缺少有效的求解模式或矩阵数据，请重新仿真后查看。</p>';
+    return;
+  }
   const rows = isUnit
-    ? project.sources.map((s) => `${s[0]} (1 W)`)
+    ? snapshot.snapshotInputs.sources.map((s) => `${s[0]} (1 W)`)
     : ['实际同时发热总工况'];
-  const cols = (project.probes || []).map((p) => p[0]);
+  const cols = snapshot.snapshotProbes ?? snapshot.snapshotInputs?.probes?.map(p => p[0]) ?? [];
   if (!cols.length) {
     container.innerHTML =
       '<p class="matrix-note">请添加测温点以查看热耦合矩阵。</p>';
@@ -497,8 +488,10 @@ export function renderCouplingMatrix(container, resultData, project) {
 
   const body = mat
     .map((r, ri) => {
-      const cells = r
-        .map((v) => {
+      const cells = cols
+        .map((_, i) => {
+          const v = r[i];
+          if (!Number.isFinite(v)) return '<td>—</td>';
           const alpha = Math.min(0.68, Math.max(0.05, (v / maxVal) * 0.68));
           return `<td style="--matrix-cell-opacity:${alpha.toFixed(2)}">${Number(
             v
@@ -512,11 +505,11 @@ export function renderCouplingMatrix(container, resultData, project) {
   container.innerHTML = `
     <div class="matrix-caption">
       <strong>${
-        isUnit ? '三相桥多热源稳态热耦合阻抗矩阵 Z_ij (K/W)' : '当前负载工况各测点稳态温升 ΔT (K)'
+        isUnit ? '稳态热耦合阻抗矩阵 Z_ij (K/W)' : '实际负载工况各测点稳态温升 ΔT (K)'
       }</strong>
       <span>${
         isUnit
-          ? '主对角线为自热阻，非对角线为相邻 MOS / 分流电阻间的热耦合强度'
+          ? '每行对应一个热源单独施加 1 W，每列对应一个测点。'
           : '如需查看每个器件 1 W 独立耦合阻抗，请在「求解设置」切换为单器件 1 W 矩阵模式'
       }</span>
     </div>

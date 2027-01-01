@@ -4,7 +4,8 @@ from unittest.mock import patch
 import numpy as np
 import shapely as s
 
-from adaptive.hybrid_mesh import _balanced_steps, build_mesh, element_geometry, triangulated
+from adaptive.hybrid_mesh import (Mesh, PLAN_NODE_BYTES, _balanced_steps, build_mesh,
+                                  element_geometry, triangulated)
 
 
 def _verify(mesh, domain, interfaces=()):
@@ -160,6 +161,92 @@ def transitions():
                                atol=0., rtol=1.e-8)
 
 
+def sharp_fans():
+    # A protected 96-chord boundary in one coarse leaf. Each old corner
+    # carried 24 sub-5-degree angles. Measure the actual angles independently.
+    domain = s.box(0., 0., 4., 4.)
+    hole = s.Point(1.5, 1.5).buffer(.16, quad_segs=24)
+    levels = np.full((16, 16), 2, int)
+    def quality(mesh):
+        points = mesh.xy[mesh.tri]
+        u = np.roll(points, -1, axis=1)-points
+        v = np.roll(points, 1, axis=1)-points
+        det = u[:, :, 0]*v[:, :, 1]-u[:, :, 1]*v[:, :, 0]
+        angles = np.degrees(np.arctan2(det, (u*v).sum(2)))
+        return (float(angles.min()), int((angles.min(1) < 5).sum()),
+                int(np.bincount(mesh.tri[angles < 5], minlength=1).max()))
+
+    mesh = build_mesh(domain-hole, .25, levels=levels)
+    _verify(mesh, domain-hole)
+    minimum, sharp, fan = quality(mesh)
+    print('96-chord hole: XY, min deg, sharp triangles, max sharp corners', len(mesh.xy), minimum, sharp, fan)
+    assert sharp <= 24 and fan <= 8 and minimum > 1.
+    assert len(mesh.xy) <= 137 and len(mesh.quad) == 15
+    assert (s.distance(s.points(mesh.xy), hole.boundary) < 2.e-8).sum() == 96
+    # Space for the input, but not even one complete row of transition
+    # points in the two-layer stack. Do not change mandatory nodes or pitch.
+    limit = 2*PLAN_NODE_BYTES*121
+    with patch('adaptive.hybrid_mesh.memory.check_desktop_budget',
+               return_value=(True, {'budget_bytes': limit})):
+        tight = build_mesh(domain-hole, .25, levels=levels, fan_node_bytes=2*PLAN_NODE_BYTES)
+    assert not tight.fan_nodes and len(tight.xy) == 121
+    np.testing.assert_array_equal(mesh.xy[:-mesh.fan_nodes], tight.xy)
+    np.testing.assert_array_equal(mesh.quad, tight.quad)
+    np.testing.assert_allclose(s.area(element_geometry(mesh)).sum(),
+                               s.area(element_geometry(tight)).sum(), rtol=1.e-12)
+    assert quality(tight)[1:] == (96, 24)
+
+    # Two foils separated by a real gap. Even the radial seams of a fan
+    # may be CAD cuts. Each cell must stay inside its own material face.
+    slot = s.LineString([(1.4, 1.4), (2.4, 2.4)]).buffer(.05, quad_segs=24)
+    layers = [s.box(0., 0., 1.5, 4.), s.box(1.5001, 0., 4., 4.)]
+    cut = build_mesh(domain-slot, .25, levels=levels, interfaces=layers)
+    _verify(cut, domain-slot, layers)
+    for region in layers:
+        a = s.area(s.intersection(element_geometry(cut), region)).sum()
+        # Reference the same discrete CAD vertices as the noded input.
+        expected = s.difference(region, slot, grid_size=1.e-8).area
+        np.testing.assert_allclose(a, expected, rtol=1.e-10)
+
+    # The short-edge temperature reducer used to collapse some of the new
+    # interior points back onto the slot and regenerate sharp spokes.
+    from adaptive.hybrid_quality import macro_mesh
+    original = build_mesh(domain-slot, .25, levels=levels)
+    assert original.fan_nodes > 0
+    fill = np.ones((1, len(original.tri)+len(original.quad)), bool)
+    reduced, _ = macro_mesh(original, fill, .04)
+    np.testing.assert_array_equal(original.xy[-original.fan_nodes:], reduced.xy[-original.fan_nodes:])
+    assert quality(reduced)[1] <= quality(original)[1]
+    _verify(reduced, domain-slot)
+
+
+def fan_counterexamples():
+    from adaptive.hybrid_fans import repair_fans
+    # Make interior spokes into actual material interfaces. Geometry alone
+    # cannot distinguish these from neighboring triangulation diagonals.
+    x = np.linspace(-.12, .12, 13)
+    xy = np.vstack(([0., 1.], np.c_[x, 0*x]))
+    tri = np.c_[np.zeros(12, int), np.arange(1, 13), np.arange(2, 14)]
+    mesh = Mesh(xy, tri, np.empty((0, 4), int))
+    assert repair_fans(mesh, np.arange(12)//3, 12) is mesh
+    split = repair_fans(mesh, np.arange(12)//6, 12)
+    assert split.fan_nodes == 2
+    _verify(split, s.Polygon(xy), [s.Polygon(xy[:8])])
+    seam = np.isin(split.tri, [0, 7]).sum(axis=1) == 2
+    assert seam.sum() == 2  # both sides of the locked, original spoke
+    # A small wedge spanning only two degrees can collapse to one triangle
+    # in the temperature space. A locked knot would force two sharp corners.
+    narrow = Mesh(xy*[.15, 1.], tri, mesh.quad)
+    assert repair_fans(narrow, np.arange(12)//6, 12) is narrow
+    # Interleaved deep concavities invalidate the transition strip. Do not
+    # replace it by overlapping triangles, even if total signed area agrees.
+    notched = xy.copy()
+    notched[2::2] = xy[0]+.2*(xy[2::2]-xy[0])
+    mesh = Mesh(notched, tri, mesh.quad)
+    assert repair_fans(mesh, np.zeros(12, int), 12) is mesh
+    _verify(mesh, s.Polygon(notched))
+
+
 def islands():
     for gap in (0., .00001):
         domain = s.MultiPolygon([s.box(0., 0., 2., 2.), s.box(2.+gap, 2., 4., 4.)])
@@ -200,6 +287,8 @@ if __name__ == '__main__':
     graded()
     graded_cuts()
     transitions()
+    sharp_fans()
+    fan_counterexamples()
     islands()
     guards()
     print('PASS graded 2:1 mixed mesh, diagonals, drills, interfaces, slots, islands and budget guards')

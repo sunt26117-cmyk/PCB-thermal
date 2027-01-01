@@ -108,7 +108,6 @@ class HybridQuality(unittest.TestCase):
         plain.reduce_slivers(.04)
         _verify(net.mesh, case.domain)
         np.testing.assert_array_equal(net.mesh.xy, plain.mesh.xy)
-        np.testing.assert_allclose(net.C, plain.C)
         np.testing.assert_allclose(net.g.sum(axis=1), films, rtol=1.e-13)
         np.testing.assert_allclose(net.K @ np.ones(net.C.size), net.g.ravel(), atol=1.e-12)
         np.testing.assert_allclose(net.fill @ net.op.areas, s.area(case.copper), rtol=0., atol=1.e-7)
@@ -118,12 +117,16 @@ class HybridQuality(unittest.TestCase):
         delta = net.K-plain.K
         blocks = (delta @ np.repeat(np.eye(4), n, axis=0)).reshape(4, n, 4).sum(axis=1)
         area = np.pi*(.3**2-.275**2)*1.e-6
+        slab = np.array([.1684, .6316, .6316, .1684])*1.e-3
+        np.testing.assert_allclose((net.C-plain.C).sum(axis=1), area*8960*385*slab,
+                                   atol=1.e-17, rtol=1.e-12)
         g1, g2 = 385*area/(np.array([.1968+.02625, .9964+.0175+.1968+.02625])*1.e-3)
         expected = [[g1, -g1, 0., 0.], [-g1, g1+g2, 0., -g2],
                     [0., 0., 0., 0.], [0., -g2, 0., g2]]
         np.testing.assert_allclose(blocks, expected, rtol=0., atol=1.e-12)
         rim = case.domain.interiors[0]
         on_wall = s.dwithin(rim, s.points(net.mesh.xy), 1.e-8)
+        np.testing.assert_allclose(net.C[:, ~on_wall], plain.C[:, ~on_wall], atol=2.e-12, rtol=0.)
         self.assertTrue(on_wall.any() and np.isnan(net.cut_C[:, on_wall]).all())
         old_wall = s.dwithin(rim, s.points(before.xy), 1.e-8)
         np.testing.assert_array_equal(before.xy[old_wall], net.mesh.xy[on_wall])

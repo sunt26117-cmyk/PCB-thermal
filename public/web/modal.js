@@ -97,12 +97,26 @@ export function prepareDialog(dialog) {
 
 // Native method="dialog" distinguishes save, discard and cancel. Reset the
 // return value before opening because Escape otherwise keeps the last result.
-export function confirmChoice(title, message, label, { leave = false, destructive = true } = {}) {
+export function confirmChoice(title, message, label, { leave = false, destructive = true, saveCopy = false } = {}) {
   const box = document.getElementById('dlgProjectConfirm');
   if (box.open || box.onclose) return Promise.resolve('cancel');
   box.querySelector('h2').textContent = title;
-  document.getElementById('plConfirmMessage').textContent = message;
+  const content = document.getElementById('plConfirmMessage');
+  const [subtitle, icon] = CAPTIONS.dlgProjectConfirm;
+  box.toggleAttribute('data-save-choice', Boolean(saveCopy));
+  box.querySelector('.modal-caption p').textContent = saveCopy ? '选择如何保存当前工况和结果' : subtitle;
+  box.querySelector('.modal-icon path').setAttribute('d', saveCopy
+    ? 'M4 3h12l5 5v13H3V3h1 M8 3v6h8V3 M7 21v-8h10v8' : icon);
+  content.textContent = message;
+  if (saveCopy) {
+    const name = document.createElement('strong');
+    const path = document.createElement('span');
+    name.textContent = saveCopy.name;
+    path.textContent = saveCopy.location;
+    content.prepend(name, path);
+  }
   document.getElementById('plDiscard').hidden = !leave;
+  document.getElementById('plSaveCopy').hidden = !saveCopy;
   const submit = document.getElementById('plConfirm');
   submit.textContent = label;
   submit.className = 'btn ' + (leave || !destructive ? 'btn-primary' : 'btn-danger');

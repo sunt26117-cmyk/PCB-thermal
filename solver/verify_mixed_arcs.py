@@ -23,6 +23,21 @@ def _case(*copper):
 
 
 class CopperArcs(unittest.TestCase):
+    def test_quantized_circular_vertices(self):
+        # Exporters round coordinates. Preserve the same displacement,
+        # area, protection and clearance rules as for analytic artwork.
+        pad = s.Polygon(np.round(s.get_coordinates(PAD), 6))
+        case = _case(pad-HOLE, pad-HOLE)
+        new, info = compact_arcs(case, .16)
+        self.assertGreater(info['shared_arc_groups'], 0)
+        self.assertLess(info['copper_vertices_after'], info['copper_vertices_before'])
+        self.assertTrue(new.copper[0].equals(new.copper[1]))
+        self.assertLessEqual(s.hausdorff_distance(new.copper[0], case.copper[0], densify=.2), .001)
+        np.testing.assert_allclose(s.area(case.copper), s.area(new.copper), rtol=1.e-10)
+        self.assertIs(compact_arcs(case, .16, protected=[BOX])[0], case)
+        thin = _case(pad-HOLE, CENTER.buffer(.305, quad_segs=24)-HOLE)
+        self.assertIs(compact_arcs(thin, .16)[0], thin)
+
     def test_shared_partial_winding_and_branch(self):
         # Two complete pad rims, one reversed and with a different seam.
         # A third layer joins the same path for just 70 chords.

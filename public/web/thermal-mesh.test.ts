@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createMeshReview, decodeThermalMesh, drawThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
+import { drawHybridMesh } from './hybrid-patch.js';
+import { createMeshReview, curvedMeshTriangles, decodeThermalMesh, drawThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 
 function overlay(cells: number[][], pitch = [.5, .25]) {
   const bytes = Buffer.alloc(cells.length * 6);
@@ -47,8 +48,10 @@ test('reject non-dyadic, misaligned, duplicate, nested or out-of-board leaves in
 // Record geometry in CSS pixels. Canvas2D itself supplies the device pixel ratio.
 class Trace {
   segments: number[][] = [];
+  arcs: { args: [number, number, number, number, number, boolean], transform?: unknown }[] = [];
   moveTo(x: number, y: number) { this.segments.push([x, y]); }
   lineTo(x: number, y: number) { this.segments.at(-1)!.push(x, y); }
+  arc(...args: [number, number, number, number, number, boolean]) { this.arcs.push({ args }); }
   closePath() {
     const last = this.segments.at(-1)!;
     this.lineTo(last[0], last[1]);
@@ -56,6 +59,7 @@ class Trace {
   addPath(source: Trace, { a, d, e, f }: {a: number, d: number, e: number, f: number}) {
     for (const points of source.segments)
       this.segments.push(points.map((v, i) => i % 2 ? d*v+f : a*v+e));
+    for (const { args } of source.arcs) this.arcs.push({ args, transform: { a, d, e, f } });
   }
 }
 
@@ -110,6 +114,16 @@ test('thermal preview and restored results use the solver grid and invalidate ol
   const grid = selectThermalMesh(state, null).raw;
   assert.equal(grid.count, 4800);
   assert.equal(selectThermalMesh({...state, thermalMeshOverlay: grid}, null).raw, grid);
+});
+
+test('pure heat uses actual quadtree or full-board fallback, never its temperature raster', () => {
+  const leaves = overlay([[0,0,1]]);
+  const select = (adaptive_mesh: object) => selectThermalMesh({
+    project: { electrical: {enabled:false} }, result: {stale:false, data:{nx:41, ny:17, adaptive_mesh}},
+  }, null);
+  assert.equal(select({mode:'quadtree', overlay:leaves}).raw, leaves);
+  assert.equal(select({mode:'quadtree'}).raw, null);
+  assert.equal(select({mode:'full_fine', grid_shape:[10,12]}).raw.count, 120);
 });
 
 test('coupled and ampacity grids survive missing progress events, without treating imagery as leaves', () => {
@@ -254,6 +268,125 @@ test('mixed preview bounds total nodes and total cells independently, leaving re
   assert.equal(mixedOverlayTooLarge({...mesh,geometry:{...geometry,xy:{length:1e6+1}}}), true);
   assert.equal(mixedOverlayTooLarge({...mesh,geometry:{...geometry,tri:{length:9e5+1}}}), true);
   assert.equal(mixedOverlayTooLarge({encoding:'regular_xy',count:1e6+1}), false);
+});
+
+test('whole-board mesh keeps a via arc crossing the viewport while all vertices are clipped', t => {
+  const { ctx, drawn } = canvas(t);
+  const geometry = { xy: [[3,2],[2.8,3],[3,4]], tri: [[0,1,2]], quad: [],
+    curved_edges: [[0,2,2,3]] };
+  const overlay = { encoding: 'mixed_xy', pitch: .1, count: 1, geometry };
+  const state = { showThermalMesh: true, thermalMeshOverlay: overlay };
+  const clipped = { w: 6, h: 6, scale: 100, ox: -320, oy: -250, cssW: 100, cssH: 100 };
+  drawThermalMesh(ctx, state, clipped);
+  assert.deepEqual(drawn[0].arcs, [{ args: [2,3,Math.SQRT2,Math.PI/4,-Math.PI/4,true],
+    transform: { a: 100, d: -100, e: -320, f: 350 } }]);
+  assert.ok(geometry.xy.every(([x]) => clipped.ox + clipped.scale*x < 0));
+  drawThermalMesh(ctx, state, { ...clipped, ox: -350 });
+  assert.deepEqual(drawn.at(-1)!.arcs, []);
+});
+
+test('clockwise arc across the negative-angle seam retains its true leftmost point', () => {
+  const offset = .2;
+  const x = 2-Math.cos(offset), y = Math.sin(offset);
+  const geometry = { xy: [[x,2-y],[x,2+y],[0,2]], tri: [[0,1,2]], quad: [],
+    curved_edges: [[0,0,2,2]] };
+  const arcs = curvedMeshTriangles(geometry)!;
+  const arc = arcs.get(0)!;
+  const [, , radius, start, end, counterclockwise] = arc.sides[0];
+  assert.ok(Math.abs(radius-1) < 1e-14);
+  assert.ok(Math.abs(start-end-2*offset) < 1e-14);
+  assert.equal(arc.x0, 1);
+  assert.equal(counterclockwise, true);
+  assert.equal(curvedMeshTriangles(geometry), arcs);
+});
+
+test('both sides of a foil interface cover one minor arc in opposite directions', t => {
+  const { ctx, drawn } = canvas(t);
+  const geometry = { xy: [[3,2],[3,4],[2,3],[4.5,3]], tri: [[0,1,2],[1,0,3]], quad: [],
+    foil_arcs: [[1,0,2,3],[0,0,2,3]] };
+  const overlay = { encoding: 'mixed_xy', pitch: .1, count: 2, geometry };
+  drawThermalMesh(ctx, { showThermalMesh: true, thermalMeshOverlay: overlay },
+    { w: 6, h: 6, scale: 10, ox: 0, oy: 0, cssW: 60, cssH: 60 });
+  const q = Math.PI/4;
+  assert.deepEqual(drawn[0].arcs.map(row => row.args), [
+    [2,3,Math.SQRT2,-q,q,false], [2,3,Math.SQRT2,q,-q,true],
+  ]);
+  const arcs = curvedMeshTriangles(geometry)!;
+  for (const index of [0,1]) assert.equal(arcs.get(index)!.x1, 2+Math.SQRT2);
+  // A one-sided voltage mesh can retain just the outward-curving side.
+  const single = { ...geometry, xy: geometry.xy.slice(0,3), tri: [[0,1,2]], foil_arcs: [[0,0,2,3]] };
+  const state = { showThermalMesh: true, thermalMeshOverlay: { ...overlay, geometry: single, count: 1 } };
+  const clipped = { w: 6, h: 6, scale: 100, ox: -320, oy: -250, cssW: 100, cssH: 100 };
+  drawThermalMesh(ctx, state, clipped);
+  assert.deepEqual(drawn.at(-1)!.arcs[0].args, drawn[0].arcs[0].args);
+  drawThermalMesh(ctx, state, { ...clipped, ox: -350 });
+  assert.deepEqual(drawn.at(-1)!.arcs, []);
+});
+
+test('hybrid electric view fills and strokes an isolated foil arc past the clipped chord', t => {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { value: { devicePixelRatio: 1 }, configurable: true });
+  t.after(() => old ? Object.defineProperty(globalThis, 'window', old) : Reflect.deleteProperty(globalThis, 'window'));
+  const paths: Trace[] = [];
+  const ctx = Object.assign(new Trace(), {
+    save() {}, restore() {}, scale() {}, translate() {}, rect() {}, clip() {}, fillText() {}, beginPath() {},
+    fill() { paths.push(this); }, stroke() { paths.push(this); },
+  });
+  const panel = { getBoundingClientRect: () => ({ width: 200, height: 200 }), getContext: () => ctx };
+  const electric = { xy: [[3,2],[3,4],[2,3]], tri: [[0,1,2]], quad: [], layer: [1,1,1],
+    foil_arcs: [[0,0,2,3]] };
+  const result = { bounds_mm: [0,0,6,6], electric };
+  drawHybridMesh(panel, result, 'electric', true, false, 1, { zoom: 30, x: -.4, y: 0 });
+  assert.equal(paths.length, 2);
+  assert.deepEqual(ctx.arcs, [{ args: [2,3,Math.SQRT2,-Math.PI/4,Math.PI/4,false] }]);
+  drawHybridMesh(panel, result, 'electric', true, false, 1, { zoom: 30, x: -.8, y: 0 });
+  assert.equal(paths.length, 2);
+});
+
+test('reversed foil arcs retain all four extrema and a common radius across the angle seam', () => {
+  for (const [index,key] of ['x1','y1','x0','y0'].entries()) {
+    const angle = index*Math.PI/2;
+    const point = (a: number, r: number) => [2+r*Math.cos(a), 2+r*Math.sin(a)];
+    const geometry = { xy: [point(angle-.2,1),point(angle+.2,1+1e-9),[2,2],point(angle,2)],
+      tri: [[0,1,2],[1,0,3]], quad: [], foil_arcs: [[0,0,2,2],[1,0,2,2]] };
+    const arcs = curvedMeshTriangles(geometry)!;
+    const a = arcs.get(0)!, b = arcs.get(1)!;
+    assert.equal(a.sides[0][2], b.sides[0][2]);
+    assert.equal(a[key], b[key]);
+    assert.ok(Math.abs(a[key] - (index < 2 ? 3 : 1)) < 1e-8);
+    for (const [arc,turn] of [[a,.4],[b,-.4]]) {
+      const [, , , start, end, reverse] = arc.sides[0];
+      assert.ok(Math.abs(end-start-turn) < 1e-14);
+      assert.equal(reverse, turn < 0);
+    }
+  }
+});
+
+test('invalid foil rows leave bore metadata and straight sides intact', () => {
+  const base = { xy: [[3,2],[2.8,3],[3,4]], tri: [[0,1,2]], quad: [] };
+  const bore = { ...base, curved_edges: [[0,2,2,3]] };
+  for (const foil_arcs of [null, {}, [[0,0]], [[0,2,3,3]], [[0,2,3,4]], [[0,2,Infinity,3]],
+    [[0,2,2,2]], [[0,3,2,3]], [[2,2,2,3]], Array(4).fill([0,2,2,3])]) {
+    assert.equal(curvedMeshTriangles({ ...base, foil_arcs }), null);
+    assert.deepEqual(curvedMeshTriangles({ ...bore, foil_arcs }), curvedMeshTriangles(bore));
+  }
+});
+
+test('missing or malformed optional arc records leave the original triangle edges', t => {
+  const { ctx, drawn } = canvas(t);
+  const triangle = { xy: [[1,.2],[1,.8],[.8,.5]], tri: [[0,1,2]], quad: [] };
+  const invalid = [undefined, null, {}, [[0]], [[1,0,.5,.5]], [[0,3,.5,.5]],
+    [[0,0,Infinity,0]], [[0,0,1,.2]], [[0,0,.5,.3]], [[0,0,.5,.5]],
+    Array(4).fill([0,0,.5,.5])];
+  for (const curved_edges of invalid) {
+    const geometry = { ...triangle, curved_edges };
+    assert.equal(curvedMeshTriangles(geometry), null);
+    drawThermalMesh(ctx, { showThermalMesh: true,
+      thermalMeshOverlay: { encoding:'mixed_xy', pitch:.1, count:1, geometry } }, view);
+    const path = drawn.at(-1)!;
+    assert.equal(path.arcs.length, 0);
+    assert.deepEqual(path.segments, [[50,42,50,18,42,30,50,42]]);
+  }
 });
 
 test('zoom skips distant mixed cells but retains long slivers and restores grid contrast', t => {

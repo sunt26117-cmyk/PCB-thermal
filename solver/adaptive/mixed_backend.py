@@ -9,16 +9,26 @@ import scipy.sparse as sp
 from pcbthermal import fvm, memory
 from pcbthermal.cpu_policy import cpu_profile
 from .native_amg import FixedAMG
+from .hybrid_mesh import PLAN_NODE_BYTES
 
 
 _SOLVE_ERRORS = (ImportError, OSError, MemoryError, RuntimeError, ValueError, AttributeError,
                  FloatingPointError, np.linalg.LinAlgError)
 
 
+def _check_total(stage, required):
+    ok, snapshot = memory.check_desktop_budget('mixed_' + stage, required)
+    if not ok:
+        label = {'assembly':'矩阵组装', 'layer_nodes':'叠层节点', 'matrix':'矩阵检查',
+                 'direct':'直接法', 'shell':'外壳耦合', 'gpu_host':'GPU 主机端',
+                 'symbolic':'符号分析', 'numeric':'数值分解'}.get(stage, stage)
+        limit = snapshot.get('budget_bytes')
+        budget = '' if limit is None else f'，预算 {limit/1.e9:.3f} GB'
+        raise MemoryError(f'混合网格{label}内存不足（预计 {required/1.e9:.3f} GB{budget}）')
+
+
 def _budget(stage, extra):
-    required = memory.process_rss_bytes() + int(extra)
-    if not memory.check_desktop_budget('mixed_' + stage, required)[0]:
-        raise MemoryError(f'混合网格 {stage} 内存不足（预计 {required/1.e9:.2f} GB）')
+    _check_total(stage, memory.process_rss_bytes() + int(extra))
 
 
 def direct_bytes(matrix):
@@ -175,12 +185,17 @@ class Backend:
                 requested = 'auto'
         return cls(requested, cfg)
 
-    def check_assembly(self, rows):
+    def check_layer_nodes(self, rows):
+        _check_total('layer_nodes', PLAN_NODE_BYTES*rows)
+
+    def check_assembly(self, rows, *, layered=False):
+        if layered:
+            self.check_layer_nodes(rows)
         # Sparse local P1/Q1 stencils, mass, index maps and conversion workspace.
         # The realized nnz determines separate solve/setup budgets after assembly.
         _budget('assembly', 1536*rows)
 
-    def _routes(self, n, *, layered=False):
+    def _routes(self, n, *, layered=False, stiff=False):
         if self.requested in ('amgx', 'cudss'):
             routes = [self.requested]
         else:
@@ -192,6 +207,10 @@ class Backend:
         if self.requested in ('direct', 'mkl') or (
                 (layered or n <= memory.FEM_DIRECT_MAX) and self.requested not in ('cg', 'amgcl')):
             routes.append('direct')
+        if (not stiff and self.requested in ('auto', 'cudss', 'amgx') and 'amgcl' not in routes
+                and sys.platform == 'win32' and n > memory.FEM_DIRECT_MAX
+                and 'fast_pulse_cpu' not in (self.config.get('cpu_opt_out') or ())):
+            routes.append('amgcl')
         routes.extend(['pyamg', 'cg'])
         if 'direct' not in routes:
             routes.append('direct')
@@ -268,6 +287,98 @@ class Backend:
         self._release_gpu()
 
 
+class MixedShellFactor:
+    """Schur solve with three lumped rows or one shared air row for STEP.
+
+    The full matrix is never sent to a sparse direct factorization. Its
+    high-degree air and wall nodes would appear to require quadratic fill.
+    Keep the ordinary board admission checks, and verify the reconstructed
+    solution against all rows. Distributed wall tiles stay in the sparse block.
+    """
+    def __init__(self, backend, border=3):
+        if border not in (1, 3):
+            raise ValueError('Invalid mixed enclosure border')
+        self.border = border
+        self.backend = backend
+        self.board = None
+        self.matrix = None
+
+    @property
+    def route(self):
+        return self.board.route if self.board is not None else None
+
+    def retain_linear_stage(self):
+        """Carry only a first-choice native symbolic analysis across time steps.
+
+        A failed route must be retried normally on the next stage. In particular
+        do not carry a fallback or an iterative preconditioner between stages.
+        """
+        board = self.board
+        if not (board is not None and board.primary_route == board.route == 'direct'
+                and isinstance(board.solver, fvm._PardisoFactor)
+                and board.solver._use_phases):
+            return False
+        # Do not hold a cached LU into the next assembly if its presence
+        # would already exhaust the normal direct admission budget.
+        need = memory.process_rss_bytes() + int(board.direct_bytes)
+        if not memory.check_desktop_budget('mixed_stage_reuse', need)[0]:
+            stats = board.stats
+            stats['stage_cache_drops'] = stats.get('stage_cache_drops', 0) + 1
+            return False
+        return True
+
+    def close(self):
+        if self.board is not None:
+            self.board.close()
+        self.board = self.matrix = self.response = self.coupling = None
+
+    def prepare(self, matrix):
+        a = _checked_matrix(matrix)
+        if self.matrix is not None and _same_graph(self.matrix, a) and np.array_equal(self.matrix.data, a.data):
+            return
+        self.matrix = None
+        _budget('shell', 24*a.nnz + 160*a.shape[0])
+        n = a.shape[0] - self.border
+        self.board = self.backend.factor(a[:n, :n], reuse=self.board)
+        b = a[:n, n:].toarray()
+        self.coupling = a[n:, :n]
+        self.response = np.zeros_like(b)
+        for col in range(self.border):
+            if np.any(b[:, col]):
+                self.response[:, col] = self.board.solve(b[:, col])
+        self.small = a[n:, n:].toarray() - self.coupling @ self.response
+        self.matrix = a
+        self.stiff = _stiff(a)
+
+    def _solve(self, b, initial):
+        n = len(b) - self.border
+        x = self.board.solve(b[:n], initial=None if initial is None else initial[:n])
+        try:
+            shell = np.linalg.solve(self.small, b[n:] - self.coupling @ x)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError('混合板与外壳热网络奇异') from exc
+        return np.concatenate((x - self.response @ shell, shell))
+
+    def solve(self, rhs, initial=None):
+        b = _checked_rhs(rhs, self.matrix.shape[0])
+        if b.ndim == 2:
+            return np.column_stack([self.solve(col, None if initial is None else initial[:, i])
+                                    for i, col in enumerate(b.T)])
+        x = self._solve(b, initial)
+        norm = np.linalg.norm(b)
+        for correction in range(3):
+            ok, residual, relative, defect = _checked_defect(self.matrix, b, x, norm, self.stiff)
+            if ok:
+                stats = self.board.stats
+                stats['shell_solves'] = stats.get('shell_solves', 0) + 1
+                stats['shell_max_residual_W'] = max(stats.get('shell_max_residual_W', 0.), residual)
+                return x
+            if correction < 2 and np.isfinite(residual):
+                x += self._solve(defect, None)
+            else:
+                raise ValueError(f'混合板与外壳完整方程真残差未通过（相对残差 {relative:.3g}）')
+
+
 class _Factor:
     def __init__(self, backend, kind, matrix):
         self.backend, self.kind, self.matrix = backend, kind, matrix
@@ -277,8 +388,9 @@ class _Factor:
         # Apply the board-specific allowance only to comparable sparse stencils.
         sparse_board = n <= 700000 and matrix.nnz <= 16*n
         self.direct_bytes = direct_bytes(matrix)
-        self.routes = backend._routes(n, layered=sparse_board and n <= 400000)
         self.stiff = _stiff(matrix)
+        self.routes = backend._routes(n, layered=sparse_board and n <= 400000, stiff=self.stiff)
+        self.primary_route = self.routes[0]
         self.route = self.routes[0]
         self.gpu_key = object()
         self.solver = self.previous_lu = self.preconditioner = None
@@ -336,6 +448,35 @@ class _Factor:
                 'mixed_cache', memory.process_rss_bytes() + size)[0]):
             self.backend._steady_factor = a, self.solver, size
 
+    def _direct_factor(self, a):
+        try:
+            _budget('direct', self.direct_bytes)
+        except MemoryError as exc:
+            # Only a bounded sparse SPD board may try analysis on its own.
+            # Keep the high-degree fill allowance, CSR conversion workspace,
+            # and current RSS. No unbudgeted fallback to generic LU.
+            n = a.shape[0]
+            if (sys.platform != 'win32' or not fvm.USE_PARDISO or not fvm.SYMMETRIC_LU
+                    or not fvm.PARDISO_MIN_DOF <= n <= 400000 or a.nnz > 16*n):
+                raise
+            self.stats['direct_budget_reason'] = str(exc)
+        else:
+            return fvm.lu_factor(a, reuse=self.previous_lu)
+
+        if self.previous_lu is not None:
+            self.previous_lu.close()
+            self.previous_lu = None
+        symbolic = self.direct_bytes - (4096-1536)*n
+        _budget('symbolic', symbolic)
+
+        def guard(peak):
+            self.stats['pardiso_peak_bytes'] = int(peak)
+            # Even after symbolic analysis, reserve the entire reported
+            # peak in addition to resident data, CSR copies and solve vectors.
+            _budget('numeric', peak + 32*a.nnz + 128*n)
+
+        return fvm.lu_factor(a, pardiso_guard=guard)
+
     def _solve(self, b, initial=None):
         route, a = self.route, self.matrix
         n, nnz = a.shape[0], a.nnz
@@ -344,8 +485,7 @@ class _Factor:
             return self.backend._gpu(self, b)
         if self.solver is None:
             if route == 'direct':
-                _budget('direct', self.direct_bytes)
-                self.solver = fvm.lu_factor(a, reuse=self.previous_lu)
+                self.solver = self._direct_factor(a)
                 if self.solver is self.previous_lu and self.solver._use_phases:
                     self.stats['symbolic_reuses'] = self.stats.get('symbolic_reuses', 0) + 1
                 self.previous_lu = None

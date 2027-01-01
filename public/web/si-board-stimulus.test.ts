@@ -29,6 +29,38 @@ test('reads two-column tab, semicolon and whitespace recordings and accepts edit
   assert.throws(() => read({ ...dc, value: '' }));
 });
 
+test('rejects malformed scientific notation in the first data row instead of treating it as a header', () => {
+  for (const first of ['0e+,2e-', '"-1E","3e+"', '.e3,4e', 'e+3,e-4', 'e.3,e2']) {
+    for (const relative of [false, true]) {
+      const text = `${first}\n10,1\n20,0`;
+      assert.throws(() => read({ ...csv, text, relative }), /第 1 行/);
+    }
+  }
+  assert.throws(() => read({ ...csv, text: '0e+,2e-' }), /第 1 行/);
+  assert.throws(() => read({ ...csv, text: '0,100001' }), /第 1 行/);
+  const text = '+0e+0,+1e-2\n1.E+1,-.5e+1\n2e+1,0';
+  assert.deepEqual(read({ ...csv, text }).voltage.points, [[0, .01], [10, -5], [20, 0]]);
+});
+
+test('reports source line numbers after skipped metadata, comments, blank lines and a header', () => {
+  const text = '\uFEFFInstrument export\r\n\r\n# acquisition\r\n"Time (ns)",Probe[V]\r\n0,0\r\n\r\n';
+  for (const bad of ['1e+,2', '1,2e+999', '0,2', '1,', '1,0x2']) {
+    assert.throws(() => read({ ...csv, text: `${text}${bad}\r\n2,1`, skipLines: 1 }), /第 7 行/);
+  }
+  assert.throws(() => read({ ...csv, text: text.replace('Time (ns)', 'Time (s)'), skipLines: 1 }), /第 4 行.*单位/);
+  assert.throws(() => read({ ...csv, text: 'Time\tVoltage\n0\t1\n\t\n2\t1' }), /第 3 行/);
+});
+
+test('recognizes time headings and requires an explicit skip for other text rows', () => {
+  for (const header of ['t_ns', 'Timestamp', 'Absolute Time', '采样时间（ns）', '时刻', '横轴 [ns]', 'X-axis', 'ns']) {
+    const text = `${header},E-field[V]\n0,1\n2,3`;
+    assert.deepEqual(read({ ...csv, text }).voltage.points, [[0, 1], [2, 3]]);
+  }
+  const text = 'oops,bad\n12,5\n32,0';
+  assert.throws(() => read({ ...csv, text }), /第 1 行/);
+  assert.deepEqual(read({ ...csv, text, skipLines: 1 }).voltage.points, [[12, 5], [32, 0]]);
+});
+
 test('reads numeric generator settings and rejects invalid or out-of-range values', () => {
   const sine = { kind: 'sine', amplitude: '2.4', offset: '-1e-2', frequency_kHz: '60', phase_deg: '-90' };
   for (const kind of ['sine', 'triangle', 'sawtooth']) {

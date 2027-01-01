@@ -191,6 +191,7 @@ export function solverRouteLabel(plan) {
   if (!Array.isArray(plan?.routes)) return '';
   const team = [2, 4, 8].includes(plan.threads) ? ` ${plan.threads} 线程` : '';
   const labels = { cudss:'GPU · cuDSS', amgcl:'多核 CPU' + team, schur:'外壳 Schur' + team,
+    diagonal_omp:'前置稳态 Jacobi' + team,
     block_pcg:'外壳分块 PCG' + team, direct:'CPU 直接法', cpu_cg:'常规 CPU 迭代' };
   return plan.routes.filter(k => typeof k === 'string' && Object.hasOwn(labels, k))
     .map(k => labels[k]).join(' → ');
@@ -541,6 +542,31 @@ function mixedMethod(method) {
   return Object.hasOwn(mixedMethods, method) ? mixedMethods[method] : '';
 }
 
+export function smartMeshDiagnostics(result, action) {
+  const el = result?.electrical;
+  const mixed = result?.mixed_mesh ?? el?.mixed_mesh;
+  const adaptive = result?.adaptive_mesh ?? el?.adaptive_mesh;
+  const mode = adaptive?.mode ?? el?.thermal_mesh ?? result?.thermal_mesh;
+  const dc = action === 'dc' || mixed?.physics === 'dc';
+  const route = mixed?.active ? (dc ? '整板混合电网格' : '整板混合网格')
+    : dc && Number.isSafeInteger((el ?? result)?.nodes) ? '栅格电网'
+    : result?.submodel ? '局部热子模型'
+    : ({quadtree: '整板四叉树', full_fine: '整板规则细网格', board: '整板基础网格', regular: '整板规则网格'})[mode] ?? '';
+  const reason = mixed?.active === false && (mixed.reason || '求解器未提供具体原因');
+  const decision = result?.window_decision?.reason ?? el?.window_decision?.reason ?? adaptive?.reason;
+  const decisionText = decision === 'dense_refinement' ? '四叉树加密过密，采用整板规则细网格' : decision;
+  const detail = [reason && `混合网格回退原因 ${reason}`, decisionText !== reason && decisionText].filter(Boolean);
+  const transient = result?.nonlinear_log?.transient;
+  const regular = mode === 'full_fine' && !el && !result?.thermal_mesh;
+  const stats = el ?? result;
+  const device = actualTransientBackend(stats, transient);
+  const adaptiveMethod = mode === 'quadtree' && !device.startsWith('GPU · ') ? adaptiveRoute(stats, transient) : '';
+  const backend = mixedRoute(result) || mixedRoute(el) || (route === '栅格电网' ? 'CPU'
+    : [device || (adaptiveMethod ? 'CPU' : ''), adaptiveMethod].filter(Boolean).join(' · ')
+      || (regular ? 'CPU 稀疏直接法' : ''));
+  return { route, backend, detail };
+}
+
 export function mixedRoute(result) {
   const stats = result?.mixed_mesh?.backend;
   if (result?.mixed_mesh?.active === false ||
@@ -615,7 +641,7 @@ function trialMetrics(el, transient, field) {
 function adaptiveRoute(el, transient) {
   const native = trialMetrics(el, transient, 'native_amg');
   const route = actualAmgRoute(native);
-  if (native.some(run => run.calls > 0 || run.diagonal_calls > 0 || run.short_calls > 0)) return route;
+  if (native.some(run => run.calls > 0 || run.diagonal_calls > 0 || run.short_calls > 0 || preSteadyDiagonalCalls(run))) return route;
   if (el?.adaptive_mesh?.solver === 'direct') {
     const reason = largeCpuSkip(el.adaptive_mesh);
     return reason ? `自动选择直接法 · ${reason}` : '直接法';
@@ -680,7 +706,7 @@ export function progressCgLabel(prog) {
 
 // Snapshot text from this job's accepted result only. The last IPC event
 // reports one factor, not cumulative work across a pulse or a local window.
-export function completedSolverReport(result) {
+export function completedSolverReport(result, action) {
   const el = result?.electrical;
   const mixed = mixedRoute(result) || mixedRoute(el);
   if (mixed) {
@@ -696,6 +722,12 @@ export function completedSolverReport(result) {
     }
     for (const [label, run] of [['热网格', mesh.backend.thermal], ['电网络', mesh.backend.electric]]) {
       if (!Number.isSafeInteger(run?.calls) || run.calls <= 0) continue;
+      if (run.direct_budget_reason) {
+        detail.push(`${label} · ${run.direct_budget_reason}`
+          + (Number.isFinite(run.pardiso_peak_bytes)
+            ? `。Pardiso 符号分析预计分解峰值 ${(run.pardiso_peak_bytes / 1e9).toFixed(3)} GB（不含进程和其他工作区）`
+            : ''));
+      }
       const team = run.amgcl;
       const threads = team?.team_source === 'preconditioner' && team.team_samples > 0 && team.min_observed_threads > 0
         ? `，AMGCL 实测最少 ${team.min_observed_threads} 线程（${team.team_samples} 次采样）` : '';
@@ -712,11 +744,15 @@ export function completedSolverReport(result) {
     }
     return { backend: `整板混合网格 · ${mixed}`, detail };
   }
-  if (el?.thermal_mesh !== 'quadtree') return null;
+  const mesh = smartMeshDiagnostics(result, action);
+  if (el?.thermal_mesh !== 'quadtree') {
+    if (!mesh.backend && !mesh.detail.length) return null;
+    return { backend: [mesh.route, mesh.backend || '未记录求解器'].filter(Boolean).join(' · '), detail: mesh.detail };
+  }
   const transient = result.nonlinear_log?.transient;
   const device = actualTransientBackend(el, transient);
   const detail = device.startsWith('GPU · ') ? [] : adaptiveDetails(el, transient);
-  if (!device && !detail.length) return null;
+  if (!device && !detail.length && !mesh.detail.length) return null;
   const trials = el.performance?.trials;
   const trial = trials?.length === 1 ? trials[0] : null;
   if (trial && Number.isFinite(trial.load_s)) {
@@ -724,6 +760,7 @@ export function completedSolverReport(result) {
       + (Number.isSafeInteger(trial.load_calls) ? `（${trial.load_calls} 次调用，已计入求解时间）` : ''));
   }
   if (Number.isFinite(transient?.cpu_linear_s)) detail.push(`瞬态主步 CPU 线性求解 ${transient.cpu_linear_s.toFixed(2)} s`);
+  detail.push(...mesh.detail);
   return { backend: `四叉树 · ${device || 'CPU'}`, detail };
 }
 
@@ -740,12 +777,18 @@ function acceptedBlockCalls(run) {
     && run.block_calls > 0 && run.block_calls <= run.calls ? run.block_calls : 0;
 }
 
+function preSteadyDiagonalCalls(run) {
+  const count = run?.pre_steady_diagonal_calls;
+  return Number.isSafeInteger(count) && count > 0 ? count : 0;
+}
+
 export function actualAmgRoute(runs) {
   // A coupled pulse shares its native counters with the steady reference.
   // Per-method minima from the whole run cannot establish the main-step team.
   const run = runs.length === 1 ? runs[0] : null;
+  const preCalls = preSteadyDiagonalCalls(run);
   if (!Number.isInteger(run?.steady_calls) || run.steady_calls < 0 || run.steady_calls > run.calls
-      || !(run.calls || run.short_calls || run.diagonal_calls)) return describeNativeRuns(runs);
+      || !(run.calls || run.short_calls || run.diagonal_calls || preCalls)) return describeNativeRuns(runs);
 
   const sampled = run.main_team_samples > 0;
   // After a fixed enclosure switches methods, only calls is cumulative:
@@ -778,8 +821,19 @@ export function actualAmgRoute(runs) {
     return `线程采样 ${count} 次${request}` + (valid ? `，最低 ${minimum} 线程` : '');
   };
   const steadyMethod = fixedBlock ? ' Schur 补' : blocks >= run.steady_calls ? ' 分块预条件 PCG' : '';
-  const steady = run.steady_calls > 0
-    ? `稳态参考 AMGCL${steadyMethod} ${run.steady_calls} 次（${sampleLabel(run.steady_team_samples, run.steady_min_observed_threads)}）` : '';
+  const steadyTeam = sampleLabel(run.steady_team_samples, run.steady_min_observed_threads);
+  const amg = run.steady_calls > 0 ? `AMGCL${steadyMethod} ${run.steady_calls} 次` : '';
+  let steady = amg ? `稳态参考 ${amg}（${steadyTeam}）` : '';
+  if (preCalls) {
+    // The phase totals include both methods after a memory recovery.
+    // An exact initial guess counts as a solve without a thread sample.
+    const samples = run.pre_steady_diagonal_samples;
+    const count = Number.isInteger(samples) && samples >= 0 && samples <= preCalls ? samples : undefined;
+    const minimum = run.pre_steady_diagonal_threads;
+    const team = sampleLabel(count, minimum <= 64 ? minimum : undefined);
+    const prefix = amg ? `稳态参考（${steadyTeam}） · ${amg} · ` : '稳态参考 ';
+    steady = `${prefix}低内存 Jacobi PCG ${preCalls} 次（${team}）`;
+  }
   return [steady, `主瞬态（${sampleLabel(main.team_samples, main.min_observed_threads)}）`,
     describeNativeRuns([main])].filter(Boolean).join(' · ');
 }

@@ -45,6 +45,27 @@ test('CSV uses the selected solve case and immutable metadata', () => {
   assert.equal(calculationReport(snapshot).projectChangedSinceSolve, true);
 });
 
+test('reports use the actual board mesh and retain the reason for a rejected mixed mesh', () => {
+  const details = {pitch_mm:.25, thermal_nodes:193, thermal_xy_tri:52, thermal_xy_quad:6};
+  const mixed = {...details, active:true, enclosure:{mode:'metal', nodes:3}, heat_flow:{regions:[1,2]}};
+  for (const data of [{mixed_mesh:mixed}, {electrical:{mixed_mesh:mixed}}]) {
+    const report = calculationReport({data});
+    assert.equal(report.meshSource, 'mixed');
+    assert.match(report.meshLabel, /整板混合网格/);
+    assert.deepEqual(report.meshDetails, details);
+    assert.deepEqual(report.enclosureModel, mixed.enclosure);
+  }
+  const rejected = {active:false,reason:'unsupported boundary'};
+  for (const mode of ['quadtree','full_fine','board']) {
+    const report = calculationReport({data:{mixed_mesh:rejected, adaptive_mesh:{mode, ecu_pitch_mm:4}}});
+    assert.equal(report.meshSource, mode);
+    assert.equal(report.meshFallback, rejected.reason);
+    assert.equal(report.meshDetails?.ecu_pitch_mm, 4);
+  }
+  assert.equal(calculationReport({data:{mixed_mesh:rejected}}).meshSource, 'global_coarse');
+  assert.equal(calculationReport({data:{electrical:{thermal_mesh:'quadtree'}}}).meshSource, 'quadtree');
+});
+
 test('global bounds and point reads use every fine window and fall back to the coarse board', () => {
   const global = { moments: 1, cases: 1, layers: 1, nx: 4, ny: 1, offset_floats: 0 };
   const windows = [1, 5].map((x0_mm, index) => ({

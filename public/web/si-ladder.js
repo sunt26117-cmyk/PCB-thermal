@@ -63,9 +63,9 @@ export function ladderEditor(row, change) {
   const box = node('details', null, 'si-ladder');
   const parts = row.ladder ?? [];
   const update = () => { row.ladder = parts; change(); };
-  box.append(node('summary', '接收端外接电路' + (parts.length ? ' · ' + parts.length + ' 件' : ' · 可选')));
+  box.append(node('summary', '接收端等效电路' + (parts.length ? ' · ' + parts.length + ' 件' : ' · 可选')));
   const end = row.port.end || '出口焊盘';
-  box.append(node('p', '从 ' + end + ' 起按顺序连接，支路接出口参考脚。测点与输入电容位于末端。外接元件不改变板图。', 'si-help'));
+  box.append(node('p', '从 ' + end + ' 连接接收端的等效元件，支路接出口参考脚。测点与输入电容位于末端。', 'si-help'));
   if (parts.length) {
     const flow = node('div', null, 'si-ladder-flow');
     flow.append(node('span', end));
@@ -131,6 +131,6 @@ export function ladderEditor(row, change) {
     btn.disabled = parts.length >= 12;
     add.append(btn);
   }
-  box.append(add, node('p', '元件初值仅供试算。并联电阻可作端接。对照组移除外接电路，短接板上串阻、移除板上外加电容。', 'si-help'));
+  box.append(add, node('p', '元件初值仅供试算。并联电阻可作端接。对照组移除等效电路，短接板上串阻、移除附加电容。', 'si-help'));
   return box;
 }

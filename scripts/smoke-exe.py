@@ -182,7 +182,37 @@ def large_cpu(base, headers, info, destination, *, dense=False):
         assert abs(summary['projected_W']-summary['copper_W']) <= 1.e-12
 
 
-def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None, dense_report=None):
+def shared_contour_probe(base, headers):
+    """Feed both versions of the two-rail Gerber fixture through the packaged API."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'solver'))
+    try:
+        from verify_shared_contour_physics import _project, RESISTANCE, CURRENTS
+    finally:
+        sys.path.pop(0)
+    for mode in ('dc', 'coupled'):
+        peaks = []
+        for enabled in (False, True):
+            result, _ = solve(base, headers, 'run', _project(enabled, mode), 40)
+            mesh, dc = result['mixed_mesh'], result['electrical']
+            geo = mesh['geometry']
+            assert mesh['active'] and geo.get('shared_fits', 0) == int(enabled)
+            assert not enabled or geo['shared_integrated'] > 0
+            assert len(dc['networks']) == len(CURRENTS)
+            assert abs(dc['copper_W'] - RESISTANCE * sum(i*i for i in CURRENTS)) < 1.e-9
+            for rail, amps in zip(dc['networks'], CURRENTS):
+                assert math.isclose(rail['drop_mV'], amps * 1000 * RESISTANCE, rel_tol=1.e-9)
+            if mode == 'coupled':
+                assert dc['resolved'] and abs(result['balance']) < 1.e-8
+                peaks.append(result['peak_ref_C'])
+            print('shared contours', enabled, mode, 'arcs', geo.get('shared_integrated', 0),
+                  'copper W', dc['copper_W'], 'mV', [n['drop_mV'] for n in dc['networks']],
+                  'peak C', result.get('peak_ref_C'))
+        if mode == 'coupled':
+            assert len(peaks) == 2 and abs(peaks[0] - peaks[1]) < .01, peaks
+
+
+def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None, dense_report=None,
+        check_contours=False):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
@@ -222,6 +252,8 @@ def run(exe, gpu_test=None, cuda_root=None, check_si=False, cpu_report=None, den
         print(f'Windows EXE solved the small board. Available backend: {info["backend"]}. Process memory is available.')
         if check_si:
             bldc_si(base, headers)
+        if check_contours:
+            shared_contour_probe(base, headers)
         if cpu_report:
             large_cpu(base, headers, info, cpu_report)
         if dense_report:
@@ -267,6 +299,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('exe', type=Path)
     parser.add_argument('--bldc-si', action='store_true', help='Run the repository BLDC mutual-inductance case')
+    parser.add_argument('--shared-contours', action='store_true',
+                        help='Check cross-layer arc matching with the desktop Python test dependencies')
     parser.add_argument('--large-cpu', type=Path, metavar='REPORT', help='Check bundled multicore on a 2 s BLDC pulse')
     parser.add_argument('--dense-cpu', type=Path, metavar='REPORT',
                         help='Check auto CPU and source edges beyond the old row and nonzero limits')
@@ -276,4 +310,5 @@ if __name__ == '__main__':
     if args.cuda_root is not None and args.gpu != 'available':
         parser.error('--cuda-root requires --gpu available')
     root = args.cuda_root.resolve(strict=True) if args.cuda_root is not None else None
-    run(args.exe.resolve(strict=True), args.gpu, root, args.bldc_si, args.large_cpu, args.dense_cpu)
+    run(args.exe.resolve(strict=True), args.gpu, root, args.bldc_si, args.large_cpu, args.dense_cpu,
+        args.shared_contours)

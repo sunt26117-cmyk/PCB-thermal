@@ -100,6 +100,32 @@ def star(spice):
     print('PASS signed loop reversal, jumper resistance, cache and coincident terminals')
 
 
+def direct_height():
+    d, cfg = artwork(), dict(settings(), closure_mm=1.5, mesh_mm=.9)
+    rx = cfg['receivers'][0]
+    rx['port'].update(ref_start='JR_2', ref_end='JR_1')
+    rx['harness'] = dict(start=[[1.5, 8.8]])
+    trial = api(d, cfg)
+    cell = trial['matrix'][0][0]
+    direct = cell['loop']['direct_sensitivity']
+    assert direct['nominal_status'] == 'unresolved'
+    selected = next(c for c in direct['cases'] if c['source_height_mm'] == c['victim_height_mm'] == 1.5)
+    assert selected['status'] == 'estimated' and selected['mutual_nH'] < 0 < cell['mutual_nH']
+    info = cell['harness_sensitivity']
+    assert info['direct_mutual_nH'] == selected['mutual_nH'], info
+    assert math.isclose(info['delta_nH'], cell['mutual_nH'] - selected['mutual_nH'])
+    assert info['sign_change'] and any('相对直连变号' in w for w in trial['critical_warnings'])
+    assert not any('直连对照未通过' in w for w in trial['warnings'])
+
+    # Conversely a resolved nominal case cannot rescue the selected height.
+    trial = api(d, dict(cfg, closure_mm=.5, mesh_mm=.8))
+    cell = trial['matrix'][0][0]
+    assert cell['loop']['direct_sensitivity']['nominal_status'] == 'estimated'
+    assert cell['harness_sensitivity'] == dict(direct_mutual_nH=None, delta_nH=None, sign_change=False)
+    assert any('直连对照未通过' in w for w in trial['warnings'])
+    print('PASS harness comparison uses the mesh check at the selected height')
+
+
 def series_return():
     # The resistor splits only the outgoing path. The receiver references D
     # at the input, so a local R source shares just the R side of its return.
@@ -167,5 +193,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     errors()
     separate()
+    direct_height()
     series_return()
     star(args.spice)

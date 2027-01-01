@@ -309,10 +309,10 @@ def _extract(d, board, settings, partial):
             if 'direct_sensitivity' in loop:
                 h = settings['closure_mm']
                 control = loop['direct_sensitivity']
-                direct = None
-                if control['nominal_status'] == 'estimated':
-                    direct = next(c['mutual_nH'] for c in control['cases']
-                                  if c['source_height_mm'] == c['victim_height_mm'] == h)
+                # The direct comparison has its own mesh check at each height.
+                selected = next(c for c in control['cases']
+                                if c['source_height_mm'] == c['victim_height_mm'] == h)
+                direct = selected['mutual_nH'] if selected['status'] == 'estimated' else None
                 comparable = direct is not None and m is not None
                 changed = comparable and direct*m < 0
                 routed['harness_sensitivity'] = dict(
@@ -429,7 +429,11 @@ def solve(d, board, cfg, memo=None):
         memo.clear()
         if len(encoded) <= _MAX_MEMO:
             memo.update(settings=deepcopy(settings), data=encoded)
-    return dict(action='board_transient', reference=settings['reference'], waveform=result,
-                baseline=baseline, matrix=data['matrix'], warnings=warnings,
-                critical_warnings=data['critical_warnings'],
-                known_terms_only=bool(omitted), omitted=omitted, provenance=evidence, extraction_reused=reused)
+    output = dict(action='board_transient', reference=settings['reference'], waveform=result,
+                  baseline=baseline, matrix=data['matrix'], warnings=warnings,
+                  critical_warnings=data['critical_warnings'],
+                  known_terms_only=bool(omitted), omitted=omitted, provenance=evidence, extraction_reused=reused)
+    if 'peec' in cfg:
+        from . import peec
+        peec.apply(d, board, cfg, settings, loaded, receivers, output)
+    return output

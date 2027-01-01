@@ -18,6 +18,8 @@ AMG_API int solve_estimate_current(void *handle, int n, int nnz, const int *ptr,
 /* handle owns only the n-border PCB rows. The current CSR and vectors have n rows. */
 AMG_API int solve_border_current(void *handle, int border, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
 AMG_API int solve_diagonal(int threads, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
+/* Steady thermal conductance graph. Requires a grounded SPD certificate. */
+AMG_API int solve_diagonal_steady(int threads, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
 AMG_API int solve_diagonal_short(int threads, int n, int nnz, const int *ptr, const int *col, const double *val, const double *rhs, double *x) AMG_THROW;
 AMG_API void destroy(void *handle) AMG_THROW;
 /* Calling thread's last observed OpenMP team, zero if no solve was sampled. */

@@ -16,7 +16,8 @@ import scipy.sparse as sp
 
 import progress
 from pcbthermal import memory
-from physics_nonlinear import active_config, copper_k_at_temp, film_coefficients
+from .hybrid_bores import curve_payload
+from physics_nonlinear import active_config, copper_k_at_temp, film_coefficients, local_radiation_h
 
 
 _worker = threading.local()
@@ -74,6 +75,11 @@ def _mesh_bytes(system):
         traces += csr(h.prolong)
     if h.prolong_xy is not None:
         traces += csr(h.prolong_xy)
+    if h.open_area is not None:
+        traces += h.open_area.nbytes
+    material = getattr(h, 'thermal_fill', None)
+    if material is not None and material is not h.fill:
+        traces += material.nbytes
     return 1280*h.C.size + system.unit.nbytes + (32 << 20) + traces
 
 
@@ -108,44 +114,133 @@ class Boundary:
         self.area = h.op.areas*1.e-6
         self.lump = h.mean.T @ self.area
         self.lump /= self.lump.sum()
-        self.variable = bool(cfg.get('autoNaturalConv') or (
-            (cfg.get('radiation') or {}).get('enabled') and cfg.get('convectionInputMode') == 'conv_only'))
+        self.local_radiation = bool((cfg.get('radiation') or {}).get('enabled') and
+                                    cfg.get('convectionInputMode') == 'conv_only')
+        self.variable = bool(cfg.get('autoNaturalConv') or self.local_radiation)
         self.law = (cfg.get('copperK') or {}) if (cfg.get('copperK') or {}).get('enabled') else None
-        if self.variable and (d.get('pads') or d.get('heatsinkBlocks')):
-            raise ValueError('非线性换热与导热垫遮挡需原边界模型')
+        self.enclosed = (d.get('environment') or {}).get('mode', 'bare') in ('metal', 'plastic')
+        self.distributed = bool(d.get('ecu'))
+        if self.enclosed or self.distributed:
+            # The board diagonal already contains the complete reference film.
+            # extend connects the reference film to the actual air node.
+            self.air = h.side_g.copy()
+            self.air[0] += h.face_g[0]
+            self.air[-1] += h.face_g[-1]
+            self.radiation = np.broadcast_to(0., h.C.shape)
         if self.law:
             from .mixed_conductivity import CopperIncrement
             self.local_copper = int(self.law.get('level', 1)) == 2
             self.copper = CopperIncrement(h, b, self.local_copper)
         if self.variable:
             from .hybrid_heat import _full_board_edges
-            _, length = _full_board_edges(h.integration_mesh, system.case.vias)
-            if h.prolong_xy is not None:
+            self.thermal_fill = getattr(h, 'thermal_fill', h.fill)
+            _, length = _full_board_edges(h.integration_mesh,
+                                          [*system.case.vias, *getattr(system.case, 'passive_vias', ())])
+            if self.local_radiation:
+                # Lump exposed area and its copper fraction on the physical mesh
+                # before applying any sliver constraints. Keep TIM cutouts local.
+                self.exposed, self.face_fill = {}, {}
+                for k in (0, -1):
+                    area = self.area if h.open_area is None else h.open_area[k]
+                    exposed = self.exposed[k] = h.op.mean.T @ area
+                    copper = h.op.mean.T @ (area*self.thermal_fill[k])
+                    if self.distributed and h.prolong_xy is not None:
+                        # Each retained vertex faces a specific STEP wall tile.
+                        exposed = self.exposed[k] = h.prolong_xy.T @ exposed
+                        copper = h.prolong_xy.T @ copper
+                    self.face_fill[k] = np.divide(copper, exposed, out=np.zeros_like(copper), where=exposed>0)
+            if h.prolong_xy is not None and (self.distributed or not self.local_radiation):
                 length = h.prolong_xy.T @ length
             self.side = b.slab_thicknesses()[:, None]*length
         self.fixed = np.array((b.h_top, b.h_bottom, b.h_side, 0., 0., 0.))
 
-    def _films(self, t):
+    def _films(self, t, air, wall):
         b, h = self.board, self.heat
         if not self.variable:
-            return self.fixed, h.face_g, h.side_g
+            return self.fixed, h.face_g, h.side_g, None, None
         top, bottom = t[[0,-1]] @ self.lump + b.ambient
-        coeff = np.asarray(film_coefficients(b, self.cfg, top, bottom, b.ambient, b.ambient))
-        up, down, side = coeff[:3]+coeff[3:]
+        # Only convection survives from the scalar result for a distributed
+        # wall. Local radiation below uses the mapped tile temperatures.
+        mean_wall = 0. if self.distributed else wall
+        coeff = np.asarray(film_coefficients(b, self.cfg, top, bottom, b.ambient+air, b.ambient+mean_wall))
+        if self.local_radiation:
+            return self._local_films(t, wall, coeff)
+        up, down, side = coeff[:3]
         surface = np.empty_like(h.face_g)
         for k, value in ((0,up),(-1,down)):
-            film = b.face_film_h(value, k, h.fill[k])
+            film = b.face_film_h(value, k, self.thermal_fill[k])
             if b.layers == 1 and k == -1:
                 film = film/(1 + film*(b.thickness-b.copper_thickness[0])/b.materials.k_fr4_through)
-            surface[k] = h.mean.T @ (self.area*film)
-        return coeff, surface, self.side*side
+            exposed = self.area if h.open_area is None else h.open_area[k]
+            surface[k] = h.mean.T @ (exposed*film)
+        return coeff, surface, self.side*side, None, None
+
+    def _local_films(self, t, wall, coeff):
+        b, h = self.board, self.heat
+        p = None if self.distributed else h.prolong_xy
+        physical = t if p is None else (p @ t.T).T
+        hr = local_radiation_h(physical+b.ambient, wall+b.ambient, self.cfg)
+
+        def project(values):
+            return values if p is None else (p.T @ values.T).T
+
+        # Split the local effective film after the half-foil / substrate
+        # resistance, then project both branches to the retained nodes.
+        face = np.empty_like(h.face_g)
+        radiant = np.empty_like(face)
+        for j, k in enumerate((0, -1)):
+            area = self.exposed[k]
+            total = coeff[j]+hr[k]
+            film = b.face_film_h(total, k, self.face_fill[k])
+            if b.layers == 1 and k == -1:
+                film /= 1 + film*(b.thickness-b.copper_thickness[0])/b.materials.k_fr4_through
+            g = area*film
+            face[k] = project(g)
+            radiant[k] = project(np.divide(g*hr[k], total, out=np.zeros_like(g), where=total>0))
+            exposed = area.sum()
+            coeff[j+3] = area @ hr[k]/exposed if exposed else 0.
+        side_area = self.side.sum()
+        side_rad = self.side*hr
+        coeff[5] = side_rad.sum()/side_area if side_area else 0.
+        return coeff, face, project(self.side*coeff[2]+side_rad), radiant, project(side_rad)
+
+    def _shell_delta(self, matrix, radiant, side_rad, change):
+        # The board diagonal is already updated, including variable k(T).
+        rad = np.zeros_like(change) if side_rad is None else side_rad
+        if radiant is not None:
+            rad[0] += radiant[0]
+            rad[-1] += radiant[-1]
+        n = matrix.shape[0]
+        if self.distributed:
+            from ecu_thermal import film_delta
+            return matrix + film_delta(n, (change-rad).ravel(), rad.ravel(),
+                                       self.ecu.radiation, existing_diagonal=True)
+        for target, delta in ((n-3, (change-rad).ravel()), (n-2, rad.ravel())):
+            ids = np.flatnonzero(delta)
+            if not len(ids):
+                continue
+            rows = np.append(ids, target)
+            col = sp.csc_matrix((np.r_[-delta[ids], .5*delta.sum()],
+                                 (rows, np.full_like(rows, target))), shape=matrix.shape)
+            matrix = matrix + (col + col.T)
+        return matrix
+
+    def _targets(self, state):
+        if self.distributed:
+            tiles = self.ecu.radiation
+            wall = state[tiles].reshape(self.heat.C.shape) if self.local_radiation else 0.
+            return state[self.ecu.air], wall
+        return state[-3:-1] if self.enclosed else (0., 0.)
 
     def system(self, matrix, ground, state):
         h, b = self.heat, self.board
         t = state[:h.C.size].reshape(h.C.shape)
-        sig, face, side = self._films(t)
+        air, wall = self._targets(state)
+        sig, face, side, radiant, side_rad = self._films(t, air, wall)
         top, bottom, edge = sig[:3]+sig[3:]
         eff = dict(h_top_eff=float(top), h_bot_eff=float(bottom), h_side_eff=float(edge))
+        if self.local_radiation:
+            eff.update(h_rad_top=float(sig[3]), h_rad_bot=float(sig[4]))
         change = None
         if self.variable:
             change = side-h.side_g
@@ -155,7 +250,8 @@ class Boundary:
             g[:h.C.size] = change.ravel()
             if not self.law:
                 matrix = matrix+sp.diags(g)
-            ground = ground+g
+            if not (self.enclosed or self.distributed):
+                ground = ground+g
         if self.law:
             law = self.law
             # mean = original element mean @ P on a constrained mesh.
@@ -163,19 +259,29 @@ class Boundary:
             kv = copper_k_at_temp(temps+b.ambient, law.get('kRef',398.), law.get('aK',-.13), law.get('tRef',25.))
             matrix = self.copper.apply(matrix, kv, change)
             sig = np.r_[sig, kv.ravel()]
+        if (self.enclosed or self.distributed) and self.variable:
+            matrix = self._shell_delta(matrix, radiant, side_rad, change)
         return matrix, ground, eff, None, sig
 
     def flux(self, state):
         h = self.heat
         t = state[:h.C.size].reshape(h.C.shape)
-        sig, face, side = self._films(t)
-        totals = np.array([face[0]@t[0], face[-1]@t[-1], np.sum(side*t)])
-        fraction = np.divide(sig[3:], sig[:3]+sig[3:], out=np.zeros(3), where=sig[:3]+sig[3:] > 0)
-        radiation = float(fraction @ totals)
+        air, wall = self._targets(state)
+        sig, face, side, radiant, side_rad = self._films(t, air, wall)
+        totals = np.array([face[0]@(t[0]-air), face[-1]@(t[-1]-air), np.sum(side*(t-air))])
+        radiation = 0.
+        if radiant is not None:
+            delta = t-wall
+            radiation = float(radiant[0]@delta[0] + radiant[-1]@delta[-1] + np.sum(side_rad*delta))
+            if self.enclosed or self.distributed:
+                offset = np.broadcast_to(air-wall, t.shape)
+                totals += [radiant[0]@offset[0], radiant[-1]@offset[-1], np.sum(side_rad*offset)]
+        sink = (self.ecu.sink(state) if self.distributed else
+                float(h.pad_g[0]@t[0]+h.pad_g[-1]@t[-1]-wall*h.pad_g.sum()))
         top, bottom = t[[0,-1]] @ self.lump + self.board.ambient
         return dict(top_W=float(totals[0]), bottom_W=float(totals[1]), side_W=float(totals[2]),
                     convection_W=float(totals.sum()-radiation), radiation_W=radiation,
-                    heatsink_W=float(h.pad_g[0]@t[0]+h.pad_g[-1]@t[-1]),
+                    heatsink_W=sink,
                     T_top_mean_C=float(top), T_bot_mean_C=float(bottom))
 
 
@@ -188,8 +294,20 @@ class Network:
         h = system.heat
         self.K, self.C, self.g_amb, self.mesh = h.K, h.C, h.g, h.mesh
         self.nl, self.board_size = len(h.C), h.C.size
+        if (d.get('environment') or {}).get('mode') in ('metal', 'plastic', 'ecu'):
+            # Film arrays, shell triplets and CSR conversions are live together
+            # before the separate Schur factor admission check.
+            from .mixed_backend import _budget
+            extra = 0
+            if d.get('ecu'):
+                from ecu_mesh import estimated_nodes, layout
+                extra = 1536*estimated_nodes(layout(d, problem.board)) + 64*h.C.size
+            _budget('shell_assembly', 256*h.C.size + 36*h.K.nnz + extra)
         self.boundary = Boundary(system, problem, d)
-        self.factor = backend.factor
+        if self.boundary.enclosed or self.boundary.distributed:
+            self.g_heatsink = np.zeros_like(h.C)
+            self.g_heatsink[0] += h.pad_g[0]
+            self.g_heatsink[-1] += h.pad_g[-1]
         b = problem.board
         self.w, self.h = b.width*1000, b.height*1000
         # Output resolution is independent of the solver matrix.
@@ -199,6 +317,19 @@ class Network:
         self.view = None
         self.heat_flow = None
 
+    def factor(self, matrix):
+        # The linear and Picard drivers both eliminate just Air for STEP.
+        if self.boundary.enclosed or self.boundary.distributed:
+            from .mixed_backend import MixedShellFactor
+            factor = MixedShellFactor(self.mixed_backend, 1 if self.boundary.distributed else 3)
+            try:
+                factor.prepare(matrix)
+            except BaseException:
+                factor.close()
+                raise
+            return factor
+        return self.mixed_backend.factor(matrix)
+
     def audit_heat_flow(self, state, sample_s):
         """Take a snapshot at steady convergence or the end of heating.
 
@@ -207,8 +338,11 @@ class Network:
         """
         from .flow_audit import measure
         theta = state[:self.board_size].reshape(self.C.shape)
-        self.heat_flow = dict(measure(self.system, theta), sample_s=sample_s,
+        wall_rise = state[-2] if self.boundary.enclosed else 0.
+        self.heat_flow = dict(measure(self.system, theta, sink_rise=wall_rise), sample_s=sample_s,
                               phase='steady' if sample_s is None else 'heat_end')
+        if self.boundary.distributed:
+            self.heat_flow['pad_W'] = self.ecu.sink(state)
 
     def correction_rhs(self, state, hanging=None):
         return self.zero  # conforming mesh with no non-orthogonal FVM defect
@@ -296,9 +430,16 @@ class Circuit:
 
 
 def _check(d, el):
+    if d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu':
+        if (not isinstance(d.get('ecu'), dict) or d['ecu'].get('enabled') is not True
+                or (d.get('environment') or {}).get('mode') != 'ecu' or d.get('focus')):
+            raise ValueError('STEP 分布式外壳需要完整装配、匹配的外壳边界，并关闭 Focus')
+    if d.get('packagePaths'):
+        raise ValueError('多热路封装需使用原热网络以保留各焊盘热路')
+    if any(b.get('dynamic') for b in d.get('heatsinkBlocks',())):
+        raise ValueError('动态散热块需使用原热网络以保留独立热容和接触热路')
     if (d.get('mode') != 'load' or d.get('runMode') not in ('steady','pulse')
-            or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') != 'bare'
-            or d.get('packagePaths') or any(b.get('dynamic') for b in d.get('heatsinkBlocks',()))):
+            or (d.get('environment') or {}).get('mode','bare') not in ('bare','metal','plastic','ecu')):
         raise ValueError('当前工况需要原热网络的边界或时序处理')
     if el and (el.get('save_stage_data') or el.get('via_history_indices') or el.get('reject_over_target')):
         raise ValueError('阶段归档、指定孔历史或拒步保护需要原电热流程')
@@ -448,7 +589,7 @@ def _view(result, net, load, d, timings):
                time_s=view_time, thermal_nodes=T.size, thermal_xy_tri=len(mesh.tri),
                thermal_xy_quad=len(mesh.quad), vias=info['vias'], warnings=info['warnings'],
                thermal=dict(xy=mesh.xy.tolist(), tri=mesh.tri.tolist(), quad=mesh.quad.tolist(),
-                            temperature_C=T.tolist()), **timings)
+                            temperature_C=T.tolist(), **curve_payload(mesh)), **timings)
     audit = net.heat_flow
     if audit is not None:
         peaks = []
@@ -535,9 +676,11 @@ def _run(d, el, backend):
     wait = 0.
     # Publish the accepted mesh once, after grading and before any trials.
     # A stored coupled pause preference does not apply to ampacity searches.
-    pause = load is not None and el.get('pause_after_mesh') is True
+    pause = ((load is not None and el.get('pause_after_mesh') is True)
+             or (not el and d.get('pause_after_mesh') is True))
     if pause or progress.mesh_active():
-        shape = dict(xy=net.mesh.xy.tolist(), tri=net.mesh.tri.tolist(), quad=net.mesh.quad.tolist())
+        shape = dict(xy=net.mesh.xy.tolist(), tri=net.mesh.tri.tolist(), quad=net.mesh.quad.tolist(),
+                     **curve_payload(net.mesh))
         overlay = dict(encoding='mixed_xy', pitch=system.pitch, geometry=shape,
                        count=len(shape['tri'])+len(shape['quad']))
         before = perf_counter()
@@ -571,6 +714,11 @@ def _run(d, el, backend):
     timings = dict(total_s=elapsed, build_s=prepared-started-wait, solve_s=perf_counter()-prepared, **stages)
     details = dict(system.stats, active=True, mesh_reused=hit, mode='mixed', backend=backend.stats,
                    capacity_J_K=float(net.C.sum()), **timings)
+    if net.boundary.enclosed:
+        details['enclosure'] = dict(mode=d['environment']['mode'], model='lumped', nodes=3)
+    elif net.boundary.distributed:
+        details['enclosure'] = dict(mode='ecu', model='distributed', nodes=len(net.ecu.cap),
+                                    pitch_mm=float(d['ecu']['pitch_mm']))
     # Diagnostics belong to this solution, never to the cached geometry.
     if net.heat_flow is not None:
         details['heat_flow'] = net.heat_flow
@@ -644,13 +792,25 @@ def dispatch(d, previous):
     progress.emit_now(message=message)
     import gc
     gc.collect()  # discard the JouleLoad/ExceedanceTracker cycle before rebuilding
-    result = previous()
+    try:
+        result = previous()
+    except (ValueError, MemoryError) as exc:
+        engine.LAST_FIELD_BYTES = None
+        if not d.get('thermal_smart_board') and not (d.get('electrical') or {}).get('enabled'):
+            raise
+        detail = str(exc) or '内存分配失败'
+        # NumPy allocation exceptions need shape and dtype in their constructor.
+        # Do not wrap solver-specific ValueErrors used by ROM controls.
+        if isinstance(exc, ValueError) and type(exc) is not ValueError:
+            raise
+        error = MemoryError if isinstance(exc, MemoryError) else ValueError
+        raise error(f'{detail}（此前混合网格未启用，{reason}）') from exc
     result['mixed_mesh'] = dict(active=False, mode='fallback', reason=reason)
     request = d.get('thermal_rom')
     if isinstance(request, dict) and request.get('enabled') is True and 'electrical' not in result:
         result['thermal_rom'] = dict(active=False, status='fallback',
-                                     reason='已转为局部窗口，不能复用整板热模型。'+reason)
+                                     reason='已退出整板混合网格，不能复用该热模型。'+reason)
     if 'electrical' in result:
         result['electrical']['mixed_mesh'] = result['mixed_mesh']
-    result.setdefault('notes',[]).append('整板混合网格未启用，沿用原网格。'+reason)
+    result.setdefault('notes',[]).append('整板混合网格未启用。'+reason)
     return result

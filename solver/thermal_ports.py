@@ -2,7 +2,49 @@
 import numpy as np
 import scipy.sparse as sp
 from pcbthermal import fvm
-from pcbthermal.geometry import coverage_fraction
+from pcbthermal.geometry import board_region, tim_fraction
+
+
+def block_name(block, index):
+    return str(block.get('name') or f'HS{index + 1}')
+
+
+def contacts(data, board, *, check_profile=False):
+    """Yield validated, non-overlapping contacts and their dynamic block index."""
+    groups = [(None, data.get('pads', []))]
+    names = set()
+    for index, block in enumerate(data.get('heatsinkBlocks', [])):
+        pads = block.get('pads', [])
+        if block.get('dynamic') and pads:
+            name = block_name(block, len(names))
+            if name in names:
+                raise ValueError(f'动态散热块名称重复：{name}')
+            names.add(name)
+        groups.append((index if block.get('dynamic') else None, pads))
+    seen = []
+    region = None
+    rings = board.rings() if check_profile else ()
+    for owner, rows in groups:
+        for pad in rows:
+            layer, x, y, w, h, coefficient = map(float, pad)
+            if (not np.isfinite([layer, x, y, w, h, coefficient]).all()
+                    or layer not in (1, board.layers) or min(w, h, coefficient) <= 0
+                    or not 0 <= x-w/2 < x+w/2 <= board.width*1000
+                    or not 0 <= y-h/2 < y+h/2 <= board.height*1000):
+                raise ValueError('散热接触区尺寸、层号或换热系数无效，或超出板框')
+            for k, u, v, a, b in seen:
+                if k == layer and abs(x-u) < (w+a)/2-1e-7 and abs(y-v) < (h+b)/2-1e-7:
+                    raise ValueError('同层散热接触区重叠')
+            if rings:
+                import shapely
+                if region is None:
+                    region = board_region(rings)
+                    shapely.prepare(region)
+                footprint = shapely.box((x-w/2)*.001, (y-h/2)*.001, (x+w/2)*.001, (y+h/2)*.001)
+                if not region.covers(footprint):
+                    raise ValueError('导热垫超出有效板框或覆盖孔槽')
+            seen.append((layer, x, y, w, h))
+            yield owner, int(layer)-1, x, y, w, h, coefficient
 
 
 def positive(value, name, allow_zero=False):
@@ -10,6 +52,24 @@ def positive(value, name, allow_zero=False):
     if not np.isfinite(v) or v < 0 or (not allow_zero and v == 0):
         raise ValueError(name + ' 数值无效')
     return v
+
+
+def block_resistance(block):
+    """Base-to-exit conduction of one lumped block, shared by all its contacts."""
+    # Legacy explicit h + R_sink blocks have no slab geometry. Do not invent
+    # a thickness or infer it from a material preset during project loading.
+    if 'block_height_mm' not in block:
+        return 0.
+    height = positive(block['block_height_mm'], '散热块厚度', allow_zero=True)
+    if not height:
+        return 0.
+    if block.get('block_k') is None:
+        raise ValueError('请提供散热块导热率')
+    k = positive(block['block_k'], '散热块导热率')
+    area = block.get('area_mm2')
+    if area is None:
+        area = sum(float(pad[3])*float(pad[4]) for pad in block['pads'])
+    return positive(height*1.e3/(k*positive(area, '散热块接触面积')), '散热块自身热阻')
 
 
 class Bordered:
@@ -50,6 +110,8 @@ def extend(net, d, Q, info):
         i = len(C)
         C.append(positive(cap, '热容'))
         if name:
+            if name in outputs:
+                raise ValueError(f'热节点名称重复：{name}')
             outputs[name] = i
         return i
 
@@ -118,14 +180,24 @@ def extend(net, d, Q, info):
     b = net.problem.board
     if dyn_blocks and not hasattr(net, 'mesh'):
         cell_area = net.cover * (net.dx * net.dy)
+    if dyn_blocks:
+        info['heatsink_paths'] = []
     for bi, (owner, blk) in enumerate(dyn_blocks):
-        bname = str(blk.get('name') or f'HS{bi + 1}')
+        bname = block_name(blk, bi)
         mass_kg = positive(blk.get('mass_g', 20.0), '散热块质量') * 1e-3
         cp = positive(blk.get('cp', 900.0), '散热块比热')
         bnode = node(mass_kg * cp, 'HS_' + bname)
-        block_nodes.append((bnode, blk))
+        # The heat capacity sits at the common base after the parallel TIM
+        # contacts. Add slab resistance once on its shared exit branch only.
+        slab = block_resistance(blk)
+        external = positive(blk.get('r_sink_K_W', 5. if mode == 'bare' else .2), '散热块外部热阻', allow_zero=True)
+        exit_r = positive(slab + external, '散热块与外部串联热阻')
+        info['heatsink_paths'].append(dict(name=bname, block_K_W=slab, external_K_W=external,
+                                          exit_K_W=exit_r, target=mode))
+        block_nodes.append((bnode, exit_r))
         if mode == 'ecu':
-            dynamic[owner] = (bnode, blk)
+            # ECU distributes this one total exit resistance over its wall tiles.
+            dynamic[owner] = (bnode, dict(blk, r_sink_K_W=exit_r))
             continue
         border += 1
         if hasattr(net, 'mesh'):
@@ -150,7 +222,7 @@ def extend(net, d, Q, info):
                     [x + a / 2, y + c / 2],
                     [x - a / 2, y + c / 2],
                 ]) * 0.001
-                cov = coverage_fraction(poly, net.nx, net.ny, net.dx, net.dy, samples=4) * net.active
+                cov = tim_fraction(poly, net) * net.active
                 g_pad = h_tim * cell_area * cov
                 offset = (l - 1) * net.ny * net.nx
                 hit = np.flatnonzero(g_pad.ravel())
@@ -158,8 +230,7 @@ def extend(net, d, Q, info):
                 for cell_idx in hit:
                     link(offset + int(cell_idx), bnode, float(g_pad.ravel()[cell_idx]))
         if mode == 'bare':
-            r_sink = positive(blk.get('r_sink_K_W', 5.0), '散热块到环境热阻')
-            g_sink = 1.0 / r_sink
+            g_sink = 1.0 / exit_r
             rows.append(bnode)
             cols.append(bnode)
             data.append(g_sink)
@@ -208,17 +279,24 @@ def extend(net, d, Q, info):
         inner_h_mm = inner[2] * 1000.0
         has_top_gap = env.get('topGap') is not None
         has_bot_gap = env.get('botGap') is not None
+        free_h = max(0.0, inner_h_mm - float(d['thick']))
         if has_top_gap or has_bot_gap:
-            top_gap_mm = positive(env.get('topGap', 0.0), '顶净空', True)
-            bot_gap_mm = positive(env.get('botGap', 0.0), '底净空', True)
+            top_gap_mm = positive(env['topGap'], '顶净空', True) if has_top_gap else 0.
+            bot_gap_mm = positive(env['botGap'], '底净空', True) if has_bot_gap else 0.
+            # A missing side has no explicit clearance, unlike an entered zero.
+            if not has_top_gap:
+                top_gap_mm = max(0., free_h - bot_gap_mm)
+            if not has_bot_gap:
+                bot_gap_mm = max(0., free_h - top_gap_mm)
             if top_gap_mm + d['thick'] + bot_gap_mm > inner_h_mm + 0.001:
                 raise ValueError(
                     f'壳体内部净高不足（{inner_h_mm:.2f} mm < 顶净空 {top_gap_mm:.2f} + 板厚 {d["thick"]:.2f} + 底净空 {bot_gap_mm:.2f} mm），请调整壳高、壁厚或净空'
                 )
         else:
-            free_h = max(0.0, inner_h_mm - float(d['thick']))
             top_gap_mm = free_h * 0.5
             bot_gap_mm = free_h * 0.5
+        if min(top_gap_mm, bot_gap_mm) <= 1.e-12:
+            raise ValueError('顶净空和底净空必须大于零。接触面请单独定义导热垫或接触热阻，不能用零净空空气层代替。')
 
         def area(v):
             return 2 * float(v @ np.roll(v, 1))
@@ -236,8 +314,12 @@ def extend(net, d, Q, info):
         # Confinement correction when top/bottom clearance is very tight (pure air conduction floor k_air/gap)
         h_in_base = get('inside')
         k_air = 0.026
-        h_in_top = max(h_in_base, k_air / max(top_gap_mm * 0.001, 2e-4)) if top_gap_mm > 0 and top_gap_mm < 2.5 else h_in_base
-        h_in_bot = max(h_in_base, k_air / max(bot_gap_mm * 0.001, 2e-4)) if bot_gap_mm > 0 and bot_gap_mm < 2.5 else h_in_base
+        # The crossover is k_air / h_in_base. Retain the 0.2 mm modelling floor.
+        def air_film(gap_mm):
+            return max(h_in_base, k_air / (max(gap_mm, .2) * .001))
+
+        h_in_top = air_film(top_gap_mm)
+        h_in_bot = air_film(bot_gap_mm)
         area_face = inner[0] * inner[1]
         area_side = max(0.0, area(inner) - 2.0 * area_face)
         g_air_wall = area_face * (h_in_top + h_in_bot) + area_side * h_in_base
@@ -266,8 +348,7 @@ def extend(net, d, Q, info):
             rows.append(target)
             cols.append(target)
             data.append(g.sum())
-        for bnode, blk in block_nodes:
-            r_to_shell = positive(blk.get('r_sink_K_W', 0.2), '散热块到壳体内壁热阻')
+        for bnode, r_to_shell in block_nodes:
             link(bnode, inside, 1.0 / r_to_shell)
         info['shell'] = dict(
             mode=mode,
@@ -292,10 +373,12 @@ def extend(net, d, Q, info):
         info['notes'].append(
             f'密闭{mode_lbl}（集中参数近似，顶净空 {top_gap_mm:.1f} / 底净空 {bot_gap_mm:.1f} mm，腔内空气 {air_vol_m3 * 1e6:.1f} cm³）。板面 h 接壳内空气，辐射与散热区接内壁，基座与外界同温。'
         )
-        if top_gap_mm < 2.5 or bot_gap_mm < 2.5:
+        if h_in_top > h_in_base or h_in_bot > h_in_base:
             info['notes'].append(
-                f'窄间隙提示：净空小于 2.5 mm 时已计入空气导热下限（顶 {h_in_top:.2f} / 底 {h_in_bot:.2f} W/(m²·K)）。'
+                f'壳内空气到内壁已计入空气导热下限（顶 {h_in_top:.2f} / 底 {h_in_bot:.2f} W/(m²·K)）。'
             )
+        if min(top_gap_mm, bot_gap_mm) < .2:
+            info['notes'].append('净空不足 0.2 mm 的面按 0.2 mm 空气层估算换热。实际接触请另设导热垫或接触热阻。')
 
     if dyn_blocks:
         info['notes'].append(f'已启用 {len(dyn_blocks)} 个动态散热块热容节点（C = m·cp），参与 0~2 s 瞬态吸热计算。')

@@ -13,7 +13,7 @@ import shapely
 from pcbthermal import fvm, memory, viawell
 from pcbthermal.model import Board, Dielectric, Via
 from .hybrid_fem import operators, sampling
-from .hybrid_mesh import build_mesh, triangulated
+from .hybrid_mesh import PLAN_NODE_BYTES, build_mesh, triangulated
 
 
 def _check_budget(size):
@@ -81,6 +81,12 @@ def copper_fill(mesh, op, copper, domain, *, check_islands=True):
     # Each interface is a mesh constraint, so the interior point classifies
     # the whole element. All planes, including bare resin, share the mesh.
     xy = op.mean @ mesh.xy
+    # CAD topology and island checks use the straight scaffolding. Material,
+    # films and sources below always integrate the physical element areas.
+    areas = op.areas
+    if mesh.curves is not None:
+        from .hybrid_bores import chord_areas
+        areas = chord_areas(mesh, areas)
     fill = np.empty((len(copper), len(xy)), bool)
     centers = edges = None
     for k, shape in enumerate(copper):
@@ -93,10 +99,10 @@ def copper_fill(mesh, op, copper, domain, *, check_islands=True):
             if centers is None:
                 centers = shapely.STRtree(shapely.points(xy))
                 edges = _shared_edges(mesh)
-            fill[k] = _island_fill(parts, op.areas, centers, edges, k)
+            fill[k] = _island_fill(parts, areas, centers, edges, k)
         else:
             fill[k] = shapely.contains_xy(shape, *xy.T)
-        if abs(op.areas[fill[k]].sum() - region.area) > 2.e-8*region.length + 1.e-14:
+        if abs(areas[fill[k]].sum() - region.area) > 2.e-8*region.length + 1.e-14:
             raise ValueError('Mixed mesh does not resolve copper area')
     return fill
 
@@ -185,19 +191,68 @@ def _cut_values(domain, mesh, layers, ambient, cut_C, cut=None):
     return values
 
 
-def _via_links(board, mesh, copper, vias, walls=None, monitor=None):
+def _via_trace_and_storage(board, mesh, vias, area, radius, circle, capacity):
+    """Interpolate the FE rim and lump each complete wall once, including antipads."""
+    curves = mesh.curves
+    if curves is not None:
+        from scipy.spatial import cKDTree
+        # A finer rim can have many more edges than the angular contact
+        # samples. Integrate the linear boundary basis on every circular arc.
+        dist, owner = cKDTree(vias[:, :2]).query(curves.center)
+        keep = dist <= 1.e-8
+        if curves.foil is not None:
+            keep &= ~curves.foil
+        owner, length = owner[keep], curves.length[keep]
+        if np.any(np.abs(curves.radius[keep]-.5*vias[owner, 2]) > 1.e-8):
+            raise ValueError('曲边孔壁与钻孔直径不符')
+        perimeter = np.bincount(owner, length, minlength=len(vias))
+        half = .5 * area[owner] * length / perimeter[owner]
+        cell, side = curves.cell[keep], curves.side[keep]
+        a = mesh.tri[cell, side]
+        b = mesh.tri[cell, (side+1) % 3]
+        curved = perimeter > 0.
+        area = np.where(curved, 0., area)
+        radius[curved] = .5*vias[curved, 2:]
+    rim = vias[:, None, :2] + radius[:, :, None] * circle
+    trace = sampling(mesh, rim.reshape(-1, 2))
+    # A legacy polygonal rim uses the same trace as its conductance. Each
+    # trace row sums to one, irrespective of pitch and of copper coverage.
+    n = viawell.RIM_SAMPLES
+    section = trace.T @ np.repeat(area/n, n)
+    if curves is not None:
+        np.add.at(section, a, half)
+        np.add.at(section, b, half)
+        # Only the CAD contact test needs the outward tolerance. Conductance
+        # and capacity stay on the actual circular boundary.
+        rim[curved] += 1.e-9*circle
+    # The entire drill has already been cut out. Restore just the annulus
+    # through the physical stack, not the fitted axial resistance length.
+    m = board.materials
+    slab = board.slab_thicknesses()
+    section *= m.rho_copper*m.cp_copper
+    ids = np.flatnonzero(section)
+    for row, height in zip(capacity, slab):
+        row[ids] += section[ids]*height
+    return rim.reshape(-1, 2), trace, float(section.sum()*slab.sum())
+
+
+def _via_links(board, mesh, domain, copper, vias, capacity, walls=None, monitor=None, passive_vias=()):
     """Parallel angular strips of a plated barrel, through contacting foils.
 
     Each strip skips antipads and conducts in series across the intervening
     gaps. The two endpoints use the same FE trace, so the heat leaving one
     plane equals the heat entering the other, even on a coarse hole rim.
     """
-    vias = np.asarray(vias, dtype=float)
+    active = len(vias)
+    vias = np.asarray([*vias, *passive_vias], dtype=float)
     if (vias.ndim != 2 or vias.shape[1] != 3 or not np.isfinite(vias).all()
             or np.any(vias[:, 2]*1.e-3 <= 2*board.via_plating)):
         raise ValueError('Expected via x, y, drill in mm, drill larger than twice the plating')
     if len(np.unique(vias[:, :2], axis=0)) != len(vias):
         raise ValueError('Repeated via centre')
+    uncut = np.flatnonzero(shapely.intersects_xy(domain, *vias[:, :2].T))
+    if len(uncut):
+        raise ValueError(f'Via {uncut[0]} has no drill cut in the thermal domain')
     n = viawell.RIM_SAMPLES
     angle = (np.arange(n) + .5) * (2*np.pi/n)
     # Trace just outside the drill to classify coincident copper boundaries.
@@ -216,11 +271,15 @@ def _via_links(board, mesh, copper, vias, walls=None, monitor=None):
                 r, sides = walls[centers[indices[0]]]
                 half = np.pi/sides
                 radius[i] = r*np.cos(half)/np.cos(angle % (2*half)-half) + 1.e-8
-    rim = (vias[:, None, :2] + radius[:, :, None] * circle).reshape(-1, 2)
-    trace = sampling(mesh, rim)
     k = board.materials.k_copper
-    area = [Via(*(v*1.e-3)).copper_area(board.via_plating) for v in vias]
-    kA = k * np.repeat(area, n) / n
+    area = np.array([Via(*(v*1.e-3)).copper_area(board.via_plating) for v in vias])
+    rim, trace, storage = _via_trace_and_storage(board, mesh, vias, area, radius, circle, capacity)
+    if not active:
+        return None, storage
+    # Preserve the active-via order used by the DC model and flow audit.
+    if len(passive_vias):
+        rim, trace = rim[:active*n], trace[:active*n]
+    kA = k * np.repeat(area[:active], n) / n
     depth = np.r_[0., np.cumsum(viawell.barrel_length(board, board.gap_thicknesses()))]
     last = np.full(len(rim), -1)
     connected = np.zeros(len(rim), dtype=bool)
@@ -242,7 +301,7 @@ def _via_links(board, mesh, copper, vias, walls=None, monitor=None):
     if len(missing):
         raise ValueError(f'Via {missing[0]} has no resolved copper-to-copper rim contact')
     B = sp.vstack(links, format='csr')
-    return B.T @ B
+    return B.T @ B, storage
 
 
 def _slot_links(board, rims, capacity, vertical):
@@ -390,6 +449,10 @@ class HeatNetwork:
         if self.integration_mesh is not self.mesh:
             return 0
         macro, prolong = (reducer or macro_mesh)(self.mesh, self.fill, threshold, gradient)
+        return self.apply_controls(macro, prolong)
+
+    def apply_controls(self, macro, prolong):
+        """Apply the geometry-only constraint map to the assembled equations."""
         if prolong is None:
             return 0
         original = self.mesh
@@ -515,7 +578,9 @@ class HeatNetwork:
 def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient_C,
                origin=None, cut_C='ambient', vias=(), plating_um=25., triangulate=False, thickness_mm=None,
                levels=None, walls=None, board_template=None, layer_k=None, contacts=(), interfaces=(), backend=None,
-               full_board=False, detail=None, monitor_vias=False, slot_rims=()):
+               full_board=False, detail=None, monitor_vias=False, slot_rims=(), h_bottom=None,
+               plan_controls=None, passive_vias=(), curved_rims=None, foil_arcs=None,
+               grade_junctions=False, material_patch=None):
     """Build a thermal patch from the board region and one copper geometry per layer.
 
     Supply L foil thicknesses and L-1 dielectric gaps. Use thickness_mm
@@ -524,8 +589,9 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
     constant Celsius value or cut_C(layer_index, xy_mm) for a mapped cut.
     A callback can leave individual nodes insulated by returning NaN.
     Optional vias are (x_mm, y_mm, drill_mm) rows. Subtract drilled holes
-    from domain to exclude their area from the laminate and films. Via
-    links conduct through the plating without added barrel heat capacity.
+    from domain to exclude their area from the laminate and films. The
+    barrel adds copper storage on every slab. passive_vias are complete
+    plated holes with fewer than two contacting foils, for storage only.
     slot_rims pairs each PlatedSlot with its matching opening ring in mm.
     Each slot liner adds tangential and axial conduction plus copper storage.
     With board_template, physical board sides inherit the board's edge
@@ -539,12 +605,22 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
             or not np.isfinite(np.r_[foil, gap, h, ambient_C, plating_um]).all()
             or np.any(foil <= 0) or np.any(gap <= 0) or h < 0 or plating_um <= 0):
         raise ValueError('Invalid thermal stack or boundary conditions')
+    allowance = (memory.FEM_DIRECT_BYTES*memory.FEM_TRANSIENT_FACTOR_DIRECT
+                 if backend is None else PLAN_NODE_BYTES)
     mesh = build_mesh(domain, pitch, interfaces=(*copper, *interfaces), origin=origin,
-                      levels=levels, detail=detail)
+                      levels=levels, detail=detail, fan_node_bytes=layers*allowance,
+                      curved_rims=curved_rims, grade_junctions=grade_junctions,
+                      material_patch=material_patch)
+    if curved_rims:
+        from .hybrid_bores import attach_bores
+        mesh = attach_bores(mesh, curved_rims)
+    if foil_arcs is not None:
+        from .foil_arcs import attach
+        mesh = attach(mesh, foil_arcs)
     if backend is None:
         _check_budget(layers * len(mesh.xy))
     else:
-        backend.check_assembly(layers * len(mesh.xy))
+        backend.check_assembly(layers * len(mesh.xy), layered=full_board and plan_controls is None)
     if triangulate:
         mesh = triangulated(mesh)
     op = operators(mesh)
@@ -554,10 +630,12 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         thickness = float(thickness_mm)*1e-3
         if not np.isfinite(thickness) or thickness < foil[0]:
             raise ValueError('Single-sided board thinner than copper')
+    if h_bottom is not None and (not np.isfinite(h_bottom) or h_bottom < 0):
+        raise ValueError('Invalid bottom surface coefficient')
     board = Board(width=width, height=height, thickness=thickness,
                   layers=layers, copper_thickness=foil.tolist(),
                   dielectrics=[Dielectric(t) for t in gap] or None, via_plating=plating_um*1.e-6,
-                  h_top=h, h_bottom=h, h_side=None, ambient=ambient_C)
+                  h_top=h, h_bottom=h if h_bottom is None else h_bottom, h_side=None, ambient=ambient_C)
     if board_template is not None:
         # Inherit the solved stack, material and surface coefficients. Never
         # modify the global board or re-import its outlines for a local slab.
@@ -568,7 +646,17 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         board.h_top, board.h_bottom = board_template.h_top, board_template.h_bottom
         board.h_side = board_template.h_side
     fill = copper_fill(mesh, op, copper, domain, check_islands=board_template is not None)
-    metal = foil[:, None]*fill
+    # Material integration uses all vertices. The solver allocates vectors on
+    # the independent controls only. Count them before building any stiffness.
+    if plan_controls is not None:
+        controls, prolong = plan_controls(mesh, fill)
+        if backend is not None:
+            backend.check_layer_nodes(layers * len(controls.xy))
+    thermal_fill, joint, audit = fill, None, {}
+    if material_patch is not None:
+        from .shared_material import integrate, through
+        thermal_fill, joint, audit = integrate(mesh, op, fill, material_patch)
+    metal = foil[:, None]*thermal_fill
     resin = board.slab_thicknesses()[:, None] - metal
     kxy, rho_cp = board.layer_laminate()
     mat = board.materials
@@ -586,15 +674,17 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
     face_g = np.empty((2, C.shape[1]))
     pad_g = np.zeros_like(face_g)
     side_g = np.broadcast_to(0., C.shape)
+    # Retain only numeric areas for variable films. No geometric intersection
+    # is needed during the nonlinear iteration, even under a partial TIM.
+    open_area = np.tile(area, (2, 1)) if contacts else None
     if contacts:
         from .hybrid_mesh import element_geometry
         elements = element_geometry(mesh)
         tree = shapely.STRtree(elements)
     for face in (0, -1):
-        film = board.face_film_h(board.h_top if face == 0 else board.h_bottom, face, fill[face])
+        film = board.face_film_h(board.h_top if face == 0 else board.h_bottom, face, thermal_fill[face])
         if layers == 1 and face == -1:
             film = film / (1 + film*(thickness-foil[0])/mat.k_fr4_through)
-        surface = area*film
         pad = np.zeros_like(area) if contacts else None
         for layer, footprint, coefficient, deduct in contacts:
             if (0 if layer == 0 else -1) != face:
@@ -605,16 +695,21 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
             contact = shapely.area(shapely.intersection(elements[ids], footprint))*1.e-6
             pad[ids] += coefficient*contact
             if deduct:
-                surface[ids] -= contact*np.broadcast_to(film, area.shape)[ids]
+                open_area[face, ids] -= contact
+        if contacts:
+            np.maximum(open_area[face], 0., out=open_area[face])
+        surface = (open_area[face] if contacts else area)*film
         face_g[face] = op.mean.T @ surface
         if pad is not None:
             pad_g[face] = op.mean.T @ pad
         g[face] += face_g[face] + pad_g[face]
 
+    if contacts:
+        del tree, elements
     cut = None
     if board_template is not None:
         if full_board:
-            cut, length = _full_board_edges(mesh, vias)
+            cut, length = _full_board_edges(mesh, [*vias, *passive_vias])
         else:
             cut, length = _board_edges(domain, mesh, board_template)
         if board.h_side:
@@ -628,6 +723,8 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         bare = (foil[:, None]-metal)/2
         kz = board.gap_properties()[0]
         conductance = area*kz[:, None]/(gap[:, None] + bare[:-1] + bare[1:])
+        if joint is not None:
+            through(conductance, area, thermal_fill, joint, kz, gap, foil)
         vertical = (op.mean.T @ conductance.T).T
     rims = ()
     if slot_rims:
@@ -642,12 +739,20 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         K += sp.diags([-vertical.ravel(), -vertical.ravel()], [-n, n])
     K += sp.diags(diagonal.ravel())
     monitor = [] if monitor_vias else None
-    if len(vias):
-        K += _via_links(board, mesh, copper, vias, walls, monitor)
+    via_capacity = 0.
+    if len(vias) or len(passive_vias):
+        links, via_capacity = _via_links(board, mesh, domain, copper, vias, C, walls, monitor, passive_vias)
+        if links is not None:
+            K += links
     fixed = _cut_values(domain, mesh, layers, ambient_C, cut_C, cut)
     heat = HeatNetwork(board, mesh, op, fill, K, C, g, fixed)
+    heat.thermal_fill, heat.material_audit = thermal_fill, audit
     heat.face_g, heat.pad_g, heat.side_g = face_g, pad_g, side_g
+    heat.open_area = open_area
     heat.barrel_strips = monitor or []
+    heat.via_capacity_J_K = via_capacity
     heat.slot_edges = rims
     heat.backend = backend
+    if plan_controls is not None:
+        heat.apply_controls(controls, prolong)
     return heat

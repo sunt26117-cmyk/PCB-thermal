@@ -257,7 +257,9 @@ def macro_primitive(code, args, file=""):
         d, cx, cy, rot = args[1], args[2], args[3], args[4]
         a = math.radians(rot)                                        # the rotation is about the macro origin, so the centre turns too
         cx, cy = cx * math.cos(a) - cy * math.sin(a), cx * math.sin(a) + cy * math.cos(a)
-        return {"exposure": exp, "radius": math.hypot(cx, cy) + d / 2, "inside": lambda u, v: (u - cx) ** 2 + (v - cy) ** 2 <= (d / 2) ** 2}
+        return {"exposure": exp, "radius": math.hypot(cx, cy) + d / 2,
+                "vector": ("disk", cx, cy, d/2),
+                "inside": lambda u, v: (u - cx) ** 2 + (v - cy) ** 2 <= (d / 2) ** 2}
     if code in (20, 21, 22):
         if code == 20:                                               # vector line: exposure, width, x1, y1, x2, y2, rotation
             w, x1, y1, x2, y2, rot = args[1], args[2], args[3], args[4], args[5], args[6]
@@ -276,7 +278,8 @@ def macro_primitive(code, args, file=""):
             """!@brief Oriented rectangle test. @param u X. @param v Y. @return Boolean array."""
             p, q = rotate_points(u - gx, v - gy, math.degrees(tilt) + rot)
             return (np.abs(p) <= half_w) & (np.abs(q) <= half_h)
-        return {"exposure": exp, "radius": math.hypot(gx, gy) + math.hypot(half_w, half_h), "inside": inside}
+        return {"exposure": exp, "radius": math.hypot(gx, gy) + math.hypot(half_w, half_h),
+                "vector": ("box", gx, gy, half_w, half_h, math.degrees(tilt) + rot), "inside": inside}
     if code == 4:                                                    # outline: exposure, n, x0, y0, x1, y1, ..., xn, yn, rotation
         n = int(args[1])
         # The specification: n >= 3 subsequent vertices, at most 5000; every coordinate must be written (a missing one is not a zero, the file is broken)
@@ -285,14 +288,16 @@ def macro_primitive(code, args, file=""):
         args = args + [0.0]                                          # the rotation may be left out
         pts = [(args[2 + 2 * i], args[3 + 2 * i]) for i in range(n + 1)]
         rot = args[2 + 2 * (n + 1)]
-        return {"exposure": exp, "radius": max(math.hypot(x, y) for x, y in pts), "inside": lambda u, v: in_polygon(*rotate_points(u, v, rot), pts)}
+        return {"exposure": exp, "radius": max(math.hypot(x, y) for x, y in pts),
+                "vector": ("outline", pts, rot), "inside": lambda u, v: in_polygon(*rotate_points(u, v, rot), pts)}
     if code == 5:                                                    # polygon: exposure, vertices, cx, cy, diameter, rotation
         n, cx, cy, d, rot = int(args[1]), args[2], args[3], args[4], args[5]
         if args[1] != n or not 3 <= n <= 12:                         # 3 to 12 vertices (a zero would divide by zero when drawn)
             raise GerberError(f"{where}aperture macro polygon with {args[1]:g} vertices (3 to 12)")
         a = math.radians(rot)
         cx, cy = cx * math.cos(a) - cy * math.sin(a), cx * math.sin(a) + cy * math.cos(a)
-        return {"exposure": exp, "radius": math.hypot(cx, cy) + d / 2, "inside": lambda u, v: regular_polygon(u - cx, v - cy, d / 2, n, rot)}
+        return {"exposure": exp, "radius": math.hypot(cx, cy) + d / 2,
+                "vector": ("regular", cx, cy, d/2, n, rot), "inside": lambda u, v: regular_polygon(u - cx, v - cy, d / 2, n, rot)}
     if code == 7:                                                    # thermal: cx, cy, outer diameter, inner diameter, gap, rotation
         cx, cy, od, idia, gap, rot = args[0], args[1], args[2], args[3], args[4], args[5]
         a = math.radians(rot)
@@ -303,7 +308,8 @@ def macro_primitive(code, args, file=""):
             p, q = rotate_points(u - cx, v - cy, rot)
             rho2 = p * p + q * q
             return (rho2 <= (od / 2) ** 2) & (rho2 >= (idia / 2) ** 2) & (np.abs(p) >= gap / 2) & (np.abs(q) >= gap / 2)
-        return {"exposure": True, "radius": math.hypot(cx, cy) + od / 2, "inside": inside_thermal}
+        return {"exposure": True, "radius": math.hypot(cx, cy) + od / 2,
+                "vector": ("thermal", cx, cy, od/2, idia/2, gap/2, rot), "inside": inside_thermal}
     raise UnsupportedFeatureError(file, f"aperture macro primitive {code}" + (" (moire)" if code == 6 else ""))
 
 
