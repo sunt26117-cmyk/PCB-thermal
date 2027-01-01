@@ -357,6 +357,12 @@ test('pure regular GPU is explicit and scoped, with truthful final diagnostics',
     assert.deepEqual(pureRegularGpuRequest(p,null,true),{});
   assert.deepEqual(pureRegularGpuRequest(selected,{enabled:true},true),{});
   assert.deepEqual(pureRegularGpuRequest(selected,null,false),{});
+  const smart={...selected,submodel:{enabled:true,smart_mesh:true}};
+  assert.deepEqual(pureRegularGpuRequest({...smart,hybrid_primary:false},null,true),{pure_thermal_backend:'cudss_tree'});
+  assert.deepEqual(pureRegularGpuRequest({...smart,hybrid_primary:true},null,true),{});
+  const tree=automaticHybridSummary({data:{pure_thermal_backend:{mesh:'quadtree',eligible:true,
+    tree_backend:{actual:'cpu',fallback:'outside_validated_size_range'}}}});
+  assert.match(tree.text,/四叉树.*实际 CPU.*超出已验证矩阵规模/);
   const card=automaticHybridSummary({data:{pure_thermal_backend:{eligible:true,requested:'cudss',
     backend:{thermal:{actual:'cudss',fallbacks:[]}}}}});
   assert.match(card.text,/实际 GPU.*cuDSS/);

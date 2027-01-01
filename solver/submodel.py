@@ -2745,6 +2745,9 @@ def _run_submodel_ui_pure(d, sub_cfg):
     others = raw.pop('_additional_windows', [])
     problem = raw['_global_ctx']['prob']
     main = _pack_window(d, raw)
+    if d.get('pure_thermal_backend') == 'cudss_tree':
+        main['pure_thermal_backend'] = dict(requested='cudss', mesh='quadtree', eligible=False,
+                                           reason='local_window_owns_solver')
     if choice is not None:
         main['window_decision'] = choice
         if choice.get('pause_unavailable'):

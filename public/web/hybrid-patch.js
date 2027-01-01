@@ -15,8 +15,12 @@ const bounds = prefix => '<div class="hp-bounds">' + coords.map(k =>
 
 export function pureRegularGpuRequest(project, electrical, native) {
   if (!native || electrical || project.electrical?.enabled || project.ecu?.enabled ||
-      project.submodel?.enabled || project.pure_thermal_backend !== 'cudss') return {};
+      project.pure_thermal_backend !== 'cudss') return {};
   // The native engine performs the authoritative physics / runtime gate.
+  if (project.submodel?.enabled) {
+    return project.submodel.smart_mesh === true && project.hybrid_primary === false
+      ? { pure_thermal_backend: 'cudss_tree' } : {};
+  }
   return { pure_thermal_backend: 'cudss' };
 }
 
@@ -48,19 +52,26 @@ export function automaticHybridSummary(result, action, standaloneData) {
   const {route, backend, detail} = smartMeshDiagnostics(data, action);
   const pureGpu = data?.pure_thermal_backend;
   if (pureGpu) {
-    const actual = pureGpu.backend?.thermal?.actual;
-    const labels = {cudss:'GPU · cuDSS', pardiso:'CPU · Pardiso', superlu:'CPU · SuperLU',
+    const tree = pureGpu.tree_backend;
+    const actual = tree?.actual || pureGpu.backend?.thermal?.actual;
+    const labels = {gpu:'GPU · cuDSS',mixed:'GPU + CPU · cuDSS',cpu:'CPU',
+      cudss:'GPU · cuDSS', pardiso:'CPU · Pardiso', superlu:'CPU · SuperLU',
       pyamg:'CPU · PyAMG', amgcl:'CPU · AMGCL', cg:'CPU · CG'};
     const reasons = {not_pure_thermal:'并非纯热', not_regular_grid:'非普通规则网格',
       observer_owns_solver:'局部模型/观察器控制求解', unsupported_thermal_mode:'当前工况未支持',
       variable_thermal_operator:'温度相关或动态系数', extended_or_bordered_thermal_model:'外壳/器件/降阶扩展',
-      bordered_matrix:'边界扩展矩阵'};
-    const fails = pureGpu.backend?.thermal?.fallbacks || [];
+      bordered_matrix:'边界扩展矩阵',not_legacy_tree:'未采用旧整板四叉树',
+      tree_no_deferred_flux:'当前四叉树无通用延迟通量入口',local_window_owns_solver:'局部细窗未支持 GPU'};
+    const fails = tree?.fallback ? [tree.fallback] : pureGpu.backend?.thermal?.fallbacks || [];
     const cause = fails.map(s => /residual|残差/i.test(s) ? '残差检查'
       : /vram|显存|headroom/i.test(s) ? '显存预算'
       : /内存|host.*budget/i.test(s) ? '主机内存预算'
-      : /runtime|dll|native Windows|disabled/i.test(s) ? 'GPU运行库或设备不可用' : '其他后端拒绝');
-    const text = ['普通纯热 · 请求 cuDSS', actual ? '实际 ' + (labels[actual] || 'CPU') : '未执行 GPU 求解',
+      : /outside_validated_size_range/i.test(s) ? '超出已验证矩阵规模'
+      : /runtime|dll|native[_ ]Windows|disabled|no visible/i.test(s) ? 'GPU运行库或设备不可用' : s);
+    const meshLabel = pureGpu.mesh === 'quadtree' ? '四叉树纯热'
+      : pureGpu.requested_mesh === 'quadtree' ? '整板规则细格（网格选择）' : '普通纯热';
+    const text = [meshLabel + ' · 请求 cuDSS',
+      actual ? '实际 ' + (labels[actual] || 'CPU') : '未执行 GPU 求解',
       pureGpu.reason && '未尝试：' + (reasons[pureGpu.reason] || '当前模型不支持'),
       cause.length && '回退：' + [...new Set(cause)].join(' / ')].filter(Boolean).join(' · ');
     return { windows: [], text };

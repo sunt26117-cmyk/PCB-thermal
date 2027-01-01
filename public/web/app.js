@@ -1132,10 +1132,10 @@ function setupHybridPatch() {
     $('stepPcbFineMm').value = String(project.submodel?.fine_cell_mm ?? .5);
     $('stepPcbFineLabel').textContent = primary ? 'PCB 回退细格' : 'PCB 目标细格';
     $('pureMeshReview').hidden = !pure || selected !== 'smart';
-    $('pureRegularGpuControl').hidden = !pure || step || selected !== 'board';
+    $('pureRegularGpuControl').hidden = !pure || step || (selected !== 'board' && !(selected === 'smart' && !primary));
     $('selPureRegularGpu').value = project.pure_thermal_backend || '';
     $('pureRegularGpuHint').textContent = window.__SOLVER_CAPS__?.cudss === true
-      ? '仅显式请求裸板固定系数普通网格稳态/脉冲；其他情况记录原因后使用 CPU。'
+      ? '仅显式请求裸板固定系数整板稳态/脉冲；其他情况记录原因后使用 CPU。旧四叉树限已验证矩阵规模。'
       : '当前未检测到 cuDSS 运行库；若请求 GPU，仍保留 CPU 回退及原因。';
 
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
