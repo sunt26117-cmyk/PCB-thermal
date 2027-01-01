@@ -2,23 +2,64 @@
 
 [最新工程清单](solver-current-status.md) · [算法与架构](solver-algorithms.md) · [模块索引与验收记录](desktop-index.md)
 
-## 后续源码 · 第三期载流反推降阶
+## 当前源码 · 三期桌面热降阶
 
-已接入[载流反推降阶、全阶上下界复核与 PCB2 对照](ampacity-rom.md)。与第二期共用桌面电热降阶开关和热基底。默认关闭。每次搜索仍重做背景试算、重算电阻与功耗，全阶复核通过才给出允许电流。历史 Windows 包不含三期改动。
+从 `main` 接手。三期代码基于 `bd6915e`，最后一笔求解器提交为 [146cff8](https://github.com/sunt26117-cmyk/PCB-thermal/commit/146cff870c88930703413322eea58a8fddaded83)。**旧版 Windows 完整包 `c9194b5` 不含这三期改动**。新版本已做 Linux 桌面源码验证，Windows 原生验收和完整包交付仍待确认。浏览器单文件版本未更新。
 
-## 后续源码 · 第二期电热耦合降阶
+| 已完成 | 入口和源码 | 复用与保护 |
+| --- | --- | --- |
+| [一期 · 纯热](thermal-rom.md) [30e599c](https://github.com/sunt26117-cmyk/PCB-thermal/commit/30e599ce7c65e28edd7e740af29205d278869dba) | 热分析 → 高级求解与云图采样 → 复用线性热降阶模型。见 `solver/thermal_rom.py`、`thermal_krylov.py`、`thermal_rom_cache.py` | 固定热网络改功率可复用。新增独立注热分布时只训练新增方向及交叉项。变更材料、热容或网格后重新匹配。 |
+| [二期 · 电热耦合](coupled-rom.md) [e833770](https://github.com/sunt26117-cmyk/PCB-thermal/commit/e833770ffcb836dc176939b76caf4dec9fac41cd) | 电热耦合 → 复用电热降阶模型（实验）。见 `solver/coupled_rom.py`、`coupled_basis.py` | 保留电阻、分流、焦耳热和功耗查表迭代。热方程按原矩阵校验，残差过大补算全阶，临近限值整程复核。 |
+| [三期 · 载流反推](ampacity-rom.md) [146cff8](https://github.com/sunt26117-cmyk/PCB-thermal/commit/146cff870c88930703413322eea58a8fddaded83) | 载流反推 → 复用电热降阶模型（实验）。见 `solver/ampacity_rom.py`、`electrical/ampacity.py`、`electrical/ampacity_proposal.py` | 中间试算可用降阶。每次从环境温度起算。必须全阶确认下界通过、上界超限且区间满足电流容差，才发布允许电流。 |
 
-已接入[固定热网络电热降阶与全阶复核](coupled-rom.md)，默认关闭。电阻和器件功耗仍随温度迭代。下方历史安装包不含本次更新。
+开关默认关闭。纯热用 `thermal_rom.enabled`，电热与反推共用 `electrical.thermal_rom.enabled`。二、三期支持 CPU 固定热网络的整板规则网格和整板混合网格。铜电阻率可随温度变化，开启温变铜**热导率**、自动自然对流、温变辐射、ECU 或 GPU 时沿用全阶。工程保存选项，模型缓存在本机。电热不复用旧温度或电流分布。查诊断时，普通耦合看 `thermal_rom`，反推看 `electrical.ampacity.thermal_rom` 及逐次 `method`。
 
-## 后续源码 · 第一期纯热降阶
+### PCB2 实测摘要
 
-桌面端新增[线性热降阶、增量端口及缓存](thermal-rom.md)。默认关闭。查看求解诊断区分新建、复用、扩展和回退。纯热模型和电热模型分别训练。本项未打入下方历史版本。
+真实 Gerber 几何，负载和边界用基准假设。PCB2 板图、工程和缓存未放入仓库。各行与本行同一网格的全阶结果比较。耗时为 Linux 共享主机单次墙钟，详见上表三份报告。首算和复算条件各不相同，不能据此承诺特定电脑的加速比。
 
-## 当前交付 · Windows x64 完整版 `c9194b5`
+| 工况 | 全阶 → 首次降阶 → 复算（秒） | 复算加速 | 主要检查 |
+| --- | --- | --- | --- |
+| 纯热混合网格，六热源 | 108.02 → 93.69 → 3.73 | 双方均复用网格时另测 16.84× | 双方复用网格时 90.60 → 5.38 秒，最差帧温升误差 0.114% |
+| 电热混合网格，8 A、2 s | 471.94 → 514.38 → 224.25 | 2.10× | 新进程从磁盘复算，最差帧误差 0.005224%，自动步数 160 → 158 |
+| 规则稳态反推 | 34.23 → 21.63 → 10.64 | 3.22× | 允许电流下界 20.229 → 20.222 A |
+| 混合稳态反推 | 184.93 → 235.90 → 139.85 | 1.32× | 下界 21.096 → 21.065 A，首算慢 27.6% |
+| 规则脉冲反推，2 s | 649.22 → 308.63 → 165.51 | 3.92× | 下界 11.500 → 11.484 A，试算 8 → 4 次，每次仍为 97 个子步 |
+
+第三期同电流中间试算的峰值温升最大相对误差约 0.000104%，允许电流偏差最高约 0.15%。**1% 是同网格数值对照目标**。两套稳态全阶网格自身的下界相差约 0.87 A，尚需验证网格收敛。150°C 和 30 mV 分别用于温限及脉冲压降测试，不能直接用作 PCB2 实际产品额定值。
+
+### 下一位开发者按此顺序接手
+
+- [ ] **P0 复测混合稳态反推首算。** 先读[分阶段计时](ampacity-rom.md#混合稳态反推首算耗时拆分)。增加的 50.97 秒中约 43.68 秒出现在首次热试算前。CPU 争用、几何准备及缓存差异各占多少仍未分离。独占同一台机器，固定线程和求解后端，分别测试新进程空缓存、同进程复用和重启读磁盘。每组至少三次，报告中位数和范围，先找出耗时阶段再决定改动。
+- [ ] **P0 复核真板精度。** 保持端口、热源面积、铜厚、散热及时间步设置一致，至少两档网格复算 Q2、Q6 和六个测点。分别报告网格偏差和降阶偏差。补测混合网格改电流 8 → 6 A、混合网格 2 s 载流反推。当前真板混合反推仅覆盖稳态。器件固定负载的功耗温度表不会自动按电流缩放。
+- [ ] **P0 Windows 验收与打包。** 核对实际提交的 Actions 结果，再单独运行三期专项脚本。验证开关、缓存重启、复核失败不展示允许值、工程重开与 CSV。需要交付时从已验证源码手动触发 [Windows 完整版](../.github/workflows/windows-full.yml)，记录提交、产物链接及 SHA-256。EXE 仅放构建产物。
+- [ ] **P1 回归及性能。** 将不依赖私有板图的三期专项纳入持续集成。重复脉冲优先分析电网络更新成本，保留实际电阻率、功率守恒、残差保护、时间步控制和全阶上下界复核。
+
+### 复现入口
+
+在仓库根目录、已安装桌面依赖的环境中运行。下面三组数值测试不需要 PCB2。真板测试需自行指定本地 ZIP，输出放在仓库外。完整命令和适用条件见各期报告。
+
+```bash
+python -B solver/verify_thermal_krylov.py
+python -B solver/verify_thermal_rom_cache.py
+python -B solver/verify_thermal_rom.py
+python -B solver/verify_thermal_rom_mesh.py
+python -B solver/verify_coupled_basis.py
+python -B solver/verify_coupled_rom.py
+python -B solver/verify_ampacity_proposal.py
+python -B solver/verify_ampacity_rom.py
+npm run test:web
+```
+
+第三期已通过 `compileall`、11 组 Python 回归、前端构建和 306 项 Web 测试。界面烟测检查了实际请求和模拟返回。真板精度和速度取自生产求解器。
+
+---
+
+## 历史交付 · Windows x64 完整版 `c9194b5`
 
 | 查什么 | 入口 |
 | --- | --- |
-| 对应源码 | [c9194b5](https://github.com/sunt26117-cmyk/PCB-thermal/tree/c9194b5f2911bc8791e1bee5d32f41e7c4b7f920)，含[三个 P0](https://github.com/sunt26117-cmyk/PCB-thermal/commit/b16a84711cbebd42d35391fffab78c3e1c1d6293) 与 [PARDISO 验解入口修复](https://github.com/sunt26117-cmyk/PCB-thermal/commit/c9194b5f2911bc8791e1bee5d32f41e7c4b7f920)。上一版对照为 `fb76418`。随后只更新交接文档。 |
+| 对应源码 | [c9194b5](https://github.com/sunt26117-cmyk/PCB-thermal/tree/c9194b5f2911bc8791e1bee5d32f41e7c4b7f920)，含[三个 P0](https://github.com/sunt26117-cmyk/PCB-thermal/commit/b16a84711cbebd42d35391fffab78c3e1c1d6293) 与 [PARDISO 验解入口修复](https://github.com/sunt26117-cmyk/PCB-thermal/commit/c9194b5f2911bc8791e1bee5d32f41e7c4b7f920)。上一版对照为 `fb76418`。此包早于三期降阶代码。 |
 | 成品 | [下载 windows-x64-full](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071569826/artifacts/18374945987) · [GitHub Actions 记录](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071569826) · [启动与依赖](win64l-start.txt) |
 | 成品校验 | `release/BLDC_PCB_Thermal_v1.0.exe`，940,862,577 字节，SHA-256 为 `3383fcf3b5fc6a277952b59a25549f73187cfe3f9c3236500d3aaacd73f91887` |
 | 原生验收 | [桌面与求解器](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071568817) · [多核 CPU](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071600793) · [通用回归和 V25](https://github.com/sunt26117-cmyk/PCB-thermal/actions/runs/53071568802) |
@@ -47,7 +88,7 @@ PCB2 的 8 A、六颗 MOS 各 1 W、环境 25 °C 均为验证假设。持续稳
 
 单独的 10 万节点自检中，MKL 直接法 1 / 2 线程中位耗时为 0.5004 / 0.4621 s。普通迭代测试受物理核上限影响回退到 AMG。另一个大脉冲自检确认 AMGCL 确实调动 2 线程，该例耗时 2.62 s，单线程 SciPy Jacobi-CG 为 1.46 s。两项使用的求解器不同，不能承诺多线程在每个场景都加速。
 
-### 下一个开发者从哪里开始
+### c9194b5 当时的后续计划（历史）
 
 1. **优先核对精度**。在实际工程检验 Q6、Q2 的铜面注热、层和探针面积权重。保持电极、负载和边界一致，至少两档网格对照热点和六条测温曲线，分开报告网格误差与算法误差。
 2. **再量 Windows 性能**。用新的输出目录运行 `py scripts/benchmark_mkl_threads.py --exe <EXE> --board <PCB2.zip> --out pcb2-runs`。比较 1、2、4、6 线程中实际获准的档位，首轮另列，后三轮取中位数。检查 `step_sha256`、两域实际后端、回退次数及温升偏差。分别报告建网、稳态、瞬态、峰值内存。自动后端、低内存和 GPU 另做对照。
