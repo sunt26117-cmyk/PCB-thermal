@@ -2,13 +2,14 @@
 
 [当前状态清单](solver-current-status.md) · [网格、数学与求解架构](solver-algorithms.md) · [当前交付与开发交接](HANDOFF.md)
 
-这份索引覆盖到 `c9194b5`。遇到具体问题先查所在行，确认当前工程的请求和实际求解结果，再阅读相应函数。旧版本包、评估计划和某次测试通过记录都有各自的适用范围。
+Windows 完整版基线为 `c9194b5`，下表另含之后的源码改动。遇到具体问题先查所在行，确认当前工程的请求和实际求解结果，再阅读相应函数。旧版本包、评估计划和某次测试通过记录都有各自的适用范围。
 
 ## 按问题定位
 
 | 工作项 | 最短代码路径 | 判断依据与复核 |
 | --- | --- | --- |
 | 导入 Gerber、钻孔、板框、槽 | `solver/intake.py` → `engine.board` → 热、电、信号分别消费板图 | [钻孔与槽](plated-slots.md)，`verify_excellon.py`。钻孔记录、金属化孔、槽壁、网格边段是不同计数。 |
+| 线性热降阶与重复仿真 | `solver/thermal_rom.py`、`thermal_krylov.py`、`thermal_rom_cache.py` | [第一期使用说明与 PCB2 对照](thermal-rom.md) |
 | 热源注入、查表、结温 | `public/web/app.js` → `solver/source_pads.py`、`physics_nonlinear.py`、`thermal_ports.py` | [功耗表](device-power-table.md)，`verify_power_table.py`。核对表格温度是焊盘还是结温，`copperOnly` 控制注热面积。 |
 | 自动整板与局部细窗 | `public/web/hybrid-patch.js` → `solver/engine.py` → `submodel.py` 或 `electrical/coupling.py` → `adaptive/mixed_primary.py` | [四种入口清单](solver-current-status.md)。用 `mixed_mesh.active`、`reason`、`auto_hybrid.scope` 识别实际路径。 |
 | 网格过密、断网或异常压降 | `adaptive/mixed_board.py`、`current_sections.py`、`flow_audit.py`、`electrical/mixed_dc.py` | [网格分配](solver-algorithms.md#grade)，[电位差与槽壁](solver-algorithms.md#physics)。检查实际步长、极短边、各层连通、电流守恒及电功耗。 |

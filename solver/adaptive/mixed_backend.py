@@ -21,6 +21,16 @@ def _budget(stage, extra):
         raise MemoryError(f'混合网格 {stage} 内存不足（预计 {required/1.e9:.2f} GB）')
 
 
+def direct_bytes(matrix):
+    """Shared admission estimate including fill around package/terminal rows."""
+    n = matrix.shape[0]
+    if n <= 700000 and matrix.nnz <= 16*n:
+        high = np.maximum(np.diff(matrix.indptr).astype(np.float64)-24, 0.)
+        return (4096*n*max(1., np.sqrt(n/318320)) +
+                96*matrix.nnz + 32*np.dot(high, high))
+    return memory.FEM_DIRECT_BYTES*n + 32*matrix.nnz
+
+
 def _gpu_session(route, stats):
     if (sys.platform != 'win32' or np.dtype(np.intp).itemsize != 8
             or os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1'):
@@ -265,14 +275,8 @@ class _Factor:
         n = matrix.shape[0]
         # The 318,320-DOF four-layer P1/Q1 board used 0.54 GiB with MMD.
         # Apply the board-specific allowance only to comparable sparse stencils.
-        # Include a quadratic fill surcharge for terminal and package nodes.
-        degree = np.diff(matrix.indptr)
         sparse_board = n <= 700000 and matrix.nnz <= 16*n
-        self.direct_bytes = memory.FEM_DIRECT_BYTES*n + 32*matrix.nnz
-        if sparse_board:
-            high = np.maximum(degree.astype(np.float64)-24, 0.)
-            self.direct_bytes = (4096*n*max(1., np.sqrt(n/318320)) +
-                                 96*matrix.nnz + 32*np.dot(high, high))
+        self.direct_bytes = direct_bytes(matrix)
         self.routes = backend._routes(n, layered=sparse_board and n <= 400000)
         self.stiff = _stiff(matrix)
         self.route = self.routes[0]

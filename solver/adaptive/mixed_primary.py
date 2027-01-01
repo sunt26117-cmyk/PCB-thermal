@@ -28,13 +28,20 @@ def _cache_limit():
     return min(1280 << 20, int(memory.desktop_budget_bytes() // 4))
 
 
-def _mesh_key(d):
+def _mesh_key(d, *, check_load=False):
     # Load, stack, electrical ports, material and even control settings enter
     # the predictor. Do not reuse a grid merely because the CAD is unchanged.
     if (os.getenv('PCB_THERMAL_NATIVE_64BIT') != '1'
             or (d.get('submodel') or {}).get('reuse_cache') is False):
         return None
     digest = blake2b(digest_size=24)
+    if check_load:
+        # A candidate only. refresh_fast_load must verify all power-dependent
+        # meshing decisions before either the mesh or its factor may be used.
+        if any(not isinstance(row, (tuple, list)) or len(row) != 7 for row in d['sources']):
+            return None
+        digest.update(b'fast-thermal-load')
+        d = dict(d, sources=[row[:6] for row in d['sources']])
     try:
         for chunk in json.JSONEncoder(separators=(',', ':'), allow_nan=False).iterencode(d):
             digest.update(chunk.encode())
@@ -474,11 +481,18 @@ def _run(d, el, backend):
     _check(d, el)
     d = _inputs(d, el)
     progress.enter_phase('mesh','thermal_mesh',message='识别板框、钻孔和铜面，生成整板混合网格')
-    key = _mesh_key(d)
+    rom = d.get('thermal_rom')
+    check_load = (el is None and not d['nonlinear'].get('enabled') and d.get('hybrid_quality') == 'fast'
+                  and isinstance(rom, dict) and rom.get('enabled') is True)
+    key = _mesh_key(d, check_load=check_load)
     system, cached_factor = _take_mesh(key)
     searching = el and el.get('action') == 'ampacity'
     artwork = {} if searching else None
     problem, notes = engine.board(d, artwork=artwork)
+    if system is not None and check_load:
+        from .mixed_board import refresh_fast_load
+        if not refresh_fast_load(d, problem, system, backend):
+            system = cached_factor = None
     if searching:
         # Once per request, before trials and also on a geometry cache hit.
         # A confirmed conflict must never be retried on a coarser grid.
@@ -626,6 +640,10 @@ def dispatch(d, previous):
     gc.collect()  # discard the JouleLoad/ExceedanceTracker cycle before rebuilding
     result = previous()
     result['mixed_mesh'] = dict(active=False, mode='fallback', reason=reason)
+    request = d.get('thermal_rom')
+    if isinstance(request, dict) and request.get('enabled') is True and 'electrical' not in result:
+        result['thermal_rom'] = dict(active=False, status='fallback',
+                                     reason='已转为局部窗口，不能复用整板热模型。'+reason)
     if 'electrical' in result:
         result['electrical']['mixed_mesh'] = result['mixed_mesh']
     result.setdefault('notes',[]).append('整板混合网格未启用，沿用原网格。'+reason)

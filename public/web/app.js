@@ -29,6 +29,7 @@ import { parsePackageLibrary } from './package-library.js';
 import { setupPackageLibrary } from './package-library-ui.js';
 import { initEcu, ecuResults } from './ecu-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
+import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
 import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch } from './hybrid-patch.js';
 import { estimateHybridSizes, HYBRID_QUALITY_LABELS, hybridPeakCurrent, hybridSizeText,
   normalizeHybridQuality, validHybridSizes } from './hybrid-quality.js';
@@ -1748,7 +1749,7 @@ async function runSimulation() {
     }
     setWorkStage('检查网格与材料');
     const payload = buildSolverPayload({
-      ...(useElectricalCoupled ? { electrical: elPayload } : {}),
+      ...(useElectricalCoupled ? { electrical: elPayload } : thermalRomRequest(p, window.__NATIVE_DESKTOP__)),
       ...automaticHybridRequest(p, elPayload, window.__NATIVE_DESKTOP__),
     });
 
@@ -2454,6 +2455,10 @@ function syncSolverRecommendation() {
   if (!$('elSolverRecommendation')) return;
   const { project, busy, electricalRuntime: rt } = store.state;
   // Thermal controls and heatsink edits can change eligibility without a full form refresh.
+  const romAvailable = thermalRomEligible(project, window.__NATIVE_DESKTOP__);
+  $('thermalRomPanel').hidden = !romAvailable;
+  $('chkThermalRom').checked = romAvailable && project.thermal_rom?.enabled === true;
+  $('chkThermalRom').disabled = busy || !romAvailable;
   const el = project.electrical;
   const policyAvailable = window.__NATIVE_DESKTOP__ && supportsSolverPolicy(project);
   const automatic = policyAvailable && el.solver_policy === 'auto_fast';
@@ -4740,7 +4745,12 @@ function renderResultTabs() {
         </div>
       `;
     }
-    logHost.innerHTML = archiveHtml + ecuResults(res) + subHtml + fluxHtml + nlHtml;
+    const romLines = thermalRomDiagnostics(res.data.thermal_rom);
+    const romHtml = romLines.length ? `<div class="sub-box">
+      <div class="sub-box-title">线性热降阶模型 · ${escapeHtml(romLines[0])}</div>
+      <div class="mono">${romLines.slice(1).map(escapeHtml).join('<br>')}</div>
+    </div>` : '';
+    logHost.innerHTML = archiveHtml + romHtml + ecuResults(res) + subHtml + fluxHtml + nlHtml;
   }
 
   // Tab: Electrical, Vias Top-10, Ampacity & Precise Exceedance Event Locator
@@ -6808,6 +6818,11 @@ function bindEvents() {
       syncFormFromState();
     };
   }
+
+  $('chkThermalRom').onchange = event => {
+    store.state.project.thermal_rom = { enabled: event.target.checked };
+    store.markProjectDirty();
+  };
 
   // Adaptive Thermal Submodeling controls
   if ($('chkSubmodel')) {

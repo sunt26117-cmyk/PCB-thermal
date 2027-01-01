@@ -4,6 +4,7 @@ All geometry is in board-local mm. The board operator and each source column
 are layer-major. Only the display grid samples pixel centres. Neither thermal
 feedback nor a device temperature depends on the display resolution.
 """
+from copy import copy
 from dataclasses import dataclass
 import math
 import re
@@ -814,6 +815,51 @@ class MixedBoard:
                     max_gradient_K_mm=float(gradient.max()), max_loss_W_mm2=float(loss.max()))
 
 
+def _same_plan(previous, preset, pitch, levels, detail):
+    # build_mesh consumes the balanced steps and the local detail. Outside
+    # the fine preset _smooth_controls also reads this remote-region mask.
+    return (pitch == previous.pitch and np.array_equal(previous.detail, detail)
+            and np.array_equal(_balanced_steps(previous.levels), _balanced_steps(levels))
+            and (preset == 'fine' or np.array_equal(minimum_filter(previous.levels, size=3) >= 2,
+                                                     minimum_filter(levels, size=3) >= 2)))
+
+
+def refresh_fast_load(d, problem, system, backend):
+    """Recheck a linear fast mesh whose cache key omitted only device watts.
+
+    The fast preset skips the thermal predictor. Powers can still change
+    CAD compaction pitch, grading, resin detail and heated trace selection.
+    Reject the candidate before updating the cached copy if any can differ.
+    """
+    _validate(d, system.case, system.outline)
+    rows = d['sources']
+    if all(row[6] == port['power_W'] for row, port in zip(rows, system.ports)):
+        return True
+    nominal = recommended_sizes(dict(d, vias=problem.vias))['profiles']['fast']['pitch_mm']
+    if nominal != system.stats['nominal_pitch_mm']:
+        return False
+    case = copy(system.case)
+    electric, interfaces, parts, _ = case.mesh_inputs
+    case.sources = [(int(row[1])-1, piece, row[6]*share)
+                    for row, pieces in zip(rows, parts) for piece, share in pieces]
+    # _heated_trace_pairs uses precisely the positively powered pieces.
+    if any((new[2] > 0) != (old[2] > 0) for new, old in zip(case.sources, system.case.sources)):
+        return False
+    pitch, levels, detail, thermal = _plan(case, nominal, 'fast', electric, interfaces,
+                                          d.get('electrical') or {}, backend, None)
+    if (not _same_plan(system, 'fast', pitch, levels, detail)
+            or thermal['resin_limited'] != system.stats['thermal']['resin_limited']):
+        return False
+    # Reuse the same injection code for overlapping sources and weighted pads.
+    # Earlier results own separate ports and stats, copied in _retain_mesh.
+    for row, port in zip(rows, system.ports):
+        port['power_W'] = row[6]
+    system.base, system.unit = _injections(system.heat, rows, parts, system.ports)
+    system.case, system.levels = case, levels
+    system.stats['thermal'] = thermal
+    return True
+
+
 def build(d, problem, *, backend=None, feedback=None, previous=None):
     """Reuse immutable artwork for a single grading pass in the same solve."""
     start = perf_counter()
@@ -857,12 +903,7 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
     imported = perf_counter()
     public_feedback = {k:v for k,v in (feedback or {}).items() if k not in ('levels','regions')}
     if previous is not None:
-        # A moved detail patch and a change to _smooth_controls' guard can
-        # change the operator even with identical balanced background leaves.
-        if (pitch == previous.pitch and np.array_equal(previous.detail, detail)
-                and np.array_equal(_balanced_steps(previous.levels), _balanced_steps(levels))
-                and (preset == 'fine' or np.array_equal(minimum_filter(previous.levels,size=3) >= 2,
-                                                         minimum_filter(levels,size=3) >= 2))):
+        if _same_plan(previous, preset, pitch, levels, detail):
             previous.stats['feedback'] = public_feedback
             previous.stats['thermal']['feedback_floor'] = thermal['feedback_floor']
             if 'sections' in thermal:

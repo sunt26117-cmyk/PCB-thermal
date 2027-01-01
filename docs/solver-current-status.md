@@ -1,5 +1,7 @@
 # 桌面热求解与网格 · 当前状态
 
+纯热重复求解新增[线性热降阶与增量缓存](thermal-rom.md)，桌面端默认关闭。旧版 Windows 安装包不含此项。
+
 **先看这页判定当前功能和证据，再按需查[算法与架构](solver-algorithms.md)。** 本页覆盖 64 位桌面端。整板槽壁与独立混合求解基线为 `dc9b66d`。本页也覆盖后续的温变铜热导优化。确认 Windows 版本时请核对对应构建的提交号与 SHA-256。[交接清单](HANDOFF.md) 的历史章节与 [mixed-primary](mixed-primary.md) 中关于整板槽壁、冷态直流及载流反推的限制以本页的状态为准。历史包不能证明包含这些修改。
 
 [模块索引、主图操作与非线性实测](desktop-index.md) · [几何与加密](solver-algorithms.md#grade) · [热与电的离散](solver-algorithms.md#physics) · [重算与回退](solver-algorithms.md#reuse)

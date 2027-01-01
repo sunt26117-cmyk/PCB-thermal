@@ -1416,6 +1416,7 @@ export function createDefaultProject() {
       relax: 0.5,
       tLimitC: 175.0,
     },
+    thermal_rom: { enabled: false },
     hybrid_quality: 'balanced', hybrid_primary: true, mixed_backend: '',
     submodel: {
       enabled: false,
@@ -1451,6 +1452,7 @@ export function migrateProjectV061(raw) {
   const base = createDefaultProject();
   if (!raw || typeof raw !== 'object') return base;
   const p = { ...base, ...raw };
+  p.thermal_rom = { enabled: raw.thermal_rom?.enabled === true };
   p.hybrid_quality = normalizeHybridQuality(raw.hybrid_quality);
   p.hybrid_primary = raw.hybrid_primary !== false;
   p.mixed_backend = ['auto','direct','cg','amgcl','amgx','cudss','mkl'].includes(raw.mixed_backend) ? raw.mixed_backend : '';

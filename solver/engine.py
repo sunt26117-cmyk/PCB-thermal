@@ -783,6 +783,14 @@ def run(d, preview=False):
         return run_submodel_ui(d)
     task_type = 'thermal_steady' if d.get('runMode', 'pulse') == 'steady' else 'thermal_transient'
     with progress.task_scope(task_type):
+        if isinstance(d.get('thermal_rom'), dict) and d['thermal_rom'].get('enabled') is True:
+            from thermal_rom_cache import regular_context
+            context, reused = regular_context(
+                d, lambda: prepare(d, False, isolated_fvm=task_type == 'thermal_steady'), check_budget)
+            result = solve_prepared(d, context)
+            if 'thermal_rom' in result:
+                result['thermal_rom']['mesh_reused'] = reused
+            return result
         context = prepare(d, False, isolated_fvm=task_type == 'thermal_steady')
         return solve_prepared(d, context)
 
@@ -1302,6 +1310,16 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                 fields['direct_est_mb'] = round(float(am['estimated_direct_bytes']) / 1048576, 2)
                 fields['direct_budget_mb'] = round(float(memory.desktop_budget_bytes()) / 1048576, 2)
             progress.emit_now(**fields)
+    rom = None
+    if isinstance(d.get('thermal_rom'), dict) and d['thermal_rom'].get('enabled') is True:
+        from thermal_rom import prepare as prepare_rom
+        rom, diagnostics = prepare_rom(
+            d, net, K, C, Q_ext_unit, Q, border=border,
+            linear_board=not is_nl and P is None and observer is None and not d.get('checkOnly'),
+        )
+        info['thermal_rom'] = diagnostics
+        if rom is None:
+            notes.append('热降阶回退至全阶求解 · ' + diagnostics['reason'])
     if is_nl:
         t_limit = float(nl_cfg.get('tLimitC', 175.0))
         p_models = nl_cfg.get('powerModels') or {}
@@ -1482,7 +1500,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         if lookups:
             nl_log['table_feedback'] = lookups
     else:
-        steady = factor(K, border).solve(Q)
+        steady = rom.steady if rom is not None else factor(K, border).solve(Q)
 
     check(np.isfinite(steady).all(), '稳态求解失败，存在非有限温度')
     flow_check = getattr(net, 'audit_heat_flow', None)
@@ -1849,7 +1867,7 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
             dt = stage_dur / stage_steps
             lu = None
             B = None
-            if not is_nl:
+            if not is_nl and rom is None:
                 D = sp.diags(C / dt)
                 lu = factor((D + 0.5 * K).tocsc(), border)
                 B = (D - 0.5 * K).tocsr()
@@ -1878,9 +1896,12 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
                         if d.get('recordPowerHistory'):
                             nl_log.setdefault('step_powers_W', []).append(applied.tolist())
                     else:
-                        x, audit_state, _ = advance_linear_cn_step(
-                            lu, C, before, Q_seg, dt, startup=startup, B_mat=B
-                        )
+                        if rom is not None:
+                            x, audit_state = rom.advance(dt, startup, seg_power_scale)
+                        else:
+                            x, audit_state, _ = advance_linear_cn_step(
+                                lu, C, before, Q_seg, dt, startup=startup, B_mat=B
+                            )
                         out_loss = ambient_g @ audit_state if startup else loss
                         if startup:
                             observe_state(t_prev + .5 * dt, audit_state)

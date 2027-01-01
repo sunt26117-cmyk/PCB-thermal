@@ -563,6 +563,10 @@ class _SolverRuntime:
 
 
 def _solver_child(pipe, resume_reader):
+    # Private per-user data, outside the installation and saved project files.
+    # An explicitly empty environment override disables disk persistence.
+    os.environ.setdefault('PCB_THERMAL_ROM_CACHE_DIR',
+                          str(project_library.library_path().parent / 'thermal-rom-cache'))
     runtime = _SolverRuntime()
     try:
         while True:

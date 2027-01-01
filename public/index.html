@@ -700,6 +700,14 @@
                   </select>
                 </div>
 
+                <div id="thermalRomPanel" hidden>
+                  <label class="check-label">
+                    <input id="chkThermalRom" type="checkbox" aria-describedby="thermalRomHint">
+                    <span>复用线性热降阶模型（ROM）</span>
+                  </label>
+                  <p id="thermalRomHint" class="note-hint">首次运行建立模型。相同热网络可复用于功耗扫描，新增热源端口时可扩展模型。实际使用情况见「求解诊断」。</p>
+                </div>
+
                 <!-- Transient Heatmap Snapshot Step Config -->
                 <div id="snapshotConfigBox" style="display:flex;flex-direction:column;gap:6px;">
                   <div class="sub-box-title">
