@@ -591,6 +591,37 @@ class Session:
             self.monitor.guard()
             return None
 
+    def named_graph_matches(self, name, matrix):
+        """Only named mixed slots use this API; legacy main/probe stay separate."""
+        check(name in ('thermal', 'electric'), 'invalid cuDSS mixed slot')
+        slot = self.slots.get(name)
+        old = None if slot is None else slot.prev
+        return (old is not None and old.shape == matrix.shape
+                and np.array_equal(old.indptr, matrix.indptr)
+                and np.array_equal(old.indices, matrix.indices))
+
+    def close_named(self, name):
+        check(name in ('thermal', 'electric'), 'invalid cuDSS mixed slot')
+        slot = self.slots.pop(name, None)
+        if slot is not None:
+            slot.close()
+
+    def solve_named(self, name, matrix, rhs, stats):
+        """Two bounded matrix owners share one CUDA monitor and VRAM budget."""
+        self.check_device()
+        check(name in ('thermal', 'electric'), 'invalid cuDSS mixed slot')
+        if name in self.slots and not self.named_graph_matches(name, matrix):
+            self.close_named(name)
+        if name not in self.slots:
+            self.slots[name] = Slot(self)
+        try:
+            # Slot.solve checks the complete CSR graph AND values before
+            # reusing or refactorizing the numeric factors.
+            return self.slots[name].solve(matrix, rhs, stats)
+        except BaseException:
+            self.close_named(name)
+            raise
+
     def close(self):
         for slot in self.slots.values():
             self.stack.callback(slot.close)
