@@ -137,7 +137,7 @@ async function detectNativeBackend() {
 
 async function nativeRequest(path, o) {
   const endpoint = '/api/solve' + path;
-  const isBinary = path === '/archive' || path === '/ecu-step';
+  const isBinary = path === '/archive' || path === '/ecu-step' || path === '/pcba-step';
   const body = isBinary
     ? o.body instanceof Uint8Array
       ? o.body
@@ -151,7 +151,7 @@ async function nativeRequest(path, o) {
       : crypto.randomUUID();
   ctrl.job = jobId;
   activeAbort = ctrl;
-  const isSolveAction = ['/run', '/submodel', '/ecu-step', '/recommend'].includes(path);
+  const isSolveAction = ['/run', '/submodel', '/ecu-step', '/pcba-step', '/recommend'].includes(path);
   if (isSolveAction) activeSolveJobId = jobId;
   try {
     const res = await fetch(endpoint, {

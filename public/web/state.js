@@ -8,6 +8,7 @@ import {
   decodeFloat32Base64,
 } from './physics-utils.js';
 import { useEcuSettings, validateEcu } from './ecu-model.js';
+import { validatePcba } from './pcba-fit.js';
 import { serializeElectricalConfig } from './electrical-utils.js';
 import { packClouds, unpackClouds } from './project-clouds.js';
 import { boardMask, thermalPoint } from './thermal-geometry.js';
@@ -487,6 +488,7 @@ export class StateStore {
   loadProject(rawObj, fields = {}) {
     const savedSim = rawObj && typeof rawObj === 'object' ? rawObj.savedSimulation : null;
     const migrated = migrateProjectV061(rawObj);
+    if (migrated.pcba) validatePcba(migrated.pcba);
     if (migrated.ecu) {
       validateEcu(migrated.ecu);
       useEcuSettings(migrated);
@@ -640,6 +642,6 @@ export class StateStore {
 
   serializeProject(options) {
     const out = this.projectSnapshot(options);
-    return JSON.stringify(out, null, out.ecu ? 0 : 2);
+    return JSON.stringify(out, null, out.ecu || out.pcba ? 0 : 2);
   }
 }

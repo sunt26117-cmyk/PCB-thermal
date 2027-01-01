@@ -167,6 +167,25 @@
               <input id="fileGerber" type="file" accept=".zip" hidden>
             </div>
 
+            <section id="pcbaCard" class="pcba-card" aria-label="PCBA 装配" hidden>
+              <div class="pcba-line">
+                <div class="pcba-title"><strong>PCBA 装配</strong><span id="pcbaSummary">STEP / STP · 几何参考</span></div>
+                <button class="btn btn-sm" id="pcbaEdit" type="button" hidden>校准</button>
+                <button class="btn btn-sm" id="pcbaPick" type="button">导入 STEP</button>
+                <input type="file" id="pcbaFile" accept=".step,.stp" hidden>
+              </div>
+              <div id="pcbaLoaded" hidden>
+                <div class="pcba-line">
+                  <input id="pcbaSearch" type="search" aria-label="查找装配元件" placeholder="搜索位号或零件名">
+                  <label class="check-label"><input id="pcbaShow" type="checkbox">显示</label>
+                </div>
+                <div class="pcba-line">
+                  <select id="pcbaPart" aria-label="装配元件"></select>
+                  <button class="btn btn-sm" type="button" id="pcbaLocate">3D 定位</button>
+                </div>
+                <div id="pcbaPartInfo" class="note-hint"></div>
+              </div>
+            </section>
             <details id="gerberReport" class="gerber-report" hidden>
               <summary>导入检查与提示</summary>
               <ul id="gerberReportItems"></ul>
@@ -1503,7 +1522,7 @@
               <div id="viewer3dHost"></div>
               <canvas id="triad3d" class="triad-3d" width="88" height="88" title="点击轴端切换视角，点击中心复位 ISO" aria-label="3D 坐标轴指示器"></canvas>
               <nav id="ecuDock" aria-label="STEP 装配工具" hidden>
-                <button data-tool="import" title="导入 STEP / STP 装配">STEP ＋</button>
+                <button data-tool="import" title="导入 ECU 外壳 STEP / STP。板上元件请从板卡页导入 PCBA 装配">外壳 ＋</button>
                 <button data-tool="move" title="移动整个装配或单独的零件"><svg viewBox="0 0 20 20"><path d="M2 10h16M10 2v16M5 7l-3 3 3 3M15 7l3 3-3 3M7 5l3-3 3 3M7 15l3 3 3-3"/></svg>移动</button>
                 <button data-tool="rotate" title="绕轴旋转或上下翻转"><svg viewBox="0 0 20 20"><path d="M17 9a7 7 0 1 0-2 6M17 4v5h-5"/></svg>旋转</button>
                 <button data-tool="align" title="对齐安装孔"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6"/><path d="M10 1v6m0 6v6M1 10h6m6 0h6"/></svg>对孔</button>
@@ -2320,6 +2339,50 @@
     </div>
   </dialog>
 
+  <dialog class="cae-modal" id="pcbaDialog" aria-labelledby="pcbaHeading">
+    <header class="modal-head"><h2 id="pcbaHeading">PCBA 装配校准</h2><span id="pcbaFilename"></span>
+      <button id="pcbaClose" type="button" class="btn btn-icon modal-close" aria-label="关闭装配校准">×</button>
+    </header>
+    <div class="modal-content">
+      <div class="pcba-grid">
+        <div class="pcba-plot">
+          <div class="pcba-switch">
+            <button id="pcbaPlan" type="button" class="btn btn-sm" aria-pressed="true">板框叠图</button>
+            <button id="pcbaOrbit" type="button" class="btn btn-sm" aria-pressed="false">3D 装配</button>
+          </div>
+          <div class="pcba-stage">
+            <svg viewBox="0 0 500 342" id="pcbaOverlay" aria-label="当前板框与 STEP 板体投影"></svg>
+            <div id="pcbaOrbitHost" hidden></div>
+          </div>
+            <div id="pcbaLegend"><span>━ 当前板框</span><span>┅ STEP 板体</span><span>○ 孔位 · 实心点为焊盘对照</span></div>
+            <div id="pcbaOrbitHint" hidden>拖动旋转 · 滚轮缩放 · 点击查看元件</div>
+        </div>
+        <div class="pcba-settings">
+          <label>PCB 板体<select id="pcbaBody"></select></label>
+          <label>装配方向<select id="pcbaPose"></select></label>
+          <div id="pcbaMetrics"></div>
+          <details id="pcbaAdjust"><summary>手动微调</summary>
+            <div class="pcba-line">
+              <label>X (mm)<input type="number" id="pcbaX" step=".1" value="0"></label>
+              <label>Y (mm)<input type="number" id="pcbaY" step=".1" value="0"></label>
+              <label>附加角度 (°)<input type="number" id="pcbaTurn" step="1" value="0"></label>
+            </div>
+            <button id="pcbaReset" type="button" class="btn btn-xs">重置到推荐位置</button>
+          </details>
+          <div id="pcbaStatus" role="status"></div>
+          <label id="pcbaConfirmRow" hidden><input type="checkbox" id="pcbaConfirm"> 我已核对方向与位置</label>
+        </div>
+      </div>
+      <div id="pcbaWarning" class="note-hint"></div>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn" type="button" id="pcbaRemove">移除装配</button>
+      <span>仅用于几何对照，不改变热源和求解网格</span>
+      <button class="btn" type="button" id="pcbaCancel">取消</button>
+      <button class="btn" type="button" id="pcbaKeep" title="保存完整装配，独立查看，暂不与板图叠加">仅保存装配</button>
+      <button class="btn btn-primary" type="button" id="pcbaApply">应用并查看 3D</button>
+    </footer>
+  </dialog>
   <div id="canvasMarkerMenu" class="cae-popover canvas-marker-menu" aria-label="标记操作" hidden></div>
   <div id="statusToast" class="status-toast" role="status" aria-live="polite"></div>
   <div id="engineStatusPopover" class="cae-popover engine-status-popover" hidden>

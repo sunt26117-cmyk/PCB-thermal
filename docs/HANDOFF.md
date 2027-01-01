@@ -2,6 +2,8 @@
 
 [最新工程清单](solver-current-status.md) · [算法与架构](solver-algorithms.md) · [模块索引与验收记录](desktop-index.md)
 
+[PCBA STEP 装配、Gerber 配准与三维验收](pcba-step.md) · 几何参考功能，独立于 ECU 热模型
+
 ## 当前交付 · 跨层铜弧与网格显示
 
 - 先看[跨层圆弧实测与复现](shared-contours.md)。整板混合网格在预处理时识别跨层冗余投影，按层独立积分。相邻窄缝、真实交叉和通电网络仍受保护。打开“求解网格”会在密集区域叠加紫红色边框。

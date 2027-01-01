@@ -12,6 +12,7 @@ import { copperPath, copperTextureSize, paintCopper } from './copper-artwork.js'
 const hasCad = p => p?.ecu?.enabled || p?.ecu?.show_model;
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { assemblyMesh } from './ecu-view.js';
+import { PcbaAssembly } from './pcba-view.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   buildColormapLUT,
@@ -297,6 +298,7 @@ export class PCBViewer3D {
     this.copperGroup = new THREE.Group();
     this.viaGroup = new THREE.Group();
     this.componentGroup = new THREE.Group();
+    this.pcbaAssembly = new PcbaAssembly();
     this.hardwareGroup = new THREE.Group();
     this.enclosureGroup = new THREE.Group();
     this.boundaryGroup = new THREE.Group();
@@ -307,6 +309,7 @@ export class PCBViewer3D {
       this.copperGroup,
       this.viaGroup,
       this.componentGroup,
+      this.pcbaAssembly.group,
       this.hardwareGroup,
       this.enclosureGroup,
       this.boundaryGroup,
@@ -573,6 +576,10 @@ export class PCBViewer3D {
       const box = new THREE.Box3().setFromObject(this.enclosureGroup);
       extents.max(box.max).max(box.min.negate());
     }
+    if (this.pcbaAssembly.group.visible) {
+      const box = new THREE.Box3().setFromObject(this.pcbaAssembly.group);
+      extents.max(box.max).max(box.min.negate());
+    }
     const { x: extX, y: extY, z: extZ } = extents;
 
     const dir = dirVec.clone().normalize();
@@ -716,6 +723,7 @@ export class PCBViewer3D {
     const L = board?.layers || project.layers || 2;
     const { total, layerY, gapSpecs } = this._computeStackHeights(project, board);
     this.stackInfo = { total, layerY, gapSpecs, w, h, L };
+    this.pcbaAssembly.setModel(project.pcba, w, h);
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     const textureSize = copperTextureSize(w, h, L, this.renderer.capabilities.maxTextureSize);
@@ -914,7 +922,7 @@ export class PCBViewer3D {
       grp.add(outline);
 
       grp.position.set(x - w / 2, layerY[lIdx], -(y - h / 2));
-      grp.userData = { attachLayer: lIdx };
+      grp.userData = { attachLayer: lIdx, sourceRef: name };
       this.componentGroup.add(grp);
     }
 
@@ -1400,11 +1408,19 @@ export class PCBViewer3D {
       child.scale.y = totalSpan / Math.max(0.05, baseH);
     }
 
-    // Keep components & hardware snapped onto their host copper layers
+    // Move each package as a rigid body to the corresponding display surface.
+    // The STEP-only preview retains its own thickness and original placements.
+    const stack = this.stackInfo?.total || 1.6;
+    const outerShift = (stack*zScale - (this.projectRef?.pcba?.thickness_mm || stack)) / 2
+      + Math.max(0, L - 1) * explode / 2;
+    this.pcbaAssembly.layout(v3.showComponents, solo, L, outerShift, -outerShift);
+
+    // Keep components & hardware snapped onto their host copper layers.
     this.componentGroup.visible = Boolean(v3.showComponents);
     for (const child of this.componentGroup.children) {
       const lIdx = child.userData?.attachLayer ?? 0;
-      child.visible = solo < 0 || solo === lIdx;
+      child.visible = (solo < 0 || solo === lIdx) &&
+        !this.pcbaAssembly.coversSource(child.userData.sourceRef, lIdx);
       const hostY = layerYMap.get(lIdx) ?? 0;
       child.position.y = hostY;
     }
@@ -1422,6 +1438,59 @@ export class PCBViewer3D {
     this.requestRender();
   }
 
+  setPcba(pcba) {
+    if (!this.stackInfo) return;
+    const { w, h } = this.stackInfo;
+    this.pcbaAssembly.setModel(pcba, w, h);
+    this.applyViewOptions(this.viewRef);
+  }
+
+  setPcbaSelection(id) {
+    this.pcbaAssembly.setSelection(id);
+    this.requestRender();
+  }
+
+  setPcbaVisible(visible) {
+    this.pcbaAssembly.visible = Boolean(visible);
+    this.applyViewOptions(this.viewRef);
+  }
+
+  focusPcbaPart(id) {
+    const box = this.pcbaAssembly.bounds(id);
+    if (!box) return false;
+    const center = box.getCenter(new THREE.Vector3());
+    const radius = box.getSize(new THREE.Vector3()).length() / 2;
+    const fit = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * Math.min(1, this.camera.aspect);
+    const distance = Math.max(this.controls.minDistance, radius * (1 + 1.25 / fit));
+    const direction = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(direction, distance);
+    this.controls.update();
+    this.onPresetChange?.(null);
+    this.requestRender();
+    return true;
+  }
+
+  _boardOccludesPick(hit) {
+    const grid = this.boardMeta?.fill?.[hit.object.userData.layerIdx];
+    if (grid?.length && grid[0]?.length && hit.uv) {
+      const i = Math.min(grid[0].length - 1, Math.floor(hit.uv.x * grid[0].length));
+      const j = Math.min(grid.length - 1, Math.floor(hit.uv.y * grid.length));
+      return !(grid[j]?.[i] < 0);
+    }
+    const outline = this.boardMeta?.outline;
+    if (!outline || outline.length < 3) return true;
+    const x = this.stackInfo.w / 2 + hit.point.x;
+    const y = this.stackInfo.h / 2 - hit.point.z;
+    let inside = false;
+    for (let i = 0, j = outline.length - 1; i < outline.length; j = i++) {
+      const [ax, ay] = outline[j];
+      const [bx, by] = outline[i];
+      if ((ay > y) !== (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay)) inside = !inside;
+    }
+    return inside;
+  }
+
   _handlePick(event) {
     if (!this.stackInfo || !this.layerEntries.length) return;
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -1431,7 +1500,19 @@ export class PCBViewer3D {
     );
     this.raycaster.setFromCamera(ndc, this.camera);
     const meshes = this.layerEntries.filter((e) => e.mesh.visible).map((e) => e.mesh);
+    const hasPcba = this.pcbaAssembly?.group.visible;
+    if (hasPcba) {
+      for (const mesh of meshes) mesh.updateWorldMatrix(true, false);
+    }
     const hits = this.raycaster.intersectObjects(meshes, false);
+    if (hasPcba) {
+      const boardHit = hits.find(hit => this._boardOccludesPick(hit));
+      const id = this.pcbaAssembly.pick(this.raycaster, boardHit?.distance);
+      if (id) {
+        window.dispatchEvent(new CustomEvent('pcba-pick', { detail: { id } }));
+        return;
+      }
+    }
     if (!hits.length) return;
 
     const hit = hits[0];
@@ -1496,6 +1577,7 @@ export class PCBViewer3D {
       this.triadCanvas.removeEventListener('click', this._onTriadClick);
     }
     this.controls.dispose();
+    this.pcbaAssembly.dispose();
     for (const e of this.layerEntries) {
       if (e.copperTex) e.copperTex.dispose();
       if (e.tempTex) e.tempTex.dispose();

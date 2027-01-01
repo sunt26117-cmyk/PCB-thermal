@@ -47,7 +47,8 @@ if sys.platform == "win32" and os.environ.get("PCB_THERMAL_DISABLE_PARDISO") != 
         os.environ["PYPARDISO_MKL_RT"] = str(_runtime)
 
 MAX_BODY_BYTES = 128 * 1024 * 1024  # 128 MB cap for large Gerber ZIP uploads
-ALLOWED_SOLVE_PATHS = frozenset({"archive", "parts", "preview", "run", "submodel", "ecu-step", "recommend"})
+STEP_ACTIONS = frozenset({"ecu-step", "pcba-step"})
+ALLOWED_SOLVE_PATHS = frozenset({"archive", "parts", "preview", "run", "submodel", "recommend", *STEP_ACTIONS})
 
 
 def resolve_app_paths() -> dict[str, Path]:
@@ -521,15 +522,18 @@ class _SolverRuntime:
         with self._lock:
             self._engine.LAST_FIELD_BYTES = None
             with self._cpu_scope(), self._progress.progress_scope(progress_emit, job_id=job_id):
-                if action == "ecu-step":
+                if action in STEP_ACTIONS:
                     # The parent retires this worker after importing, including
                     # on cancellation. Never accept a library path from the UI.
                     if getattr(sys, 'frozen', False):
                         cad = PATHS['base'] / 'cad'
                         if cad.is_dir():
                             sys.path.insert(0, str(cad))
-                    from ecu_step import read_step
-                    with self._progress.task_scope("ecu-step", "读取 STEP 装配和实体"):
+                    if action == "pcba-step":
+                        from pcba_step import read_step
+                    else:
+                        from ecu_step import read_step
+                    with self._progress.task_scope(action, "读取 STEP 装配和实体"):
                         value = read_step(raw_body)
                 elif action == "archive":
                     with self._progress.task_scope("archive", "解析 Gerber 压缩包"):
@@ -852,7 +856,7 @@ class _ProcessRuntime:
                         cancelled = self.jobs[job] or self.closed
                         outcome = 'cancelled' if cancelled else 'error'
                         outcome_err = ('Solve cancelled' if cancelled else
-                                       'STEP 解析进程意外退出，请检查文件或导出简化装配后重试。' if action == 'ecu-step' else
+                                       'STEP 解析进程意外退出，请检查文件或导出简化装配后重试。' if action in STEP_ACTIONS else
                                        'Solver process exited. Retry with a coarser mesh.')
                         self._discard(
                             final_status=outcome if track_progress else None,
@@ -888,7 +892,7 @@ class _ProcessRuntime:
                     self.active = None
                     if track_progress:
                         self._sampler.set_busy(False, None)
-                    if self.jobs.pop(job, False) or action == 'ecu-step' or retire:
+                    if self.jobs.pop(job, False) or action in STEP_ACTIONS or retire:
                         self._discard()
 
 
@@ -1103,7 +1107,7 @@ def make_handler(runtime: _ProcessRuntime, session_token: str, port_holder: list
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Unknown solver action: {action}"})
                 return
 
-            limit = 64 * 1024**2 if action == 'ecu-step' else MAX_BODY_BYTES
+            limit = 64 * 1024**2 if action in STEP_ACTIONS else MAX_BODY_BYTES
             raw_body = self._read_body(limit)
             if raw_body is None:
                 return

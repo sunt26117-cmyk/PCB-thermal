@@ -226,3 +226,52 @@ dialog#dlgProjectConfirm { width: min(430px, 94vw); }
 }
 #dlgComponentPicker .cp-actions { gap: 4px; flex-wrap: nowrap; }
 #dlgComponentPicker .modal-content { padding: 10px 16px; flex: 1 1 auto; }
+
+/* PCBA placement uses the same surface tokens as both workspace themes. */
+#pcbaCard[hidden], #pcbaCard [hidden] { display: none !important; }
+.pcba-card { padding: 9px; border-radius: 7px; border: 1px solid var(--border-mid); background: var(--bg-card); font-size: 12px; }
+.pcba-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pcba-line > :is(select,input,.pcba-title,label:not(.check-label)) { flex: 1 1 0; min-width: 0; }
+.pcba-line > .btn { flex: none; }
+.pcba-title { display: grid; gap: 3px; }
+.pcba-title span, #pcbaFilename { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--text-muted); }
+#pcbaLoaded { display: grid; gap: 6px; margin-top: 9px; }
+#pcbaPartInfo { overflow-wrap: anywhere; margin: 0; }
+dialog#pcbaDialog { width: min(936px, 96vw); max-width: 96vw; padding: 0; background: var(--bg-panel); color: var(--text-primary); }
+#pcbaDialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+#pcbaDialog h2 { flex: none; }
+#pcbaFilename { flex: 1; min-width: 0; }
+#pcbaDialog .modal-content { display: block; }
+.pcba-grid { display: grid; grid-template-columns: minmax(0,1.55fr) minmax(295px,1fr); gap: 18px; }
+.pcba-plot { background: var(--bg-stage); border: 1px solid var(--border-mid); border-radius: 7px; display: flex; flex-direction: column; overflow: hidden; }
+.pcba-switch { display: flex; gap: 5px; margin: 10px; }
+.pcba-switch [aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
+.pcba-stage { position: relative; min-height: 295px; flex: 1; }
+#pcbaOverlay, #pcbaOrbitHost { position: absolute; inset: 0; width: 100%; height: 100%; }
+#pcbaLegend { display: flex; padding: 10px 12px; justify-content: center; gap: 14px; color: var(--text-secondary); font-size: 12px; }
+#pcbaLegend span:first-child { color: var(--accent-text); }
+#pcbaOrbitHint { text-align: center; padding: 10px; overflow-wrap: anywhere; color: var(--text-secondary); }
+#pcbaLegend span:nth-child(2) { color: var(--warning-text, #d98a18); }
+.pcba-settings, .pcba-settings label { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pcba-settings { gap: 12px; color: var(--text-secondary); }
+#pcbaDialog :is(select,input[type="number"]), #pcbaCard :is(input[type="search"],select) {
+  display: block; max-width: 100%; min-width: 0; width: 100%; height: 30px;
+  font: inherit; padding: 3px 7px; color: var(--text-primary); background: var(--bg-input);
+  border: 1px solid var(--border-strong); border-radius: 5px;
+}
+#pcbaMetrics { display: grid; grid-template-columns: 1fr auto; column-gap: 8px; font-size: 12px; }
+#pcbaMetrics > * { padding: 5px 0; border-bottom: 1px solid var(--border-subtle); }
+#pcbaMetrics strong { text-align: right; font-variant-numeric: tabular-nums; color: var(--text-primary); }
+#pcbaAdjust summary { cursor: pointer; }
+#pcbaAdjust .pcba-line { margin: 7px 0; font-size: 11px; }
+#pcbaStatus { background: var(--accent-soft); border-left: 3px solid var(--accent); padding: 8px 10px; line-height: 1.6; color: var(--text-primary); }
+#pcbaStatus[data-warn="true"] { background: rgb(218 143 32 / 11%); border-left-color: #d98a18; }
+#pcbaConfirmRow { flex-direction: row; align-items: center; cursor: pointer; }
+#pcbaDialog .modal-foot span { font-size: 11px; color: var(--text-muted); margin-right: auto; }
+#pcbaWarning:empty { display: none; }
+@media (max-width: 740px) {
+  .pcba-grid { grid-template-columns: 1fr; }
+  .pcba-stage { min-height: 210px; }
+  #pcbaDialog .modal-foot span { display: none; }
+  #pcbaRemove { margin-right: auto; }
+}

@@ -16,6 +16,11 @@ _EXTERNAL = '不支持 STEP 外部引用，请在 CAD 中将全部零件导出�
 
 def read_step(raw: bytes) -> dict:
     """Read Part 21 bytes only. Run in the cancellable worker, never the web server."""
+    return _read_step(raw, _enclosure_parts)
+
+
+def _read_step(raw, collect, *, colors=False):
+    """Share input guards, unit conversion and XDE transfer across STEP imports."""
     if not isinstance(raw, bytes) or not raw:
         raise ValueError('请选择非空的 STEP/STP 文件。')
     if len(raw) > MAX_BYTES:
@@ -40,7 +45,7 @@ def read_step(raw: bytes) -> dict:
         try:
             for printer in printers:
                 messenger.RemovePrinter(printer)
-            result = _read_xde(data)
+            result = _read_xde(data, collect, colors)
         finally:
             for printer in printers:
                 messenger.AddPrinter(printer)
@@ -54,7 +59,7 @@ def read_step(raw: bytes) -> dict:
     return result
 
 
-def _read_xde(data):
+def _read_xde(data, collect, colors):
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.STEPConstruct import STEPConstruct_ExternRefs
@@ -62,12 +67,11 @@ def _read_xde(data):
     from OCP.TColStd import TColStd_SequenceOfAsciiString
     from OCP.TDF import TDF_LabelSequence
     from OCP.TDocStd import TDocStd_Document
-    from OCP.TopLoc import TopLoc_Location
     from OCP.XCAFDoc import XCAFDoc_DocumentTool
 
     reader = STEPCAFControl_Reader()
     reader.SetNameMode(True)
-    reader.SetColorMode(False)
+    reader.SetColorMode(colors)
     reader.SetLayerMode(False)
     reader.SetMatMode(False)
     reader.SetPropsMode(False)
@@ -102,7 +106,21 @@ def _read_xde(data):
         warnings.append('STEP 转换有警告，请核对零件数量和尺寸。')
 
     labels = TDF_LabelSequence()
-    XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).GetFreeShapes(labels)
+    shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    shape_tool.GetFreeShapes(labels)
+    result = collect(labels, warnings, reader, shape_tool)
+    parts = result['parts']
+    if not parts:
+        raise ValueError('STEP 文件中没有可计算的闭合实体。')
+    result['bounds'] = [fn(part['bounds'][i] for part in parts)
+                        for i, fn in enumerate([min] * 3 + [max] * 3)]
+    result['warnings'] = warnings
+    return result
+
+
+def _enclosure_parts(labels, warnings, _reader, _shape_tool):
+    from OCP.TopLoc import TopLoc_Location
+
     parts = []
     vertices_left, triangles_left = MAX_VERTICES, MAX_TRIANGLES
     holes_left = MAX_HOLES
@@ -128,11 +146,7 @@ def _read_xde(data):
             vertices_left -= len(part['vertices']) // 3
             triangles_left -= len(part['indices']) // 3
             parts.append(part)
-    if not parts:
-        raise ValueError('STEP 文件中没有可计算的闭合实体。')
-    bounds = [fn(part['bounds'][i] for part in parts)
-              for i, fn in enumerate([min] * 3 + [max] * 3)]
-    return dict(parts=parts, bounds=bounds, warnings=warnings)
+    return dict(parts=parts)
 
 
 def _label_name(label):
@@ -147,17 +161,29 @@ def _label_name(label):
     return ''.join(c for c in name if c.isprintable() and c not in '<>')[:100]
 
 
-def _instances(label, location, depth=0):
+def _instances(label, location):
+    for shape, placement, path in _leaves(label, location):
+        occurrence, definition = path[-1]
+        instance = _label_name(occurrence) if occurrence is not None else ''
+        name = _label_name(definition)
+        if instance and instance != name:
+            name = f'{name} ({instance})' if name else instance
+        for solid in _solids(shape.Moved(placement), len(path)-1):
+            yield solid, name
+
+
+def _leaves(label, location, path=()):
+    """Yield local shape, global placement and XDE (occurrence, definition) path."""
     from OCP.TDF import TDF_Label, TDF_LabelSequence
     from OCP.XCAFDoc import XCAFDoc_ShapeTool as Tool
 
-    if depth > 64:
+    if len(path) > 64:
         raise ValueError('STEP 装配嵌套层数超过 64。')
     # A reference carries its placement. Its definition carries the shape.
     # Traverse occurrences, including repeated definitions, exactly once.
-    instance = ''
+    occurrence = None
     if Tool.IsReference_s(label):
-        instance = _label_name(label)
+        occurrence = label
         location = location.Multiplied(Tool.GetLocation_s(label))
         definition = TDF_Label()
         if not Tool.GetReferredShape_s(label, definition):
@@ -165,26 +191,23 @@ def _instances(label, location, depth=0):
         label = definition
     if Tool.IsExternRef_s(label):
         raise ValueError(_EXTERNAL)
+    path = (*path, (occurrence, label))
     if Tool.IsAssembly_s(label):
         children = TDF_LabelSequence()
         if not Tool.GetComponents_s(label, children) or not children.Length():
             raise ValueError('STEP 装配没有可读零件。')
         location = location.Multiplied(Tool.GetLocation_s(label))
         for child in children:
-            yield from _instances(child, location, depth + 1)
+            yield from _leaves(child, location, path)
         return
 
     shape = Tool.GetShape_s(label)
     if shape.IsNull():
         raise ValueError('STEP 包含空零件。')
-    name = _label_name(label)
-    if instance and instance != name:
-        name = f'{name} ({instance})' if name else instance
-    for solid in _solids(shape.Moved(location), depth):
-        yield solid, name
+    yield shape, location, path
 
 
-def _solids(shape, depth):
+def _solids(shape, depth, on_non_solid=None):
     from OCP.TopAbs import TopAbs_COMPOUND, TopAbs_COMPSOLID, TopAbs_SOLID
     from OCP.TopoDS import TopoDS_Iterator
 
@@ -192,12 +215,15 @@ def _solids(shape, depth):
         yield shape
         return
     if shape.ShapeType() not in (TopAbs_COMPOUND, TopAbs_COMPSOLID):
+        if on_non_solid is not None:
+            on_non_solid()
+            return
         raise ValueError('STEP 含曲面、线框或其他非实体，请仅导出闭合实体。')
     child = TopoDS_Iterator(shape)
     if not child.More() or depth > 64:
         raise ValueError('STEP 包含空组合或嵌套层数超过 64。')
     while child.More():
-        yield from _solids(child.Value(), depth + 1)
+        yield from _solids(child.Value(), depth + 1, on_non_solid)
         child.Next()
 
 

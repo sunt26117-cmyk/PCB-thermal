@@ -4,6 +4,7 @@ import { createDefaultProject } from './physics-utils.js';
 import { reportableAmpacity } from './electrical-utils.js';
 import { validateProjectFile } from './project-tools.js';
 import { validateEcu } from './ecu-model.js';
+import { validatePcba } from './pcba-fit.js';
 import { validateSignalDraft } from './si-project.js';
 import { downloadResult } from './result-export.js';
 import { unpackClouds } from './project-clouds.js';
@@ -89,6 +90,7 @@ function exportDocument(raw, item) {
 function checkDocument(raw) {
   validateProjectFile(raw);
   if (raw.ecu) validateEcu(raw.ecu);
+  if (raw.pcba) validatePcba(raw.pcba);
   if (raw.workspace?.version != null && raw.workspace.version !== 1)
     throw Error('此工作区由不兼容的软件版本保存');
   validateSignalDraft(raw.workspace?.signal);
@@ -139,7 +141,7 @@ export function createProjectLibrary({ store, request: send, createUI, panel, lo
     const newElectrical = state.electricalRuntime.data && state.electricalRuntime.data !== previousElectrical;
     previousElectrical = state.electricalRuntime.data;
     revision = state.projectRevision;
-    if (inputs || newElectrical || ['result', 'mode', 'result-cleared'].includes(event)) changed();
+    if (inputs || newElectrical || ['result', 'mode', 'result-cleared', 'pcba'].includes(event)) changed();
   });
 
   function workspace(raw, signal = panel.getDraft()) {

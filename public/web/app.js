@@ -30,6 +30,7 @@ import { parseMeasuredCsv } from './measured-csv.js';
 import { parsePackageLibrary } from './package-library.js';
 import { setupPackageLibrary } from './package-library-ui.js';
 import { initEcu, ecuResults } from './ecu-ui.js';
+import { initPcba } from './pcba-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
 import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
 import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch } from './hybrid-patch.js';
@@ -154,6 +155,7 @@ const store = new StateStore();
 
 let editor2d = null;
 let viewer3d = null;
+let pcbaPanel = null;
 let toastTimer = 0;
 let previewSeq = 0;
 const hybridPreviewInputs = new WeakMap();
@@ -1058,6 +1060,7 @@ function setBusy(busy, label = '', jobId = '', revision = null) {
   const cancelBtn = $('cancelWork');
   $('btnSignalIntegrity').disabled = $('btnHybridPatch').disabled = busy;
   if ($('btnEcu')) $('btnEcu').disabled = busy;
+  pcbaPanel?.sync();
   if (runBtn) {
     runBtn.disabled = busy;
     if (busy) {
@@ -1292,6 +1295,53 @@ function setupSignalIntegrity() {
   return panel;
 }
 
+function setupPcba() {
+  function showModel(id) {
+    const view = store.state.view;
+    const options = {showComponents:true, soloLayer:-1};
+    if (!id) Object.assign(options,{zScale:1,explode:0});
+    store.updateView3D(options);
+    $('chk3dComp').checked = true;
+    if (!id) {
+      $('rngZScale').value = '1';
+      $('lblZScale').textContent = '1.0×';
+      $('rngExplode').value = '0';
+      $('lblExplode').textContent = '0mm';
+    }
+    if (!viewer3d || view.viewportTab !== '3d') $('tabView3D').click();
+    else {
+      viewer3d.setPcba(store.state.project.pcba);
+      viewer3d.applyViewOptions(view);
+      renderLayerStrip();
+    }
+    if (id) {
+      if (store.state.project.pcba.matches[id]?.side === 'bottom') viewer3d.setCameraPreset('bottom');
+      else viewer3d.setCameraPreset('iso');
+      viewer3d.focusPcbaPart(id);
+    } else viewer3d.setCameraPreset('iso');
+  }
+  return initPcba({
+    store, viewer:()=>viewer3d, notify:showToast, locate:showModel,
+    async request(file) {
+      const jobId = newJobId();
+      try {
+        setBusy(true, '读取 PCBA 装配', jobId);
+        return await (await window.localRequest('/pcba-step',{body:file,jobId})).json();
+      } finally { setBusy(false); }
+    },
+    apply(model) {
+      const p=store.state.project;
+      if (model) p.pcba=model;
+      else delete p.pcba;
+      // CAD is a display asset. Saving it must leave previous solve results usable.
+      store.emit('pcba');
+      if (model && !model.detached) showModel();
+      else viewer3d?.setPcba(null);
+      showToast(!model?'已移除 PCBA 装配':model.detached?'装配已保留，点击「查看装配」独立查看':'PCBA 已叠加 · 元件随板面显示 · 仅作几何参考');
+    },
+  });
+}
+
 function setupEcu() {
   let jobId;
   initEcu({
@@ -1487,6 +1537,7 @@ async function refreshPreview({ resetCamera = false } = {}) {
       document.body.classList.add('is-native-desktop');
       $('btnSignalIntegrity').style.display = '';
       $('ecuDock').hidden = false;
+      pcbaPanel?.sync();
       if ($('btnEcu')) $('btnEcu').style.display = '';
       syncEngineChip(null, { force: true });
     }
@@ -6052,7 +6103,8 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     }
     if (seq !== previewSeq) return;
 
-    const replacingBoard = p.files?.length || p.sources.length || p.probes.length || p.ecu || signalPanel?.getDraft();
+    const replacingBoard = p.files?.length || p.sources.length || p.probes.length || p.ecu || p.pcba || signalPanel?.getDraft();
+    const keepReference = !p.files?.length && p.pcba?.detached;
     if (replacingBoard) projectLibrary?.newBoard(displayName);
     // 3. Atomically replace project Gerber + wipe ALL previous board results, components & hardware
     store.clearResult({ clearBoard: true });
@@ -6076,6 +6128,7 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     // Wipe previous board's manual vias, TIM pads, heatsinks, packages, P(T) overrides, and electrical ports
     p.vias = [];
     delete p.ecu;
+    if (!keepReference) delete p.pcba;
     p.pads = [];
     p.heatsinkBlocks = [];
     p.nonlinear.powerModels = {};
@@ -6471,6 +6524,7 @@ function bindEvents() {
       // Clear Gerber files cleanly when user manually overrides layer count
       p.files = [];
       delete p.ecu;
+      if (p.pcba) { p.pcba.detached = true; p.pcba.visible = false; store.emit('pcba'); }
       p.edge = null;
       p.drill = null;
       p.parts = {};
@@ -8564,6 +8618,7 @@ function init() {
   signalPanel = setupSignalIntegrity();
   setupHybridPatch();
   setupEcu();
+  pcbaPanel = setupPcba();
   if ($('btnSpToggle')) {
     $('btnSpToggle').onclick = () => {
       if (!workProgress) return;
