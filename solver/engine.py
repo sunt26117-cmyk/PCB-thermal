@@ -599,6 +599,11 @@ def prepare(d, preview=False, *, distributed=False, circuit=None, extra_bytes=0,
                                              d.get('pth'))
                 if vectors is not None:
                     info['copper_vectors'], info['copper_domain'] = vectors
+                raster_layers = [f'L{k+1}' for k in range(b.layers)
+                                 if vectors is None or vectors[0][k] is None]
+                if raster_layers:
+                    notes.append(f"铜皮位图预览（{'、'.join(raster_layers)}）"
+                                 "。这些层未生成矢量轮廓，放大时细节有限。此提示仅涉及显示。")
         try:
             info['stackup_templates'] = load_stackup_templates()['templates']
         except Exception:

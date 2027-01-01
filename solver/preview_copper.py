@@ -2,8 +2,62 @@
 import base64
 from functools import lru_cache
 import json
+from types import SimpleNamespace
 
 import numpy as np
+
+
+def _paths(ops):
+    """Round strokes along a continuous path share end caps. Never bridge a move."""
+    i = 0
+    while i < len(ops):
+        op = ops[i]
+        i += 1
+        kind, dark, args = op
+        if kind != 'stroke' or args[0].kind != 'C' or len(args[0].p) != 1:
+            yield op
+            continue
+        diameter = args[0].p[0]
+        points = [args[1:3], args[3:5]]
+        # Bound individual buffers, including self-intersecting polylines.
+        while i < len(ops) and len(points) < 256:
+            k, polarity, nxt = ops[i]
+            if (k != 'stroke' or polarity != dark or nxt[0].kind != 'C' or
+                    nxt[0].p != args[0].p or nxt[1:3] != points[-1]):
+                break
+            points.append(nxt[3:5])
+            i += 1
+        yield ('path', dark, (diameter, points)) if len(points) > 2 else op
+
+
+def _display_layer(layer, max_shapes, quadrants):
+    """Budget constructive geometry before building it. Keep source ops immutable."""
+    ops = []
+    remaining = 900000
+    for op in _paths(layer.ops):
+        kind, _, args = op
+        if len(ops) >= max_shapes:
+            return None
+        if kind == 'region':
+            remaining -= len(args)
+        elif kind == 'path':
+            # Two caps and up to a half-circle of joins per turn.
+            remaining -= 4*quadrants + (2*quadrants + 4)*(len(args[1])-1)
+        elif kind == 'flash' and args[0].kind == 'M':
+            for part in args[0].macro:
+                shape, *params = part['vector']
+                if shape == 'outline':
+                    remaining -= len(params[0])
+                else:
+                    remaining -= (8 if shape == 'thermal' else 4)*quadrants
+                if remaining < 0:
+                    return None
+        else:
+            remaining -= 4*quadrants
+        if remaining < 0:
+            return None
+        ops.append(op)
+    return SimpleNamespace(ops=ops, negative=layer.negative, attributes=layer.attributes)
 
 
 def _encode(pieces, origin, limit):
@@ -27,12 +81,18 @@ def layers_for_preview(layers, bounds, edge_text, drill_text, plated):
         import shapely as s
         from intake import combined_drills
         from pcbthermal import gerber
+        from pcbthermal.raster_topology import _foil_primitive
         from signal_integrity.geometry_artwork import islands, polygons, QUADRANTS
     except ImportError:
         return None
-    # Bound expensive constructive geometry before expanding flashes and drills.
-    if sum(len(layer.ops) for layer in layers) > 35000:
-        return None
+
+    def draw(op):
+        if op[0] == 'path':
+            diameter, points = op[2]
+            return s.LineString(points).buffer(diameter/2, quad_segs=QUADRANTS)
+        # Reuse the importer's aperture-local macro erasures and rotations.
+        return _foil_primitive(op)
+
     try:
         polys = gerber.read_outline(edge_text).polygons if edge_text else []
         domain = (s.union_all([s.Polygon(p.outer, p.holes) for p in polys])
@@ -51,13 +111,15 @@ def layers_for_preview(layers, bounds, edge_text, drill_text, plated):
     except (ValueError, s.errors.GEOSException):
         return None
     remaining = 600000 - board_points
+    shapes = 35000
     results = []
     for layer in layers:
         item = None
-        operations = sum(len(args) if kind == 'region' else 96 for kind, _, args in layer.ops)
-        if remaining and operations <= 900000:
+        display = _display_layer(layer, shapes, QUADRANTS) if remaining and shapes else None
+        if display is not None:
+            shapes -= len(display.ops)
             try:
-                metal = islands(layer, domain, cut)
+                metal = islands(display, domain, cut, draw=draw)
                 item, n = _encode(metal, origin, min(remaining, 300000))
                 remaining -= n
             except (ValueError, s.errors.GEOSException):
