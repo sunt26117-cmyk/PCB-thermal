@@ -48,6 +48,7 @@ class FakeNamed:
     def close(self):
         self.closed=True
         self.slots.clear()
+        self.stats.update(observed_delta_mib=128,min_free_mib=4096)
 
 
 class Retained(unittest.TestCase):
@@ -87,6 +88,10 @@ class Retained(unittest.TestCase):
         self.assertEqual(len(FakeNamed.instances[0].slots),2)
         self.backend.close()
         self.assertTrue(FakeNamed.instances[0].closed)
+        self.assertEqual(stats['thermal']['gpu']['observed_delta_mib'],128)
+        self.assertEqual(stats['electric']['gpu']['min_free_mib'],4096)
+        self.assertEqual(stats['retained_peak_observed_delta_mib'],128)
+        self.assertEqual(stats['retained_min_free_mib'],4096)
 
     def test_failed_gpu_discards_cache_and_cpu_validates(self):
         self.solve(matrix(),'thermal')
@@ -122,6 +127,21 @@ class Retained(unittest.TestCase):
         self.assertEqual(self.backend.stats['electric']['actual'],'cudss')
         self.assertEqual(self.backend.stats['retained_gpu_evictions'],1)
         self.assertEqual(set(FakeNamed.instances[0].slots),{'electric'})
+
+    def test_named_phase_counters_do_not_require_legacy_main(self):
+        from types import SimpleNamespace
+        from electrical import cudss_backend as gpu
+        owner = SimpleNamespace(stats={'experimental_extended':True},
+                                monitor=SimpleNamespace(guard=lambda: None),
+                                ds=SimpleNamespace(cudssExecute=None),
+                                cu=SimpleNamespace(cudaDeviceSynchronize=None))
+        thermal, electric = {}, {}
+        with patch.object(gpu, 'call'), patch.object(gpu, 'monotonic', side_effect=[0., .25, 1., 1.5]):
+            gpu.Slot(owner, timing_stats=thermal).phase(3)
+            gpu.Slot(owner, timing_stats=electric).phase(3)
+        self.assertEqual(thermal, {'analysis_seconds':.25})
+        self.assertEqual(electric, {'analysis_seconds':.5})
+        self.assertNotIn('main', owner.stats)
 
     def test_explicit_opt_in_default_legacy(self):
         x=mixed.Backend('cudss')

@@ -273,11 +273,27 @@ class Backend:
 
     def _release_retained_cudss(self):
         session, self._retained_cudss = self._retained_cudss, None
-        self._retained_stats = None
+        shared, self._retained_stats = self._retained_stats, None
+        details = tuple(self._retained_details.values())
         self._retained_details.clear()
         self._retained_owners.clear()
-        if session is not None:
-            session.close()
+        try:
+            if session is not None:
+                session.close()
+        finally:
+            # NVML writes observed peak/minimum free and cleanup diagnostics at
+            # session close. Publish these after close without changing gates.
+            if shared is not None:
+                for detail in details:
+                    detail.update(shared)
+                if 'observed_delta_mib' in shared:
+                    self.stats['retained_peak_observed_delta_mib'] = max(
+                        self.stats.get('retained_peak_observed_delta_mib',0),shared['observed_delta_mib'])
+                if 'min_free_mib' in shared:
+                    self.stats['retained_min_free_mib'] = min(
+                        self.stats.get('retained_min_free_mib',shared['min_free_mib']),shared['min_free_mib'])
+                if shared.get('cleanup_error'):
+                    self.stats.setdefault('retained_cleanup_errors',[]).append(shared['cleanup_error'])
 
     def _release_factor_gpu(self, factor, *, keep=False):
         if self.gpu_key is factor.gpu_key:

@@ -337,8 +337,9 @@ class SymmetryIndex:
 
 class Slot:
     """One immutable host snapshot and one numeric factor for a fixed pattern."""
-    def __init__(self, owner):
+    def __init__(self, owner, *, timing_stats=None):
         self.owner = owner
+        self.timing_stats = timing_stats
         self.cu, self.ds = owner.cu, owner.ds
         self.guard = owner.monitor.guard
         self.stack = ExitStack()
@@ -375,9 +376,11 @@ class Slot:
             info = I()
             check(self.get(0, info) >= 4 and info.value == 0, 'cuDSS numerical failure')
         if self.extended:
-            main = self.owner.stats['main']
+            # Named mixed slots own their phase counters. The shared monitor
+            # intentionally has no legacy 'main' stats dictionary.
+            timing = self.timing_stats if self.timing_stats is not None else self.owner.stats['main']
             key = {3: 'analysis', 4: 'factor', 8: 'refactor', 1008: 'solve'}[phase] + '_seconds'
-            main[key] = main.get(key, 0.) + monotonic() - start
+            timing[key] = timing.get(key, 0.) + monotonic() - start
 
     def setup(self, upper):
         n = upper.shape[0]
@@ -613,7 +616,7 @@ class Session:
         if name in self.slots and not self.named_graph_matches(name, matrix):
             self.close_named(name)
         if name not in self.slots:
-            self.slots[name] = Slot(self)
+            self.slots[name] = Slot(self, timing_stats=stats)
         try:
             # Slot.solve checks the complete CSR graph AND values before
             # reusing or refactorizing the numeric factors.
