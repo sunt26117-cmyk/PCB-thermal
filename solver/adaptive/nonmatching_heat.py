@@ -41,6 +41,7 @@ class OverlapCoupling:
     max_area_error_mm2: float
     max_row_error_W_K: float
     exact_matching_pairs: int = 0
+    spatial_workers: int = 1
 
 
 def _basis(mesh,index,points):
@@ -155,7 +156,7 @@ def _matching_groups(a,b):
         yield i+oa,j+ob,aa[i],bb[j],np.kron(np.array([[1.,-1.],[-1.,1.]]),mass)
 
 
-def assemble_overlap(a,b,*,gap_m,kz,half_a_m=0.,half_b_m=0.,batch=512,pair_batch=4096,merge='tree',exact_matching=False,degree2=False):
+def assemble_overlap(a,b,*,gap_m,kz,half_a_m=0.,half_b_m=0.,batch=512,pair_batch=4096,merge='tree',exact_matching=False,degree2=False,spatial_workers=1):
     """Use the physical series thickness of each intersecting material pair.
 
     half_a_m, half_b_m: scalar or per-element extra half-foil resin thickness
@@ -204,48 +205,84 @@ def assemble_overlap(a,b,*,gap_m,kz,half_a_m=0.,half_b_m=0.,batch=512,pair_batch
                 K=K+chunk
             analytic_pairs+=len(i)
         pairs+=analytic_pairs
-    for start in range(0,len(A),batch):
-        ia,ib=tree.query(A[start:start+batch],predicate='intersects')
-        ia=ia+start
-        for k in range(0,len(ia),pair_batch):
-            i,j=ia[k:k+pair_batch],ib[k:k+pair_batch]
-            # Only skip the exact pair already integrated analytically.
-            # All other intersections still traverse the usual area audit.
-            todo=matched[i]!=j
-            i,j=i[todo],j[todo]
-            if not len(i):continue
-            overlap=s.intersection(A[i],B[j])
-            ar=s.area(overlap)
-            use=ar>0
-            i,j,overlap,ar=i[use],j[use],overlap[use],ar[use]
-            if not len(i):continue
+    def process_pairs(payload):
+        i,j=payload
+        # Only skip the exact pair already integrated analytically.
+        # All other intersections still traverse the usual area audit.
+        todo=matched[i]!=j
+        i,j=i[todo],j[todo]
+        if not len(i):return []
+        overlap=s.intersection(A[i],B[j])
+        ar=s.area(overlap)
+        use=ar>0
+        i,j,overlap,ar=i[use],j[use],overlap[use],ar[use]
+        if not len(i):return []
+        g=kz/(gap_m+ha[i]+hb[j])
+        total=float((g*ar*1.e-6).sum())
+        chunks=[]
+        pp=(i<len(a.tri))&(j<len(b.tri))
+        groups=[(pp,True),(~pp,False)] if degree2 else [(np.ones(len(i),bool),False)]
+        for mask,linear in groups:
+            if not mask.any():continue
+            owner,pts,subarea=_quadrature(overlap[mask],ar[mask],_BARY2 if linear else _BARY)
+            an,anb=_basis(a,i[mask][owner],pts);bn,bnb=_basis(b,j[mask][owner],pts)
+            if linear:
+                an,anb=an[:,:3],anb[:,:,:3]
+                bn,bnb=bn[:,:3],bnb[:,:,:3]
+            nodes=np.c_[an,na+bn]
+            shape=np.concatenate((anb,-bnb),axis=2)
+            weight=(g[mask][owner]*subarea*1.e-6)[:,None]*(_WEIGHT2 if linear else _WEIGHT)
+            local=np.einsum('tqi,tqj,tq->tij',shape,shape,weight,optimize=True)
+            rows=np.broadcast_to(nodes[:,:,None],local.shape).ravel()
+            cols=np.broadcast_to(nodes[:,None,:],local.shape).ravel()
+            chunk=sp.csr_matrix((local.ravel(),(rows,cols)),shape=K.shape)
+            chunk.eliminate_zeros()
+            chunks.append((chunk,len(owner)))
+        return [(i,j,ar,total,chunks)]
+
+    def candidates():
+        # Each submitted task owns at most pair_batch candidate pairs.
+        # This also bounds retained CSR results for a highly nonconforming
+        # cell spanning a large number of fine neighbor cells.
+        for start in range(0,len(A),batch):
+            ia,ib=tree.query(A[start:start+batch],predicate='intersects')
+            ia=ia+start
+            for k in range(0,len(ia),pair_batch):
+                yield ia[k:k+pair_batch],ib[k:k+pair_batch]
+
+    def batches():
+        if not isinstance(spatial_workers,int) or not 1<=spatial_workers<=8:
+            raise ValueError('Invalid spatial overlap worker count')
+        if spatial_workers==1:
+            for payload in candidates():
+                yield process_pairs(payload)
+            return
+        from pcbthermal import memory
+        from concurrent.futures import ThreadPoolExecutor
+        from collections import deque
+        estimate=memory.process_rss_bytes()+spatial_workers*(pair_batch*6*64*32+16*(na+nb))
+        if not memory.check_desktop_budget('nonmatching_spatial_overlap',estimate)[0]:
+            raise MemoryError('Requested spatial overlap threads exceed budget')
+        jobs=iter(candidates())
+        with ThreadPoolExecutor(max_workers=spatial_workers) as pool:
+            pending=deque()
+            for _ in range(spatial_workers):
+                payload=next(jobs,None)
+                if payload is not None:pending.append(pool.submit(process_pairs,payload))
+            while pending:
+                yield pending.popleft().result()
+                payload=next(jobs,None)
+                if payload is not None:pending.append(pool.submit(process_pairs,payload))
+
+    for items in batches():
+        for i,j,ar,total,chunks in items:
             np.add.at(cov_a,i,ar);np.add.at(cov_b,j,ar)
-            g=kz/(gap_m+ha[i]+hb[j])
-            gtotal+=float((g*ar*1.e-6).sum())
-            pp=(i<len(a.tri))&(j<len(b.tri))
-            groups=[(pp,True),(~pp,False)] if degree2 else [(np.ones(len(i),bool),False)]
-            for mask,linear in groups:
-                if not mask.any():continue
-                owner,pts,subarea=_quadrature(overlap[mask],ar[mask],_BARY2 if linear else _BARY)
-                an,anb=_basis(a,i[mask][owner],pts);bn,bnb=_basis(b,j[mask][owner],pts)
-                if linear:
-                    an,anb=an[:,:3],anb[:,:,:3]
-                    bn,bnb=bn[:,:3],bnb[:,:,:3]
-                nodes=np.c_[an,na+bn]
-                shape=np.concatenate((anb,-bnb),axis=2)
-                weight=(g[mask][owner]*subarea*1.e-6)[:,None]*(_WEIGHT2 if linear else _WEIGHT)
-                local=np.einsum('tqi,tqj,tq->tij',shape,shape,weight,optimize=True)
-                rows=np.broadcast_to(nodes[:,:,None],local.shape).ravel()
-                cols=np.broadcast_to(nodes[:,None,:],local.shape).ravel()
-                chunk=sp.csr_matrix((local.ravel(),(rows,cols)),shape=K.shape)
-                chunk.eliminate_zeros()
+            gtotal+=total
+            pairs+=len(i)
+            for chunk,n in chunks:
                 if merge=='linear':
                     K=K+chunk
                 else:
-                    # Binary carry: each nonempty level holds the sum of a
-                    # power-of-two number of chunks. At most logarithmically
-                    # many CSR matrices stay live; no growing-global CSR add
-                    # after every small spatial batch.
                     level=0
                     while level<len(levels) and levels[level] is not None:
                         chunk=levels[level]+chunk
@@ -255,8 +292,7 @@ def assemble_overlap(a,b,*,gap_m,kz,half_a_m=0.,half_b_m=0.,batch=512,pair_batch
                         levels.append(chunk)
                     else:
                         levels[level]=chunk
-                pieces+=len(owner)
-            pairs+=len(i)
+                pieces+=n
     if merge=='tree':
         for chunk in reversed(levels):
             if chunk is not None:
@@ -278,7 +314,10 @@ def assemble_overlap(a,b,*,gap_m,kz,half_a_m=0.,half_b_m=0.,batch=512,pair_batch
                        [gtotal,-gtotal],rtol=1.e-9,atol=1.e-12):
         raise ValueError('Constant-jump flux not conservative')
     return OverlapCoupling(K,float(cov_a.sum()),gtotal,pairs,pieces,
-                           float(max(err_a.max(initial=0),err_b.max(initial=0))),row_err,analytic_pairs)
+                           float(max(err_a.max(initial=0),err_b.max(initial=0))),row_err,analytic_pairs,spatial_workers)
+
+
+
 
 
 

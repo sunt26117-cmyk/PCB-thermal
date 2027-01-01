@@ -29,6 +29,8 @@ class IndependentHeat:
     maps: tuple = ()
     overlap_workers: int = 1
     control_xy: tuple = ()
+    spatial_workers: int = 1
+    mesh_workers: int = 1
 
     def reconstruct(self, temperature):
         if not self.maps:
@@ -36,16 +38,37 @@ class IndependentHeat:
         return np.concatenate([P@temperature[a:b] for P,a,b in zip(self.maps,self.offsets[:-1],self.offsets[1:])])
 
 def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_vias=(),
-                      slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1):
+                      slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1,spatial_workers=1,mesh_workers=1):
     L=board.layers
     if len(copper)!=L or L<2:
         raise ValueError('Prototype requires one geometry per plane, at least two layers')
     sources=tuple(sources)
     if any(not 0<=k<L or not np.isfinite(w) or w<0 or r.is_empty for k,r,w in sources):
         raise ValueError('Invalid prescribed heat region')
+    if not isinstance(mesh_workers,int) or not 1<=mesh_workers<=8:
+        raise ValueError('Invalid independent mesh worker count')
+    mw=1
     if meshes is None:
-        meshes=tuple(build_mesh(domain,pitch,interfaces=(cu,*(r for i,r,w in sources if i==k)),
-                                origin=origin,levels=levels,detail=detail,grade_junctions=levels is not None) for k,cu in enumerate(copper))
+        def layer_mesh(k):
+            cu=copper[k]
+            return build_mesh(domain,pitch,interfaces=(cu,*(r for i,r,w in sources if i==k)),
+                              origin=origin,levels=levels,detail=detail,grade_junctions=levels is not None)
+        mw=min(mesh_workers,L)
+        if mw>1:
+            from pcbthermal import memory
+            from .hybrid_mesh import PLAN_NODE_BYTES
+            w,h=np.asarray(domain.bounds[2:])-np.asarray(domain.bounds[:2])
+            grid=int(np.ceil(w/pitch)*np.ceil(h/pitch))
+            footprints=sorted((int(PLAN_NODE_BYTES)*(int(s.get_num_coordinates(domain))+int(s.get_num_coordinates(cu))+grid)
+                               for cu in copper),reverse=True)
+            while mw>1 and not memory.check_desktop_budget('nonmatching_parallel_mesh',memory.process_rss_bytes()+sum(footprints[:mw]))[0]:
+                mw-=1
+        if mw==1:
+            meshes=tuple(layer_mesh(k) for k in range(L))
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=mw) as pool:
+                meshes=tuple(pool.map(layer_mesh,range(L)))
     else:
         meshes=tuple(meshes)
     if len(meshes)!=L or any(getattr(m,'curves',None) is not None for m in meshes):
@@ -130,9 +153,13 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
     def pair(k):
         return assemble_overlap(meshes[k],meshes[k+1],gap_m=gap[k],kz=kz[k],
                                 half_a_m=bare[k],half_b_m=bare[k+1],
-                                exact_matching=fast_matching,degree2=fast_matching)
+                                exact_matching=fast_matching,degree2=fast_matching,spatial_workers=spatial_workers)
     if not isinstance(overlap_workers,int) or not 1<=overlap_workers<=4:
         raise ValueError('Invalid independent overlap worker count')
+    if not isinstance(spatial_workers,int) or not 1<=spatial_workers<=8:
+        raise ValueError('Invalid spatial worker count')
+    if overlap_workers>1 and spatial_workers>1:
+        raise ValueError('Use pair OR spatial parallelism, not nested worker pools')
     workers=min(overlap_workers,L-1)
     if workers>1:
         from pcbthermal import memory
@@ -186,7 +213,7 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
         raise ValueError('Independent board matrix violates energy conservation')
     np.testing.assert_allclose(q.sum(),sum(w for k,r,w in sources),rtol=1.e-10,atol=1.e-12)
     return IndependentHeat(meshes,K,C,g,q,off,tuple(pairs),barrel.capacity_J_K,
-                           float(sum(a.sum() for a in slots.capacity)),tuple(maps),workers,tuple(control_xy))
+                           float(sum(a.sum() for a in slots.capacity)),tuple(maps),workers,tuple(control_xy),spatial_workers,mw)
 
 
 
@@ -215,5 +242,8 @@ def compact_layer_arcs(case,pitch,protected=()):
                   xor_mm2=float(new.symmetric_difference(original).area))
         stats.append(info)
     return replace(case,copper=copper),stats
+
+
+
 
 

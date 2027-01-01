@@ -10,7 +10,7 @@ from adaptive.hybrid_mesh import triangulated
 from benchmark_auto_hybrid import project
 import engine
 
-def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=None,arcs=False,fast_match=False,workers=1,coarse_mm=None,board_path=None):
+def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=None,arcs=False,fast_match=False,workers=1,coarse_mm=None,board_path=None,spatial_workers=1,mesh_workers=1,geometry_pitch=None):
     if board_path is None:
         d=project(False)
         d['sources']=[[*r[:-1],.25] for r in d['sources']]
@@ -29,17 +29,18 @@ def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=N
     electric,interfaces=mb._footprints(d,case)
     if case.contacts or d.get('ecu') or d.get('packages') or d.get('packagePaths'):
         raise ValueError('Unsupported physical enclosure/contact/package in direct experiment')
+    geometry_pitch=pitch if geometry_pitch is None else geometry_pitch
     walls=None
     if compact:
         from adaptive.hybrid_quality import compact_rims
         case.sources=[(0,area,0.) for area in interfaces]
-        case,walls,info=compact_rims(case,pitch,adaptive=True,protected=(),reservations=None)
+        case,walls,info=compact_rims(case,geometry_pitch,adaptive=True,protected=(),reservations=None)
         case.sources=[]
         print('Certified rim compression:',json.dumps(info),flush=True)
     if arcs:
         from adaptive.nonmatching_direct import compact_layer_arcs
         case.sources=[(0,area,0.) for area in interfaces]
-        case,info=compact_layer_arcs(case,pitch,protected=interfaces)
+        case,info=compact_layer_arcs(case,geometry_pitch,protected=interfaces)
         case.sources=[]
         print('Strict independent arc reduction:',json.dumps(info),flush=True)
     case.via_indices=indices
@@ -69,7 +70,7 @@ def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=N
         print('Adaptive plan',pitch,json.dumps(plan),flush=True)
     model=build_independent(case.board_template,case.domain,case.copper,pitch,
                             sources=case.sources,vias=case.vias,passive_vias=case.passive_vias,
-                            slot_rims=case.slot_rims,walls=walls,origin=case.bounds[:2],backend=backend,controls=controls,levels=levels,detail=detail,fast_matching=fast_match,overlap_workers=workers)
+                            slot_rims=case.slot_rims,walls=walls,origin=case.bounds[:2],backend=backend,controls=controls,levels=levels,detail=detail,fast_matching=fast_match,overlap_workers=workers,spatial_workers=spatial_workers,mesh_workers=mesh_workers)
     build=perf_counter()-t
     print('Direct matrix',model.K.shape,model.K.nnz,'assembly seconds',build,'power',model.power.sum(),flush=True)
     try:
@@ -97,17 +98,20 @@ def run(pitch,out,compact=False,block=False,controls=False,adaptive=False,halo=N
                            f'temp{k}':T[physical_off[k]:physical_off[k+1]]})
         np.savez_compressed(out.with_suffix('.npz'),**arrays,layers=len(model.meshes),
                             watts=model.power.sum(),dofs=len(rise),pitch=pitch)
-        report=dict(fixture=fixture,compact_rims=compact,block_cg=block,controls=controls,adaptive_plan=adaptive,halo_mm=halo,strict_arcs=arcs,fast_matching=fast_match,overlap_workers=model.overlap_workers,coarse_mm=coarse_mm,pitch_mm=pitch,source_W=float(model.power.sum()),dofs=len(rise),
+        report=dict(fixture=fixture,compact_rims=compact,block_cg=block,controls=controls,adaptive_plan=adaptive,halo_mm=halo,strict_arcs=arcs,fast_matching=fast_match,overlap_workers=model.overlap_workers,spatial_workers=model.spatial_workers,mesh_workers=model.mesh_workers,coarse_mm=coarse_mm,pitch_mm=pitch,geometry_pitch_mm=geometry_pitch,source_W=float(model.power.sum()),dofs=len(rise),
                     nodes=[len(m.xy) for m in model.meshes],nnz=model.K.nnz,capacity_J_K=float(model.C.sum()),
                     peak_C=vmax,residual=res,balance_W=balance,build_s=build,solve_s=solve,backend=backend.stats)
         out.with_suffix('.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
         print(json.dumps(report),flush=True)
     finally:backend.close()
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--pitch',type=float,default=.6);p.add_argument('--out',type=Path,required=True);p.add_argument('--compact-rims',action='store_true');p.add_argument('--block-cg',action='store_true');p.add_argument('--controls',action='store_true');p.add_argument('--adaptive-plan',action='store_true');p.add_argument('--halo-mm',type=float);p.add_argument('--strict-arcs',action='store_true');p.add_argument('--fast-match',action='store_true');p.add_argument('--overlap-workers',type=int,default=1);p.add_argument('--coarse-mm',type=float);p.add_argument('--board',type=Path)
+    p=argparse.ArgumentParser();p.add_argument('--pitch',type=float,default=.6);p.add_argument('--out',type=Path,required=True);p.add_argument('--compact-rims',action='store_true');p.add_argument('--block-cg',action='store_true');p.add_argument('--controls',action='store_true');p.add_argument('--adaptive-plan',action='store_true');p.add_argument('--halo-mm',type=float);p.add_argument('--strict-arcs',action='store_true');p.add_argument('--fast-match',action='store_true');p.add_argument('--overlap-workers',type=int,default=1);p.add_argument('--coarse-mm',type=float);p.add_argument('--board',type=Path);p.add_argument('--spatial-workers',type=int,default=1);p.add_argument('--mesh-workers',type=int,default=1);p.add_argument('--geometry-pitch',type=float)
     a=p.parse_args()
     if a.out.exists() or a.out.with_suffix('.json').exists() or a.out.with_suffix('.npz').exists():p.error('use new output path')
-    run(a.pitch,a.out,a.compact_rims,a.block_cg,a.controls,a.adaptive_plan,a.halo_mm,a.strict_arcs,a.fast_match,a.overlap_workers,a.coarse_mm,a.board)
+    run(a.pitch,a.out,a.compact_rims,a.block_cg,a.controls,a.adaptive_plan,a.halo_mm,a.strict_arcs,a.fast_match,a.overlap_workers,a.coarse_mm,a.board,a.spatial_workers,a.mesh_workers,a.geometry_pitch)
+
+
+
 
 
 
