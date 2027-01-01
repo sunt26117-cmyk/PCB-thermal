@@ -7171,7 +7171,6 @@ function bindEvents() {
     store.updateView({ viewportTab: tab });
     const stage = document.querySelector('.right-stage');
     if (stage) stage.dataset.viewportTab = tab;
-    if (tab === 'matrix') window.__setInspectorOpen?.(false);
     renderLayerStrip();
     $('tabView2D').classList.toggle('active', tab === '2d');
     $('tabView2D').setAttribute('aria-selected', String(tab === '2d'));

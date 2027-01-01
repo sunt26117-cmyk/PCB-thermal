@@ -38,13 +38,8 @@ export function setupCanvasContext({store, syncFormFromState, renderAllViews, co
     if (bar.hidden) { previous = null; return; }
     const {kind, index, p, row, name, rect} = item;
     const key = [kind,index,store.state.view.networkIndex].join('/');
-    if (key !== previous) {
-      error.textContent = '';
-      // Auto-open inspector to Properties tab on a fresh selection so editing is always one click away
-      if (store.state.view.viewportTab !== 'matrix' && !store.state.meshInspecting) {
-        window.__setInspectorOpen?.(true, 'props');
-      }
-    }
+    // Selection refreshes the fields without opening or switching the inspector.
+    if (key !== previous) error.textContent = '';
     previous = key;
     const source = kind === 'source';
     const port = kind === 'el_port';

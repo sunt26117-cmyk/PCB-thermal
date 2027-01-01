@@ -287,7 +287,6 @@ export function initUiShell(ctx) {
       getViewer3d()?.resize?.();
     });
   };
-  window.__setInspectorOpen = setInspectorOpen;
 
   inspectorTabs.forEach((btn) => {
     btn.addEventListener('click', () => setInspectorOpen(true, btn.dataset.inspectorTab));

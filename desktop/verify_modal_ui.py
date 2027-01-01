@@ -32,6 +32,7 @@ def exercise(page, out):
                            && document.querySelector('#dlgPowerModel .modal-caption')""")
     assert page.locator("dialog[data-movable] .modal-dismiss").count() == 6
     open_editor("#tbodySources input[data-col='0']")
+    open_editor("#btnInspectorToggle")
     open_editor("#ctxEditPowerModel")
     assert control("#pmSinglePanel").is_visible()
     assert control("#pmSingleTab").evaluate("b => b === document.activeElement")
