@@ -143,3 +143,30 @@ $py = '.\desktop\.venv\Scripts\python.exe'
 - 强制的闭合电流不等同于独立近端激励和任意远端负载。模型不含完整分布传播或全波求解。即使 KCL 很小也要核对网格收敛。孔沿单点接触若偏离对称轴，可能在对称板上引入虚假模态转换。应核对实际落点和不同网格的稳定性。
 
 开发环境安装已有固定版可选后端后，运行 `python solver/verify_si_distributed.py`、`python solver/verify_si_distributed_oracle.py` 和 `python scripts/smoke-si-board.py --distributed`。桌面验收用 `python scripts/smoke-si-cap-desktop.py <新证据目录> [EXE路径]`。
+
+
+### CAD-anchored closure for the distributed-capacitance preview
+
+For directly closed loops with non-via pads on a single outer foil,
+the distributed-capacitance preview fixes the overhead closure wire at
+the actual CAD pad coordinates rather than moving it whenever the PEEC
+mesh pitch or origin changes. Each abstract copper cell node connects
+to the CAD axis via a short, bounded inclined external access lead;
+above that local transition the lead is vertical to the specified
+closure height. The lead is an explicit subcell approximation, not
+an extracted microscopic pad/access impedance. Nothing is added as
+a planar copper wire inside the already solved board.
+
+The injection nodes, loop orientation, copper connectivity, signed-current
+cuts and guard limits are unchanged. Geometry is used consistently in
+field excitation, transfer flux and direct external mutual terms.
+The closure_geometry metadata identifies each loop as cad_anchor_approx or
+legacy_snapped. Unsupported via-port, multilayer endpoint, bridge and
+harness geometries retain the original closure. The original preview,
+replacement and paired closed-loop modes retain their prior geometry
+contract (including same preview/replacement results). This change alone
+does not imply contact/access or high-frequency physical accuracy.
+
+Run python solver/verify_si_cad_closure.py to independently check fixed overhead
+coordinates across pitch/origin, closed transition geometry, and no
+horizontal lead on the solved copper plane.

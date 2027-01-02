@@ -271,19 +271,24 @@ def _route_nodes(stack, contact, row):
     return injections, links
 
 
-def excitation(p, stack, contact, row, height):
+def excitation(p, stack, contact, row, height, cad_anchor=False):
     """Only the explicitly accepted external closure uses filaments."""
     injections, links = _route_nodes(stack, contact, row)
     trace = []
+    from . import peec_closure
+    cad = peec_closure.anchors(stack,contact,row,links) if cad_anchor else None
     for u,v,waypoints in links:
         layer = stack.layers[u[0]]
         top = layer.z + (1 if u[0] == 0 else -1)*(height*.001 + layer.thickness/2)
         x, y = stack.pos(u), stack.pos(v)
-        points = [x, np.r_[x[:2],top], *(np.array([a*.001,b*.001,top]) for a,b in waypoints),
-                  np.r_[y[:2],top], y]
+        points = (peec_closure.points(stack,u,v,top,cad) if cad is not None else
+                  [x, np.r_[x[:2],top], *(np.array([a*.001,b*.001,top]) for a,b in waypoints),
+                   np.r_[y[:2],top], y])
         trace.extend(p.TraceSegment(m, n, 2*loop_inductance._RADIUS*.001)
                      for m,n in zip(points, points[1:]) if np.linalg.norm(n-m) > 1e-12)
-    return p.RouteExcitation(stack, trace, injections=injections)
+    drive = p.RouteExcitation(stack, trace, injections=injections)
+    drive.closure_geometry = ("cad_anchor_approx" if cad is not None else "legacy_snapped")
+    return drive
 
 
 def _segment_pair(a, b):

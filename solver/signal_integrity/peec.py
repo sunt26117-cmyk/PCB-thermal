@@ -135,9 +135,12 @@ def _sweep(p, d, board, settings, opts, records):
         from .peec_distributed import extend
         ac = extend(p,d,dc,board,settings,info)
     def loops(stack, rows):
-        return [(r['net'], model.excitation(p, stack, contact, r, settings['closure_mm'])) for r in rows]
+        return [(r['net'], model.excitation(p, stack, contact, r, settings['closure_mm'],
+                                               cad_anchor=opts['mode']=='distributed')) for r in rows]
     drives = loops(dc, settings['sources'])
     probes = loops(dc, settings['receivers'])
+    info['closure_geometry'] = [dict(net=name, model=drive.closure_geometry)
+                                for name,drive in drives+probes]
     ac_probes = [(name, probe.on(ac)) for name,probe in probes] if ac is not dc else probes
     results, index = [], 0
     for (name, drive), record in zip(drives, records, strict=True):
@@ -307,6 +310,8 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
                 solved = _sweep(p, d, board, settings, opts, records)
         json.dumps(solved, allow_nan=False)
         report.update(solved, status='estimated')
+        if any(x['model']=='cad_anchor_approx' for x in solved.get('closure_geometry', [])):
+            notes.append('同一外层直接焊盘闭合线固定于 CAD 端点；网格节点至端点为局部倾斜接触引线近似，不是实测接触阻抗。过孔端口、跨层、跳线、线束及原预览/替换/双回路保留旧闭合假设。')
         if solved.get('mesh_retries'):
             notes.append(f'铜连通几何复核：请求网格 {solved["requested_mesh_mm"]:g} mm，实际网格 {solved["mesh_mm"]:g} mm，'
                          f'每格拓扑子采样 {solved["geometry_subsamples"]}×{solved["geometry_subsamples"]}，'
