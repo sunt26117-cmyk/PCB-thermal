@@ -96,8 +96,7 @@ def _frame(drive, probes, masks, strip_masks, frame, mutual, distributed=None):
         sheet = np.where(masks[k], density, 0.)
         layers.append(dict(name=layer.name, index=k, share_pct=float(100*fractions[k]),
                            sheet_A_m=sheet.T.ravel().round(7).tolist()))
-    branches = [dict(name=b.name, kind=b.kind, real_A=float(value.real), imag_A=float(value.imag))
-                for b,value in zip(stack.branches, sol.I_branch)]
+    branches = model.peec_via.reports(stack.branches, sol.I_branch)
     transfers = []
     for (name, probe), m in zip(probes, mutual, strict=True):
         z = model.transfer(probe, sol, currents, m)
@@ -135,9 +134,12 @@ def _sweep(p, d, board, settings, opts, records):
         from .peec_distributed import extend
         ac = extend(p,d,dc,board,settings,info)
     def loops(stack, rows):
-        return [(r['net'], model.excitation(p, stack, contact, r, settings['closure_mm'])) for r in rows]
+        return [(r['net'], model.excitation(p, stack, contact, r, settings['closure_mm'],
+                                               cad_anchor=opts['mode']=='distributed')) for r in rows]
     drives = loops(dc, settings['sources'])
     probes = loops(dc, settings['receivers'])
+    info['closure_geometry'] = [dict(net=name, model=drive.closure_geometry)
+                                for name,drive in drives+probes]
     ac_probes = [(name, probe.on(ac)) for name,probe in probes] if ac is not dc else probes
     results, index = [], 0
     for (name, drive), record in zip(drives, records, strict=True):
@@ -307,11 +309,17 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
                 solved = _sweep(p, d, board, settings, opts, records)
         json.dumps(solved, allow_nan=False)
         report.update(solved, status='estimated')
+        if any(x['model']=='cad_anchor_approx' for x in solved.get('closure_geometry', [])):
+            notes.append('同一外层直接焊盘闭合线固定于 CAD 端点；网格节点至端点为局部倾斜接触引线近似，不是实测接触阻抗。过孔端口、跨层、跳线、线束及原预览/替换/双回路保留旧闭合假设。')
         if solved.get('mesh_retries'):
             notes.append(f'铜连通几何复核：请求网格 {solved["requested_mesh_mm"]:g} mm，实际网格 {solved["mesh_mm"]:g} mm，'
                          f'每格拓扑子采样 {solved["geometry_subsamples"]}×{solved["geometry_subsamples"]}，'
                          f'前 {len(solved["mesh_retries"])} 次未通过接触或连通检查；未放宽预算或连通门槛。'
                          '这是均匀 PEEC 网格的受限细化，仍须更细网格收敛复核。')
+        vias = solved.get('via_contacts', {})
+        if vias.get('poorly_mapped_contacts'):
+            notes.append(f"PEEC 孔壁接触中有 {vias['poorly_mapped_contacts']} 个层接触的实体圆弧映射率低于 90%，"
+                         f"最低 {100*vias['min_mapped_contact_fraction']:.1f}%。局部电流扩散尚未充分解析，请细化网格复核。")
         if distributed:
             meta = solved['distributed']
             missed = meta['overlap_mm2']-meta['mapped_mm2']
@@ -329,7 +337,7 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
                          + '请细化 PEEC 网格复核。')
         if mode != 'pair':
             notes.append('云图和支路按每源 1 A 求解。分层占比为参考铜条带电流幅值之和的相对值，含环流。截面净电流按回程方向取正，另计跨截面支路。')
-        notes.append('只计所列铜网，端口与孔沿按单点接触，跨接为集中支路。未计' +
+        notes.append('只计所列铜网，端口按单点接触，孔沿按有效接触圆弧分支估计，跨接为集中支路。未计' +
                      ('' if distributed else '平面间位移电流、') + '孔壁间互感、跨接几何互感和未选铜屏蔽。请用更细网格复核。')
         if mode == 'replace':
             result = _replace(cfg, loaded, report, schedule)

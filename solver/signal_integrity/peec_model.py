@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import shapely as s
 
-from . import ground as g, loop_inductance
+from . import ground as g, loop_inductance, peec_via
 from .ground import _check, _number
 
 
@@ -156,22 +156,17 @@ def _build_once(p, d, board, settings, options, count, pitch, sub):
         layers.append(p.PlaneLayer(name, -z[k]*.001, grid, thickness[k]*.001))
     _check(sum(int(l.grid.node.sum()) for l in layers) <= 85000, 'PEEC 铜节点超过 85000，请增大网格')
     branches, capacitors, via_nodes, occupied = [], [], {}, set()
-    previous = p.via_plating()
-    try:
-        p.set_via_plating(plating*1000)
-        for n in names:
-            for j, ((x, y, dia), indices) in enumerate(zip(board['vias'][n], board['via_layers'][n])):
-                for k in indices:
-                    node = _via_node(layers[k].grid, k, n, x, y, dia, board['nets'][n][k], occupied)
-                    via_nodes[n, j, k] = node
-                    occupied.add(node)
-                for k, m in zip(indices, indices[1:]):
-                    impedance = p.via_impedance((z[m]-z[k])*.001, dia*.001, sigma)
-                    tag = f'{n} #{j+1} L{k+1}→L{m+1} ({x:.3f},{y:.3f})'
-                    branches.append(p.Branch(via_nodes[n,j,k], via_nodes[n,j,m], impedance,
-                                             name=tag, kind='via', radius=dia*.0005))
-    finally:
-        p.set_via_plating(previous*1e6)
+    via_records = []
+    for n in names:
+        for j, ((x, y, dia), indices) in enumerate(zip(board['vias'][n], board['via_layers'][n])):
+            if not indices:
+                continue
+            primary = {}
+            for k in indices:
+                node = _via_node(layers[k].grid, k, n, x, y, dia, board['nets'][n][k], occupied)
+                via_nodes[n, j, k] = primary[k] = node
+                occupied.add(node)
+            via_records.append((n, j, x, y, dia, indices, primary, board['nets'][n]))
 
     terminals = {}
     def contact(net, pin):
@@ -188,11 +183,44 @@ def _build_once(p, d, board, settings, options, count, pitch, sub):
         _resolution_check(terminals.setdefault(node, pin['id']) == pin['id'], '不同焊盘落入同一 PEEC 网格，请细化')
         return node
 
+    # Reserve every actual selected pin before assigning extra rim cells.
+    # The pre-existing one-cell contact guards remain in force.
+    for row in settings['sources'] + settings['receivers']:
+        a,b,c,d_pin = row['contacts'][:4]
+        bridge = row['loop'].get('bridge')
+        contact(row['net'],a)
+        contact(bridge['other_net'] if bridge else row['net'],b)
+        contact(row['end_reference'],c)
+        contact(row['reference'],d_pin)
+        if bridge:
+            u,v=row['contacts'][4:6]
+            contact(row['net'],u)
+            contact(bridge['other_net'],v)
+    parts_dc = []
     for ((a,u), (b,v)), r, l, c in parts:
         kind = 'capacitor' if c else 'resistor'
         branch = p.Branch(contact(a, u), contact(b, v), _impedance(r,l,c),
                           name=f"{a}/{u['id']} → {b}/{v['id']}", kind=kind)
-        (capacitors if c else branches).append(branch)
+        (capacitors if c else parts_dc).append(branch)
+    segments, via_info = peec_via.plan(layers,via_records,occupied|set(terminals))
+    # Keep existing conservative grid budget; additionally account for all
+    # extra branch variables, incidence and per-frequency scratch.
+    _check(via_info['branches'] <= 16000, 'PEEC via contact branch budget exceeded')
+    loop_inductance._budget(96*1024**2+8500*size+32*size*(sub*sub-25)+8192*via_info['branches'])
+    previous = p.via_plating()
+    try:
+        p.set_via_plating(plating*1000)
+        for n,j,x,y,dia,k,m,entries in segments:
+            impedance = p.via_impedance((z[m]-z[k])*.001,dia*.001,sigma)
+            tag = f'{n} #{j+1} L{k+1}→L{m+1} ({x:.3f},{y:.3f})'
+            for a,b,weight in entries:
+                branch=p.Branch(a,b,lambda f,impedance=impedance,weight=weight:impedance(f)/weight,
+                                name=tag,kind='via',radius=dia*.0005,weight=weight)
+                branch.cad_axis_mm=(x,y,k,m)
+                branches.append(branch)
+    finally:
+        p.set_via_plating(previous*1e6)
+    branches.extend(parts_dc)
     dc = p.PlaneStack(layers, branches, sigma=sigma)
     ac = dc.with_branches(capacitors)
     _check(ac.nbr == len(branches)+len(capacitors), 'PEEC 存在未接入的支路')
@@ -209,7 +237,8 @@ def _build_once(p, d, board, settings, options, count, pitch, sub):
     for row in settings['sources'] + settings['receivers']:
         _route_nodes(dc, verified_contact, row)
     info = dict(mesh_mm=pitch, geometry_subsamples=sub, box_mm=list(box), nx=dc.nx, ny=dc.ny, nodes=dc.n_nodes,
-                reference_nets=refs, signal_nets=signals, unit_current_A=1., mesh_fragments=fragments)
+                reference_nets=refs, signal_nets=signals, unit_current_A=1., mesh_fragments=fragments,
+                via_contacts=via_info)
     return dc, ac, verified_contact, masks, strip_masks, info
 
 
@@ -271,19 +300,25 @@ def _route_nodes(stack, contact, row):
     return injections, links
 
 
-def excitation(p, stack, contact, row, height):
+def excitation(p, stack, contact, row, height, cad_anchor=False):
     """Only the explicitly accepted external closure uses filaments."""
     injections, links = _route_nodes(stack, contact, row)
     trace = []
+    from . import peec_closure
+    cad = peec_closure.anchors(stack,contact,row,links) if cad_anchor else None
     for u,v,waypoints in links:
         layer = stack.layers[u[0]]
         top = layer.z + (1 if u[0] == 0 else -1)*(height*.001 + layer.thickness/2)
         x, y = stack.pos(u), stack.pos(v)
-        points = [x, np.r_[x[:2],top], *(np.array([a*.001,b*.001,top]) for a,b in waypoints),
-                  np.r_[y[:2],top], y]
+        points = (peec_closure.points(stack,u,v,top,cad) if cad is not None else
+                  [x, np.r_[x[:2],top], *(np.array([a*.001,b*.001,top]) for a,b in waypoints),
+                   np.r_[y[:2],top], y])
         trace.extend(p.TraceSegment(m, n, 2*loop_inductance._RADIUS*.001)
                      for m,n in zip(points, points[1:]) if np.linalg.norm(n-m) > 1e-12)
-    return p.RouteExcitation(stack, trace, injections=injections)
+    drive = p.RouteExcitation(stack, trace, injections=injections,
+                              branch_psi=peec_via.coupling(p,stack,trace))
+    drive.closure_geometry = ("cad_anchor_approx" if cad is not None else "legacy_snapped")
+    return drive
 
 
 def _segment_pair(a, b):
