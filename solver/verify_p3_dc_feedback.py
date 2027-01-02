@@ -325,7 +325,7 @@ def rejects():
     d = fixture()
     d.update(runMode='multistage', multistage=[dict(t=t,powers={'Q':.025}) for t in (0.,1.)])
     bad('DC mixed with imported power schedule',d)
-    for key, value in [('current_A', -1.), ('current_A', float('nan')), ('rho_ohm_m', 0.),
+    for key, value in [('current_A', -1.e-12), ('current_A', float('nan')), ('rho_ohm_m', 0.),
                        ('alpha_per_K', -.01), ('voltage_V', 1.), ('current_profile', [{'time_s':0.,'scale':1.}]),
                        ('additional_networks', [{}])]:
         d = fixture()

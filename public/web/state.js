@@ -32,6 +32,7 @@ export function meshInputKey(project, legacy = false) {
     input.electrical = serializeElectricalConfig(project.electrical);
     for (const net of [input.electrical,...input.electrical.additional_networks]) {
       delete net.current_A;
+      delete net.p3_direction;
       delete net.current_profile;
     }
     delete input.electrical.temperature_C;

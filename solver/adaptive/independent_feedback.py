@@ -51,9 +51,19 @@ def iterate(C, previous, dt, evaluate, linear, *, ambient, limit, tol_t, tol_p, 
         new_K, g, new_q, meta = checked(candidate)
         change = float(np.max(abs(candidate-guess)))
         scale = max(float(np.linalg.norm(new_q, 1)), float(np.linalg.norm(q, 1)), 1.e-12)
-        power_change = abs(meta.get('joule_W',0.)-at_guess.get('joule_W',0.))
+        # A dominant rail or opposing changes at one thermal control must
+        # not conceal an unconverged weak network.
+        rail_change = 0.
+        if 'networks' in meta:
+            power_change = 0.
+            for a,b in zip(meta['networks'], at_guess['networks'], strict=True):
+                delta = abs(a['joule_W']-b['joule_W'])
+                power_change += delta
+                rail_change = max(rail_change,delta/max(a['joule_W'],b['joule_W'],1.e-12))
+        else:
+            power_change = abs(meta.get('joule_W',0.)-at_guess.get('joule_W',0.))
         power_change += sum(abs(a-b) for a,b in zip(meta.get('source_W',()),at_guess.get('source_W',())))
-        dp = float(max(power_change,np.linalg.norm(new_q-q, 1))/scale)
+        dp = float(max(rail_change, max(power_change,np.linalg.norm(new_q-q, 1))/scale))
         storage = 0. if dt is None else C*((candidate-old)/dt)
         residual = float(np.linalg.norm(new_K@candidate+storage-new_q, np.inf))
         balance = abs(float(g@candidate+np.sum(storage)-new_q.sum()))
@@ -354,7 +364,7 @@ class Feedback:
             meta = dict(source_W=p.tolist(),temperatures_C=temps.tolist(),joule_W=0.,
                         via_W=0.,drop_mV=0.,kcl_error_A=0.,power_error_W=0.)
             if self.dc is not None:
-                q += self.dc.load(T,meta)
+                q += self.dc.load(T,meta,opts['progress'])
             meta['total_W'] = math.fsum(p)+meta['joule_W']
             if not math.isclose(q.sum(),meta['total_W'],rel_tol=1.e-10,abs_tol=1.e-12):
                 raise ValueError('P3 电热功率投影不守恒')

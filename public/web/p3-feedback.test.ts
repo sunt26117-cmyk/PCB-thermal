@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { independentThermalRequest, thermalInputs } from './physics-utils.js';
-import { createDefaultElectrical } from './electrical-utils.js';
+import { buildElectricalPayload, createDefaultElectrical, revalidateElectricalPorts } from './electrical-utils.js';
 import { p3FeedbackFrame, p3FeedbackLines, p3HasPowerLaw } from './p3-feedback.js';
 import { StateStore } from './state.js';
 
@@ -82,4 +82,56 @@ test('P3 feedback reads the matching accepted frame and adds neither via heat no
   assert.match(rows,/铜损 0.2 W（含孔壁 0.04 W）/);
   assert.match(rows,/恒流 5 A/);
   assert.deepEqual(p3FeedbackLines({data:{}},0),[]);
+});
+
+test('P3 directions stay with their own rail and do not alter legacy DC, name changes or outlet shares', () => {
+  const p = {...board(), independent_dc:true};
+  const el = p.electrical;
+  const [outlet,inlet] = el.ports;
+  const rail = {name:'B',p3_direction:'reverse',return_mode:'amps',
+    ports:[{...outlet,outlet_A:2},inlet,{...outlet,x_mm:8,outlet_A:6}]};
+  el.additional_networks = [{...rail,name:'A',p3_direction:'off'},rail];
+  const dc = project => independentThermalRequest(project,true).independent_thermal.dc;
+  assert.deepEqual(dc(p).additional_networks.map(n=>n.current_A),[0,-8]);
+  assert.deepEqual(dc(p).additional_networks[1].ports.slice(1).map(n=>n.share),[.25,.75]);
+  el.additional_networks.shift();
+  rail.name='B2';
+  el.p3_direction='off';
+  const store = new StateStore();
+  store.loadProject(p);
+  const copy = new StateStore();
+  copy.loadProject(JSON.parse(store.serializeProject()));
+  assert.deepEqual(dc(copy.state.project),dc(p));
+  assert.equal(dc(p).current_A,0);
+  assert.equal(dc(p).additional_networks[0].current_A,-8);
+  const legacy = buildElectricalPayload(copy.state.project,'dc');
+  assert.equal(legacy.current_A,3);
+  assert.equal(legacy.additional_networks[0].current_A,8);
+  assert.ok(!JSON.stringify(legacy).includes('p3_direction'));
+  rail.p3_direction='off';
+  assert.throws(()=>dc(p),/非零/);
+  rail.p3_direction='invalid';
+  assert.throws(()=>dc(p),/方向/);
+  rail.p3_direction='reverse';
+  rail.current_profile=[{time_s:0,scale:1}];
+  assert.throws(()=>dc(p),/电流表/);
+  revalidateElectricalPorts(el,{clearAll:true});
+  assert.equal(el.p3_direction,undefined);
+});
+
+test('P3 displays separate signed port differences even when local reference offsets differ', () => {
+  const ports = [{name:'a'},{name:'b'}];
+  const dc = {name:'P',ports,additional_networks:[{name:'N',ports}]};
+  const networks = [{name:'P',current_A:1,port_A:[1,-1],port_V:[10.001,10]},
+    {name:'N',current_A:-1,port_A:[-1,1],port_V:[-20.002,-20]}];
+  const feedback = {names:[],frames:[{total_W:.003,source_W:[],joule_W:.003,networks}]};
+  const rows = p3FeedbackLines({snapshotInputs:{independent_thermal:{dc}},data:{independent_thermal:{feedback}}},0);
+  assert.deepEqual(rows.filter(r=>r.startsWith('OUT')),['OUT1 · b · -1 A · 压降 1 mV','OUT1 · b · 1 A · 压降 -2 mV']);
+  const read = () => p3FeedbackLines({snapshotInputs:{independent_thermal:{dc}},data:{independent_thermal:{feedback}}},0).join(' ');
+  networks.reverse();
+  assert.match(read(),/无法显示分网/);
+  networks.reverse();
+  networks[1].port_A.pop();
+  assert.match(read(),/无法显示分网/);
+  assert.doesNotMatch(read(),/OUT1/);
 });

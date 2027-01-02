@@ -1149,12 +1149,38 @@ function setupHybridPatch() {
     $('chkP3Dc').disabled = !feedback && !$('chkP3Dc').checked;
     if (p3) {
       const hint = $('p3DcHint');
-      hint.textContent = '在「冷态直流」设端口与电流，回到「热分析」启用非线性后勾选。';
+      hint.textContent = '在「冷态直流」设网络、端口与电流，回到「热分析」启用非线性后勾选。';
+      const el = project.electrical;
+      const nets = project.independent_dc && el ? [el,...(el.additional_networks ?? [])] : [];
+      const rails = $('p3DcRails');
+      const signature = JSON.stringify(nets.map(n => [n.name,n.p3_direction,networkCurrent(n),n.ports.length,n.return_mode]));
+      if (rails.dataset.signature !== signature) {
+        rails.dataset.signature = signature;
+        rails.replaceChildren(...nets.map((n,i) => {
+          const row = document.createElement('div');
+          row.className = 'field';
+          const label = document.createElement('label');
+          label.style.overflowWrap = 'anywhere';
+          const select = document.createElement('select');
+          select.id = label.htmlFor = 'p3Direction' + i;
+          select.dataset.railIndex = String(i);
+          select.add(new Option('正向 IN → OUT','forward'));
+          select.add(new Option('反向 OUT → IN','reverse'));
+          select.add(new Option('关断 0 A','off'));
+          select.value = n.p3_direction ?? 'forward';
+          const current = networkCurrent(n);
+          const amps = n.p3_direction === 'off' ? 0 : current == null ? '待填' : n.p3_direction === 'reverse' ? -current : current;
+          label.textContent = `${n.name} · 恒流 ${amps} A · ${n.ports.length} 端口 · ${n.return_mode === 'shared' ? '等电位回流' : '固定分流'}`;
+          row.append(label, select);
+          return row;
+        }));
+      }
       if (project.independent_dc) {
         try {
           const dc = p3DcRequest(project);
-          hint.textContent = `${dc.name} · 恒流 ${dc.current_A} A · ${dc.ports.length} 端口 · ${dc.return_mode === 'shared' ? '等电位回流' : '固定分流'} · α ${dc.alpha_per_K} /K @ ${dc.reference_C} °C。请从器件损耗里扣除板上铜损。仅支持完整圆孔接触，不支持通电镀槽、多段工况与电流表。`;
+          hint.textContent = `${nets.length === 1 ? '恒流 ' + dc.current_A + ' A' : nets.length + ' 路恒流'} · α ${dc.alpha_per_K} /K @ ${dc.reference_C} °C。各网铜须独立，共用铜请设为同一路多出口。请从器件损耗中扣除板上铜损。仅支持完整圆孔接触，不支持通电镀槽、多段工况与电流表。`;
         } catch (err) { hint.textContent = err.message; }
+        hint.textContent += ' 反向和关断仅作用于 P3，全端口同步变向，关断仍检查拓扑。';
       }
       $('p3FeedbackHint').textContent = feedback
         ? '非线性 · 每次从环境温度开始，不跨次复用。铜箔导热率与电阻率独立，孔壁及介质导热率固定。辐射需使用纯对流系数。多段功率若叠加器件温漂，表值须为参考温度下的功耗。'
@@ -3234,6 +3260,8 @@ function syncElectricalForm() {
   $('elNetInfo').textContent = extra.length
     ? `${1+extra.length} 路同算 · 各路铜网须独立，共用材料、时钟和限值。选网只预览本路。`
     : '最多 8 路独立铜网 · 每路单独设置电流、回流和端口';
+  if ([el,...extra].some(n => n.p3_direction))
+    $('elNetInfo').textContent += ' · 电分析按原电流求解，P3 反向和关断在此无效。';
   syncCurrentProfile(net, extra, p);
   $('btnRunElAmpacity').disabled = extra.length > 0 && !el.search?.fixed_ratio;
   for (const [id, action] of [['btnRunElDc', 'dc'], ['btnRunElAmpacity', 'ampacity'], ['btnRunElCoupled', 'coupled']]) {
@@ -5191,7 +5219,7 @@ function renderResultTabs() {
     const step = watts?.step;
     const fmt = v => Number.isFinite(v) ? Number(v.toPrecision(6)) : '—';
     const feedback = p3FeedbackLines(res,st.view.momentIdx);
-    const feedbackHtml = feedback.length ? `<div id="p3FeedbackResult" class="sub-box">
+    const feedbackHtml = feedback.length ? `<div id="p3FeedbackResult" class="sub-box" style="overflow-wrap:anywhere">
       <div class="sub-box-title">P3 · 非线性温度反馈 · ${st.view.momentIdx ? '步末' : '稳态'}${res.stale ? ' · 结果已过期' : ''}</div>
       ${feedback.map(line => `<div class="mono">${escapeHtml(line)}</div>`).join('')}
     </div>` : '';
@@ -7657,6 +7685,15 @@ function bindEvents() {
       showDesktopOptions();
       syncElectricalForm();
     }, { once: true });
+    $('p3DcRails').onchange = event => {
+      const el = store.state.project.electrical;
+      const net = [el,...el.additional_networks][Number(event.target.dataset.railIndex)];
+      if (!net) return;
+      if (event.target.value === 'forward') delete net.p3_direction;
+      else net.p3_direction = event.target.value;
+      store.markProjectDirty('excitation');
+      syncElectricalForm();
+    };
     $('chkP3Dc').onchange = event => {
       if (event.target.checked) store.state.project.independent_dc = true;
       else delete store.state.project.independent_dc;

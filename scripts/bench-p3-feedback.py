@@ -14,7 +14,7 @@ from urllib.request import urlopen
 import numpy as np
 
 
-def benchmark(base, token, out):
+def bldc_case(base, token):
     api = runpy.run_path(str(Path(__file__).with_name('smoke-exe.py')))['solve']
     headers = {'X-Desktop-Token': token, 'X-Requested-With': 'BLDC-Thermal-Desktop',
                'Content-Type': 'application/json'}
@@ -41,6 +41,11 @@ def benchmark(base, token, out):
 
     d['_thermal_cache_scope'] = str(uuid4())
     print('Gerber SHA256', hashlib.sha256(archive.read_bytes()).hexdigest(), flush=True)
+    return d, solve
+
+
+def benchmark(base, token, out):
+    d, solve = bldc_case(base,token)
     records = []
     for hot in (False,True):
         if hot:
@@ -75,7 +80,7 @@ def benchmark(base, token, out):
         (out/'results.json').write_text(json.dumps(records,indent=2,ensure_ascii=False),encoding='utf8')
 
 
-if __name__ == '__main__':
+def run_desktop(check):
     output = Path(sys.argv[1]).resolve()
     exe = Path(sys.argv[2]).resolve(strict=True)
     output.mkdir(parents=True)
@@ -97,7 +102,11 @@ if __name__ == '__main__':
                 time.sleep(.5)
         else:
             raise TimeoutError('desktop unavailable')
-        benchmark(url,info['token'],output)
+        check(url,info['token'],output)
     finally:
         if proc.poll() is None:
             subprocess.run(['taskkill','/PID',str(proc.pid),'/T','/F'],stdout=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    run_desktop(benchmark)

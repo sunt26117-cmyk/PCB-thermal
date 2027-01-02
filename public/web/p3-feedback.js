@@ -11,14 +11,22 @@ export function p3DcRequest(p) {
   if (!p.nonlinear?.enabled) throw Error('P3 恒流铜损需启用电热非线性耦合，或取消叠加。');
   if (p.runMode === 'multistage') throw Error('P3 多段功耗暂不支持叠加恒流铜损，请取消叠加。');
   const el = p.electrical;
-  if (!el || el.enabled || el.additional_networks?.length || el.current_profile?.length ||
-      el.rects?.length || el.via_arrays?.length)
-    throw Error('P3 限单个 Gerber 恒流网络，请清空额外网络、电流表和手绘铜，返回热分析。');
+  if (!el || el.enabled || el.rects?.length || el.via_arrays?.length)
+    throw Error('P3 仅支持 Gerber 铜网，请清空手绘铜与过孔阵列，返回热分析。');
+  const nets = [el, ...(el.additional_networks ?? [])];
+  if (nets.some(n => n.current_profile?.length)) throw Error('P3 恒流不支持电流表，请检查所有网络。');
   if (!p.sources?.length && !p.probes?.length)
     throw Error('P3 只有铜损时请添加至少一个测点。');
-  const { ports, current_A, alpha_per_K, rho_ohm_m, reference_C, pixel_mm, cell_mm, return_mode, name } =
-    buildElectricalPayload(p, 'dc');
-  return {ports, current_A, alpha_per_K, rho_ohm_m, reference_C, pixel_mm, cell_mm, return_mode, name};
+  const dc = buildElectricalPayload(p, 'dc');
+  const {alpha_per_K, rho_ohm_m, reference_C, pixel_mm, cell_mm} = dc;
+  const [first,...extra] = [dc, ...(dc.additional_networks ?? [])].map(({name,ports,current_A,return_mode},i) => {
+    const mode = nets[i].p3_direction;
+    if (ports.length > 64) throw Error(`${name} · P3 每路最多 63 个出口。`);
+    return {name,ports,return_mode,current_A:mode === 'off' ? 0 : mode === 'reverse' ? -current_A : current_A};
+  });
+  if (![first,...extra].some(n => n.current_A)) throw Error('P3 至少需要一路非零恒流。');
+  return {...first, alpha_per_K, rho_ohm_m, reference_C, pixel_mm, cell_mm,
+    ...(extra.length && {additional_networks:extra})};
 }
 
 export function p3FeedbackFrame(feedback, index) {
@@ -46,7 +54,32 @@ export function p3FeedbackLines(snapshot, index) {
     `热方程残差 ${fmt(f.residual_W)} W · 热平衡差 ${fmt(f.balance_W)} W`,
   ];
   if (f.accepted_accelerations > 0) rows.push(`接受加速迭代 ${f.accepted_accelerations} 次`);
-  if (dc) {
+  if (dc && Array.isArray(f.networks)) {
+    const nets = [dc,...(dc.additional_networks ?? [])];
+    if (nets.length !== f.networks.length || f.networks.some((n,i) => {
+      const net = nets[i];
+      return !n || n.name !== net?.name || !Array.isArray(net.ports) ||
+        (net.current_A != null && n.current_A !== net.current_A) ||
+        [n.port_A,n.port_V].some(a => !Array.isArray(a) || a.length !== net.ports.length ||
+          !a.every(Number.isFinite));
+    })) return [...rows,'本帧网络与端口记录不完整或与求解输入不符，无法显示分网读数。'];
+    rows.push(`总铜损 ${fmt(f.joule_W)} W（含孔壁 ${fmt(f.via_W)} W）· 端口功率 ${fmt(f.terminal_W)} W · 支路损耗 ${fmt(f.branch_W)} W`,
+      '各网电势独立。电流流入铜为正，压降按本路 IN 减各 OUT 计算。');
+    for (const [index,n] of f.networks.entries()) {
+      const net = nets[index];
+      rows.push(`${n.name} · 恒流 ${fmt(n.current_A)} A · 最大压降幅值 ${fmt(n.drop_mV)} mV · ` +
+        (n.current_A === 0 ? '已关断' : `等效电阻 ${fmt(n.resistance_ohm * 1e3)} mΩ`),
+        `铜损 ${fmt(n.joule_W)} W（含孔壁 ${fmt(n.via_W)} W）· 端口功率 ${fmt(n.terminal_W)} W · 支路损耗 ${fmt(n.branch_W)} W`,
+        `KCL 误差 ${fmt(n.kcl_error_A)} A · 电功率差 ${fmt(n.power_error_W)} W`);
+      net.ports.forEach((p,i) => {
+        const role = i ? 'OUT'+i : 'IN';
+        const port = p.name && p.name !== role ? role + ' · ' + p.name : role;
+        const location = p.via_index != null ? ' · 孔索引 ' + p.via_index : p.layer ? ' · L' + p.layer : '';
+        rows.push(`${port}${location} · ${fmt(n.port_A[i])} A` +
+          (i ? ` · 压降 ${fmt((n.port_V[0]-n.port_V[i])*1e3)} mV` : ''));
+      });
+    }
+  } else if (dc) {
     rows.push(`${dc.name} · 恒流 ${fmt(dc.current_A)} A · 压降 ${fmt(f.drop_mV)} mV · KCL 误差 ${fmt(f.kcl_error_A)} A · 电功率差 ${fmt(f.power_error_W)} W`,
       `铜损 ${fmt(f.joule_W)} W（含孔壁 ${fmt(f.via_W)} W）· 器件功耗须扣除这部分铜损`);
   }

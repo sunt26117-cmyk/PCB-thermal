@@ -8,7 +8,7 @@ from .dc import Circuit
 from .topology import encoded, number, require
 
 
-def build_circuit(topo, cfg):
+def _prepare_networks(topo, cfg, *, signed=False, max_pixels=None):
     extra = cfg.get('additional_networks', [])
     require(isinstance(extra, list) and len(extra) <= 7, '最多支持 8 路独立网络')
     if extra and cfg.get('action') == 'ampacity':
@@ -26,12 +26,12 @@ def build_circuit(topo, cfg):
         name = str(row.get('name') or '').strip() or f'网络 {pos}'
         require(name not in names and len(name) <= 64, '网络名请勿重复或超过 64 字符')
         names.append(name)
-        amps = number(row.get('current_A', 0), 1e-9, 1e6, name+' 入口电流')
+        amps = number(row.get('current_A', 0), -1e6 if signed else 1e-9, 1e6, name+' 入口电流')
         configs.append(dict(cfg, name=name, current_A=amps, ports=row.get('ports'),
                             current_profile=row.get('current_profile', []),
                             return_mode=row.get('return_mode', 'shared')))
     seen = {}
-    required = 0
+    required = pixels = 0
     for name, config in zip(names, configs):
         ports = config['ports']
         require(isinstance(ports, list) and 2 <= len(ports) <= 64, name+' 需要一个入口和至少一个出口')
@@ -45,11 +45,29 @@ def build_circuit(topo, cfg):
             raise ValueError(f'{name} · {exc}') from exc
         wall_nodes = sum(len(c.xy)*mask.shape[0] for c in getattr(topo, 'slot_contacts', ())
                          if c.selected(mask))
-        required += (int(mask.sum()) + wall_nodes) * 2400 + int(mask.size) * 24
+        count = int(mask.sum())
+        pixels += count
+        if max_pixels is not None and pixels > max_pixels:
+            raise MemoryError(f'电网络合计超过 {max_pixels} 个活跃像素')
+        required += (count + wall_nodes) * 2400 + int(mask.size) * 24
         del mask
     ok, _ = memory.check_desktop_budget('pre_circuit', required)
     require(ok and required < memory.limit_bytes(), '电路网络组装超出桌面内存预算')
-    if not extra:
+    return names, configs
+
+
+def constant_members(topo, cfg, *, max_pixels):
+    """Independently prescribed signed currents. Never scale by a reference rail."""
+    names, configs = _prepare_networks(topo, cfg, signed=True, max_pixels=max_pixels)
+    if len(names) == 1:
+        return [(names[0], Circuit(topo, cfg))]
+    group = NetworkGroup(topo, names, configs)
+    return list(zip(names, group.members))
+
+
+def build_circuit(topo, cfg):
+    names, configs = _prepare_networks(topo, cfg)
+    if len(names) == 1:
         if cfg.get('current_profile', []) != []:
             return ProfiledCircuit(topo, cfg)
         return Circuit(topo, cfg)

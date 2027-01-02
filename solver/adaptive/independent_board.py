@@ -58,8 +58,13 @@ def _validated_inputs(d):
     # P3 validates its own static and dynamic contacts in plan().
     schedule = compile_schedule(d) if d['runMode'] == 'multistage' else None
     # The mixed preflight checks the static board, not P3's time integration.
-    mp._check(dict(d, heatsinkBlocks=[], runMode='steady' if schedule else d['runMode']),
-              cfg.get('dc'))
+    dc = cfg.get('dc')
+    # The generic preflight requires a positive excitation magnitude. Only
+    # this check uses the peak. No nominal scaling enters the P3 equations.
+    if dc:
+        peak = max(abs(row['current_A']) for row in (dc, *dc.get('additional_networks', ())))
+        dc = dict(dc, current_A=peak)
+    mp._check(dict(d, heatsinkBlocks=[], runMode='steady' if schedule else d['runMode']), dc)
     ladders(d)
     if d['runMode'] == 'pulse':
         if (d.get('cool') != 0 or not isinstance(d.get('steps'), int) or not 4 <= d['steps'] <= 60

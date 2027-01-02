@@ -105,6 +105,13 @@ export function readElectricalLimit(raw, field) {
   return value;
 }
 
+// P3-only override travels with its network, never with the editor's selected index.
+function p3Direction(net) {
+  if (net?.p3_direction === undefined) return {};
+  if (!['reverse', 'off'].includes(net.p3_direction)) throw Error('无效的 P3 恒流方向');
+  return {p3_direction:net.p3_direction};
+}
+
 function normalizePorts(ports) {
   return Array.isArray(ports)
     ? ports
@@ -251,7 +258,7 @@ export function normalizeElectrical(raw) {
     const ports = normalizePorts(net?.ports);
     const return_mode = returnModeFor(net?.return_mode);
     const current_A = readCurrent(networkCurrent({ports, return_mode, current_A:net?.current_A}), name);
-    return { name, current_A, return_mode, ...profileFields(net, name), ports };
+    return { name, current_A, return_mode, ...profileFields(net, name), ...p3Direction(net), ports };
   });
   const rects = Array.isArray(raw.rects)
     ? raw.rects
@@ -328,6 +335,7 @@ export function normalizeElectrical(raw) {
     },
     action,
     name: first,
+    ...p3Direction(raw),
     current_A: readCurrent(networkCurrent({ports, return_mode:returnMode, current_A:raw.current_A}), first),
     ...profileFields(raw, first),
     temperature_C: finiteOr(raw.temperature_C, base.temperature_C),
@@ -390,6 +398,7 @@ export function serializeElectricalConfig(raw) {
     adaptive_mesh: { ...norm.adaptive_mesh },
     action: norm.action,
     name: norm.name,
+    ...p3Direction(norm),
     current_A: norm.current_A,
     ...profileFields(norm, norm.name),
     temperature_C: norm.temperature_C,
@@ -421,6 +430,7 @@ export function revalidateElectricalPorts(el, { clearAll = false, layers = 4, w 
     const had = (el.additional_networks || []).reduce((n, net) => n + net.ports.length, 0) + (el.ports?.length || 0) + (el.rects?.length || 0) + (el.via_arrays?.length || 0);
     el.ports = [];
     el.additional_networks = [];
+    delete el.p3_direction;
     if (el.current_profile?.length || el.return_mode === 'amps') el.current_A = null;
     delete el.current_profile;
     if (el.search) delete el.search.fixed_ratio;
