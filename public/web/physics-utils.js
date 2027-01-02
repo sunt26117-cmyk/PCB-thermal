@@ -1335,9 +1335,14 @@ export function independentThermalRequest(p, native) {
   if (pitch_mm == null) return null;
   if (!native || ![.3,.4,.6,.8,1.2].includes(pitch_mm) || p.electrical?.enabled || p.ecu?.enabled ||
       p.thermal_rom?.enabled || p.submodel?.enabled || p.mode !== 'load' || p.focus || !(p.files?.length >= 2))
-    throw new Error('P3 需桌面版多层 Gerber 裸板、同时发热直算和有效间距，请关闭聚焦、电热、外壳、子模型和降阶。');
+    throw new Error('P3 需桌面版多层 Gerber、同时发热直算和有效间距，请关闭聚焦、电热、STEP 装配、子模型和降阶。');
   if (p.runMode !== 'steady' && (p.runMode !== 'pulse' || p.cool !== 0))
     throw new Error('P3 仅支持稳态或冷却时间为 0 的恒功率瞬态。');
+  if (!['bare','metal','plastic','sealed'].includes(p.environment?.mode ?? 'bare'))
+    throw new Error('P3 仅支持裸板、集中金属壳或塑料壳。');
+  if (p.nonlinear?.enabled || p.nonlinear?.autoNaturalConv ||
+      (p.nonlinear?.convectionInputMode === 'conv_only' && p.nonlinear?.radiation?.enabled))
+    throw new Error('P3 需固定参数，请关闭辐射、自然对流自动估算和温变求解。');
   checkP3Packages(p);
   if (p.packages?.length && p.copperOnly !== true) throw new Error('P3 封装需开启「热源仅注入铜焊盘」，热路终点为铜焊盘。');
   if (p.packages?.some(row => ![1,p.files.length].includes(p.sources.find(s => s[0] === getPackageName(row))[1])))

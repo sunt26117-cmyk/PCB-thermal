@@ -68,3 +68,14 @@ test('P3 junction and probe rises remain distinct even for identical labels', ()
   assert.deepEqual(junction.values,[25,29]);
   assert.notEqual(probe.label,junction.label);
 });
+
+test('P3 exposes lumped air and both shell faces but rejects nonlinear and STEP cases', () => {
+  const p = {...p3Project(),environment:{mode:'metal'}};
+  assert.ok(independentThermalRequest(p,true));
+  assert.throws(() => independentThermalRequest({...p,environment:{mode:'ecu'}},true));
+  assert.throws(() => independentThermalRequest({...p,nonlinear:{autoNaturalConv:true}},true));
+  const data = {runMode:'pulse',independent_thermal:{active:true},t:[0,1],
+    aux_names:['HS_A','Air','Shell_in','Shell_out'],z:[[],[]],aux:[[[0,0,0,0]],[[4,3,2,1]]]};
+  const curves = temperatureSeries({snapshotAmbient:25,snapshotProbes:[],data});
+  assert.deepEqual(curves.map(x => x.values[1]),[29,28,27,26]);
+});

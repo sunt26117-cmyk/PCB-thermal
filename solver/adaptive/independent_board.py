@@ -13,6 +13,7 @@ from .hybrid_quality import compact_rims
 from .nonmatching_direct import compact_layer_arcs
 from .nonmatching_session import IndependentSession
 from .independent_package import ladders
+from .independent_enclosure import plan
 
 
 # Only accept the desktop's fixed thermal contract. Inactive editors (e.g.
@@ -35,15 +36,21 @@ def validate(d):
     if not d.get('files') or len(d['files']) < 2 or d.get('vias'):
         raise ValueError('P3 仅支持至少两层的 Gerber，过孔须来自钻孔文件')
     if (d.get('mode') != 'load' or d.get('runMode') not in ('steady', 'pulse')
-            or d.get('focus') or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') != 'bare'
-            or any(d.get(k) for k in ('pads', 'heatsinkBlocks', 'auto_hybrid'))
+            or d.get('focus') or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') not in ('bare','metal','plastic')
+            or d.get('auto_hybrid')
             or any((d.get(k) or {}).get('enabled') for k in ('electrical', 'thermal_rom', 'submodel'))):
-        raise ValueError('P3 仅支持裸板、固定功耗直算，不支持电热、外壳、TIM、接触或其它求解模式')
+        raise ValueError('P3 仅支持固定功耗直算，不支持电热、STEP 或其它求解模式')
+    if any(not isinstance(p,(list,tuple)) or len(p)!=6 for p in d.get('pads',[])):
+        raise ValueError('P3 散热接触区格式无效')
+    env = d.get('environment') or {}
+    if env.get('mode','bare')!='bare' and not all(k in env for k in ('length','width','height','wall')):
+        raise ValueError('P3 壳体尺寸不完整')
     nl = d.get('nonlinear') or {}
     if (nl.get('enabled') or nl.get('autoNaturalConv') or nl.get('powerModels')
             or (nl.get('radiation') or {}).get('enabled') or (nl.get('copperK') or {}).get('enabled')):
         raise ValueError('P3 需要固定材料和手动换热系数，关闭辐射、温变及功率模型')
-    mp._check(d, None)
+    # P3 validates its own static and dynamic contacts in plan().
+    mp._check(dict(d,heatsinkBlocks=[]), None)
     ladders(d)
     if d['runMode'] == 'pulse':
         if (d.get('cool') != 0 or not isinstance(d.get('steps'), int) or not 4 <= d['steps'] <= 60
@@ -57,9 +64,10 @@ def _geometry(d, pitch):
     problem, notes = engine.board(d)
     case, outline, indices, _ = mb._outline(d, problem)
     mb._validate(d, case, outline)
-    _, interfaces = mb._footprints(d, case)
-    if case.contacts:
-        raise ValueError('P3 不支持外部热接触')
+    boundary = plan(d, case.board_template, case.domain)
+    _, interfaces = mb._footprints(dict(d,pads=[],heatsinkBlocks=[]), case)
+    if boundary:
+        interfaces.extend(item[2] for item in boundary['items'])
     if not d.get('packages') and not any(row[-1] > 0 for row in d['sources']):
         raise ValueError('P3 至少需要一个正功率热源')
     if len(case.copper) * math.ceil(case.bounds[2]/pitch) * math.ceil(case.bounds[3]/pitch) > 1500000:
@@ -85,6 +93,8 @@ def _geometry(d, pitch):
         if port['role'] == 'source' and port['name'] in (d.get('packages') or {}):
             port.update(injection='junction', contact_area_mm2=port['area_mm2']*port['fill'],
                         contact_mode='copper_area')
+    if boundary:
+        options['boundary'] = boundary
     return problem, case, outline, options, ports, notes
 
 
@@ -167,7 +177,17 @@ def run(request):
         sample, counts = _samplers(model, case.domain, outline, d['probes'], w, h, nx, ny, frames)
         sizes = [len(stages) for _,_,stages in packages]
         junctions = model.offsets[layers] + np.cumsum([0]+sizes)[:-1]
-        aux_steady = [ref.rise[junctions].tolist()]
+        aux_ids = np.concatenate([junctions,np.asarray(model.boundary_ids,dtype=int)])
+        aux_names = names + list(model.boundary_names)
+        def flux(rise):
+            flows = []
+            if model.boundary_info:
+                for (_,k,row,_),target in zip(model.contact_maps,model.boundary_info['targets']):
+                    sink = 0. if target is None else rise[target]
+                    flows.append(float(row.data @ (rise[model.offsets[k]+row.indices]-sink)))
+            return dict(contact_W=flows,ambient_W=float(model.g @ rise))
+        transfers = [flux(ref.rise)]
+        aux_steady = [ref.rise[aux_ids].tolist()]
         aux = []
         steady = sample(ref.field, images[0,0] if frames else None)
         records.append(ref.stats)
@@ -178,19 +198,20 @@ def run(request):
             progress.enter_phase('transient', message='P3 · 从环境温度开始等步长后向欧拉积分')
             peak = 0.
             previous = None
-            aux.append([[0.]*len(names)])
+            aux.append([[0.]*len(aux_names)])
             times = [i*dt for i in range(n+1)]
             z.append([[0.]*len(d['probes'])])
             for i in range(1,n+1):
                 guard()
                 res = session.solve(**options, previous=previous, dt=dt, progress=guard)
                 records.append(res.stats)
-                aux.append([res.rise[junctions].tolist()])
+                aux.append([res.rise[aux_ids].tolist()])
                 z.append(sample(res.field, images[i,0] if frames else None))
                 frame_peaks.append(d['ambient']+float(res.field.max()))
                 if res.field.max() > peak:
                     peak, peak_t = float(res.field.max()), times[i]
-                rejected += dt*float(model.g @ res.rise)
+                transfers.append(flux(res.rise))
+                rejected += dt*transfers[-1]['ambient_W']
                 error = abs(float(model.C @ res.rise)+rejected-times[i]*power)
                 if not np.isfinite(error) or error > 1.e-7*max(1., times[i]*power):
                     raise ValueError('P3 瞬态能量不闭合')
@@ -206,8 +227,8 @@ def run(request):
             raise ValueError('P3 未取得可验证的直接分解后端')
         stats = dict(active=True, method='block_cg', frame_peak_C=frame_peaks, pitch_mm=pitch, backend=routes or ['零功率 · 无迭代'], fallback=False,
                      layer_controls=np.diff(model.offsets[:layers+1]).tolist(),
-                     package_nodes=int(len(model.C)-model.offsets[layers]),
-                     package_capacity_J_K=float(model.C[model.offsets[layers]:].sum()), probe_samples=counts,
+                     package_nodes=sum(sizes), boundary_nodes=len(model.boundary_ids),
+                     package_capacity_J_K=float(model.C[model.offsets[layers]:model.offsets[layers]+sum(sizes)].sum()), probe_samples=counts,
                      layer_vertices=[len(m.xy) for m in model.meshes],
                      via_count=len(case.vias), passive_vias=len(case.passive_vias), slots=len(case.slot_rims),
                      capacity_J_K=float(model.C.sum()), peak_energy_error_J=energy,
@@ -218,7 +239,7 @@ def run(request):
     if n:
         notes.append('P3 采用固定等步长，每步输出一帧，首帧为独立的持续加热稳态对照。')
     lim = float(d['nonlinear'].get('tLimitC',175))
-    peak_tj = max((max(row[0]) for row in (aux if n else [aux_steady])), default=0.) if names else 0.
+    peak_tj = max((max(row[0][:len(names)]) for row in (aux if n else [aux_steady])), default=0.) if names else 0.
     if names:
         notes.append('P3 固定 Cauer：已绑定热源仅注入结节点，末级按框内同层全部铜面面积并联，未绑定热源直接注入铜面。热路须终止于焊盘，不含额外壳体或环境支路。')
     result = engine.evaluate_verdict(d['ambient']+max(peak,peak_tj), lim, converged=True, stop_reason='completed',
@@ -229,10 +250,21 @@ def run(request):
                   notes=notes, ports=ports, independent_thermal=stats, refinement_status='independent',
                   steady=steady, balance=ref.stats['balance_W'], residual_W=float(np.max(abs(model.K@ref.rise-model.power))),
                   runMode=d['runMode'], time_kind='transient' if n else 'steady', nonlinearMode=False,
-                  t=times, z=z, aux_names=names, aux_steady=aux_steady, aux=aux,
+                  t=times, z=z, aux_names=aux_names, aux_steady=aux_steady, aux=aux,
                   transient_balance_W=max(r['balance_W'] for r in records),
                   moment_labels=[], moment_times_s=[], default_moment_idx=0, snapshot_meta=None,
                   boundary_flux=[], maps=[])
+    if model.boundary_info:
+        notes.extend(model.boundary_info['notes'])
+        stats['boundary_frames'] = transfers
+        notes.append('P3 接触按实际板材面积积分。热流以离开 PCB 为正，散热块出口接内壁或裸板环境。集中壳体未检查三维干涉。')
+        for key in ('shell','heatsink_paths'):
+            if key in model.boundary_info:
+                result[key] = model.boundary_info[key]
+        stats['contacts'] = [dict(layer=k+1,area_mm2=r.area,coefficient_W_m2K=h,
+                                  conductance_W_K=h*r.area*1.e-6,block=owner)
+                             for owner,k,r,h in options['boundary']['items']]
+        stats['deduct_tim_occlusion'] = options['boundary']['deduct']
     if n:
         result.update(transient_board_peak_C=d['ambient']+peak, transient_board_peak_s=peak_t)
     if frames:

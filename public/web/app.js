@@ -1147,7 +1147,8 @@ function setupHybridPatch() {
 
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
     const smartRoute = `${primary ? '优先尝试整板混合网格，再尝试' : '先尝试'}整板四叉树。四叉树无法建网时尝试整板规则细网格，细网格建网失败时停止。`;
-    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber 裸板，固定材料、手动换热、同时发热，聚焦和冷却设 0。瞬态等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
+    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber，支持裸板或集中金属／塑料壳，固定材料、手动换热、同时发热，聚焦和冷却设 0。瞬态等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
+      + '导热垫需完整落在板面，避开孔槽。散热块出口接内壁（裸板接环境），无 STEP 装配。'
       + '固定 Cauer 须从结到焊盘，开启「热源仅注入铜焊盘」。限外层单矩形，框内同层所有铜按面积共同接触，请确认未跨入无关铜区。'
       : selected === 'board' ? '使用整板基础步长。'
       : step ? `PCB ${smartRoute}STEP 外壳使用独立的 ${project.ecu.pitch_mm} mm 分布式网格，接触位置按装配设置。`
@@ -4922,6 +4923,14 @@ function renderResultTabs() {
           </table>` : ''}
         ${nl.transient_end_powers_W ? `<div class="note-hint">最后时间步平均功耗 · ${loadSummary(nl.transient_end_powers_W)}</div>` : ''}
       </div>` : '';
+    const p3 = res.data.independent_thermal;
+    const frame = p3?.boundary_frames?.[st.view.momentIdx];
+    const p3Flux = frame ? `<div class="sub-box">
+      <div class="sub-box-title">P3 · 当前帧热流（离开板面为正）</div>
+      <div class="mono">系统向环境散热 ${Number(frame.ambient_W).toPrecision(4)} W</div>
+      ${p3.contacts.map((c,i) => `<div class="mono">L${Number(c.layer)} · 接触 ${i+1} · ${Number(c.area_mm2).toPrecision(4)} mm² · ${Number(c.conductance_W_K).toPrecision(4)} W/K · ${Number(frame.contact_W[i]).toPrecision(4)} W</div>`).join('')}
+      <div class="note-hint">接触热流在板面统计，不能再加到环境散热中。${p3.deduct_tim_occlusion?'已扣除':'未扣除'}接触区对流面积。</div>
+    </div>` : '';
     const fluxHtml = flux
       ? `
         <div class="sub-box">
@@ -5147,7 +5156,7 @@ function renderResultTabs() {
       <div class="sub-box-title">${res.data.thermal_rom.kind === 'coupled' ? '电热耦合降阶模型' : '线性热降阶模型'} · ${escapeHtml(romLines[0])}</div>
       <div class="mono">${romLines.slice(1).map(escapeHtml).join('<br>')}</div>
     </div>` : '';
-    logHost.innerHTML = archiveHtml + romHtml + ecuResults(res) + subHtml + fluxHtml + nlHtml;
+    logHost.innerHTML = archiveHtml + romHtml + ecuResults(res) + subHtml + p3Flux + fluxHtml + nlHtml;
   }
 
   // Tab: Electrical, Vias Top-10, Ampacity & Precise Exceedance Event Locator

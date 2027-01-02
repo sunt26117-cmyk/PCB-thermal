@@ -32,6 +32,10 @@ class IndependentHeat:
     spatial_workers: int = 1
     mesh_workers: int = 1
     source_maps: tuple = ()
+    contact_maps: tuple = ()
+    boundary_names: tuple = ()
+    boundary_ids: tuple = ()
+    boundary_info: dict = None
 
     def reconstruct(self, temperature):
         if not self.maps:
@@ -40,7 +44,7 @@ class IndependentHeat:
 
 def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_vias=(),
                       slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1,spatial_workers=1,mesh_workers=1,
-                      retain_sources=False):
+                      retain_sources=False, boundary=None):
     L=board.layers
     if len(copper)!=L or L<2:
         raise ValueError('Prototype requires one geometry per plane, at least two layers')
@@ -53,7 +57,8 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
     if meshes is None:
         def layer_mesh(k):
             cu=copper[k]
-            return build_mesh(domain,pitch,interfaces=(cu,*(r for i,r,w in sources if i==k)),
+            patches = [r for _,i,r,_ in (boundary or {}).get('items',()) if i==k]
+            return build_mesh(domain,pitch,interfaces=(cu,*patches,*(r for i,r,w in sources if i==k)),
                               origin=origin,levels=levels,detail=detail,grade_junctions=levels is not None)
         mw=min(mesh_workers,L)
         if mw>1:
@@ -94,6 +99,7 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
     kxy,rho_cp=board.layer_laminate()
     blocks=[];caps=[];films=[];watts=[];bare=[];maps=[];control_counts=[];control_xy=[]
     source_maps=[]
+    contact_maps=[]
     for k,m in enumerate(meshes):
         op=operators(m)
         fill=copper_fill(m,op,[copper[k]],domain,check_islands=True)[0]
@@ -105,11 +111,16 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
         sheet=mat.k_copper*metal+kxy[k]*resin
         area=op.areas*1.e-6
         caps.append(op.mean.T@(area*(mat.rho_copper*mat.cp_copper*metal+rho_cp[k]*resin)))
+        projected=[]
         g=np.zeros(counts[k])
         if k==0 or k==L-1:
             face=0 if k==0 else -1
             h=board.h_top if k==0 else board.h_bottom
-            g+=op.mean.T@(area*board.face_film_h(h,face,fill))
+            exposed=area
+            if boundary:
+                from .independent_enclosure import face as contact_face
+                exposed,projected=contact_face(m,op,k,area,boundary)
+            g+=op.mean.T@(exposed*board.face_film_h(h,face,fill))
         if board.h_side:
             _,length=_full_board_edges(m,[*vias,*passive_vias])
             g+=board.h_side*slab[k]*length
@@ -155,6 +166,8 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
             g=P.T@g;q=P.T@q
         else:
             control_xy.append(m.xy)
+        for owner,row,expected in projected:
+            contact_maps.append((owner,k,row@P if controls else row,expected))
         for j,unit in projections:
             if controls:
                 unit=unit@P
@@ -232,7 +245,7 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
     np.testing.assert_allclose(q.sum(),sum(w for k,r,w in sources),rtol=1.e-10,atol=1.e-12)
     return IndependentHeat(meshes,K,C,g,q,off,tuple(pairs),barrel.capacity_J_K,
                            float(sum(a.sum() for a in slots.capacity)),tuple(maps),workers,tuple(control_xy),spatial_workers,mw,
-                           tuple(source_maps))
+                           tuple(source_maps),tuple(contact_maps))
 
 
 

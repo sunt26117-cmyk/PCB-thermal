@@ -61,7 +61,8 @@ export function temperatureSeries(snapshot, caseIndex = 0) {
   const series = [];
   for (const column of temperatureColumns(snapshot)) {
     const { name, index, role } = column;
-    if (!name || (role === 'aux' && !/^(Tj_|HS_|Shell_in$|Air$)/.test(name))) continue;
+    if (!name || (role === 'aux' && !/^(Tj_|HS_|Shell_in$|Air$)/.test(name)
+        && !(data.independent_thermal?.active && name === 'Shell_out'))) continue;
     const samples = role === 'probe' ? data.z : data.aux;
     if (samples?.length !== times.length) continue;
     const values = [];

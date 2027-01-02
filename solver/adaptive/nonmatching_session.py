@@ -128,6 +128,9 @@ class IndependentSession:
                 if packages:
                     from .independent_package import coupled
                     model = coupled(model, packages, watts)
+                if geometry.get('boundary'):
+                    from .independent_enclosure import attach
+                    model = attach(model, board, geometry['boundary'])
                 self._solver = BlockSolve(model, self._backend, self._coarse_mm)
                 self._key = key
             model = self._solver.model

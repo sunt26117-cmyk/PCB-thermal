@@ -67,6 +67,21 @@ try:
             else:
                 control('#chkCopperOnly').uncheck()
             control('#btnAddProbe').click()
+            enclosure = os.getenv('P3_ENCLOSURE')
+            if enclosure:
+                page.click('[data-rail="boundary"]')
+                control('#selEnvMode').select_option(enclosure)
+                fill('#inEncH',32)
+                fill('#inEncBotGap',8)
+                control('#btnOpenHeatsinkWizard').click()
+                for key, value in zip(('X','Y','W','H'), (30,20,4,3) if os.getenv('P3_SIMPLE') else (50,50,4,3)):
+                    fill('#hs'+key,value)
+                control('#hsLayer').select_option('bottom')
+                control('#hsDynamic').select_option('dynamic')
+                fill('#hsTimT',1)
+                fill('#hsTimK',2)
+                fill('#hsTimRc',125)
+                page.click('#btnConfirmHeatsink')
             page.click('[data-rail="solve"]')
             control('#selSolveMode').select_option('load')
             control('#selPureThermalMesh').select_option('p3')
@@ -78,7 +93,16 @@ try:
                 if not package:
                     assert page.locator('#kpiMaxTj').inner_text() == '—'
                     return
-                assert data['aux_names']==['Tj_U1'] and len(d['packages']['U1'])==4
+                assert data['aux_names'][0]=='Tj_U1' and len(d['packages']['U1'])==4
+                if enclosure:
+                    assert data['shell']['mode']==enclosure and data['aux_names'][1].startswith('HS_')
+                    assert data['aux_names'][2:]==['Air','Shell_in','Shell_out']
+                    assert data['independent_thermal']['contacts'][0]['coefficient_W_m2K']==1600
+                    if mode=='pulse':
+                        for i in range(1,5):
+                            page.locator(f'.legend-item-btn[data-series-key="aux:{i}"]').wait_for()
+                else:
+                    assert len(data['aux_names'])==1
                 tj = (data['aux'][-1] if mode=='pulse' else data['aux_steady'])[0][0]+d['ambient']
                 probe = (data['z'][-1] if mode=='pulse' else data['steady'])[0][0]+d['ambient']
                 page.wait_for_function("t=>Math.abs(parseFloat(document.querySelector('#kpiMaxTj').textContent)-t)<.051",arg=tj)
