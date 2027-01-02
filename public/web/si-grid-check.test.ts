@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { geometryNotes } from './si-peec-results.js';
 import { gridRequest } from './si-grid-check.js';
 
 const draft = () => ({
@@ -28,4 +29,13 @@ test('grid sweep rejects empty, duplicate, overflow, underflow, unordered or uns
     { peec: { mode: 'pair' } }, { peec: { mode: 'replace' } }, { peec: { mode: 'preview', branches: [{}] } }])
     assert.throws(() => gridRequest({ ...draft(), ...override }, '.2,.1', '1', 7));
   assert.throws(() => gridRequest(draft(), '.2,.1', '1', 6));
+});
+
+test('show physical contacts separately from partitions and disclose each closure', () => {
+  const notes = geometryNotes({ mode: 'distributed', via_contacts: { segments: 2, branches: 9,
+    multi_contacts: 3, layer_contacts: 4, poorly_mapped_contacts: 1, min_mapped_contact_fraction: .6,
+    mean_mapped_contact_fraction: .9 }, closure_geometry: [
+    { net: 'A', model: 'cad_anchor_approx' }, { net: 'B', model: 'legacy_snapped' }] }).join(' ');
+  assert.match(notes, /2 个实体段.*9 条分支.*低于 90% 的层接触 1 个/);
+  assert.match(notes, /A CAD 端点.*B 原网格节点闭合.*限同一外层/);
 });

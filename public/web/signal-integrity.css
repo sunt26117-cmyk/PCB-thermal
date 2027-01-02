@@ -709,3 +709,10 @@ body:has(#btnQuickSave) dialog.si-modal.si-workspace-docked #si-save-project {
 .si-board-results .si-results-table thead { background: var(--bg-card-elev); }
 .si-board-results .si-results-table th:first-child { min-width: 56px; }
 .si-board-results .si-results-table td { padding-block: 7px; }
+
+.si-grid-check summary.si-grid-exceeded,
+.si-grid-check .si-screen-table td.si-grid-exceeded {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  font-weight: 700;
+}

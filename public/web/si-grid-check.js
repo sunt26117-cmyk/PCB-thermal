@@ -1,6 +1,6 @@
 import { button, node } from './signal-integrity-screen.js';
 import { frequencyLabels, reading as n } from './si-display.js';
-import { table } from './si-peec-results.js';
+import { geometryNotes, table } from './si-peec-results.js';
 
 function values(raw) {
   const parts = raw.split(/[,，]/).map(p => p.trim());
@@ -36,6 +36,7 @@ function report(data, request) {
   const root = node('details', null, 'si-chain');
   root.open = true;
   const summary = node('summary', title + ' · ' + new Date().toLocaleTimeString());
+  if (status === 'disagreement') summary.classList.add('si-grid-exceeded');
   const route = r => r.name + ' ' + r.port.start + ' → ' + r.port.end + '（回程 ' + r.port.ref_end + ' → ' + r.port.ref_start + '）';
   const hz = request.convergence.hz;
   const labels = frequencyLabels(hz);
@@ -51,20 +52,35 @@ function report(data, request) {
   if (comparisons.length) {
     const body = table(root, ['档位', '频率', '|ΔZ|\nmΩ', 'ΔZ\n%', 'Δφ\n°', '截面差\npp', '结果'], comparisons.map(c => [
       (c.a+1) + '↔' + (c.b+1), freq(c.frequency_Hz), n(c.z_abs_mOhm), n(c.z_relative_pct), n(c.phase_delta_deg),
-      c.cut_comparable ? n(c.max_cut_pp) : '不可比', !c.cut_comparable ? (c.z_ok ? '不可比' : 'Z 超标') :
-        c.z_ok && c.cut_ok ? '一致' : '超标']));
+      c.cut_comparable ? n(c.max_cut_pp) : c.observed_cut_pp == null ? '不可比' : n(c.observed_cut_pp) + '*',
+      [!c.z_ok && 'Z 超标', c.cut_ok === false && '截面超标',
+        !c.cut_comparable && (c.observed_cut_pp > t.cut_pp ? '截面观测超限*' : '截面不可比')].filter(Boolean).join(' · ') || '一致']));
+    if (comparisons.some(c => !c.cut_comparable && c.observed_cut_pp != null))
+      root.append(node('p', '* 同截面观测值。原点、子采样或拓扑不一致，未用于一致性判定。', 'si-help'));
     const detail = node('details', null, 'si-chain');
     detail.append(node('summary', '逐层截面差 · 后档减前档（pp）'));
     const rows = [];
+    const reasons = new Map();
     comparisons.forEach((c, i) => {
-      body.rows[i].cells[1].title = c.frequency_Hz + ' Hz';
+      const cells = body.rows[i].cells;
+      cells[1].title = c.frequency_Hz + ' Hz';
+      if (!c.z_ok) {
+        for (const k of [1, 2, 6]) cells[k].classList.add('si-grid-exceeded');
+        if (c.z_relative_pct != null) cells[3].classList.add('si-grid-exceeded');
+      }
+      if (c.cut_ok === false || (!c.cut_comparable && c.observed_cut_pp > t.cut_pp))
+        for (const k of [1, 5, 6]) cells[k].classList.add('si-grid-exceeded');
       const pair = (c.a+1) + '↔' + (c.b+1);
-      if (c.reason) root.append(node('p', pair + ' · ' + freq(c.frequency_Hz) + ' · ' + c.reason +
-        (c.observed_cut_pp == null ? '' : '。同截面最大层差 ' + n(c.observed_cut_pp) + ' pp，仅供观察。'), 'si-help'));
+      if (c.reason) {
+        if (!reasons.has(c.reason)) reasons.set(c.reason, new Set());
+        reasons.get(c.reason).add(pair);
+      }
       for (const layer of c.layer_deltas)
         rows.push([pair, freq(c.frequency_Hz), 'L' + (layer.index+1), n(layer.re_pp), n(layer.im_pp),
           c.cut_comparable ? '可比' : '仅观察']);
     });
+    for (const [reason, pairs] of reasons)
+      root.append(node('p', [...pairs].join('、') + ' · ' + reason, 'si-help'));
     if (rows.length) {
       table(detail, ['档位', '频率', '层', 'ΔRe\npp', 'ΔIm\npp', '用途'], rows);
       root.append(detail);
@@ -82,6 +98,7 @@ function report(data, request) {
     if (Number.isFinite(s.port_shift_mm))
       box.append(node('p', '接点中心最大偏移 ' + n(s.port_shift_mm) + ' mm', 'si-help'));
     if (s.topology_note) box.append(node('p', s.topology_note, 'si-help'));
+    for (const text of geometryNotes({ ...s, mode: data.mode })) box.append(node('p', text, 'si-help'));
     if (s.reason) box.append(node('p', s.reason, 'si-notice'));
     table(box, ['频率', 'Re Z\nmΩ', 'Im Z\nmΩ', '|Z|\nmΩ', '相位\n°', 'KCL 差\nA'], s.frames.map(f =>
       [freq(f.frequency_Hz), n(f.re_mOhm, 6), n(f.im_mOhm, 6), n(f.magnitude_mOhm, 6), n(f.phase_deg), n(f.kcl_error_A)]));

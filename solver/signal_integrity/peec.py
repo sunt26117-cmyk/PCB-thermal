@@ -328,7 +328,7 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
             if not any(q['count'] and q['top_net']!=q['bottom_net']
                        for layer in meta['interfaces'] for q in layer['pairs']):
                 notes.append('仅映射到同一网络的层间电容，没有不同网络间的交叠支路。')
-            notes.append('孔沿按单点接触，接点偏离对称轴可能引入伪模态转换，请复核端口与网格敏感性。')
+            notes.append('端口按单点注入，孔沿按有效接触圆弧分支近似，离散接点不对称可能引入伪模态转换，请复核端口与网格敏感性。')
             if mode=='distributed':
                 notes.append('截面平衡为回流起点半板的导电截面与流出参考铜的净位移电流之和。转移为开路感应电压，回路为正压降。')
         for issue in solved['mesh_fragments']:

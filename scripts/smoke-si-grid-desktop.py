@@ -55,6 +55,8 @@ def test(page, base, out):
         assert all(s['status'] == 'ok' and s['nodes'] > 0 for s in data['samples']), data['warnings']
         page.locator('#si-grid-run:enabled').wait_for()
         assert '140 MHz' in panel.inner_text() and not records.first.get_attribute('data-stale'), panel.inner_text()
+        if data['status'] == 'disagreement':
+            assert panel.locator('td.si-grid-exceeded').count() >= 3 and '超标' in records.first.inner_text()
         records.first.evaluate("el => el.scrollIntoView({block:'start'})")
         page.screenshot(path=out/(mode+'-summary.png'))
         diff = records.first.locator('details').first
@@ -66,6 +68,8 @@ def test(page, base, out):
         diff.locator('summary').click()
         detail = records.first.locator('details').nth(1)
         detail.locator('summary').click()
+        assert '实体接触弧映射' in detail.inner_text() and '板外闭合' in detail.inner_text()
+        assert ('CAD 端点' if mode == 'distributed' else '原网格节点闭合') in detail.inner_text()
         assert 'KCL' in detail.inner_text() and '有向截面' in detail.inner_text(), detail.inner_text()
         detail.evaluate("el => el.scrollIntoView({block:'start'})")
         page.screenshot(path=out/(mode+'.png'))

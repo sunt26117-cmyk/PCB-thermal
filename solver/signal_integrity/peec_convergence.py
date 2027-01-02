@@ -62,8 +62,10 @@ def _pair(i, j, a, b):
     if (a['geometry_subsamples']!=b['geometry_subsamples'] or
             not np.allclose(a['origin_mm'],b['origin_mm'],atol=_POS_TOL,rtol=0.)):
         reasons.append('原点或子采样不同，不能分离网格敏感性')
+    if a.get('closure_geometry')!=b.get('closure_geometry'):
+        reasons.append('外部闭合几何模型不同')
     if a['topology_id']!=b['topology_id'] or a['fragments']!=b['fragments']:
-        reasons.append('拓扑、浮岛、屏蔽面或电容网对变化')
+        reasons.append('端口或孔的层内连通、浮岛、屏蔽面或电容连接变化')
     for left,right in zip(a['frames'],b['frames'],strict=True):
         z,w = _zt(left),_zt(right)
         delta = abs(z-w)
@@ -140,6 +142,8 @@ def compare(samples, hz):
                 incomplete = True
     if len(valid)==3 and len(comparisons)==3*len(hz) and _trend([samples[i] for i in valid]):
         warnings.append('三档阻抗或截面分量非单调，局部接近不代表继续细化后仍一致')
+    if any(s.get('via_contacts',{}).get('poorly_mapped_contacts') for s in samples):
+        warnings.append('有孔壁实体接触弧映射率低于 90%，请展开各档检查。样本接近也不能确认局部电流扩散精度。')
     if any(s.get('fragments') for s in samples):
         warnings.append('存在与主铜区分离的浮置碎片，请复核拓扑和网格原点敏感性')
     failed = any(not c['z_ok'] or c['cut_ok'] is False for c in comparisons)
@@ -223,30 +227,50 @@ def _identity(dc, ac, loops, rows, info, row):
     digest.update(_digest([origin,grid.d,dc.nx,dc.ny]).encode())
     for a in (dc.nid,dc.a_nodes,dc.b_nodes,ac.cap):
         digest.update(np.ascontiguousarray(a).tobytes())
+    # Compare membership of physical terminals, never raster component numbers.
+    labels = [model.peec_via.components(layer.grid) for layer in dc.layers]
+    groups = {}
+    def terminal(node, key):
+        k,i,j = node
+        groups.setdefault((int(k),int(labels[k][i,j])),set()).add(key)
+
     contacts,shift = [],0.
-    for loop,path in zip(loops,rows,strict=True):
+    for role,(loop,path) in enumerate(zip(loops,rows,strict=True)):
         pins = path['contacts']
         coords = []
         for (node,amps),pin in zip(loop.extra,[pins[2],pins[3],pins[0],pins[1]],strict=True):
             k,i,j = map(int,node)
             x,y = map(float,grid.xy(i,j))
+            terminal(node,('pad',role,len(coords)))
             coords.append((k,amps))
             shift = max(shift,math.hypot(x-pin['x'],y-pin['y']))
             digest.update(_digest([k,i,j,amps]).encode())
         contacts.append(coords)
     islands = [(v['net'],int(v['islands'])) for v in info['mesh_fragments']]
     faces = [int(k)+1 for k in dc.twin_parent]
-    vias = [(b.kind,b.name,int(b.a[0]),int(b.b[0])) for b in dc.branches]
+    # A barrel may split into a different number of angular shares as the
+    # mesh changes. Keep weights in mesh identity only.
+    vias = set()
+    for branch in dc.branches:
+        key = (branch.kind,branch.name,tuple(branch.cad_axis_mm))
+        vias.add(key)
+        for node in (branch.a,branch.b):
+            terminal(node,key)
+        digest.update(_digest([key,float(branch.weight)]).encode())
+    _check(len(vias)==info['via_contacts']['segments'],'实体孔段与孔壁分支不匹配')
+    connectivity = sorted((k,sorted(members)) for (k,_),members in groups.items())
+    row['closure_geometry'] = [dict(net=r['net'],model=l.closure_geometry)
+                               for r,l in zip(rows,loops,strict=True)]
     pairs = [(layer['upper'],item['top_net'],item['bottom_net'])
              for layer in info.get('distributed',{}).get('interfaces',[])
              for item in layer['pairs'] if item['count']]
     components = len(np.unique(ac.full_label))
-    topology = [contacts,sorted(islands),faces,sorted(vias),sorted(pairs),components]
+    topology = [contacts,sorted(islands),faces,sorted(vias),sorted(pairs),components,connectivity,row['closure_geometry']]
     row.update(mesh_id=digest.hexdigest(),topology_id=_digest(topology),port_shift_mm=shift,
                fragments=sum(v for _,v in islands),
                topology_note='浮岛 '+('、'.join(f'{n} × {v}' for n,v in islands) or '无')+
                ' · 双面屏蔽层 '+('、'.join(f'L{k}' for k in faces) or '无')+
-               f' · 过孔支路 {len(vias)} · 已映射层间网对 {len(pairs)} · 交流连通分量 {components}')
+               f' · 实体孔段 {len(vias)} · 已映射层间网对 {len(pairs)} · 交流连通分量 {components}')
     if 'distributed' in info:
         meta = info['distributed']
         row['topology_note'] += f" · 相邻层覆盖 {100*meta['mapped_mm2']/meta['overlap_mm2']:.3f}%"
@@ -258,6 +282,7 @@ def _sample(p,d,board,settings,opts,hz,sub,plane,row):
     # original node, memory, connectivity, port and via guards stay active.
     dc,ac,contact,masks,strips,info = model._build_once(p,d,board,settings,opts,len(hz),pitch,sub)
     row.update(mesh_mm=float(dc.layers[0].grid.d),geometry_subsamples=int(info['geometry_subsamples']),
+               via_contacts=info['via_contacts'],
                origin_mm=[float(dc.layers[0].grid.x0),float(dc.layers[0].grid.y0)],
                nx=dc.nx,ny=dc.ny,nodes=int(dc.n_nodes))
     _check(row['mesh_mm']==pitch and row['geometry_subsamples']==sub,'实际网格与指定的固定间距或子采样不符')
@@ -265,7 +290,8 @@ def _sample(p,d,board,settings,opts,hz,sub,plane,row):
     if distributed:
         ac = peec_distributed.extend(p,d,dc,board,settings,info)
     paths = settings['sources']+settings['receivers']
-    loops = [model.excitation(p,dc,contact,path,settings['closure_mm']) for path in paths]
+    loops = [model.excitation(p,dc,contact,path,settings['closure_mm'],cad_anchor=distributed)
+             for path in paths]
     _identity(dc,ac,loops,paths,info,row)
     mutual = model.closure_mutual(*loops)
     active = [loop.on(ac) for loop in loops] if ac is not dc else loops

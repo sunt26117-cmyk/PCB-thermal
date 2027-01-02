@@ -35,6 +35,9 @@ class GridSweep(unittest.TestCase):
             preview = api(d, legacy)['peec']
             self.assertEqual(preview['geometry_subsamples'], 5)
             self.assertEqual(preview['nodes'], s['nodes'])
+            self.assertEqual(preview['via_contacts'], s['via_contacts'])
+            self.assertEqual(preview['closure_geometry'], s['closure_geometry'])
+            self.assertEqual([c['model'] for c in s['closure_geometry']], ['cad_anchor_approx']*2)
             for f, ref in zip(s['frames'], preview['drives'][0]['frequencies'], strict=True):
                 z = ref['transfers'][0]
                 np.testing.assert_allclose([f['re_mOhm'], f['im_mOhm']],
@@ -51,7 +54,21 @@ class GridSweep(unittest.TestCase):
         cfg['convergence'].update(hz=[0], sub=7)
         plain = api(d, cfg)
         self.assertEqual(len(plain['comparisons']), 1, plain['warnings'])
+        for s in plain['samples']:
+            self.assertEqual([c['model'] for c in s['closure_geometry']], ['legacy_snapped']*2)
         self.assertEqual(plain['samples'][0]['frames'][0]['cut']['displacement_real_A'], 0.)
+
+    def test_physical_segments_are_not_numerical_branches(self):
+        cfg = config()
+        cfg['convergence'].update(pitches_mm=[.12,.1,.08],sub=7,hz=[1000])
+        report = api(board(bore='0.30000'), cfg)
+        self.assertEqual(len(report['comparisons']), 3, report['warnings'])
+        samples = report['samples']
+        self.assertEqual(len({s['mesh_id'] for s in samples}), 3)
+        self.assertEqual(len({s['topology_id'] for s in samples}), 1)
+        self.assertEqual({s['via_contacts']['segments'] for s in samples}, {2})
+        self.assertGreater(len({s['via_contacts']['branches'] for s in samples}), 1)
+        self.assertTrue(all(c['cut_comparable'] for c in report['comparisons']))
 
     def test_no_retry_or_hidden_failure(self):
         with patch.object(pc.model, '_build_once', side_effect=pc.model._MeshResolutionError('bad port')) as f:

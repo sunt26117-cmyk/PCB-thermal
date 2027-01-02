@@ -49,6 +49,29 @@ export function table(host, headers, rows) {
   return body;
 }
 
+export function geometryNotes(data) {
+  const notes = [];
+  const via = data.via_contacts;
+  if (via?.layer_contacts) {
+    notes.push('孔壁 · ' + via.segments + ' 个实体段 / ' + via.branches + ' 条分支 · 多点接触 ' +
+      via.multi_contacts + ' / ' + via.layer_contacts + ' · 实体接触弧映射最低 ' +
+      format(100 * via.min_mapped_contact_fraction, '%') + '，平均 ' +
+      format(100 * via.mean_mapped_contact_fraction, '%') + ' · 低于 90% 的层接触 ' + via.poorly_mapped_contacts + ' 个');
+  }
+  const routes = data.closure_geometry;
+  if (routes?.length) {
+    const describe = r => r.net + ' ' + (r.model === 'cad_anchor_approx' ? 'CAD 端点＋局部斜引线近似' : '原网格节点闭合');
+    notes.push('板外闭合 · ' + routes.map(describe).join(' / '));
+    if (routes.some(r => r.model === 'cad_anchor_approx'))
+      notes.push('仅固定板外线的焊盘坐标，引线未提取实际接触阻抗。');
+    if (routes.some(r => r.model === 'legacy_snapped') && data.mode === 'distributed')
+      notes.push('部分路径沿用网格节点坐标。CAD 闭合限同一外层、直接且无过孔的焊盘路径。');
+  } else if (data.mode === 'pair' && data.status === 'estimated') {
+    notes.push('双回路沿用网格节点闭合。');
+  }
+  return notes;
+}
+
 function capacitanceSummary(host, cap) {
   const box = node('details', null, 'si-chain');
   box.id = 'si-peec-capacitance';
@@ -316,7 +339,7 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     status.textContent = available ? (current.applied ? '已用多频转移阻抗计算回流瞬态。' : 'PEEC 回流预览。波形采用原耦合模型。') :
       'PEEC 已降级，波形使用原耦合模型。';
     const messages = current?.warnings ?? (config ? ['求解器未返回 PEEC 结果。'] : []);
-    warnings.replaceChildren(...messages.map(message => node('li', message)));
+    warnings.replaceChildren(...[...messages, ...geometryNotes(current ?? {})].map(message => node('li', message)));
     warnings.hidden = !warnings.childElementCount;
     pairHost.replaceChildren();
     if (distributed && current?.status === 'estimated') {
