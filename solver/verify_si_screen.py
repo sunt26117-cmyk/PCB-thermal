@@ -25,6 +25,28 @@ def run(d, **cfg):
     return result
 
 
+def candidates():
+    from shapely.geometry import box, Polygon
+    blank = Polygon()
+    shapes = {'A': [box(0, 0, 5, 1), blank], 'far': [box(0, 6, 5, 7), blank],
+              'near': [box(0, 1.3, 5, 2), blank], 'under': [blank, box(1, 0, 4, 1)],
+              'no_pads': [blank, box(1, 0, 4, 1)]}
+    pins = {name: [{}, {}] for name in shapes}
+    pins['no_pads'] = []
+    board = dict(nets=shapes, pins=pins, layers=['top', 'bottom'])
+    cfg = dict(aggressor='A', victims=['far', 'near', 'under', 'no_pads'])
+    stack = dict(cu=[35, 35], gaps=[.2], thick=.27)
+    report = batch.candidates(stack, board, cfg)
+    assert [row['net'] for row in report['rows']] == ['under', 'near', 'far']
+    assert report['rows'][0]['face']['overlap_mm2'] == 3 and 'no_pads' in report['missing'][0]
+    assert report['rows'][0]['nearest']['gap_mm'] == .2
+    missing = batch.candidates({}, board, cfg)
+    assert not missing['stack_known'] and missing['rows'][-1]['nearest'] is None
+    assert not batch.candidates({}, board, dict(cfg, victims=['no_pads']))['rows']
+    rejected(lambda: batch.candidates({}, board, dict(cfg, victims=['far']*25)))
+    print('PASS bounded candidates, coplanar gap, projection, missing pads and unknown stack')
+
+
 def synthetic():
     d = coupon()
     cfg = dict(aggressors=['A'], victims=['B'], reference='GND')
@@ -133,6 +155,7 @@ def bldc():
 
 
 if __name__ == '__main__':
+    candidates()
     synthetic()
     isolated_failure()
     bldc()

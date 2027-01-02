@@ -60,6 +60,38 @@ export function setupFromScreen(current, cfg, screen) {
   return next;
 }
 
+// Only merge a screening selection if every existing route can be retained.
+export function mergeScreenSetup(current, cfg, screen) {
+  const draft = structuredClone(current);
+  if (draft.reference && draft.reference !== cfg.reference)
+    throw Error('筛查参考网与现有设置不同，已保留原回路。请手动核对。');
+  const incoming = setupFromScreen({ ...draft, sources: [], receivers: [] }, cfg, screen);
+  draft.reference = incoming.reference;
+  for (const role of ['sources', 'receivers']) {
+    const rows = draft[role];
+    for (const added of incoming[role]) {
+      const row = rows.find(r => r.name === added.name);
+      if (!row) {
+        const empty = rows.find(r => !r.name && !r.ladder?.length && !r.series && !r.component &&
+          !r.harness && !r.stimulus && !Object.values(r.port).some(Boolean));
+        if (empty) Object.assign(empty, { name: added.name, port: added.port });
+        else rows.push(added);
+      } else if (!row.series && !row.harness && !row.reference && !row.end_reference &&
+          !Object.entries(row.port).some(([k, value]) => value && added.port[k] && added.port[k] !== value)) {
+        for (const key of Object.keys(row.port)) row.port[key] ||= added.port[key];
+      }
+    }
+    if (rows.length > 6) throw Error('合并后超过 6 条回路，请手动选择。');
+  }
+  const names = [...draft.sources, ...draft.receivers].flatMap(r => [r.name, r.series?.other_net]).filter(Boolean);
+  if (new Set(names).size !== names.length || names.includes(draft.reference))
+    throw Error('筛查选网与已有路径冲突，保留原设置。');
+  if (!current.sources.concat(current.receivers).some(r => r.name)) {
+    for (const k of ['er', 'pitch_mm', 'mesh_mm', 'contact_mm']) draft[k] = incoming[k];
+  }
+  return draft;
+}
+
 // Render requests share one desktop worker with the solver. Keep only the
 // latest selection, never paint by the order in which responses arrive.
 export function createOutlineQueue({ available, blocked, fetch, accept, warn }) {

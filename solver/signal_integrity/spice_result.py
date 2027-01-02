@@ -124,8 +124,7 @@ def summarize(traces, sources, receivers, duration, step, compare):
         axis = _axis(time, signals, receiver['sample_ns'])
         for response, y in zip((result, baseline), signals):
             channel = _metrics(time, y, axis, receiver)
-            if response is result:
-                channel['spectrum'] = spectrum(time, y, step)
+            channel['spectrum'] = spectrum(time, y, step, full=compare)
             response['receivers'].append(channel)
     if any(len(row['time_ns']) < len(time) for row in result['receivers']):
         warnings.append('显示及导出的时间轴已压缩，保留局部峰谷与采样点，统计使用全部求解点。')

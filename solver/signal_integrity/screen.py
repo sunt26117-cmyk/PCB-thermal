@@ -286,6 +286,48 @@ def _cell(d, board, a, chain, ref, radius, gaps, get_sources, coverage, coverage
     return cell
 
 
+def candidates(d, board, cfg):
+    """Rank a bounded shortlist using the same copper as the screen matrix."""
+    source, names = cfg.get('aggressor'), cfg.get('victims')
+    if (not isinstance(source, str) or source not in board['nets'] or
+            not isinstance(names, list) or not 1 <= len(names) <= 24 or
+            not all(isinstance(n, str) and n in board['nets'] and n != source for n in names)
+            or len(set(names)) != len(names)):
+        raise ValueError('几何候选需要一个已核实施扰网及最多 24 个不同的受扰网')
+    gaps = traces._gaps(d, len(board['layers']))
+    rows, missing = [], []
+    budget = 1_200_000
+    for name in names:
+        if len(board['pins'][name]) < 2:
+            missing.append(f'{name} 缺少两端焊盘')
+            continue
+        cost = sum(s.get_num_coordinates(g) for n in (source, name) for g in board['nets'][n])
+        if cost > budget or cost > _MAX_PAIR_POINTS:
+            missing.append(f'{name} 超出铜边预算')
+            continue
+        budget -= cost
+        try:
+            same, adjacent, nearest = _measure(board, source, name, gaps, d.get('cu'))
+        except _ISSUES:
+            missing.append(f'{name} 未取得可靠几何')
+            continue
+        side = min(same, key=lambda row: row['gap_mm'], default=None)
+        face = max((r for r in adjacent if r['overlap_mm2'] > 0),
+                   key=lambda row: row['overlap_mm2'], default=None)
+        if not (side or face or nearest):
+            missing.append(f'{name} 缺同层或相邻投影证据')
+            continue
+        rows.append(dict(net=name, side=side, face=face, nearest=nearest))
+
+    def rank(row):
+        distance = row['nearest'] or row['side']
+        area = row['face']['overlap_mm2'] if row['face'] else 0.
+        return (distance['gap_mm'] if distance else math.inf, -area, row['net'])
+
+    return dict(aggressor=source, rows=sorted(rows, key=rank), missing=missing,
+                stack_known=bool(gaps) or len(board['layers']) == 1, scope='geometry_only')
+
+
 def screen(d, board, cfg):
     """One request, at most 6 × 6 cells. Never publish a verdict from artwork."""
     sources, victims, radius, ref, ports = _selection(board, cfg)

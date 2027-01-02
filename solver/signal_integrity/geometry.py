@@ -296,7 +296,7 @@ def inspect(board, cfg):
                            slots=[dict(drill_index=v.index, center_mm=list(v.center),
                                        width_mm=v.liner.diameter*1000, perimeter_mm=float(v.liner.perimeter*1000),
                                        layers=sorted(v.contacts)) for v in board.get('slots', {}).get(n, ())],
-                           area_mm2=sum(g.area for g in shapes),
+                           area_mm2=sum(g.area for g in shapes), layer_area_mm2=[g.area for g in shapes],
                            layers=[k for k,g in enumerate(shapes) if not g.is_empty])
                       for n,shapes in board['nets'].items()]
     return dict(result,warnings=notes)

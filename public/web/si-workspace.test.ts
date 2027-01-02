@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { boardTab, createOutlineQueue, selectionForScreen, setupFromScreen } from './si-workspace.js';
+import { boardTab, createOutlineQueue, selectionForScreen, setupFromScreen, mergeScreenSetup } from './si-workspace.js';
 import { newSetup } from './si-board-setup.js';
 import { emptyMultiDraft } from './signal-integrity-multi.js';
 import { validateSignalDraft } from './si-project.js';
@@ -44,6 +44,18 @@ test('directed return runs from far pin to near pin and changing reference drops
   assert.deepEqual(next.sources[0].port, {start:'P1',end:'P2',ref_start:'N1',ref_end:'N2'});
   assert.ok(!next.receivers[0].component && !next.receivers[0].extra_component);
   assert.equal(base.receivers[0].extra_component.ref, 'C2');
+});
+
+test('screen merge retains manual ports, filters, unrelated paths and rejects a reference change', () => {
+  const base = setupFromScreen(newSetup(), cap, screen);
+  Object.assign(base.receivers[0], { component: { ref: 'C12' }, ladder: [{ kind: 'L' }] });
+  const before = structuredClone(base);
+  const next = mergeScreenSetup(base, { ...cap, aggressors: ['S1'], victims: ['A', 'B'] }, screen);
+  assert.deepEqual(next.sources, base.sources);
+  assert.deepEqual(next.receivers[0], base.receivers[0]);
+  assert.equal(next.receivers[1].name, 'B');
+  assert.throws(() => mergeScreenSetup(base, { ...cap, reference: 'PGND' }, screen), /参考网/);
+  assert.deepEqual(base, before);
 });
 
 test('only current PCB selection can install outlines, even after reset to the same net name', async () => {

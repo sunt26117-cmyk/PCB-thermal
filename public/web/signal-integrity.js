@@ -5,7 +5,7 @@ import { prepareDialog, confirmAction } from './modal.js';
 import { readLadder } from './si-ladder.js';
 import { createBoardTransient } from './si-board-transient.js';
 import { emptyMultiDraft } from './signal-integrity-multi.js';
-import { selectionForScreen, setupFromScreen, boardTab, createOutlineQueue } from './si-workspace.js';
+import { selectionForScreen, mergeScreenSetup, boardTab, createOutlineQueue } from './si-workspace.js';
 import { initScreen, cellEvidence } from './signal-integrity-screen.js';
 import { initReturns } from './signal-integrity-returns.js';
 import { renderLocalField } from './si-local-field.js';
@@ -315,11 +315,11 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     const board = state.board;
     const active = transient.getDraft();
     try {
-      const updated = setupFromScreen(active, cfg, screen.getDraft());
+      const updated = mergeScreenSetup(active, cfg, screen.getDraft());
       if (active.sources.concat(active.receivers).some(r => r.name) &&
-          !await confirmAction('带入当前板的网络', '将按筛查选择更新回路列表。同名回路沿用工况，移除未选回路。请重新核对端口及回流。', '更新回路', false)) return;
-      if (board !== state.board || working) return;
-      transient.reset(board, updated);
+          !await confirmAction('带入当前板的网络', '仅补充筛查路径和空白端口，保留已有回路和滤波器。请核对端口及回流。', '更新回路', false)) return;
+      if (board !== state.board || working || JSON.stringify(active) !== JSON.stringify(transient.getDraft())) return;
+      transient.reset(board, updated, true);
       matrixMode(null);
       edited();
       setStatus('inspect', '已带入当前板的网络。请核实端口，求解时按已确认回路重新提取耦合参数。');
@@ -690,6 +690,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     if (!working || generation[working.kind] !== working.token) return;
     generation[working.kind]++;
     setStatus(working.statusKey, '已取消当前请求。');
+    if (working.action === 'board_transient') transient.failed('已取消');
     cancel?.();
   }
 
@@ -705,7 +706,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     const token = ++generation[kind];
     const statusKey = kind;
     working = { kind, token, statusKey, action: config.action };
-    setStatus(statusKey, ({board_pick: '核对当前层的铜面和焊盘…',
+    setStatus(statusKey, ({board_candidates: '核对同层铜距与相邻层投影…', board_pick: '核对当前层的铜面和焊盘…',
       board_transient: '提取互容、互感与转移电阻，计算受扰波形…', board_caps: '计算全板互容与网格敏感性…', loop: '计算有向闭合回路互感…'})[config.action] || ({
       inspect: '读取铜层和网表…', pair: '分析铜边间距和覆盖…', ground: '求解共地回路…',
       screen: '筛查铜网与接收脚…', returns: '计算单位回流响应…', field: '计算局部电场灵敏度…',
@@ -720,7 +721,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
       if (token !== generation[kind]) return;
       if (!result || typeof result !== 'object') throw new Error('求解器未返回有效结果。');
       setStatus(statusKey);
-      receive(result);
+      if (receive(result) === false) return;
       const text = signalSummary(config, result);
       if (text && token === generation[kind]) {
         configured = true;
@@ -730,7 +731,11 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
         onDraftChange?.();
       }
     } catch (error) {
-      if (token === generation[kind]) setStatus(statusKey, error?.message || '求解请求失败，请重试。', 'error');
+      if (token === generation[kind]) {
+        const failure = error?.message || '求解请求失败，请重试。';
+        setStatus(statusKey, failure, 'error');
+        if (config.action === 'board_transient') transient.failed(failure);
+      }
     } finally {
       working = null;
       renderBoardControls();

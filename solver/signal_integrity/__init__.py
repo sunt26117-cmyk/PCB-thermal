@@ -118,7 +118,7 @@ def run(d):
         from .waveform import solve_waveform
         return solve_waveform(cfg)
     if action not in ("inspect", "pair", "ground", "screen", "returns", "field", "board_caps", "loop",
-                      "board_pick", "board_transient"):
+                      "board_pick", "board_transient", "board_candidates"):
         raise ValueError("未知信号耦合分析类型")
 
     import progress
@@ -129,7 +129,10 @@ def run(d):
     progress.emit_now(message="复用当前板图的铜网" if reuse else "解析铜图、引脚与镀孔")
     board = cached[1] if reuse else geometry.build(d)
     extraction = cached[2] if reuse else {}
-    if action == "board_pick":
+    if action == "board_candidates":
+        from .screen import candidates
+        result = candidates(d, board, cfg)
+    elif action == "board_pick":
         from .board_contacts import pick
         result = pick(board, cfg)
     elif action == "board_transient":

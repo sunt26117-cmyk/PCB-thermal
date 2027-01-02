@@ -98,11 +98,35 @@ export function boardReceiverChart(row, baseline, partial = false) {
   return { chart, extra, series };
 }
 
-function spectrumPanel(s, index, partial) {
+export function comparableBaseline(wave, before) {
+  if (!wave || !before || !['engine', 'periodic', 'period_ns', 'duration_ns', 'step_ns']
+    .every(key => wave[key] === before[key]) ||
+    JSON.stringify(wave.sources) !== JSON.stringify(before.sources)) return false;
+  return wave.receivers.every((row, i) => {
+    const other = before.receivers[i];
+    return other && ['name', 'engine', 'period_ns', 'sample_ns'].every(key => row[key] === other[key]) &&
+      (wave.engine !== 'ngspice' || (row.time_ns?.length > 1 && row.time_ns.length === other.time_ns?.length &&
+        row.time_ns.every((t, j) => t === other.time_ns[j])));
+  });
+}
+
+export function commonBins(a, b) {
+  return a?.available && b?.available && a.window && a.window === b.window && a.resolution_kHz > 0 && a.bandwidth_kHz > 0 &&
+    a.frequency_kHz?.length > 0 && Array.isArray(b.frequency_kHz) &&
+    Array.isArray(a.amplitude_mV) && Array.isArray(b.amplitude_mV) &&
+    a.resolution_kHz === b.resolution_kHz && a.bandwidth_kHz === b.bandwidth_kHz &&
+    a.frequency_kHz.length === b.frequency_kHz.length &&
+    a.frequency_kHz.every((f, i) => f === b.frequency_kHz[i] &&
+      finite(a.amplitude_mV[i]) && finite(b.amplitude_mV[i]));
+}
+
+function spectrumPanel(s, index, partial, before, stale) {
   if (!s.available) return node('p', '频谱不可用 · ' + s.reason, 'si-help');
   const panel = node('details', null, 'si-chain si-spectrum');
+  const compare = commonBins(s, before);
+  const full = compare ? Math.max(before.dominant_mV, s.dominant_mV) : s.dominant_mV;
   const peak = '最强频点 ' + fmt(s.dominant_kHz, 'kHz', 6) + ' · ' + fmt(s.dominant_mV, 'mV', 6);
-  panel.append(node('summary', (partial ? '已知项频谱' : '受扰端频谱') + ' · ' + peak));
+  panel.append(node('summary', (partial ? '已知项 · ' : '') + (compare ? '滤波前后频谱 · 滤后' : '受扰端频谱') + ' · ' + peak));
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 500 100');
   svg.setAttribute('preserveAspectRatio', 'none');
@@ -112,22 +136,35 @@ function spectrumPanel(s, index, partial) {
   path.setAttribute('stroke', 'currentColor');
   path.setAttribute('vector-effect', 'non-scaling-stroke');
   path.setAttribute('fill', 'none');
+  const basePath = path.cloneNode();
+  if (compare) {
+    basePath.setAttribute('stroke', '#e99134');
+    basePath.setAttribute('stroke-width', '3');
+    path.setAttribute('stroke', '#238bcb');
+    path.setAttribute('stroke-width', '1.5');
+    svg.append(basePath);
+    panel.append(node('p', '橙色未滤波 · 最强频点 ' + fmt(before.dominant_kHz, 'kHz', 6) +
+      ' · ' + fmt(before.dominant_mV, 'mV', 6) + '。蓝色为滤后，峰值位置可不同。', 'si-help'));
+  }
   svg.append(path);
   const axis = node('div', null, 'si-help si-spectrum-axis');
   const cursor = node('p', null, 'si-help');
-  const help = '移入图中读取最近的频点。纵轴满幅 ' + fmt(s.dominant_mV, 'mV', 6);
-  const focus = Math.min(s.bandwidth_kHz, Math.max(4 * s.dominant_kHz, 16 * s.resolution_kHz));
+  const help = '移入图中读取最近的频点。纵轴满幅 ' + fmt(full, 'mV', 6);
+  const focus = Math.min(s.bandwidth_kHz, Math.max(4 * Math.max(s.dominant_kHz, compare ? before.dominant_kHz : 0), 16 * s.resolution_kHz));
   const toggle = button('全频带', () => plot(end === focus ? s.bandwidth_kHz : focus));
   toggle.hidden = focus === s.bandwidth_kHz;
   let end;
   function plot(max) {
     end = max;
     toggle.textContent = max === focus ? '查看全频带' : '放大低频段';
-    const lines = [];
+    const lines = [], base = [];
     for (const [i, f] of s.frequency_kHz.entries()) {
       if (f > max) break;
-      lines.push('M' + (1 + 498 * f / max).toFixed(2) + ',98v-' + (95 * s.amplitude_mV[i] / s.dominant_mV).toFixed(2));
+      const stem = 'M' + (1 + 498 * f / max).toFixed(3) + ',98v-';
+      lines.push(stem + (95 * s.amplitude_mV[i] / full).toFixed(3));
+      if (compare) base.push(stem + (95 * before.amplitude_mV[i] / full).toFixed(3));
     }
+    if (compare) basePath.setAttribute('d', base.join(' '));
     path.setAttribute('d', 'M1,2V98H499 ' + lines.join(' '));
     axis.replaceChildren(...[0, .25, .5, .75, 1].map(t => node('span', fmt(max * t, 'kHz', 6))));
     cursor.textContent = help;
@@ -137,9 +174,25 @@ function spectrumPanel(s, index, partial) {
     const f = end * ((event.clientX - rect.left) / rect.width * 500 - 1) / 498;
     let i = nearestSample(s.frequency_kHz, f);
     if (i && s.frequency_kHz[i] > end) i--;
-    cursor.textContent = fmt(s.frequency_kHz[i], 'kHz', 6) + ' · ' + fmt(s.amplitude_mV[i], 'mV', 6);
+    cursor.textContent = readBin(i);
   });
   svg.addEventListener('pointerleave', () => { cursor.textContent = help; });
+  function readBin(i) {
+    const a = s.amplitude_mV[i];
+    const label = fmt(s.frequency_kHz[i], 'kHz', 6) + ' · ';
+    if (!compare) return label + fmt(a, 'mV', 6);
+    const b = before.amplitude_mV[i];
+    return label + '未滤波 ' + fmt(b, 'mV', 6) + ' → 滤后 ' + fmt(a, 'mV', 6) +
+      ' · 差值 ' + fmt(a-b, 'mV', 6) + (b <= Math.max(1e-12, full*1e-9) ? ' · 基线过小，不计算比值' : '');
+  }
+  if (compare) {
+    const indices = new Set([before, s].map(item => s.frequency_kHz.indexOf(item.dominant_kHz)));
+    for (const target of [115000, 175000]) {
+      const i = s.frequency_kHz.findIndex(f => Math.abs(f-target) <= 1e-9);
+      if (i >= 0) indices.add(i);
+    }
+    for (const i of indices) if (i >= 0) panel.append(node('p', readBin(i), 'si-help'));
+  }
   plot(focus);
   const reduced = s.frequency_kHz.length < s.bin_count ? '图和 CSV 按频段保留峰值。' : '';
   panel.append(svg, axis, cursor, node('p', 'Hann 窗 · 频点间隔 ' + fmt(s.resolution_kHz, 'kHz', 6) +
@@ -149,6 +202,14 @@ function spectrumPanel(s, index, partial) {
     downloadResult([partial ? 'frequency_kHz,partial_amplitude_mV' : 'frequency_kHz,amplitude_mV', ...data, ''].join('\r\n'), 'text/csv;charset=utf-8',
       'SI-RX-' + (index + 1) + (partial ? '-partial' : '') + '-spectrum.csv');
   }));
+  if (compare) panel.append(button('导出前后同频 CSV', () => {
+    const rows = s.frequency_kHz.map((f, i) => [f, before.amplitude_mV[i], s.amplitude_mV[i]].join(','));
+    const header = partial ? 'frequency_kHz,partial_baseline_mV,partial_filtered_mV' :
+      'frequency_kHz,baseline_mV,filtered_mV';
+    downloadResult([header, ...rows, ''].join('\r\n'), 'text/csv;charset=utf-8',
+      'SI-RX-' + (index + 1) + (partial ? '-partial' : '') + '-comparison.csv');
+  }));
+  if (stale) for (const btn of panel.querySelectorAll('button')) if (btn !== toggle) btn.disabled = true;
   return panel;
 }
 
@@ -250,6 +311,7 @@ export function createBoardResults(root, { onLocate, onSelect }) {
   section.append(heading, empty, body);
   root.replaceChildren(section);
 
+  let stale = false;
   let result, cfg, selected, selectedCell, receiverButtons, graph, row, range, cursor;
   const active = new Set();
 
@@ -416,11 +478,11 @@ export function createBoardResults(root, { onLocate, onSelect }) {
       item.append(control, dot, document.createTextNode(label));
       legend.append(item);
     }
-    const partial = result.known_terms_only || result.omitted?.length;
+    const partial = result.known_terms_only || result.omitted?.length || result.peec?.status === 'fallback';
     const margin = receiver.limit_mV - row.peak_abs_mV;
     // A partial trace cannot establish the sign or magnitude of total noise.
-    margins.dataset.tone = partial ? 'partial' : margin < 0 ? 'exceeded' : 'normal';
-    margins.textContent = (partial ? '耦合项不全，无法判定总余量' :
+    margins.dataset.tone = stale || partial ? 'partial' : margin < 0 ? 'exceeded' : 'normal';
+    margins.textContent = (partial ? '结果不完整或已降级，无法判定总余量' :
       (margin < 0 ? '峰值超出 ' : '峰值余量 ') + fmt(Math.abs(margin), 'mV')) +
       ' · 首次超限 ' + (finite(row.first_exceeded_ns) ? fmt(row.first_exceeded_ns, 'ns') :
         partial ? '已知项未超限' : '未超限');
@@ -429,7 +491,7 @@ export function createBoardResults(root, { onLocate, onSelect }) {
     detail.replaceChildren(node('p', limits, 'si-help'),
       ...boardFilterNotes(receiver, baseline).map(message => node('p', message, 'si-help')));
     if (baseline) {
-      const { grid, body: rows } = table(['滤波对照', '未滤波', '当前工况', '变化量']);
+      const { grid, body: rows } = table(['滤波对照', '未滤波', '滤后', '变化量']);
       for (const [label, key, unit] of [['绝对峰值', 'peak_abs_mV', 'mV'], ['采样电压', 'sample_mV', 'mV'],
         ['超限累计', 'over_limit_ns', 'ns']]) {
         const tr = rows.insertRow();
@@ -448,17 +510,38 @@ export function createBoardResults(root, { onLocate, onSelect }) {
       rowValues(tr, [fmt(source.frequency_kHz, 'kHz', 8), fmt(source.peak_abs_mV, 'mV'), fmt(source.sample_mV, 'mV')]);
     }
     if (row.contributions.length) detail.append(grid);
-    if (row.spectrum) detail.append(spectrumPanel(row.spectrum, index, result.known_terms_only));
+    if (!baseline) detail.append(node('p', '此通道没有同次未滤波基线。', 'si-help'));
+    else {
+      detail.append(node('p', '基线保留原激励、板图耦合及接收负载。短接指定串阻和串联等效元件，移除附加并联电容及外接支路。', 'si-help'));
+      if (!commonBins(row.spectrum, baseline.spectrum))
+        detail.append(node('p', '无法同频对照 · ' + (baseline.spectrum?.reason || row.spectrum?.reason ||
+          '未取得相同频格的有限记录频谱'), 'si-help'));
+    }
+    if (row.spectrum) detail.append(spectrumPanel(row.spectrum, index, result.known_terms_only || result.omitted?.length, baseline?.spectrum, stale));
     const cautions = [...(result.waveform.warnings ?? []), ...(row.warnings ?? [])];
     if (cautions.length) detail.append(warningDetails('波形模型说明', cautions));
     setWindow(result.waveform.engine === 'ngspice' ? 'cycle' : 'peak');
   }
 
+  function expire() {
+    stale = true;
+    section.setAttribute('aria-label', '已过期的上次瞬态结果');
+    heading.firstChild.textContent = '上次瞬态结果 · 已过期';
+    downloads.hidden = true;
+    csv.disabled = spice.disabled = true;
+    spiceHelp.textContent = '过期结果已停用导出和板图定位。';
+    reference.textContent = reference.textContent.replace('选择矩阵单元在板图定位对应端口。', '');
+    for (const el of matrix.querySelectorAll('button')) el.disabled = true;
+    for (const btn of detail.querySelectorAll('button')) if (btn.textContent.includes('导出')) btn.disabled = true;
+    margins.dataset.tone = 'partial';
+  }
+
   function clear() {
+    stale = false;
     result = cfg = selected = selectedCell = receiverButtons = graph = row = range = cursor = null;
     active.clear();
     for (const element of [downloads, omitted, matrix, summary, notes, legend, detail]) element.replaceChildren();
-    readout.textContent = '';
+    reference.textContent = margins.textContent = readout.textContent = '';
     spice.disabled = true;
     spiceHelp.textContent = '';
     spiceError.hidden = true;
@@ -472,7 +555,7 @@ export function createBoardResults(root, { onLocate, onSelect }) {
     const matches = waveform => waveform?.multi && waveform.receivers?.length === config.receivers.length &&
       waveform.receivers.every((entry, index) => entry.name === config.receivers[index].name);
     if (!config.sources.length || !config.receivers.length || !matches(data.waveform) ||
-        (data.baseline && !matches(data.baseline)) || data.matrix?.length !== config.receivers.length ||
+        (data.baseline && (!matches(data.baseline) || !comparableBaseline(data.waveform, data.baseline))) || data.matrix?.length !== config.receivers.length ||
         data.matrix.some(pairs => pairs?.length !== config.sources.length)) {
       throw Error('板上求解返回的波形或耦合矩阵与端口配置不一致。');
     }
@@ -530,5 +613,5 @@ export function createBoardResults(root, { onLocate, onSelect }) {
   }
 
   clear();
-  return { show, clear, paint };
+  return { show, clear, paint, expire };
 }

@@ -173,6 +173,44 @@ def check_spice_download(page, spice_dir, filename, result, ngspice):
 
 
 
+def check_advice(page, net, calls):
+    net('sources', 'W')
+    page.click('#si-recommend-victim')
+    pick = page.locator('[data-victim="H_B"]')
+    pick.wait_for(timeout=30000)
+    report = next(r for c, r in reversed(calls) if c['action'] == 'board_candidates')
+    assert report['scope'] == 'geometry_only' and len(report['rows']) <= 24
+    assert '同层' in page.locator('.si-candidate-list').inner_text()
+    pick.click()
+    assert page.input_value('[data-net-role="receivers"]') == 'H_B'
+    refs = page.locator('.si-tr-reference')
+    assert refs.filter(has_text='PGND').count()
+    refs.filter(has=page.get_by_text('GND', exact=True)).get_by_text('设为默认').click()
+    for role, direction in [('sources', 'P7_1 → U1_12'), ('receivers', 'P2_1 → R4_1')]:
+        box = page.locator(f'.si-tr-{role} .si-port-advice')
+        box.locator('summary').click()
+        select = box.locator('select')
+        value = select.locator('option').filter(has_text=direction).get_attribute('value')
+        select.select_option(value)
+        box.get_by_text('确认方向并补齐空位').click()
+    assert page.input_value('[data-pad="receivers.ref_start"]') == 'C5_1'
+    assert page.input_value('[data-pad="receivers.ref_end"]') == 'C4_1'
+    assert page.input_value('[data-pad="sources.ref_end"]') == 'U1_8'
+    tab(page, 'conditions')
+    page.fill('[data-setting="er"]', '4.2')
+    page.fill('[data-setting="frequency_kHz"]', '20')
+    page.get_by_label('仅计算已知项，保留缺项提示').check()
+    confirm = page.locator('.si-tr-submit input[type=checkbox]').last
+    assert not confirm.is_checked()
+    confirm.check()
+    page.click('#si-transient-run')
+    page.wait_for_selector('.si-board-results .si-grid-cell', timeout=180000)
+    cfg, result = calls[-1]
+    assert cfg['reference'] == 'GND' and cfg['receivers'][0]['name'] == 'H_B'
+    print('PASS BLDC W shortlist -> H_B, GND, user-directed pads and transient',
+          result['waveform']['receivers'][0]['peak_abs_mV'], 'mV, omitted', result['omitted'])
+
+
 def check_pair(page, run):
     page.get_by_label('仅计算已知项，保留缺项提示').check()
     _, old = run()
@@ -415,6 +453,13 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     pairs = [tuple(map(float, line.split(','))) for line in lines[1:]]
     assert pairs == list(zip(spectrum['frequency_kHz'], spectrum['amplitude_mV']))
     assert (spectrum['dominant_kHz'], spectrum['dominant_mV']) in pairs
+    assert chart.locator('path').count() == 2
+    with page.expect_download() as pending:
+        view.get_by_role('button', name='导出前后同频 CSV').click()
+    lines = pending.value.path().read_text(encoding='utf-8-sig').splitlines()
+    assert lines[0] == 'frequency_kHz,baseline_mV,filtered_mV'
+    assert [tuple(map(float, line.split(','))) for line in lines[1:]] == list(zip(
+        spectrum['frequency_kHz'], baseline['spectrum']['amplitude_mV'], spectrum['amplitude_mV'], strict=True))
     with page.expect_download() as pending:
         view.locator('[data-si-spice]').click()
     download = pending.value
@@ -448,6 +493,42 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     restored_cfg, restored = run()
     assert restored_cfg == cfg
     assert math.isclose(restored['waveform']['receivers'][0]['peak_abs_mV'], active['peak_abs_mV'], rel_tol=1e-9)
+    stamp = page.locator('#si-tr-snapshot')
+    assert '已过期' not in stamp.inner_text()
+    tab(page, 'conditions')
+    ladder.locator('[data-ladder-field="ohm"]').fill('270')
+    edited = page.evaluate('panel.getDraft().board.transient')
+    assert edited['receivers'][0]['ladder'][0]['ohm'] == '270'
+    page.get_by_text('查看上次结果（已过期）').click()
+    assert '已过期' in stamp.inner_text() and '220' in view.locator('[data-detail]').inner_text()
+    assert view.locator('.si-grid-cell').first.is_disabled()
+    assert view.locator('[data-si-spice]').is_disabled()
+    assert view.get_by_role('button', name='导出波形 CSV').is_disabled()
+    assert page.evaluate('panel.getDraft().board.transient') == edited
+    tab(page, 'conditions')
+    with patch.dict('os.environ', {'PCB_THERMAL_NGSPICE': str(Path(__file__).with_suffix('.no-ngspice'))}):
+        page.locator('.si-tr-submit input').last.check()
+        page.click('#si-transient-run')
+        page.get_by_text('未找到 ngspice', exact=False).first.wait_for(timeout=30000)
+        wait_ready(page)
+    tab(page, 'results')
+    assert '未找到 ngspice' in stamp.inner_text()
+    tab(page, 'conditions')
+    page.evaluate('window.deferSiResult = true')
+    page.click('#si-transient-run')
+    page.wait_for_function('typeof window.releaseSiSolve === "function"', timeout=30000)
+    page.click('#si-cancel')
+    page.evaluate('window.releaseSiSolve(); window.deferSiResult = false')
+    wait_ready(page)
+    tab(page, 'results')
+    assert '已取消' in stamp.inner_text() and '220' in view.locator('[data-detail]').inner_text()
+    assert page.evaluate('panel.getDraft().board.transient') == edited
+    run()
+    assert '已过期' not in stamp.inner_text() and '270' in view.locator('[data-detail]').inner_text()
+    page.evaluate('saved => panel.restoreDraft(saved)', draft)
+    wait_ready(page)
+    assert not page.locator('.si-board-results .si-grid-cell').count() and stamp.is_hidden()
+    print('PASS common-bin CSV, stale snapshot, failed and cancelled re-run, late response, replace, restore isolation')
     print('PASS board UI, L/FB/C fit and apply, malformed CSV rejected at line 1 before solve, measured voltage CSV,',
           'sinusoidal current, virtual RC, missing ngspice,',
           'ngspice recovery, baseline and draft re-run;',
@@ -638,7 +719,13 @@ def check_peec(page, screenshots, calls, baseline):
     assert '1 A 激励' in page.locator('#si-return-legend').inner_text()
     assert canvas_image(page) != before
     assert page.evaluate('panel.getDraft().board.camera') == camera
-    page.select_option('#si-peec-frequency', index=1)
+    count = len(calls)
+    quick = page.locator('#si-peec-scan button')
+    quick.nth(1).click()
+    assert page.input_value('#si-peec-frequency') == '1'
+    quick.filter(has_text=re.compile('^L2$')).click()
+    assert page.input_value('#si-layer') == '1'
+    assert len(calls) == count
     hz = preview['peec']['drives'][0]['frequencies'][1]['frequency_Hz']
     frequency_text = page.locator('#si-return-legend').inner_text().split(' · ')[1]
     assert math.isclose(float(frequency_text.split()[0]), hz / 1000, rel_tol=1e-5)
@@ -652,6 +739,7 @@ def check_peec(page, screenshots, calls, baseline):
     applied = run('replace', '.6')
     assert applied['peec']['status'] == 'estimated' and applied['peec']['applied'], applied['peec']['warnings']
     assert 'peec_mV' in applied['waveform']['receivers'][0]
+    assert page.input_value('#si-peec-frequency') == '1' and page.input_value('#si-peec-layer') == '1'
     assert page.get_by_text('PEEC 转移阻抗分量', exact=True).is_visible()
     assert page.locator('[data-si-spice]').is_disabled()
     assert page.evaluate('panel.getDraft().board.transient.peec.mode') == 'replace'
@@ -663,7 +751,7 @@ def check_peec(page, screenshots, calls, baseline):
 
 
 def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False,
-          bldc_pwm=False, save_controls=False, peec=False, record=False, paired=False):
+          bldc_pwm=False, save_controls=False, peec=False, record=False, paired=False, advice=False):
     if bldc or bldc_pwm:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -792,6 +880,10 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         print('PASS BLDC PWMUH → H_A, verified return pins, missing capacitance and explicit known-terms-only result')
         return
 
+    if advice:
+        check_advice(page, net, calls)
+        assert not failures, failures
+        return
     if bldc:
         from verify_si_board_transient import settings
         cfg = settings()
@@ -1066,6 +1158,7 @@ if __name__ == '__main__':
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument('--metadata', action='store_true', help='Check a board exported without net or pin metadata')
     scenario.add_argument('--routes', action='store_true', help='Check PCBA reference jumper, legacy path retention and one-click reset')
+    scenario.add_argument('--advice', action='store_true', help='BLDC candidate networks and directed pad confirmation')
     scenario.add_argument('--paired', action='store_true', help='Shared two-loop Z and loaded mixed-mode preview')
     scenario.add_argument('--record', action='store_true', help='Synthetic LTspice TXT preview using ngspice and GroundTruth')
     scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
@@ -1082,8 +1175,8 @@ if __name__ == '__main__':
         browser = pw.chromium.launch(**(dict(executable_path=args.browser) if args.browser else dict(channel='msedge')))
         page = browser.new_page(viewport=dict(width=1366, height=768 if args.routes else 850))
         try:
-            smoke(page, args.screenshots, args.bldc or args.peec, args.spice_dir, args.ngspice,
-                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec, args.record, args.paired)
+            smoke(page, args.screenshots, args.bldc or args.peec or args.advice, args.spice_dir, args.ngspice,
+                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec, args.record, args.paired, args.advice)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

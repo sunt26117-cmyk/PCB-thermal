@@ -111,13 +111,43 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
   show.append(overlay, document.createTextNode('在左侧显示单位激励回流云图'));
   const pairHost = node('div');
   pairHost.id = 'si-peec-matrices';
-  host.append(heading, status, warnings, pairHost, controls, show, figures, zt);
-  let current, point, grid;
+  const scan = node('div', null, 'si-control-group');
+  scan.id = 'si-peec-scan';
+  host.append(heading, status, warnings, pairHost, controls, show, scan, figures, zt);
+  let current, point, grid, expired = false;
+  const remembered = new Map();
+  function shortcuts(index) {
+    scan.replaceChildren();
+    const drive = current?.drives?.[Number(source.value)];
+    if (!drive) return;
+    function choice(text, pressed, click, disabled = false) {
+      const btn = node('button', text, 'si-button');
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(pressed));
+      btn.disabled = disabled;
+      btn.onclick = click;
+      scan.append(btn);
+    }
+    for (const [i, frame] of drive.frequencies.entries()) {
+      const hz = frame.frequency_Hz;
+      choice(hz ? format(hz / 1e6, 'MHz') : 'DC', frame === point, () => {
+        freq.value = i;
+        setPoint(false);
+      });
+      scan.lastChild.title = hz + ' Hz';
+    }
+    for (const row of point?.layers ?? []) {
+      const usable = row.sheet_A_m?.some(v => v > 0);
+      choice('L' + (row.index + 1) + (usable ? '' : ' · 无图'), row.index === index,
+        () => { overlay.checked = true; switchLayer(row.index); }, expired || !usable);
+    }
+  }
 
   function update() {
     const index = getLayer();
     layer.value = index;
     grid = returnGrid(current, point, index);
+    shortcuts(index);
     const channel = point?.layers?.find(row => row.index === index);
     figures.replaceChildren(node('p', (point?.selected_by ? '频格 n=' : '谐波 ') + (point?.harmonic ?? '—') + ' · 激励峰值 ' +
       format(point?.current_peak_A, 'A') + ' · 当前层回流幅值占比 ' + format(channel?.share_pct, '%') +
@@ -183,7 +213,8 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     point = current?.drives?.[Number(source.value)]?.frequencies?.[Number(freq.value)];
     const layers = point?.layers ?? [];
     choices(layer, layers.map(row => [row.index, 'L' + (row.index + 1) + ' · ' + row.name + ' · ' + format(row.share_pct, '%')]));
-    if (focusLayer && !returnGrid(current, point, getLayer())) {
+    if (point) remembered.set(current.drives[Number(source.value)].source, point.frequency_Hz);
+    if (!expired && focusLayer && !returnGrid(current, point, getLayer())) {
       const strongest = layers.reduce((a, b) => !a || b.share_pct > a.share_pct ? b : a, null);
       if (strongest && strongest.share_pct > 0) switchLayer(strongest.index);
     }
@@ -196,8 +227,10 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     source.value = index;
     const frequencies = current.drives[index].frequencies;
     const finite = current.drives[index].resolution_Hz;
+    const previous = remembered.get(current.drives[index].source);
+    const selected = Math.max(0, frequencies.findIndex(row => row.frequency_Hz === previous));
     choices(freq, frequencies.map((row, i) => [i, finite ?
-      row.frequency_Hz + ' Hz · n=' + row.harmonic : format(row.frequency_Hz / 1000, 'kHz') + ' · H' + row.harmonic]), 0);
+      row.frequency_Hz + ' Hz · n=' + row.harmonic : format(row.frequency_Hz / 1000, 'kHz') + ' · H' + row.harmonic]), selected);
     setPoint(focusLayer);
   }
 
@@ -210,10 +243,15 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     current = data?.mode === config?.mode && ['estimated', 'fallback'].includes(data?.status) ? data : null;
     point = grid = null;
     host.hidden = !config;
-    overlay.checked = false;
+    expired = overlay.disabled = layer.disabled = overlay.checked = false;
+    for (const element of [scan, source, freq, layer, figures, transferRows]) element.replaceChildren();
+    if (!config) remembered.clear();
+    else if (current?.drives) for (const name of remembered.keys()) {
+      if (!current.drives.some(d => d.source === name)) remembered.delete(name);
+    }
     zt.open = false;
     const available = current?.status === 'estimated' && current.drives?.length > 0;
-    controls.hidden = show.hidden = figures.hidden = zt.hidden = !available;
+    scan.hidden = controls.hidden = show.hidden = figures.hidden = zt.hidden = !available;
     status.dataset.tone = available ? '' : 'warn';
     status.textContent = available ? (current.applied ? '已用多频转移阻抗计算回流瞬态。' : 'PEEC 回流预览。波形采用原耦合模型。') :
       'PEEC 已降级，波形使用原耦合模型。';
@@ -232,6 +270,12 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
   }
 
   present(null);
-  return { present, selectSource(index) { setSource(index, false); },
+  function expire() {
+    expired = overlay.disabled = layer.disabled = true;
+    overlay.checked = false;
+    status.textContent = '过期快照 · 已停用板图投影。' + status.textContent;
+    shortcuts(getLayer());
+  }
+  return { present, expire, selectSource(index) { setSource(index, false); },
     layerChanged() { if (point) update(); }, drawing() { return overlay.checked && grid ? grid : null; } };
 }

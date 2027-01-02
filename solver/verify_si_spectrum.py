@@ -68,6 +68,30 @@ def folding():
     assert folded < .04
 
 
+def paired():
+    from signal_integrity.spice_result import summarize
+    # Same adaptive output axis, two exact coherent tones through a known RC.
+    t = np.linspace(0., 10000., 100001)
+    w = 2*np.pi*np.array([.115, .175])
+    waves = np.array([1., 1.12])[:, None]*np.exp(1j*w[:, None]*t)
+    before = waves.real.sum(axis=0)
+    after = (waves/(1+1j*w[:, None]*2.)).real.sum(axis=0)
+    def compare(original):
+        data, base = summarize([t, after, original], [], [dict(name='B', limit_mV=2., sample_ns=5.)],
+                               10000., .1, True)
+        return [r['receivers'][0]['spectrum'] for r in (data, base)]
+    a, b = compare(before)
+    assert a['frequency_kHz'] == b['frequency_kHz'] and len(a['frequency_kHz']) == 8192
+    assert a['dominant_kHz'] == 115000 and b['dominant_kHz'] == 175000
+    for freq, omega in zip([115000, 175000], w):
+        i = a['frequency_kHz'].index(freq)
+        ratio = a['amplitude_mV'][i]/b['amplitude_mV'][i]
+        np.testing.assert_allclose(ratio, 1/abs(1+2j*omega), rtol=1e-6)
+    filtered, zero = compare(np.zeros_like(t))
+    assert filtered['available'] and not zero['available'] and '直流' in zero['reason']
+    print('PASS full common bins, distinct peaks, RC attenuation and zero baseline')
+
+
 def limits():
     time = np.arange(100001.)
     y = np.sin(2 * np.pi * 7777 * time / 100000.)
@@ -90,6 +114,7 @@ def limits():
 
 
 if __name__ == '__main__':
+    paired()
     lines()
     narrow_pulse()
     folding()

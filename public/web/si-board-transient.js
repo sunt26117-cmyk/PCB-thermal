@@ -8,6 +8,7 @@ import { references, referenceOptions, referenceHint, readReferenceLink } from '
 import { routePanel, linkPanel } from './si-board-routing-editor.js';
 import { createBoardResults } from './si-board-results.js';
 import { dielectricAdvice, dielectricLabel } from './si-board-advice.js';
+import { shortlist, candidateList, portAdvice } from './si-board-candidates.js';
 import { peecEditor, readPeec } from './si-peec-settings.js';
 import { createPeecResults } from './si-peec-results.js';
 
@@ -80,7 +81,19 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     node('h4', '尚无瞬态耦合结果'),
     node('p', '完成选网与激励配置后，点击「运行分析」查看耦合矩阵与受扰端波形。', 'si-help'),
     button('前往「工况与滤波」运行分析 →', () => navigate('conditions'), 'si-button si-primary'));
-  const resultsView = block('si-tr-view', resNav, emptyCta, peecPanel, output);
+  const stamp = node('p', null, 'si-notice');
+  stamp.id = 'si-tr-snapshot';
+  stamp.hidden = true;
+  let snapshot = null;
+  function describeSnapshot(error = '') {
+    if (!snapshot) return;
+    stamp.hidden = false;
+    stamp.dataset.tone = snapshot.stale || error ? 'warn' : '';
+    stamp.textContent = (snapshot.stale ? '已过期 · 仅供回看，不能判断当前设计。' : '') +
+      snapshot.label + (error ? ' · 最近请求 ' + error : '');
+    show.textContent = snapshot.stale ? '查看上次结果（已过期）' : '查看结果';
+  }
+  const resultsView = block('si-tr-view', resNav, stamp, emptyCta, peecPanel, output);
   resultsView.hidden = true;
   function setResultAvailable(available) {
     show.hidden = resNav.hidden = output.hidden = !available;
@@ -93,13 +106,15 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
   map.querySelector('.si-map-tools').append(hint);
   map.querySelector('.si-map-foot').after(candidates);
   hint.hidden = candidates.hidden = true;
-  const results = createBoardResults(output, {
+  const resultHandlers = {
     onSelect: selectResult,
     onLocate(i, j) {
+      if (snapshot?.stale) return;
       selectResult(i, j);
       focusPair();
     },
-  });
+  };
+  let results = createBoardResults(output, resultHandlers);
   let setup = newSetup(), board = null, active = null, busy = false;
   const scroll = { board: 0, conditions: 0 };
   let revision = 0, visit = 0;
@@ -124,6 +139,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
       .map(([side, name]) => ['ground_' + role + '_' + side, name]))) });
 
   function selectResult(i, j = selected.sources) {
+    if (snapshot?.stale) return;
     if (selected.receivers === i && selected.sources === j) return;
     selected.receivers = i;
     selected.sources = j;
@@ -157,9 +173,12 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
   }
   function invalidate() {
     revision++;
-    if (!show.hidden) results.clear();
-    peecResults.present(null);
-    setResultAvailable(false);
+    if (snapshot && !snapshot.stale) {
+      snapshot.stale = true;
+      results.expire();
+      peecResults.expire();
+      describeSnapshot();
+    }
     confirm.el.checked = false;
     filterTarget = '';
     candidates.replaceChildren();
@@ -239,6 +258,14 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     const unknown = [aggressor, victim, ground].find(name => name && !net(name));
     if (unknown) {
       message(missingNetMessage(board, unknown), 'warn');
+      return false;
+    }
+    if (roles.some(role => {
+      const row = current(role), name = role === 'sources' ? aggressor : victim;
+      return name && name !== row.name && (row.name || row.ladder?.length || row.series ||
+        row.component || row.harness || Object.values(row.port).some(Boolean));
+    }) || (ground && setup.reference && ground !== setup.reference)) {
+      message('保留已选端口和滤波器。请先选择空白回路并核实公共参考。', 'warn');
       return false;
     }
     if (aggressor) setSignal('sources', aggressor);
@@ -416,6 +443,32 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
       key === 'current_A' ? '开关沿电流变化量' : title;
     return field((extraCap ? '第二颗电容' : caption) + (unit ? ' (' + unit + ')' : ''), el);
   }
+  function recommend(source) {
+    const box = block('si-tr-advice');
+    const list = node('div');
+    const find = button('按铜距推荐受扰网', () => {
+      const names = shortlist(board, setup, source.name);
+      if (!names.length) {
+        list.textContent = '没有可供筛查的其他双焊盘网络，请核对元数据或手选。';
+        return;
+      }
+      const version = revision, target = current('receivers');
+      run({ action: 'board_candidates', aggressor: source.name, victims: names }, report => {
+        if (!box.isConnected || revision !== version || report.aggressor !== source.name ||
+            report.scope !== 'geometry_only') return false;
+        list.replaceChildren(candidateList(report, target, name => {
+          if (version !== revision || !box.isConnected || target !== current('receivers') ||
+              target.name || !names.includes(name) || searches.has(target)) return;
+          changeNet('receivers', name);
+          fields.querySelector('.si-tr-receivers')?.scrollIntoView({ block: 'nearest' });
+        }));
+      });
+    });
+    find.id = 'si-recommend-victim';
+    find.disabled = !source.name || !!searches.get(source);
+    box.append(find, list);
+    return box;
+  }
   function referencePanel() {
     const panel = block('si-panel', netField('reference'));
     const options = referenceOptions(board, setup);
@@ -428,7 +481,10 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
       visible.el.checked = visibility.get(n.name) ?? assigned.has(n.name);
       visible.el.onchange = () => { visibility.set(n.name, visible.el.checked); redraw(); };
       const use = button(n.name === setup.reference ? '已默认' : '设为默认', () => changeNet('reference', n.name));
-      use.disabled = n.name === setup.reference && !searches.has(setup);
+      const conflict = n.name !== setup.reference && roles.some(role => setup[role].some(row =>
+        row.series || row.component || row.ladder?.length || row.port.ref_start || row.port.ref_end));
+      use.disabled = conflict || (n.name === setup.reference && !searches.has(setup));
+      if (conflict) use.title = '保留已绑定的参考脚与滤波器。如需更换，请在参考网输入框手动修改。';
       const name = node('strong', n.name);
       name.title = n.name + ' · ' + n.pins.length + ' 个焊盘 · ' + (n.via_count ?? 0) + ' 个过孔';
       const layers = block('si-control-group');
@@ -441,7 +497,14 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
         layer.title = '查看 ' + n.name + ' · ' + board.layers[k];
         layers.append(layer);
       }
-      panel.append(block('si-tr-reference', name, layers, visible.item, use));
+      const planes = n.layers.map(k => [k, n.layer_area_mm2?.[k]]).filter(([, area]) => area > 0)
+        .sort((a, b) => b[1]-a[1]);
+      const vias = n.vias?.filter(v => v.layers?.length > 1).length;
+      const reason = board.suggestions?.reference?.find(r => r.net === n.name)?.reason || '已选参考';
+      panel.append(block('si-tr-reference', name, layers, visible.item, use),
+        node('p', reason + (planes.length ? ' · 最大铜面 L' + (planes[0][0]+1) + ' ' +
+          planes[0][1].toFixed(1) + ' mm²' : ' · 铜面面积未知') + ' · 已核实跨层孔 ' + (vias ?? '未知') +
+          (n.pins.length < 2 ? ' · 缺参考脚' : ' · 仍须核对平面连续性'), 'si-help'));
     }
     panel.append(node('p', '各回路可用不同参考网。高亮仅显示铜网，箭头示意端点方向，不代表逐频回流电流分布。', 'si-help'),
       linkPanel(board, setup, change, number));
@@ -684,6 +747,14 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     });
     const ports = page('board', block('si-tr-ports', netField(role), routing, paths,
       node('p', '入口参考脚接信号起点的地，出口参考脚接信号终点的地。回流从出口参考脚到入口参考脚。点选可定位，候选需核实。', 'si-help')));
+    if (source) ports.append(recommend(row));
+    if (row.name && !Object.values(row.port).every(Boolean)) {
+      ports.append(portAdvice(board, row, setup.reference, proposed => {
+        if (current(role) !== row || Object.entries(row.port).some(([k, v]) => v && proposed[k] !== v)) return;
+        row.port = { ...proposed };
+        change();
+      }));
+    }
     const inputs = page('conditions', block('si-tr-inputs', conditions));
     if (!source) {
       const r = row.series;
@@ -891,13 +962,26 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     try {
       const config = transientConfig(setup, board, confirm.el.checked, partial.el.checked);
       const pageVisit = visit, draftRevision = revision;
+      const project = getProject?.();
+      const captured = structuredClone({ ...config, stack: { copper_um: project?.cu, gaps_mm: project?.gaps,
+        board_mm: project?.thick, via_um: project?.viaWall } });
       run(config, data => {
-        if (draftRevision !== revision) return;
-        const project = getProject?.();
-        results.show(data, { ...config, stack: { copper_um: project?.cu, gaps_mm: project?.gaps,
-          board_mm: project?.thick, via_um: project?.viaWall } }, selected.receivers);
+        if (draftRevision !== revision) return false;
+        // Stage the new view before releasing the only previous result.
+        const staging = node('div');
+        const next = createBoardResults(staging, resultHandlers);
+        next.show(data, captured, selected.receivers);
         peecResults.present(data.peec, config.peec);
         peecResults.selectSource(selected.sources);
+        output.replaceChildren(...staging.childNodes);
+        results = next;
+        const list = rows => rows.map(r => r.name).join('、');
+        snapshot = { stale: false, label: new Date().toLocaleString() + ' · 版本 ' + revision +
+          ' · ' + list(captured.sources) + ' → ' + list(captured.receivers) + ' · ' +
+          (captured.engine || '解析 PWM') + (data.known_terms_only ? ' · 仅已知项' : '') };
+        stamp.title = '求解时叠层 · 铜厚 μm ' + (captured.stack.copper_um ?? '未知') +
+          ' · 层间距 mm ' + (captured.stack.gaps_mm ?? '未知') + ' · 板厚 mm ' + (captured.stack.board_mm ?? '未知');
+        describeSnapshot();
         setResultAvailable(true);
         if (pageVisit === visit) navigate('results');
         else if (active === 'results') results.paint();
@@ -905,7 +989,8 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     } catch (e) { message(e.message, 'error'); }
   };
 
-  function reset(data, saved) {
+  function reset(data, saved, keepResult = false) {
+    const retain = keepResult && data && data === board && snapshot;
     revision++;
     visibility.clear();
     filterTarget = '';
@@ -916,9 +1001,15 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     if (data && setup.er === '') setup.er = dielectricAdvice(getProject?.())?.value ?? '';
     advanced = false;
     target = 'sources.name';
-    setResultAvailable(false);
-    results.clear();
-    peecResults.present(null);
+    if (retain) invalidate();
+    else {
+      snapshot = null;
+      stamp.hidden = true;
+      stamp.title = stamp.textContent = '';
+      setResultAvailable(false);
+      results.clear();
+      peecResults.present(null);
+    }
     confirm.el.checked = partial.el.checked = false;
     candidates.replaceChildren();
     message(data ? '' : '请先导入 PCB，再读取当前板的网络和焊盘。');
@@ -931,6 +1022,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
 
   // The arrows are endpoint directions, never a trace guessed from a straight line.
   function drawing() {
+    if (snapshot?.stale && active === 'results') return { selection: {}, contacts: [], links: [], returnGrid: null };
     const contacts = [], links = [];
     const reference = visibleReference();
     for (const role of roles) {
@@ -989,7 +1081,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
       returnGrid: active === 'results' ? peecResults.drawing() : null };
   }
   return {
-    activate, selectPair, getSelection, commitSearch, pick, reset, setBusy, drawing,
+    activate, selectPair, getSelection, commitSearch, pick, reset, setBusy, drawing, failed: describeSnapshot,
     layerChanged: peecResults.layerChanged, getDraft: () => structuredClone(setup),
     paint() { if (!resultsView.hidden) results.paint(); },
   };

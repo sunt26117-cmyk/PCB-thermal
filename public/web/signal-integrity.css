@@ -371,6 +371,11 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 .si-tr-clock { padding-top: 8px; }
 .si-tr-clock .si-field { min-width: 0; }
 
+.si-candidate-list { max-height: 250px; overflow: auto; margin: 6px 0; }
+.si-port-advice select { width: 100%; }
+#si-peec-scan { margin: 8px 0; flex-wrap: wrap; }
+#si-peec-scan button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+#si-tr-snapshot { position: sticky; top: 0; z-index: 2; background: var(--bg-panel); overflow-wrap: anywhere; }
 .si-spectrum svg { display: block; width: 100%; max-height: 160px; margin-top: 8px; color: var(--accent); }
 .si-spectrum-axis { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 .si-spectrum .si-button + .si-button { margin-left: 8px; }

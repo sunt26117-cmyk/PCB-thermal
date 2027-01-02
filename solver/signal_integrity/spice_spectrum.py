@@ -35,7 +35,7 @@ def _display(magnitudes):
     return np.array([a + np.argmax(magnitudes[a:b]) for a, b in zip(bounds[:-1], bounds[1:])])
 
 
-def spectrum(time_ns, total_mV, max_step_ns):
+def spectrum(time_ns, total_mV, max_step_ns, *, full=False):
     """Return positive kHz bins and coherent single-sided peak amplitudes, mV."""
     out = dict(available=False, reason='', window='Hann', frequency_kHz=[], amplitude_mV=[],
                dominant_kHz=None, dominant_mV=None, resolution_kHz=None, bandwidth_kHz=None,
@@ -88,7 +88,9 @@ def spectrum(time_ns, total_mV, max_step_ns):
     amplitude *= scale
     if not np.isfinite(amplitude).all():
         return dict(out, reason='频谱幅值超出数值范围')
-    selected = _display(amplitude)
+    # Paired traces share the full raw time axis. Keep all <=8192 actual
+    # bins for both, never align independently decimated display peaks.
+    selected = slice(None) if full else _display(amplitude)
     freq = bin_id * out['resolution_kHz']
     return dict(out, available=True, frequency_kHz=freq[selected].tolist(), amplitude_mV=amplitude[selected].tolist(),
                 dominant_kHz=float(freq[peak]), dominant_mV=float(amplitude[peak]))
