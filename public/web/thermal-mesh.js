@@ -248,9 +248,48 @@ function independentOverlay(state) {
   return selection;
 }
 
+const meshExpired = '上次网格已失效 · 结果已过期，请重新计算。';
+
+function actualTopology(data) {
+  return data?.mixed_mesh?.active || data?.independent_thermal ||
+    data?.refinement_status === 'independent' || data?.refinement_status === 'quadtree' ||
+    data?.adaptive_mesh?.mode === 'quadtree' || data?.thermal_mesh === 'quadtree';
+}
+
+// A historical overlay is a drawing of the last accepted solve only. It never
+// supplies temperatures, sign-off, a solver preview or a reusable factor.
+export function selectThermalMesh(state, probe) {
+  const {project,result,electricalRuntime:rt,board} = state;
+  const action = project.electrical?.enabled && project.electrical.action;
+  const standalone = action === 'dc' || action === 'ampacity';
+  const source = standalone ? rt : result;
+  const data = source?.data;
+  const stale = source?.stale || (action === 'coupled' && rt?.stale);
+  const unavailable = {raw:null,reason:meshExpired};
+  if (!actualTopology(data)) return selectCurrentMesh(state, probe);
+  if (standalone && rt.action !== action) return unavailable;
+  if (source.meshInputKey && source.meshInputKey !== state.meshInputKey) return unavailable;
+  if (!stale) return selectCurrentMesh(state, probe);
+  if (!source.meshInputKey || (action === 'coupled' && rt?.action !== 'coupled') ||
+      (board && (board.layers !== project.layers ||
+        (data.w != null && Math.abs(board.w-data.w)>1e-8) ||
+        (data.h != null && Math.abs(board.h-data.h)>1e-8)))) return unavailable;
+
+  const selected = selectCurrentMesh({...state,
+    result:standalone ? result : {...result,stale:false},
+    electricalRuntime:rt && {...rt,stale:false},
+  },null);
+  const {raw} = selected;
+  if (!raw || !['mixed_xy','u16le_xy_size'].includes(raw.encoding)) return unavailable;
+  const info = raw.independentLayer !== undefined ? selected.label
+    : raw.geometry ? `混合网格 · 节点 ${raw.geometry.xy?.length} · 三角形 ${raw.geometry.tri?.length} · 四边形 ${raw.geometry.quad?.length}`
+    : `四叉树 · 单元 ${raw.count}`;
+  return {raw,historical:true,label:`上次实际网格 · 工况已修改，尚未重算 · ${info}`};
+}
+
 // Only use geometry belonging to the current calculation. In particular the
 // output raster of a quadtree solve cannot stand in for its actual XY leaves.
-export function selectThermalMesh(state, probe) {
+function selectCurrentMesh(state, probe) {
   const { result, project, electricalRuntime: rt, board, thermalMeshOverlay: previous } = state;
   const action = project.electrical?.enabled && project.electrical.action;
   if (action === 'dc' || action === 'ampacity') {
@@ -575,7 +614,8 @@ export function drawThermalMesh(ctx, state, view) {
   if (!mesh) return;
   const activeLayer = state.view?.activeLayer ?? 0;
   const plane = state.thermalMeshOverlay.independentLayer;
-  if (plane !== undefined && (plane !== activeLayer || state.result?.stale)) return;
+  if (plane !== undefined && (plane !== activeLayer || (state.result?.stale &&
+      (!state.result.meshInputKey || state.result.meshInputKey !== state.meshInputKey)))) return;
   const path = visiblePath(mesh, view, activeLayer);
   if (!path) return;
   const detail = Math.min(1, Math.min(...mesh.pitch_mm) * scale / 4);

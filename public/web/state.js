@@ -13,6 +13,44 @@ import { serializeElectricalConfig } from './electrical-utils.js';
 import { packClouds, unpackClouds } from './project-clouds.js';
 import { boardMask, thermalPoint } from './thermal-geometry.js';
 
+// Compare the submitted mesh inputs, not the result raster or a revision number.
+// Keep unknown settings in the key. Only operating conditions and display preferences
+// are excluded. Adaptive meshing may respond to a different load on the next run.
+function meshInputKey(project) {
+  try {
+    const input = {...project};
+    for (const key of ['ambient','topH','botH','sideH','heat','cool','steps','runMode','snapshot','periodic','multistage',
+      'timelineSyncBound','version']) delete input[key];
+    if (project.environment) {
+      input.environment = {...project.environment};
+      for (const key of ['inside','outH','base']) delete input.environment[key];
+    }
+    input.sources = project.sources.map(row => row.filter((_,i) => i !== 6));
+    input.electrical = serializeElectricalConfig(project.electrical);
+    for (const net of [input.electrical,...input.electrical.additional_networks]) {
+      delete net.current_A;
+      delete net.current_profile;
+    }
+    delete input.electrical.temperature_C;
+    const text = JSON.stringify(input, (_,value) => {
+      if (typeof value === 'number' && !Number.isFinite(value)) throw Error();
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.keys(value).sort().map(k => [k,value[k]]));
+    });
+    // Compact change detector for project round trips, not authentication.
+    // Include actual Gerber/drill/STEP contents without duplicating them in saves.
+    let a = 2166136261, b = 5381;
+    for (let i=0; i<text.length; i++) {
+      const c = text.charCodeAt(i);
+      a = Math.imul(a ^ c, 16777619);
+      b = Math.imul(b, 33) ^ c;
+    }
+    return `mesh1:${text.length}:${a>>>0}:${b>>>0}`;
+  } catch {
+    return null;
+  }
+}
+
 export function createInitialState() {
   return {
     project: createDefaultProject(),
@@ -278,6 +316,8 @@ export class StateStore {
   markProjectDirty(reason = 'project') {
     this.state.projectRevision++;
     const rt = this.state.electricalRuntime;
+    if (this.state.result.meshInputKey || rt.meshInputKey)
+      this.state.meshInputKey = meshInputKey(this.state.project);
     // Preserve only a manual guide when the edited input cannot change the copper topology.
     const keepGuide = reason === 'ports' || reason === 'excitation' || reason === 'region';
     if (!keepGuide || rt.pickedNetworkIndex !== this.state.view.networkIndex) {
@@ -371,7 +411,9 @@ export class StateStore {
 
   setResult(data, fieldData, summary, inputs) {
     const prevSummary = this.state.result.snapshotSummary;
+    this.state.meshInputKey = meshInputKey(this.state.project);
     this.state.result = {
+      meshInputKey: this.state.meshInputKey,
       data,
       fieldData: fieldData || null,
       stale: false,
@@ -399,7 +441,9 @@ export class StateStore {
   setElectricalRuntime(action, data, decodedMaps = null, autoHybrid = null) {
     const prev = this.state.electricalRuntime;
     const isPick = action === 'pick';
+    if (!isPick && action !== 'coupled') this.state.meshInputKey = meshInputKey(this.state.project);
     this.state.electricalRuntime = {
+      meshInputKey: isPick ? prev.meshInputKey : this.state.meshInputKey,
       action: isPick && prev.data ? prev.action : action,
       data: isPick ? prev.data : data,
       // Standalone fields belong to this solve only. Keep large mesh arrays
@@ -498,6 +542,7 @@ export class StateStore {
     delete migrated.workspace;
     this.state.projectRevision++;
     this.state.project = migrated;
+    this.state.meshInputKey = meshInputKey(migrated);
     this.state.history = { undo: [], redo: [] };
     this.state.board = null;
     this.state.measuredCsv = null;
@@ -511,6 +556,7 @@ export class StateStore {
     const saved = rawObj?.savedElectrical;
     if (['dc', 'ampacity'].includes(saved?.action) && saved.data && typeof saved.data === 'object') {
       Object.assign(this.state.electricalRuntime, {
+        meshInputKey: saved.meshInputKey,
         action: saved.action, data: { ...electricalSnapshot(saved.data), ...fields.standalone },
         meshView: fields.standaloneHybrid ? { data: {
           auto_hybrid: fields.standaloneHybrid, mixed_mesh: saved.data.mixed_mesh,
@@ -538,6 +584,7 @@ export class StateStore {
     delete cleanData.fieldData;
     this.state.result = {
       data: cleanData,
+      meshInputKey: savedSim.meshInputKey,
       fieldData,
       stale: Boolean(savedSim.stale),
       solvedAt: savedSim.solvedAt || '已加载',
@@ -555,6 +602,7 @@ export class StateStore {
     };
     if (cleanData.electrical && typeof cleanData.electrical === 'object') {
       Object.assign(this.state.electricalRuntime, {
+        meshInputKey: savedSim.meshInputKey,
         action: 'coupled', data: cleanData.electrical, stale: this.state.result.stale,
         decodedMaps: this.state.result.stale ? null : fields.coupledMaps ?? null,
         solvedAt: this.state.result.solvedAt,
@@ -601,6 +649,7 @@ export class StateStore {
     if (includeSimulation && runtime.data && ['dc', 'ampacity'].includes(runtime.action)) {
       out.savedElectrical = {
         action: runtime.action, data: electricalSnapshot(runtime.data),
+        meshInputKey: runtime.meshInputKey,
         stale: runtime.stale, solvedAt: runtime.solvedAt,
       };
     }
@@ -617,6 +666,7 @@ export class StateStore {
       out.savedSimulation = {
         savedAt: new Date().toISOString(),
         solvedAt: res.solvedAt,
+        meshInputKey: res.meshInputKey,
         stale: Boolean(res.stale),
         snapshotAmbient: res.snapshotAmbient,
         snapshotTime: res.snapshotTime,

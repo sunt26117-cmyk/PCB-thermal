@@ -1209,6 +1209,15 @@ function setupHybridPatch() {
     syncHybridViewer();
     const { busy, result, electricalRuntime } = store.state;
     const standalone = electricalRuntime.data && ['dc', 'ampacity'].includes(electricalRuntime.action);
+    if (!busy && !standalone && result.stale) {
+      const previous = selectThermalMesh(store.state,null);
+      const retained = previous.historical && previous.raw;
+      banner.hidden = !retained;
+      button.hidden = true;
+      setTextIfChanged(summary, '');
+      setTextIfChanged($('solvedMeshLabel'), retained ? previous.label : '求解网格');
+      return;
+    }
     const mesh = !busy && !standalone && !result.stale && result.data ? solvedMesh(result.data) : null;
     const layer = mesh?.meshSource === 'independent' ? selectThermalMesh(store.state,null) : null;
     const label = layer ? (layer.raw ? `${layer.label} · CPU ${result.data.independent_thermal.backend.join('/')} · 云图逐层插值` : layer.reason) : mesh?.meshLabel;
@@ -2614,6 +2623,8 @@ function cancelChangedMesh(wp) {
 function startMeshReview(wp, project, electrical) {
   const st = store.state;
   wp.reviewAction = electrical?.action ?? 'thermal';
+  wp.reviewSource = ['dc','ampacity'].includes(wp.reviewAction) ? st.electricalRuntime : st.result;
+  wp.priorMeshVisible = st.showThermalMesh && !!st.thermalMeshOverlay;
   const request = JSON.stringify(electrical);
   const current = () => wp === workProgress && !!wp.meshReview && !wp.cancelled
     && project === st.project && wp.revision === st.projectRevision;
@@ -2697,6 +2708,11 @@ function endMeshReview(wp) {
   if (wp.solvedMixed && !wp.cancelled && wp.revision === st.projectRevision
       && st.thermalMeshOverlay?.encoding === 'mixed_xy') {
     st.showThermalMesh = $('chkThermalMesh').checked = !wp.meshToggled || wp.showMesh;
+  } else if (wp.revision === st.projectRevision && st.thermalMeshOverlay &&
+             wp.reviewSource === (['dc','ampacity'].includes(wp.reviewAction) ? st.electricalRuntime : st.result)) {
+    // The live preview temporarily hid the previous overlay. A failed or
+    // cancelled job leaves that accepted result and its visibility intact.
+    st.showThermalMesh = $('chkThermalMesh').checked = wp.priorMeshVisible;
   }
   editor2d.render(st);
 }

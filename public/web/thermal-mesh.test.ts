@@ -588,3 +588,117 @@ test('P3 project archives retain geometry while reports retain only counts and c
   await copy.loadArchive(JSON.parse(JSON.stringify(await store.archiveProject())));
   assert.deepEqual(selectThermalMesh(copy.state,null).raw,selectThermalMesh(st,null).raw);
 });
+
+function solvedStore(kind: 'mixed'|'p3'|'quadtree' = 'mixed') {
+  const store = new StateStore();
+  const st = store.state;
+  Object.assign(st.project,{w:2,h:1,layers:2,cu:[35,35],gaps:[1.53],cell:1,
+    files:[{name:'top.gtl',text:'top'},{name:'bot.gbl',text:'bottom'}],
+    edge:{name:'edge.gko',text:'edge'}, drill:{name:'plated.drl',text:'pth'},
+    sources:[['Q',1,1,.5,.6,.6,1]], probes:[['P',1,1,.5,.1,.1]],packages:[],
+    independent_pitch_mm:kind==='p3' ? .6 : null});
+  st.project.submodel.enabled = kind!=='p3';
+  st.project.submodel.smart_mesh = kind!=='p3';
+  const {board,result} = p3State();
+  store.setBoardPreview(board);
+  const mesh = kind==='mixed'
+    ? {mixed_mesh:{active:true,pitch_mm:.5},auto_hybrid:{active:true,scope:'board',windows:[
+      {scope:'board',thermal:{xy:copper.xy.slice(0,4),quad:copper.quad,tri:[]}}]}}
+    : {adaptive_mesh:{mode:'quadtree',overlay:overlay([[0,0,2]])}};
+  store.setResult(kind==='p3' ? result.data : {w:2,h:1,nx:100,ny:50,layers:2,...mesh},
+    null, {}, {mode:'load',ambient:25,sources:structuredClone(st.project.sources)});
+  return store;
+}
+
+test('changed conditions keep exact historical P3, mixed and quadtree topology through project reload', async t => {
+  const {ctx,drawn} = canvas(t);
+  for (const mode of ['mixed','p3','quadtree'] as const) {
+    const store = solvedStore(mode);
+    const st = store.state;
+    const raw = selectThermalMesh(st,null).raw;
+    st.thermalMeshOverlay = raw;
+    st.showThermalMesh = true;
+    for (const key of ['power','ambient','topH','botH','sideH','heat','cool','steps','runMode']) {
+      if (key==='power') st.project.sources[0][6] = 2;
+      else if (key==='runMode') st.project.runMode = 'steady';
+      else st.project[key]++;
+      store.markProjectDirty(key==='power' ? 'source-power':'project');
+      const selection = selectThermalMesh(st,null);
+      assert.equal(selection.historical,true);
+      assert.match(selection.label,/上次实际网格 · 工况已修改，尚未重算/);
+      assert.equal(selection.raw,raw);
+      assert.equal(st.result.stale,true);
+      assert.equal(st.result.snapshotInputs.sources[0][6],1);
+    }
+    const before = drawn.length;
+    drawThermalMesh(ctx,st,view);
+    assert.equal(drawn.length,before+2);
+    const saved = JSON.parse(JSON.stringify(await store.archiveProject()));
+    const restored = new StateStore();
+    await restored.loadArchive(saved);
+    assert.equal(restored.state.result.stale,true);
+    assert.equal(selectThermalMesh(restored.state,null).historical,true);
+    assert.deepEqual(selectThermalMesh(restored.state,null).raw,raw);
+    if (mode==='p3') {
+      restored.updateView({activeLayer:1});
+      assert.match(selectThermalMesh(restored.state,null).label,/上次实际网格.*L2/);
+    }
+    delete saved.savedSimulation.meshInputKey;
+    const legacy = new StateStore();
+    await legacy.loadArchive(saved);
+    assert.equal(selectThermalMesh(legacy.state,null).raw,null);
+  }
+});
+
+test('changed artwork, thermal geometry and route invalidate historical topology without raster substitution', () => {
+  const store = solvedStore();
+  const st = store.state;
+  for (const edit of [
+    p=>p.files[0].text='TOP', p=>p.edge.text='EDGE', p=>p.drill.text='PTH', p=>p.vias.push([1,.5,.3]),
+    p=>p.cu[1]++, p=>p.gaps[0]+=.1, p=>p.thick+=.1, p=>p.layers++, p=>p.cell+=.1,
+    p=>p.sources[0][2]+=.1, p=>p.sources[0][1]=2, p=>p.sources[0][5]+=.1,
+    p=>p.submodel.fine_cell_mm+=.1, p=>p.hybrid_primary=false, p=>p.hybrid_quality='fast',
+    p=>p.independent_pitch_mm=.6, p=>p.environment.mode='metal', p=>p.newMeshOption=true,
+  ]) {
+    const original = structuredClone(st.project);
+    edit(st.project);
+    store.markProjectDirty('source-power');
+    const selected = selectThermalMesh(st,{mesh:'board',grid_shape:[2,1]});
+    assert.equal(selected.raw,null);
+    assert.match(selected.reason,/失效.*过期/);
+    st.project = original;
+    store.markProjectDirty();
+    assert.equal(selectThermalMesh(st,null).historical,true);
+  }
+  const saved = JSON.parse(store.serializeProject({includeSimulation:true}));
+  saved.files[0].text = 'different artwork';
+  saved.savedSimulation.stale = false;
+  const restored = new StateStore();
+  restored.loadProject(saved);
+  assert.equal(selectThermalMesh(restored.state,null).raw,null);
+  store.setResult(st.result.data,null,{},st.result.snapshotInputs);
+  assert.equal(selectThermalMesh(st,null).historical,undefined);
+});
+
+test('standalone and coupled meshes keep only their own previous topology for a changed load', () => {
+  for (const action of ['dc','ampacity','coupled'] as const) {
+    const store = solvedStore();
+    const st = store.state;
+    const el = st.project.electrical;
+    Object.assign(el,{enabled:true,action,current_A:1});
+    const {data} = st.result;
+    const {data:standaloneData,meshView} = standalone(action==='dc'?'dc':'ampacity').electricalRuntime;
+    if (action==='coupled') store.setResult(data,null,{},st.result.snapshotInputs);
+    store.setElectricalRuntime(action,standaloneData,null,meshView.data.auto_hybrid);
+    el.current_A = 2;
+    store.markProjectDirty('excitation');
+    const selected = selectThermalMesh(st,null);
+    assert.equal(selected.historical,true);
+    assert.equal(Boolean(selected.raw.geometry.layer),action==='dc');
+    assert.equal(st.electricalRuntime.stale,true);
+    assert.equal(st.electricalRuntime.decodedMaps,null);
+    el.ports.push({layer:1,x_mm:1,y_mm:.5,w_mm:.1,h_mm:.1});
+    store.markProjectDirty('ports');
+    assert.equal(selectThermalMesh(st,null).raw,null);
+  }
+});
