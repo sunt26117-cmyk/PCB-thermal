@@ -514,7 +514,8 @@ export function initUiShell(ctx) {
   const executeActiveSolve = () => {
     const p = store.state.project;
     if (solveMode === 'thermal') {
-      if (!Array.isArray(p.sources) || p.sources.length === 0) {
+      if ((!Array.isArray(p.sources) || p.sources.length === 0)
+          && !(p.independent_pitch_mm != null && p.independent_dc === true)) {
         setActiveRail('devices');
         flashTarget(el('tbodySources')?.closest('.sub-box') || el('tbodySources'));
         showToast('请先添加至少 1 个发热源（可从 Gerber 元件列表一键加入）', 4000);

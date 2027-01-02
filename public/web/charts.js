@@ -474,7 +474,7 @@ export function renderCouplingMatrix(container, snapshot) {
   }
   const rows = isUnit
     ? snapshot.snapshotInputs.sources.map((s) => `${s[0]} (1 W)`)
-    : [resultData.independent_thermal?.schedule ? '各源全程平均功率' : '实际同时发热总工况'];
+    : [resultData.independent_thermal?.feedback ? '温度反馈后稳态' : resultData.independent_thermal?.schedule ? '各源全程平均功率' : '实际同时发热总工况'];
   const cols = snapshot.snapshotProbes ?? snapshot.snapshotInputs?.probes?.map(p => p[0]) ?? [];
   if (!cols.length) {
     container.innerHTML =
@@ -511,13 +511,16 @@ export function renderCouplingMatrix(container, snapshot) {
   container.innerHTML = `
     <div class="matrix-caption">
       <strong>${
-        isUnit ? '稳态热耦合阻抗矩阵 Z_ij (K/W)' : resultData.independent_thermal?.schedule
+        isUnit ? '稳态热耦合阻抗矩阵 Z_ij (K/W)' : resultData.independent_thermal?.feedback
+          ? '非线性稳态参考 · 测点温升 ΔT (K)' : resultData.independent_thermal?.schedule
           ? '平均功率稳态参考 · 测点温升 ΔT (K)' : '实际负载工况各测点稳态温升 ΔT (K)'
       }</strong>
       <span>${
         isUnit
           ? '每行对应一个热源单独施加 1 W，每列对应一个测点。'
-          : resultData.independent_thermal?.schedule
+          : resultData.independent_thermal?.feedback
+            ? '此行对应热路反馈后的稳态结果。请在求解诊断中查看各帧功率。'
+            : resultData.independent_thermal?.schedule
             ? '此行对应全记录的平均耗散。各时刻的测点和结温请查看温升曲线。'
             : '如需查看每个器件 1 W 独立耦合阻抗，请在「求解设置」切换为单器件 1 W 矩阵模式'
       }</span>

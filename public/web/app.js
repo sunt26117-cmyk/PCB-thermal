@@ -34,6 +34,7 @@ import { initEcu, ecuResults } from './ecu-ui.js';
 import { initPcba } from './pcba-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
 import { independentThermalRequest } from './physics-utils.js';
+import { p3DcRequest, p3FeedbackFrame, p3FeedbackLines, p3HasPowerLaw } from './p3-feedback.js';
 import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
 import { resetThermalScope, thermalJobRequest, thermalReuseReport } from './thermal-reuse.js';
 import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch, pureRegularGpuRequest } from './hybrid-patch.js';
@@ -1136,6 +1137,23 @@ function setupHybridPatch() {
     $('pureMeshChoice').hidden = !pure && !p3;
     $('selPureThermalMesh').querySelector('[value="p3"]').disabled = !pure || step;
     $('p3Pitch').hidden = !p3;
+    const feedback = p3 && project.nonlinear?.enabled;
+    $('p3FeedbackControls').hidden = !p3 || !pure;
+    $('chkP3Dc').checked = project.independent_dc === true;
+    $('chkP3Dc').disabled = !feedback && !$('chkP3Dc').checked;
+    if (p3) {
+      const hint = $('p3DcHint');
+      hint.textContent = '在「冷态直流」设端口与电流，回到「热分析」启用非线性后勾选。';
+      if (project.independent_dc) {
+        try {
+          const dc = p3DcRequest(project);
+          hint.textContent = `${dc.name} · 恒流 ${dc.current_A} A · ${dc.ports.length} 端口 · ${dc.return_mode === 'shared' ? '等电位回流' : '固定分流'} · α ${dc.alpha_per_K} /K @ ${dc.reference_C} °C。请从器件损耗里扣除板上铜损。仅支持完整圆孔接触，不支持通电镀槽、多段工况与电流表。`;
+        } catch (err) { hint.textContent = err.message; }
+      }
+      $('p3FeedbackHint').textContent = feedback
+        ? '非线性 · 每次从环境温度开始，不跨次复用。铜箔导热率与电阻率独立，孔壁及介质导热率固定。辐射需使用纯对流系数。多段功率若叠加器件温漂，表值须为参考温度下的功耗。'
+        : '固定参数 · 在「边界」的「材料属性与非线性耦合」中启用非线性可计算器件温漂、铜箔导热变化及辐射。';
+    }
     $('selP3Pitch').value = String(project.independent_pitch_mm ?? .6);
     $('legacySubmodelToggle').style.display = pure ? 'none' : '';
     $('p3Pitch').style.display = p3 ? '' : 'none';
@@ -1146,7 +1164,7 @@ function setupHybridPatch() {
     $('stepPcbFineMm').value = String(project.submodel?.fine_cell_mm ?? .5);
     $('stepPcbFineLabel').textContent = primary ? 'PCB 回退细格' : 'PCB 目标细格';
     $('pureMeshReview').hidden = !pure || selected !== 'smart';
-    $('thermalReuseControl').hidden = !native || (pure ? selected === 'board'
+    $('thermalReuseControl').hidden = !native || feedback || (pure ? selected === 'board'
       : !(el.thermal_mode === 'smart' ||
         (project.submodel?.enabled && el.thermal_mode === 'legacy' && !step)));
     $('thermalReuseHint').textContent = p3 || (selected === 'smart' && primary)
@@ -1161,7 +1179,7 @@ function setupHybridPatch() {
 
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
     const smartRoute = `${primary ? '优先尝试整板混合网格，再尝试' : '先尝试'}整板四叉树。四叉树无法建网时尝试整板规则细网格，细网格建网失败时停止。`;
-    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber，支持裸板或集中金属／塑料壳，固定材料、手动换热、同时发热，聚焦设 0。支持稳态、单次脉冲（冷却设 0）和多段功耗，暂不支持周期模式。每段内等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
+    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber，支持裸板或集中金属／塑料壳，手动换热、同时发热，聚焦设 0。支持稳态、单次脉冲（冷却设 0）和多段功耗，暂不支持周期模式。每段内等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
       + '导热垫需完整落在板面，避开孔槽。散热块出口接内壁（裸板接环境），无 STEP 装配。'
       + '固定 Cauer 须从结到焊盘，开启「热源仅注入铜焊盘」。限外层单矩形，框内同层所有铜按面积共同接触，请确认未跨入无关铜区。'
       : selected === 'board' ? '使用整板基础步长。'
@@ -1747,7 +1765,7 @@ function refreshProfileImportPreview() {
       res = mergeP3Tables(_profileImportState.tables, p.sources, p.steps);
       $('btnConfirmProfileImport').disabled = false;
       $('profileImportWarnings').style.display = 'none';
-      $('profilePreviewStats').textContent = `${res.schedule.length} 点 · ${formatTimeLabel(res.schedule.at(-1).t)} · 输入 ${Number(res.energyJ.toPrecision(7))} J · 峰值 ${Number(res.appliedPeakW.toPrecision(5))} W`;
+      $('profilePreviewStats').textContent = `${res.schedule.length} 点 · ${formatTimeLabel(res.schedule.at(-1).t)} · ${p3HasPowerLaw(p) ? '参考温度表值' : '输入'} ${Number(res.energyJ.toPrecision(7))} J · 峰值 ${Number(res.appliedPeakW.toPrecision(5))} W`;
       $('profileStatus').textContent = `每段 ${p.steps} 步，共 ${res.count} 步 · 末行不计能量`;
       renderProfileSparklineSvg($('profilePreviewChart'),res.schedule);
       return res;
@@ -2080,7 +2098,10 @@ async function runSimulation() {
   }
 
   const useElectricalCoupled = Boolean(el.enabled);
-  if (!useElectricalCoupled && (!p.sources || p.sources.length === 0)) {
+  if (p3 && p.runMode === 'multistage' && p3HasPowerLaw(p) && !window.confirm(
+    '多段表将作为各器件参考温度下的绝对功率，替换基准功耗，再按温度模型修正。MOS 按导通损耗占比修正。若表中已含温漂，请取消并先移除相应器件的温漂模型。确认使用此基准？'
+  )) return;
+  if (!useElectricalCoupled && !p3?.independent_thermal.dc && (!p.sources || p.sources.length === 0)) {
     showToast('当前无发热源，请先添加至少 1 个热源（或启用第 7 节铜皮电流注入）后再开始仿真', 4500);
     return;
   }
@@ -2194,7 +2215,7 @@ async function runSimulation() {
     } else {
       store.clearElectricalRuntime({ clearHighlight: false });
     }
-    const rounds = res.nonlinear_log?.iterations;
+    const rounds = res.independent_thermal?.feedback?.frames?.[0]?.iterations ?? res.nonlinear_log?.iterations;
     const cuW = res.electrical?.copper_W;
     const cuTxt = cuW != null ? ` · ${p.runMode === 'pulse' ? '加热末' : ''}铜耗 ${Number(cuW).toFixed(2)} W` : '';
     $('workOutcome').textContent = `上次完成 · ${(lastSolve.duration / 1000).toFixed(1)} 秒${Number.isFinite(rounds) ? ` · 稳态 Picard ${rounds} 轮` : ''}${cuTxt}`;
@@ -2375,7 +2396,7 @@ function computeResultSummary(res, fieldData, project) {
   const tLimitC = Number(res.t_limit_C ?? project.nonlinear?.tLimitC ?? 175);
   if (Number.isFinite(res.transient_board_peak_C)) maxBoardC = res.transient_board_peak_C;
   const peakRefC = maxBoardC == null ? null : maxTjC == null ? maxBoardC : Math.max(maxBoardC, maxTjC);
-  const nlStatus = res.nonlinear_log?.status || 'linear';
+  const nlStatus = res.nonlinear_log?.status || (res.independent_thermal?.feedback ? 'nonlinear' : 'linear');
   const fused = nlStatus === 'extreme_temp_fuse' || nlStatus === 'thermal_runaway_risk';
   const converged = res.nonlinear_log ? Boolean(res.nonlinear_log.converged) : true;
   const verdict = evaluateThermalVerdict({
@@ -2405,7 +2426,7 @@ function computeResultSummary(res, fieldData, project) {
     refinementStatus: res.refinement_status ?? res.submodel?.refinement_status ?? 'not_enabled',
     balanceW: Math.max(Math.abs(res.balance ?? 0), Math.abs(res.transient_balance_W ?? 0)),
     nlStatus,
-    nlIters: res.nonlinear_log?.iterations || 0,
+    nlIters: res.independent_thermal?.feedback?.frames?.[0]?.iterations ?? res.nonlinear_log?.iterations ?? 0,
   };
 }
 
@@ -4151,7 +4172,7 @@ function renderSourcesTable() {
           <td><div class="region-identity">
             <button type="button" class="btn btn-locate locate-src-btn" data-idx="${idx}" title="在画布居中高亮定位 ${escName}" aria-label="定位热源 ${escName}">${LOCATE_SVG}</button>
             <input class="name-in src-f" data-col="0" value="${escName}" title="${escName}" aria-label="热源名称">
-            <label class="region-value region-power" title="${p.independent_pitch_mm != null && p.runMode === 'multistage' ? '额定值，多段求解只使用时间-功率表' : 'P(T) · ' + pmLabel}"><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}" aria-label="功耗瓦特"
+            <label class="region-value region-power" title="${p.independent_pitch_mm != null && p.runMode === 'multistage' ? '额定值，多段表替代基准功耗，已启用的温漂模型仍生效' : 'P(T) · ' + pmLabel}"><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}" aria-label="功耗瓦特"
               ${byTable ? 'readonly title="温度功耗表已启用，实际功耗见求解结果。"' : ''}><span>W</span></label>
             <label class="region-value">L<input type="number" class="src-f" data-col="1" min="1" max="${p.layers}" value="${l}" aria-label="铜层"></label>
             <button type="button" class="${injCls}" data-name="${escName}" title="${escapeHtml(injTitle)}">${injLabel}</button>
@@ -4262,8 +4283,12 @@ function renderSourceAuditSummary() {
   const items = rows.map((r) => {
     const warnTxt = r.warnings.length ? ` <span class="audit-warn-tag">⚠ ${escapeHtml(r.warnings.join('、'))}</span>` : '';
     const modeTag = r.copperOnly ? '仅铜焊盘' : '几何面';
+    const p3 = store.state.result?.data?.independent_thermal;
+    const steady = p3?.feedback?.frames?.[0]?.source_W?.[p3.feedback.names.indexOf(r.name)];
+    const power = p3?.feedback ? '稳态 ' + formatHeatPower(steady,4)
+      : (p3?.schedule ? '平均 ' : '') + r.powerW + ' W';
     return `<div class="mono audit-item-line">` +
-      `<strong>${escapeHtml(r.name)}</strong> L${r.layer} ${store.state.result?.data?.independent_thermal?.schedule ? '平均 ' : ''}${r.powerW}W · 铜覆盖 ${r.rawPct ?? '—'}% / 网格 ${r.fillPct ?? '—'}% · ${modeTag} · 过孔 ${r.viaCount ?? 0}${warnTxt}` +
+      `<strong>${escapeHtml(r.name)}</strong> L${r.layer} ${power} · 铜覆盖 ${r.rawPct ?? '—'}% / 网格 ${r.fillPct ?? '—'}% · ${modeTag} · 过孔 ${r.viaCount ?? 0}${warnTxt}` +
       `</div>`;
   }).join('');
   const details = store.state.result.stale ? '' : ports.filter(pt=>pt.role === 'source' && pt.pad_shares?.length)
@@ -4484,6 +4509,7 @@ function renderMultistageEditor() {
         const {energyJ, appliedPeakW} = powerProfileStats(schedule);
         sumEl.textContent = `${schedule.length} 点 · ${formatTimeLabel(dur)} · ${Number(energyJ.toPrecision(7))} J · 峰值 ${Number(appliedPeakW.toPrecision(5))} W · 末行仅标记结束`;
         if (p3) sumEl.textContent += ` · 每段 ${p.steps} 步，共 ${count} 步`;
+        if (p3 && p3HasPowerLaw(p)) sumEl.textContent += ' · 表中功率、能量按参考温度统计，温漂后以实际求解为准。';
       } catch (err) {
         valid = false;
         sumEl.textContent = err.message;
@@ -4798,11 +4824,12 @@ function renderKpiStrip() {
     $('kpiPeak').hidden = $('kpiDropMargin').hidden = true;
     $('kpiFrameLabel').textContent = '板面最高';
     const rt = st.electricalRuntime;
-    const staged = st.project.independent_pitch_mm != null && st.project.runMode === 'multistage';
+    const staged = st.project.independent_pitch_mm != null &&
+      (st.project.runMode === 'multistage' || st.project.nonlinear?.enabled);
     const watts = standalone ? (rt.action === 'dc' ? rt.data.copper_W : null) : staged ? null
       : st.project.sources.reduce((s, r) => s + Number(r[6] || 0), 0);
     $('kpiTotalP').textContent = Number.isFinite(watts) ? `${watts.toFixed(standalone ? 4 : 2)} W` : '—';
-    $('kpiTotalP').title = standalone && rt.action === 'dc' ? '当前冷态直流铜耗' : staged ? '待求解，多段功率见时间-功率表' : '';
+    $('kpiTotalP').title = standalone && rt.action === 'dc' ? '当前冷态直流铜耗' : staged ? '待求解，实际功耗随工况和温度更新' : '';
     const amp = rt.data?.ampacity;
     const current = reportableAmpacity(amp)
       ? ` · ${amp.fixed_ratio ? '首路 ' : ''}${amp.allowable_A.toFixed(2)} A` : '';
@@ -4864,12 +4891,13 @@ function renderKpiStrip() {
   $('kpiMaxBoard').title = meshNote;
   $('kpiMaxTj').textContent = momentTjC !== null ? `${momentTjC.toFixed(1)} °C` : '—';
   $('kpiMaxTj').title = momentTjC !== null ? '最高结温 Tj' : '无结温结论（未配器件封装热模型）';
-  const powerFrame = p3PowerFrame(res.data.independent_thermal?.schedule,st.view.momentIdx);
+  const feedbackFrame = p3FeedbackFrame(res.data.independent_thermal?.feedback,st.view.momentIdx);
+  const powerFrame = feedbackFrame ?? p3PowerFrame(res.data.independent_thermal?.schedule,st.view.momentIdx);
   if (powerFrame) {
     $('kpiPowerLabel').textContent = powerFrame.label;
-    $('kpiTotalP').title = powerFrame.step ? '本步结束前施加的总功耗，点击查看各热源与累计能量' : '按各热源全记录均值计算稳态参考';
+    $('kpiTotalP').title = feedbackFrame ? '实际功耗，点击查看本帧温度反馈与铜损' : powerFrame.step ? '本步结束前施加的总功耗，点击查看各热源与累计能量' : '按各热源全记录均值计算稳态参考';
   }
-  $('kpiTotalP').textContent = formatHeatPower(powerFrame ? powerFrame.total : snapshotHeatPower(res, st.view.caseIdx));
+  $('kpiTotalP').textContent = formatHeatPower(powerFrame ? powerFrame.total : snapshotHeatPower(res, st.view.caseIdx), feedbackFrame ? 4 : 2);
   $('kpiMargin').textContent = verdict.marginK != null
     ? `${verdict.marginK >= 0 ? '+' : ''}${verdict.marginK.toFixed(1)} K`
     : '无法判定';
@@ -4957,7 +4985,8 @@ function renderResultTabs() {
   const hsBody = $('tbodyHotspots');
   const prbBody = $('tbodyProbeSummary');
   $('probeSummaryTitle').textContent = '测点、结温与散热块节点读数' +
-    (res.data?.independent_thermal?.schedule ? ' · 稳态按各热源全程均值计算' : '');
+    (res.data?.independent_thermal?.schedule ? (res.data.independent_thermal.feedback
+      ? ' · 稳态以各源表值均值为基准求温度反馈' : ' · 稳态按各热源全程均值计算') : '');
   if (thermalGeometry(st)) {
     const hasTr = getTransientMomentIndices(res.data).length >= 2;
     const hotspots = boardHotspots(st);
@@ -5112,7 +5141,16 @@ function renderResultTabs() {
     const watts = p3PowerFrame(schedule,st.view.momentIdx);
     const step = watts?.step;
     const fmt = v => Number.isFinite(v) ? Number(v.toPrecision(6)) : '—';
-    const p3Schedule = watts?.values ? `<div id="p3ScheduleResult" class="sub-box">
+    const feedback = p3FeedbackLines(res,st.view.momentIdx);
+    const feedbackHtml = feedback.length ? `<div id="p3FeedbackResult" class="sub-box">
+      <div class="sub-box-title">P3 · 非线性温度反馈 · ${st.view.momentIdx ? '步末' : '稳态'}${res.stale ? ' · 结果已过期' : ''}</div>
+      ${feedback.map(line => `<div class="mono">${escapeHtml(line)}</div>`).join('')}
+    </div>` : '';
+    const feedbackEnergy = feedback.length && schedule ? `<div class="sub-box">
+      <div>时序表原始积分 ${fmt(schedule.reference_total_J)} J · 温度反馈后全程输入 ${fmt(schedule.total_J)} J</div>
+      ${step ? `<div>步末 ${fmt(step.t_s)} s · 累计输入 ${fmt(step.input_J)} J · 储热 ${fmt(step.stored_J)} J · 累计散热 ${fmt(step.rejected_J)} J</div>` : ''}
+    </div>` : '';
+    const p3Schedule = !feedback.length && watts?.values ? `<div id="p3ScheduleResult" class="sub-box">
       <div class="sub-box-title">P3 · ${step ? '本步结束前的施加功率' : '平均功率稳态参考'}${res.stale ? ' · 结果已过期' : ''}</div>
       <div>从环境温度启动，左端功率保持至下一节点。全程输入 ${fmt(schedule.total_J)} J，稳态按各热源全程均值计算。</div>
       ${step ? `<div>步末 ${fmt(step.t_s)} s · 步长 ${fmt(step.dt_s)} s · 累计输入 ${fmt(step.input_J)} J · 储热 ${fmt(step.stored_J)} J · 累计散热 ${fmt(step.rejected_J)} J</div>` : ''}
@@ -5357,7 +5395,7 @@ function renderResultTabs() {
       <div class="mono">${escapeHtml(reuse.times)}</div>
       <div class="note-hint">${escapeHtml(reuse.kept)}切层或浏览历史结果不会触发求解。</div>
     </div>` : '';
-    logHost.innerHTML = reuseHtml + p3Schedule + archiveHtml + romHtml + ecuResults(res) + subHtml + p3Flux + fluxHtml + nlHtml;
+    logHost.innerHTML = feedbackHtml + feedbackEnergy + reuseHtml + p3Schedule + archiveHtml + romHtml + ecuResults(res) + subHtml + p3Flux + fluxHtml + nlHtml;
   }
 
   // Tab: Electrical, Vias Top-10, Ampacity & Precise Exceedance Event Locator
@@ -6222,6 +6260,10 @@ function previewPowerTable() {
     const points = parsePowerTable($('pmPowerTable').value);
     const { watts, clamped } = lookupPower(points, $('pmTestTemperature').valueAsNumber);
     out.dataset.state = clamped ? 'warning' : 'ok';
+    if (clamped && store.state.project.independent_pitch_mm != null) {
+      out.textContent = '超出表内温区，P3 会停止求解。';
+      return;
+    }
     out.textContent = `${Number(watts.toPrecision(6))} W · ${clamped ? '表外，取端点' : points.length + ' 个实测点'}`;
   } catch (err) {
     out.dataset.state = 'invalid';
@@ -6240,6 +6282,13 @@ function renderPmParamFields(baseP, pm) {
   $('pmTRef').closest('.field').style.display = table && !staged ? 'none' : '';
   $('pmTableWrap').style.display = table ? 'flex' : 'none';
   $('pmScheduleNote').hidden = !staged;
+  const p3 = store.state.project.independent_pitch_mm != null;
+  $('pmTableHint').textContent = p3
+    ? '总功耗表替代热源基准值。P3 超出表内温区将停止求解。'
+    : '表中总功耗替代热源基准值。表外取最近端点并提示。负载变化时请更换对应工况的表。';
+  $('pmKrHint').textContent = (p3
+    ? '固定工况下按导通电流及占空比折算 P_cond。三项损耗替代基准功耗，勿重复计入 PCB 铜损。按 T_ref 归一化，P3 超出表内温区将停止求解。'
+    : '按导通基准功耗对应的温度归一化。输入至少两个不同温度，表外按端点斜率外推。') + '留空时用线性温漂。';
   $('pmPowerTable').value = Array.isArray(pm?.powerTable)
     ? pm.powerTable.map(row => Array.isArray(row) ? row.join(', ') : '').join('\n') : '';
   updatePowerFeedbackNote();
@@ -6866,6 +6915,7 @@ function bindEvents() {
       p.mode = 'load';
       // Ensure at least copper k(T) is active if user hasn't configured anything yet
       if (
+        p.independent_pitch_mm == null &&
         !p.nonlinear.copperK.enabled &&
         !p.nonlinear.radiation.enabled &&
         !p.nonlinear.autoNaturalConv &&
@@ -7055,7 +7105,7 @@ function bindEvents() {
       showToast(
         pruned.removedPackages > 0
           ? `已清空所有热源，并同步清理 ${pruned.removedPackages} 项失效 Cauer 封装绑定`
-          : '已清空所有热源（仿真前请重新添加至少 1 个热源）'
+          : p.independent_dc ? '已清空器件热源，恒流铜损仍已启用' : '已清空所有热源（仿真前请重新添加至少 1 个热源）'
       );
     };
   }
@@ -7558,12 +7608,18 @@ function bindEvents() {
       showDesktopOptions();
       syncElectricalForm();
     }, { once: true });
+    $('chkP3Dc').onchange = event => {
+      if (event.target.checked) store.state.project.independent_dc = true;
+      else delete store.state.project.independent_dc;
+      store.markProjectDirty();
+    };
     $('selP3Pitch').onchange = event => {
       store.state.project.independent_pitch_mm = Number(event.target.value);
       store.markProjectDirty();
     };
     $('selPureThermalMesh').onchange = event => {
       store.state.project.independent_pitch_mm = event.target.value === 'p3' ? Number($('selP3Pitch').value) : null;
+      if (event.target.value !== 'p3') delete store.state.project.independent_dc;
       const sub = ensureSub();
       if (store.state.project.ecu?.enabled) {
         sub.ecu_smart_board = event.target.value === 'smart';
@@ -8525,6 +8581,7 @@ function bindEvents() {
     if (mesh?.thermal_nodes != null) add('p', `PCB 热节点 ${mesh.thermal_nodes} · 平面三角形 ${mesh.thermal_xy_tri ?? '—'} · 四边形 ${mesh.thermal_xy_quad ?? '—'}`);
     if (report.meshSource === 'independent' && mesh) {
       add('p', `P3 独立分层目标间距 ${mesh.pitch_mm} mm · 云图由真实网格插值`);
+      for (const line of p3FeedbackLines(snapshot,0)) add('p',line);
       for (const layer of mesh.display_mesh?.layers ?? [])
         add('p', `L${layer.layer} · 节点 ${layer.vertices} · 三角形 ${layer.triangles} · 四边形 ${layer.quads} · 控制量 ${layer.controls}`);
     } else if (mesh?.pitch_mm != null) add('p', `混合网格目标步长 ${mesh.pitch_mm} mm`);
@@ -8533,15 +8590,17 @@ function bindEvents() {
     if (report.meshFallback) add('p', `混合网格回退原因为${report.meshFallback}`);
     add('p', `板卡 ${inputs.width} × ${inputs.height} mm · ${inputs.layers} 层 · ${inputs.runMode} · 工程基础步长 ${inputs.cell} mm · 环境模式 ${report.environment?.mode || 'bare'}`);
     const boardPeak = snapshot.data.transient_board_peak_C ?? snapshot.data.electrical?.board_peak_C ?? report.summary?.maxBoardC;
-    add('p', `判定峰值 ${report.peakRef_C?.toFixed(2) ?? '—'} °C · 板面峰值 ${boardPeak?.toFixed(2) ?? '—'} °C · ${inputs.mode === 'unit' ? '每工况独立激励' : mesh?.schedule ? '全程平均总功率' : '总功率'} ${formatHeatPower(report.summary?.totalP, 3)} · 能量差额 ${report.summary?.balanceW?.toExponential(3) ?? '—'} W`);
-    if (mesh?.schedule) add('p', `各源功率按左端值保持，末行仅结束。从环境温度启动，总输入 ${Number(mesh.schedule.total_J.toPrecision(7))} J。稳态参考按各源全程平均值计算。`);
+    add('p', `判定峰值 ${report.peakRef_C?.toFixed(2) ?? '—'} °C · 板面峰值 ${boardPeak?.toFixed(2) ?? '—'} °C · ${inputs.mode === 'unit' ? '每工况独立激励' : mesh?.feedback ? '反馈后稳态总功率' : mesh?.schedule ? '全程平均总功率' : '总功率'} ${formatHeatPower(report.summary?.totalP, 3)} · 能量差额 ${report.summary?.balanceW?.toExponential(3) ?? '—'} W`);
+    if (mesh?.schedule) add('p', `时序表按左端值保持，末行仅结束。从环境温度启动，总输入 ${Number(mesh.schedule.total_J.toPrecision(7))} J。` +
+      (mesh.feedback ? '基准功率按温度反馈修正。' : '稳态参考按各源全程平均值计算。'));
     add('p', `内存统计：${memInfo.summary}`);
     if ((report.sourceAudit || []).length) {
       add('h2', '热源铜皮/焊盘与过孔校验');
       report.sourceAudit.forEach((pt) => {
         const wTxt = (pt.warnings || []).length ? ` · ⚠ ${pt.warnings.join('、')}` : '';
         const row = report.nonlinear_log?.table_feedback?.[pt.name];
-        const watts = row ? `稳态参考 ${row.node === 'Junction' ? '结温' : '焊盘'} ${Number(row.temperature_C).toFixed(2)} °C · ${Number(Number(row.power_W).toPrecision(6))} W${row.clamped ? '（表外取端点）' : ''}`
+        const feedbackW = mesh?.feedback?.frames?.[0]?.source_W?.[mesh.feedback.names.indexOf(pt.name)];
+        const watts = mesh?.feedback ? '稳态 ' + formatHeatPower(feedbackW,4) : row ? `稳态参考 ${row.node === 'Junction' ? '结温' : '焊盘'} ${Number(row.temperature_C).toFixed(2)} °C · ${Number(Number(row.power_W).toPrecision(6))} W${row.clamped ? '（表外取端点）' : ''}`
           : `${mesh?.schedule ? '平均 ' : ''}${pt.power_W ?? pt.powerW ?? '—'} W`;
         add('p', `${pt.name} (L${pt.layer}, ${watts}) · 铜覆盖 ${(Number(pt.raw ?? 0) * 100).toFixed(1)}% / 网格 ${(Number(pt.fill ?? 0) * 100).toFixed(1)}% · ${pt.copperOnly ? '仅铜焊盘' : '几何面'} · 过孔 ${pt.via_count ?? 0}${wTxt}`);
       });
@@ -8943,6 +9002,13 @@ function init() {
       stageArchiveOption.clear();
     } else if (channel === 'geometry') stageArchiveOption.selected();
     if (channel === 'board' || channel === 'result-cleared') renderLayerStrip();
+    // A change in feedback options can leave the board outline unchanged.
+    // Mark the accepted power diagnostics stale before any async preview.
+    if (state.result.stale && state.result.data?.independent_thermal?.feedback &&
+        (channel === 'project' || channel === 'geometry')) {
+      renderKpiStrip();
+      renderResultTabs();
+    }
     // Disable old readings immediately, even while the preview request is pending or fails.
     if (['project', 'geometry', 'board'].includes(channel) &&
         state.result.fieldData && !thermalGeometry(state)) {

@@ -6,6 +6,7 @@ import { normalizeHybridQuality } from './hybrid-quality.js';
 import { validatePackagePaths } from './source-pads.js';
 import { powerUnitScale } from './power-units.js';
 import { validateP3Schedule } from './p3-power.js';
+import { p3DcRequest } from './p3-feedback.js';
 
 export const STACKUP_TEMPLATES = {
   1: { name: '单面板 (1L)', ratios: [], labels: [] },
@@ -1345,16 +1346,25 @@ export function independentThermalRequest(p, native) {
     throw new Error('P3 支持稳态、冷却时间为 0 的单次脉冲及多段功耗。冷却请在多段表内填 0 W。');
   if (!['bare','metal','plastic','sealed'].includes(p.environment?.mode ?? 'bare'))
     throw new Error('P3 仅支持裸板、集中金属壳或塑料壳。');
-  if (p.nonlinear?.enabled || p.nonlinear?.autoNaturalConv ||
-      (p.nonlinear?.convectionInputMode === 'conv_only' && p.nonlinear?.radiation?.enabled))
-    throw new Error('P3 需固定参数，请关闭辐射、自然对流自动估算和温变求解。');
+  const { nonlinear } = thermalInputs(p);
+  if (nonlinear.autoNaturalConv)
+    throw Error('P3 需手动换热系数，请关闭自然对流自动估算。');
+  if (!nonlinear.enabled && (nonlinear.radiation.enabled || nonlinear.copperK?.enabled ||
+      Object.keys(nonlinear.powerModels ?? {}).length))
+    throw Error('P3 已配置温变或辐射，请开启电热非线性耦合，或清除这些设置。');
+  if (nonlinear.copperK?.enabled && ![1,2].includes(nonlinear.copperK.level))
+    throw Error('P3 铜箔导热仅支持层均值或逐单元。');
+  if (nonlinear.radiation.enabled && (!Number.isFinite(nonlinear.radiation.emissivity) ||
+      nonlinear.radiation.emissivity < 0 || nonlinear.radiation.emissivity > 1))
+    throw Error('P3 表面辐射发射率须在 0 至 1 之间。');
   checkP3Packages(p);
   if (p.packages?.length && p.copperOnly !== true) throw new Error('P3 封装需开启「热源仅注入铜焊盘」，热路终点为铜焊盘。');
   if (p.packages?.some(row => ![1,p.files.length].includes(p.sources.find(s => s[0] === getPackageName(row))[1])))
     throw new Error('P3 封装仅支持外层单矩形铜焊盘，请核对热源层号。');
   if (Object.keys(p.packagePaths ?? {}).length || Object.keys(p.sourcePads ?? {}).length)
     throw new Error('P3 暂不支持多焊盘或多端热路。');
-  return { independent_thermal: { pitch_mm } };
+  const dc = p3DcRequest(p);
+  return { independent_thermal: { pitch_mm, ...(dc && {dc}) } };
 }
 
 /**

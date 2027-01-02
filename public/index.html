@@ -567,7 +567,7 @@
             <div class="row-between">
               <span style="font-weight:600;font-size:12px;">发热器件 (MOS / 分流电阻)</span>
               <div class="row-bar">
-                <button id="btnImportPowerCsv" type="button" class="btn btn-xs">导入 P(T) CSV</button>
+                <button id="btnImportPowerCsv" type="button" class="btn btn-xs">器件 P(T) / CSV</button>
                 <button id="btnShuntCalc" type="button" class="btn btn-xs">分流 I²R</button>
                 <button id="btnAddSource" type="button" class="btn btn-xs">+ 热源</button>
                 <button id="btnClearSources" type="button" class="btn btn-xs">清空</button>
@@ -796,6 +796,11 @@
                 <div class="field" id="p3Pitch" hidden>
                   <label for="selP3Pitch">P3 目标间距（mm）</label>
                   <select id="selP3Pitch"><option>0.3</option><option>0.4</option><option selected>0.6</option><option>0.8</option><option>1.2</option></select>
+                </div>
+                <div id="p3FeedbackControls" hidden>
+                  <label class="check-label"><input id="chkP3Dc" type="checkbox" aria-describedby="p3DcHint"> 叠加已有单网络恒流铜损</label>
+                  <p class="note-hint" id="p3DcHint"></p>
+                  <p class="note-hint" id="p3FeedbackHint"></p>
                 </div>
                 <p class="note-hint" id="subSmartHint"></p>
                 <div class="field" id="pureRegularGpuControl" hidden>
@@ -2097,13 +2102,13 @@
             <input id="pmTestTemperature" type="number" step="any" value="100" style="width:88px">
             <output id="pmTablePreview" aria-live="polite"></output>
           </div>
-          <span class="note-hint">表中总功耗替代热源基准值。表外取最近端点并提示。负载变化时请更换对应工况的表。</span>
+          <span id="pmTableHint" class="note-hint">表中总功耗替代热源基准值。表外取最近端点并提示。负载变化时请更换对应工况的表。</span>
           <span id="pmScheduleNote" class="note-hint" hidden>多阶段模式按阶段功耗 × P(T) / P(T_ref) 折算，请确认各阶段适用同一温漂比例。</span>
         </div>
         <div id="pmKrWrap" class="field" style="display:none;">
           <label for="pmKrTable">分段归一化 Rds(on) 倍率表 (每行 T_C, Kr)</label>
           <textarea id="pmKrTable" rows="3" class="cae-textarea mono" placeholder="示例&#10;25, 1.00&#10;125, 1.62"></textarea>
-          <span class="note-hint">按导通基准功耗对应的温度归一化。输入至少两个不同温度，表外按端点斜率外推。留空时用线性温漂。</span>
+          <span id="pmKrHint" class="note-hint">按导通基准功耗对应的温度归一化。输入至少两个不同温度，表外按端点斜率外推。留空时用线性温漂。</span>
         </div>
         <div id="pmFeedbackNote" class="note-hint"></div>
         <div class="row-between">
