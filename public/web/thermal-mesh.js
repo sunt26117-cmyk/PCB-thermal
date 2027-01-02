@@ -145,6 +145,109 @@ function mixedOverlay(geometry, pitch, previous) {
     count: (geometry.tri?.length ?? 0) + (geometry.quad?.length ?? 0) };
 }
 
+// P3 temperature images are resampled onto a common display raster. Decode only
+// the current physical layer, keeping at most one expanded mesh per result.
+const independentCache = new WeakMap();
+const MAX_P3_BASE64 = 32 * 1024 ** 2;
+
+function meshBytes(text, size) {
+  if (typeof text !== 'string' || text.length !== 4*Math.ceil(size/3)) throw Error();
+  let bytes;
+  if (Uint8Array.fromBase64) {
+    bytes = Uint8Array.fromBase64(text, {lastChunkHandling:'strict'});
+  } else {
+    const raw = atob(text);
+    bytes = new Uint8Array(raw.length);
+    for (let i=0; i<raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  }
+  if (bytes.length !== size) throw Error();
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+function layerGeometry(row, w, h) {
+  const points = (text, count) => {
+    const view = meshBytes(text, 16*count);
+    return Array.from({length:count}, (_,i) => {
+      const x = view.getFloat64(16*i,true), y = view.getFloat64(16*i+8,true);
+      if (!(x >= -1e-5 && x <= w+1e-5 && y >= -1e-5 && y <= h+1e-5)) throw Error();
+      return [x,y];
+    });
+  };
+  const xy = points(row.xy,row.vertices);
+  const cells = (text, count, n) => {
+    const view = meshBytes(text, 4*n*count);
+    return Array.from({length:count}, (_,i) => {
+      const cell = [];
+      for (let j=0; j<n; j++) {
+        const index = view.getUint32(4*(n*i+j),true);
+        if (index >= xy.length || cell.includes(index)) throw Error();
+        cell.push(index);
+      }
+      const [a,b,c,d] = cell.map(index => xy[index]);
+      const cross = (u,v) => (u[0]-a[0])*(v[1]-a[1]) - (u[1]-a[1])*(v[0]-a[0]);
+      const area2 = cross(b,c) + (d ? cross(c,d) : 0);
+      if (!Number.isFinite(area2) || !area2) throw Error();
+      return cell;
+    });
+  };
+  return {xy, tri:cells(row.tri,row.triangles,3), quad:cells(row.quad,row.quads,4),
+    control_xy:points(row.control_xy,row.controls)};
+}
+
+function independentOverlay(state) {
+  const {result, board, project} = state;
+  const data = result.data;
+  const p3 = data?.independent_thermal;
+  const layer = state.view?.activeLayer ?? 0;
+  const absent = reason => ({raw:null, reason});
+  if (result.stale) return absent('P3 网格已过期，请重新仿真。');
+  if (!p3?.active) return absent('尚无 P3 独立层网格，请先仿真。');
+  const display = p3.display_mesh;
+  if (!display?.available) return absent('P3 · ' + (typeof display?.reason === 'string' && display.reason ||
+    '本次未保存独立层网格，请重新仿真。云图像素不能代替求解网格。'));
+  const w = board?.w ?? project.w, h = board?.h ?? project.h;
+  const rows = display.layers;
+  const invalid = 'P3 独立层网格数据无效或与当前板图不匹配，请重新仿真。';
+  if (display.available !== true || display.version !== 1 || display.encoding !== 'base64-le' ||
+      display.units !== 'mm' || !Array.isArray(rows) || !rows.length || rows.length > 12 ||
+      rows.length !== data.layers || rows.length !== project.layers ||
+      (board && board.layers !== rows.length) || !Number.isInteger(layer) || layer<0 || layer>=rows.length ||
+      ![w,h,data.w,data.h,p3.pitch_mm].every(v => Number.isFinite(v) && v>0) ||
+      Math.abs(w-data.w)>1e-8 || Math.abs(h-data.h)>1e-8 ||
+      p3.pitch_mm !== project.independent_pitch_mm) return absent(invalid);
+
+  let size = 0;
+  for (const [i,row] of rows.entries()) {
+    if (!row || row.layer !== i+1 || ![row.vertices,row.triangles,row.quads,row.controls].every(Number.isSafeInteger) ||
+        row.vertices<3 || row.controls<1 || row.controls>row.vertices ||
+        row.triangles<0 || row.quads<0 || row.triangles+row.quads<1 ||
+        row.vertices !== p3.layer_vertices?.[i] || row.controls !== p3.layer_controls?.[i]) return absent(invalid);
+    for (const field of [row.xy,row.tri,row.quad,row.control_xy]) {
+      if (typeof field !== 'string') return absent(invalid);
+      size += field.length;
+    }
+    if (size>MAX_P3_BASE64 || row.vertices>MAX_LEAVES || row.triangles+row.quads>MAX_LEAVES)
+      return absent('P3 网格超过显示预算，请增大目标间距后重算。');
+  }
+  const row = rows[layer];
+  const prior = independentCache.get(display);
+  if (prior?.row === row && prior.w === w && prior.h === h && prior.pitch === p3.pitch_mm)
+    return prior.selection;
+  let selection;
+  try {
+    const geometry = layerGeometry(row,w,h);
+    const raw = mixedOverlay(geometry,p3.pitch_mm,null);
+    raw.independentLayer = layer;
+    raw.sha256 = row.sha256;
+    const label = `P3 · L${row.layer} · 节点 ${row.vertices} · 三角形 ${row.triangles} · 四边形 ${row.quads} · 控制量 ${row.controls}`;
+    selection = {raw, label};
+  } catch {
+    selection = absent(invalid);
+  }
+  independentCache.set(display,{row,w,h,pitch:p3.pitch_mm,selection});
+  return selection;
+}
+
 // Only use geometry belonging to the current calculation. In particular the
 // output raster of a quadtree solve cannot stand in for its actual XY leaves.
 export function selectThermalMesh(state, probe) {
@@ -171,6 +274,9 @@ export function selectThermalMesh(state, probe) {
       '暂无冷态直流混合电网格，请启用智能加密和整板混合网格主求解后重新求解。' };
   }
   const data = result.stale ? null : result.data;
+  if (!project.electrical?.enabled && (project.independent_pitch_mm != null ||
+      result.data?.independent_thermal || result.data?.refinement_status === 'independent'))
+    return independentOverlay(state);
   if (data?.mixed_mesh?.active && (!project.electrical?.enabled ||
       (project.electrical.action === 'coupled' && !rt?.stale && rt?.action === 'coupled'))) {
     const geometry = data.auto_hybrid?.windows?.[0]?.thermal;
@@ -468,6 +574,8 @@ export function drawThermalMesh(ctx, state, view) {
   const mesh = decodeThermalMesh(state.thermalMeshOverlay, w, h);
   if (!mesh) return;
   const activeLayer = state.view?.activeLayer ?? 0;
+  const plane = state.thermalMeshOverlay.independentLayer;
+  if (plane !== undefined && (plane !== activeLayer || state.result?.stale)) return;
   const path = visiblePath(mesh, view, activeLayer);
   if (!path) return;
   const detail = Math.min(1, Math.min(...mesh.pitch_mm) * scale / 4);

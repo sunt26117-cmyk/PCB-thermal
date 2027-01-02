@@ -54,6 +54,17 @@ export function solvedMesh(data) {
     meshFallback: mixed?.active === false ? mixed.reason || '求解器未提供具体原因' : null };
 }
 
+// Archive the exact topology in the project, but keep reports lightweight.
+function independentReport(stats) {
+  const display = stats?.display_mesh;
+  if (!display) return stats;
+  const layers = Array.isArray(display.layers) ? display.layers.map(row => ({
+    layer:row?.layer, vertices:row?.vertices, controls:row?.controls,
+    triangles:row?.triangles, quads:row?.quads, sha256:row?.sha256,
+  })) : [];
+  return {...stats, display_mesh:{...display, layers, summary_only:true}};
+}
+
 export function calculationReport(snapshot) {
   const { data } = snapshot;
   const steady = steadyOnly(snapshot);
@@ -79,7 +90,7 @@ export function calculationReport(snapshot) {
     tjConclusion: data.tj_conclusion ?? (hasCauerTj ? 'available' : '无结温结论'),
     meshSource,
     meshLabel,
-    meshDetails: data.independent_thermal ?? (mixed?.active ? {
+    meshDetails: independentReport(data.independent_thermal) ?? (mixed?.active ? {
       pitch_mm: mixed.pitch_mm, thermal_nodes: mixed.thermal_nodes,
       thermal_xy_tri: mixed.thermal_xy_tri, thermal_xy_quad: mixed.thermal_xy_quad,
       ...(mixed.enclosure?.model === 'distributed' && mixed.enclosure.mode === 'ecu'

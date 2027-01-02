@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { calculationReport } from './result-export.js';
+import { StateStore } from './state.js';
 import { drawHybridMesh } from './hybrid-patch.js';
 import { createMeshReview, curvedMeshTriangles, decodeThermalMesh, drawThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 
@@ -492,4 +495,96 @@ test('stale, missing, local or fallback standalone meshes never borrow the previ
     const fallback = {mixed_mesh:{active:false},thermal_mesh:'quadtree',adaptive_mesh:{overlay:overlay([[0,0,1]])}};
     assert.equal(pick({data:fallback}), action === 'dc' ? null : fallback.adaptive_mesh.overlay);
   }
+});
+
+function layerPacket(layer: number, triangles: number[][], quads: number[][]) {
+  const xy = [[0,0],[2,0],[2,1],[0,1]];
+  const fields = [xy,triangles,quads,xy].map((rows,k) => {
+    const real = k===0 || k===3;
+    const values = rows.flat();
+    const buf = Buffer.alloc(values.length*(real ? 8 : 4));
+    values.forEach((x,i) => real ? buf.writeDoubleLE(x,8*i) : buf.writeUInt32LE(x,4*i));
+    return buf;
+  });
+  const [coords,tri,quad,control_xy] = fields.map(buf => buf.toString('base64'));
+  return {layer,vertices:4,controls:4,triangles:triangles.length,quads:quads.length,
+    xy:coords,tri,quad,control_xy,sha256:createHash('sha256').update(Buffer.concat(fields)).digest('hex')};
+}
+
+function p3State() {
+  const layers = [layerPacket(1,[[0,1,2],[0,2,3]],[]), layerPacket(2,[],[[0,1,2,3]])];
+  const independent_thermal = {active:true,pitch_mm:.6,layer_vertices:[4,4],layer_controls:[4,4],
+    backend:['superlu'], display_mesh:{version:1,encoding:'base64-le',units:'mm',available:true,layers}};
+  return {project:{independent_pitch_mm:.6,cell:1,layers:2}, board:{w:2,h:1,layers:2,grid_cell_mm:1,nx:2,ny:1},
+    result:{stale:false,data:{w:2,h:1,layers:2,nx:100,ny:50,refinement_status:'independent',independent_thermal}},
+    showThermalMesh:true,view:{activeLayer:0,zoom2d:3,pan2d:[10,15]}};
+}
+
+test('P3 draws the selected physical triangles or quads, preserving the camera and all thermal inputs', t => {
+  const {ctx,drawn} = canvas(t);
+  const st = p3State();
+  const original = JSON.stringify(st);
+  const top = selectThermalMesh(st,null);
+  assert.match(top.label,/P3 · L1 · 节点 4 · 三角形 2 · 四边形 0 · 控制量 4/);
+  assert.equal(top.raw.encoding,'mixed_xy');
+  assert.equal(top.raw.count,2);
+  assert.equal(top.raw,selectThermalMesh(st,null).raw);
+  assert.deepEqual(top.raw.geometry.control_xy,[[0,0],[2,0],[2,1],[0,1]]);
+  drawThermalMesh(ctx,{...st,thermalMeshOverlay:top.raw},view);
+  assert.deepEqual(drawn[0].segments,[[10,50,90,50,90,10,10,50],[10,50,90,10,10,10,10,50]]);
+  st.view.activeLayer = 1;
+  drawThermalMesh(ctx,{...st,thermalMeshOverlay:top.raw},view);
+  assert.equal(drawn.length,2); // A delayed render must not paint L1 onto L2.
+  const bottom = selectThermalMesh(st,null);
+  assert.match(bottom.label,/L2 · 节点 4 · 三角形 0 · 四边形 1/);
+  assert.notEqual(top.raw.sha256,bottom.raw.sha256);
+  drawThermalMesh(ctx,{...st,thermalMeshOverlay:bottom.raw},view);
+  assert.deepEqual(drawn[2].segments,[[10,50,90,50,90,10,10,10,10,50]]);
+  st.view.activeLayer = 0;
+  assert.deepEqual(selectThermalMesh(st,null).raw.geometry,top.raw.geometry);
+  assert.equal(JSON.stringify(st),original);
+});
+
+test('P3 refuses stale, omitted, incompatible or malformed meshes even with a regular board preview', () => {
+  const fail = (st:unknown) => {
+    const selected = selectThermalMesh(st,{mesh:'board',grid_shape:[100,50]});
+    assert.equal(selected.raw,null);
+    assert.ok(selected.reason);
+  };
+  const st = p3State();
+  fail({...st,result:{stale:true,data:st.result.data}});
+  fail({...st,result:{stale:false,data:null}});
+  fail({...st,board:{...st.board,w:3}});
+  fail({...st,view:{activeLayer:2}});
+  const p3 = st.result.data.independent_thermal;
+  const header = p3.display_mesh;
+  for (const display_mesh of [undefined, {available:false,reason:'超过预算'}, {...header,version:3},
+    {...header,encoding:'unknown'}, {...header,units:'m'}, {...header,layers:[]}]) {
+    fail({...st,result:{...st.result,data:{...st.result.data,independent_thermal:{...p3,display_mesh}}}});
+  }
+  const nonfinite = Buffer.from(header.layers[0].xy,'base64');
+  nonfinite.writeDoubleLE(NaN);
+  for (const patch of [{layer:2}, {vertices:5}, {controls:0}, {triangles:1_000_001},
+    {xy:nonfinite.toString('base64')}, {control_xy:'bad'}, {tri:'!'.repeat(32)},
+    layerPacket(1,[[0,0,1]],[]),layerPacket(1,[[0,2,4]],[])]) {
+    const malformed = p3State();
+    Object.assign(malformed.result.data.independent_thermal.display_mesh.layers[0],patch);
+    fail(malformed);
+  }
+});
+
+test('P3 project archives retain geometry while reports retain only counts and checksums', async () => {
+  const st = p3State();
+  const store = new StateStore();
+  Object.assign(store.state.project,st.project,{w:2,h:1,packages:[]});
+  Object.assign(store.state.result,st.result);
+  const report = calculationReport(st.result);
+  assert.equal(report.meshSource,'independent');
+  const layer = report.meshDetails.display_mesh.layers[0];
+  assert.equal(layer.triangles,2);
+  assert.equal(layer.sha256,st.result.data.independent_thermal.display_mesh.layers[0].sha256);
+  for (const key of ['xy','tri','quad','control_xy']) assert.equal(key in layer,false);
+  const copy = new StateStore();
+  await copy.loadArchive(JSON.parse(JSON.stringify(await store.archiveProject())));
+  assert.deepEqual(selectThermalMesh(copy.state,null).raw,selectThermalMesh(st,null).raw);
 });

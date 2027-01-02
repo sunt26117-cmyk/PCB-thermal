@@ -234,6 +234,9 @@ def run(request):
                      capacity_J_K=float(model.C.sum()), peak_energy_error_J=energy,
                      max_residual=max(r['residual'] for r in records), solves=records,
                      elapsed_s=monotonic()-started)
+        if frames:
+            from .independent_display import export_mesh
+            stats['display_mesh'] = export_mesh(model)
     guard()
     notes.append('P3 实验 · 独立层固定参数，云图为逐层有限元插值，孔内显示最近孔壁。测点按 13×13 有效板材采样。')
     if n:

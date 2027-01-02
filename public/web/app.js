@@ -1210,7 +1210,9 @@ function setupHybridPatch() {
     const { busy, result, electricalRuntime } = store.state;
     const standalone = electricalRuntime.data && ['dc', 'ampacity'].includes(electricalRuntime.action);
     const mesh = !busy && !standalone && !result.stale && result.data ? solvedMesh(result.data) : null;
-    setTextIfChanged($('solvedMeshLabel'), mesh ? `实际热网格 · ${mesh.meshLabel}`
+    const layer = mesh?.meshSource === 'independent' ? selectThermalMesh(store.state,null) : null;
+    const label = layer ? (layer.raw ? `${layer.label} · CPU ${result.data.independent_thermal.backend.join('/')} · 云图逐层插值` : layer.reason) : mesh?.meshLabel;
+    setTextIfChanged($('solvedMeshLabel'), mesh ? `实际热网格 · ${label}`
       : standalone && electricalRuntime.action === 'dc' ? '冷态直流 · 实际电网格' : '求解网格');
     setTextIfChanged(button, mesh?.meshFallback ? '查看局部混合网格' : '查看混合网格');
     if (mesh) banner.hidden = false;
@@ -8307,7 +8309,11 @@ function bindEvents() {
     add('p', `结温结论：${report.hasCauerTj ? '已配置器件封装热模型' : '无结温结论'} · 温度来源：${report.meshLabel}`);
     const mesh = report.meshDetails;
     if (mesh?.thermal_nodes != null) add('p', `PCB 热节点 ${mesh.thermal_nodes} · 平面三角形 ${mesh.thermal_xy_tri ?? '—'} · 四边形 ${mesh.thermal_xy_quad ?? '—'}`);
-    if (mesh?.pitch_mm != null) add('p', `混合网格目标步长 ${mesh.pitch_mm} mm`);
+    if (report.meshSource === 'independent' && mesh) {
+      add('p', `P3 独立分层目标间距 ${mesh.pitch_mm} mm · 云图由真实网格插值`);
+      for (const layer of mesh.display_mesh?.layers ?? [])
+        add('p', `L${layer.layer} · 节点 ${layer.vertices} · 三角形 ${layer.triangles} · 四边形 ${layer.quads} · 控制量 ${layer.controls}`);
+    } else if (mesh?.pitch_mm != null) add('p', `混合网格目标步长 ${mesh.pitch_mm} mm`);
     if (mesh?.fine_cell_mm != null) add('p', `细网格步长 ${mesh.fine_cell_mm} mm`);
     if (mesh?.ecu_pitch_mm != null) add('p', `STEP 外壳步长 ${mesh.ecu_pitch_mm} mm · 外壳节点 ${mesh.ecu_nodes ?? '—'}`);
     if (report.meshFallback) add('p', `混合网格回退原因为${report.meshFallback}`);

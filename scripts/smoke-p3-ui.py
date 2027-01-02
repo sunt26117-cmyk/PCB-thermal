@@ -36,7 +36,14 @@ try:
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='msedge', headless=True)
         page = browser.new_page(viewport={'width':1600,'height':960})
-        page.set_default_timeout(7000)
+        page.set_default_timeout(15000)
+        # The large-board result includes all layer meshes. Chromium's default
+        # inspector cache evicts these responses even though the app receives them.
+        cdp = page.context.new_cdp_session(page)
+        cdp.send('Network.enable',dict(maxTotalBufferSize=160<<20,maxResourceBufferSize=96<<20))
+        replies = []
+        cdp.on('Network.responseReceived', lambda event: replies.append(event['requestId'])
+               if event['response']['url'].endswith('/api/solve/run') else None)
         errors = []
         page.on('pageerror',lambda e: errors.append(str(e)))
         page.on('dialog',lambda d:d.accept())
@@ -127,7 +134,11 @@ try:
                 r = got.value
                 d = r.request.post_data_json
                 (out/(mode+'-input.json')).write_text(json.dumps(d),encoding='utf8')
-                body = r.body()
+                import base64
+                r.finished()
+                response = cdp.send('Network.getResponseBody',{'requestId':replies[-1]})
+                body = base64.b64decode(response['body']) if response['base64Encoded'] else response['body'].encode()
+                del response
                 assert r.ok, body[:500].decode(errors='replace')
                 size = int.from_bytes(body[:4],'little')
                 data = json.loads(body[4:4+size])
@@ -137,7 +148,20 @@ try:
                 if mode=='pulse':
                     assert data['t'][-1]==2 and len(data['z'])==9
                 check_readings(data, d, mode)
-                page.locator('#layerStrip .layer-btn').nth(data['layers']-1).click()
+                if enclosure:
+                    layers = data['independent_thermal']['display_mesh']['layers']
+                    assert len(layers)==data['layers']
+                    toggle = page.locator('#chkThermalMesh')
+                    toggle.check()
+                    for i,layer in enumerate(layers):
+                        page.locator('#layerStrip .layer-btn').nth(i).click()
+                        hint = page.get_attribute('#thermalMeshToggle','title')
+                        assert toggle.is_checked() and f'L{i+1}' in hint and str(layer['vertices']) in hint, hint
+                        print('Layer',i+1,layer['vertices'],layer['controls'],layer['sha256'],flush=True)
+                    page.screenshot(path=out/(mode+'-mesh.png'))
+                    toggle.uncheck()
+                else:
+                    page.locator('#layerStrip .layer-btn').nth(data['layers']-1).click()
                 page.wait_for_timeout(500)
                 page.screenshot(path=out/(mode+'.png'))
                 print(mode,data['nodes'],data['peak_ref_C'],data['independent_thermal']['backend'],flush=True)
@@ -150,6 +174,8 @@ try:
                 saved = json.loads(archive.read_text(encoding='utf-8-sig'))
                 assert saved['packages'][0]['stages']==d['packages']['U1']
                 assert saved['savedSimulation']['data']['aux']==data['aux']
+                if enclosure:
+                    assert saved['savedSimulation']['data']['independent_thermal']['display_mesh']['layers']==layers
                 control('#selPureThermalMesh').select_option('board')
                 page.set_input_files('#fileOpenProject',archive)
                 page.click('#plDiscard')
