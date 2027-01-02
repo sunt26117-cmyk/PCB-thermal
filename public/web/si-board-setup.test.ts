@@ -57,6 +57,30 @@ function fixture() {
   return { board, setup };
 }
 
+test('distributed PEEC preserves only editable inputs and validates a physical AC sweep', () => {
+  const { board, setup } = fixture();
+  const peec = { mode: 'distributed', mesh_mm: '.2', branches: [], mhz: '0，.001,115.123,500' };
+  const draft = { ...setup, sources: [setup.sources[0]], receivers: [setup.receivers[0]], peec };
+  const restored = bindSetup(JSON.parse(JSON.stringify(draft)), board).setup;
+  assert.deepEqual(restored.peec, peec);
+  assert.throws(() => transientConfig(restored, board, false), /确认/);
+  restored.receivers[0].port.ref_start = 'C6_1'; // same reference copper, independent pin
+  const cfg = transientConfig(restored, board, true);
+  assert.deepEqual(cfg.peec, { mode: 'distributed', mesh_mm: .2, branches: [],
+    hz: [0, 1000, 115123000, 500000000], confirmed: true });
+  assert.equal(cfg.er, 4.2);
+  assert.deepEqual(restored.peec, peec);
+  for (const mhz of ['0', '0,.000999', '1e-400,1', '-1', '1,,2', '5,4', '12,12', '501', 'NaN', '0,1,2,3,4,5,6,7,8'])
+    assert.throws(() => transientConfig({ ...draft, peec: { ...peec, mhz } }, board, true), /频率|交流/);
+  for (const er of ['', '0', '15.01', 'Infinity'])
+    assert.throws(() => transientConfig({ ...draft, er }, board, true), /介电常数/);
+  assert.throws(() => transientConfig({ ...setup, peec }, board, true), /一条施扰/);
+  assert.throws(() => transientConfig({ ...draft, receivers: [{ ...draft.receivers[0], reference: 'AGND',
+    port: path('H_A', 'P1_1', 'R3_1', 'J4_1', 'J4_2').port }] }, board, true), /同一参考网/);
+  assert.throws(() => validateSetup({ ...draft, peec: { ...peec, mhz: 20 } }));
+  assert.throws(() => validateSetup({ ...draft, peec: { ...peec, distributed: true } }));
+});
+
 test('paired PEEC preserves explicit terminations and polarity but not consent', () => {
   const { board, setup } = fixture();
   const pair = { p: 'H_A', n: 'PWMUH', mhz: '0,115,175', rs_p: '0', rs_n: '7',
@@ -75,6 +99,11 @@ test('paired PEEC preserves explicit terminations and polarity but not consent',
     { mhz: '115,' }, { mhz: '115,115' }, { mhz: '501' }, { mhz: '0,1,2,3,4,5,6,7,8' }]) {
     assert.throws(() => transientConfig({ ...draft, peec: { ...draft.peec, pair: { ...pair, ...bad } } }, board, true));
   }
+  const cap = { ...draft, peec: { ...draft.peec, distributed: true } };
+  assert.equal(transientConfig(cap, board, true).peec.distributed, true);
+  assert.equal(transientConfig(bound, board, true).peec.distributed, undefined);
+  assert.throws(() => validateSetup({ ...cap, peec: { ...cap.peec, distributed: 'true' } }));
+  assert.throws(() => transientConfig({ ...cap, peec: { ...cap.peec, pair: { ...pair, mhz: '0' } } }, board, true), /交流/);
   bound.receivers[0].port.ref_start = 'C6_1';
   assert.throws(() => transientConfig(bound, board, true), /参考脚/);
 });

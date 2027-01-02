@@ -62,14 +62,25 @@ def _cut(drive, sol, masks, strip_masks, layers):
     for b,value in zip(drive.stack.branches, sol.I_branch):
         if masks[b.a[0]][b.a[1:]]:
             branches += direction*value*(int(b.b[axis] > index)-int(b.a[axis] > index))
-    error = float(abs(total+branches-1))
+    # Outward flux from the half of the reference copper containing the
+    # return injection. Vertical C does not cross the geometric x/y cut.
+    displacement = 0j
+    if drive.stack.ncap:
+        k,l,i,j = drive.stack.cap[:,:4].astype(int).T
+        area = np.stack(masks).astype(int)
+        side = (i if axis == 1 else j) <= index
+        before = side if direction > 0 else ~side
+        displacement = (before*(area[k,i,j]-area[l,i,j])) @ sol.I_cap
+    error = float(abs(total+branches+displacement-1))
     _check(error < 1.e-4, f'PEEC 截面回流守恒残差 {error:g} A 超限')
     return dict(axis='x' if axis == 1 else 'y', direction=direction,
                 at_mm=float((index+.5)*drive.stack.d*1000), error_A=error,
-                branch_real_A=float(branches.real), branch_imag_A=float(branches.imag))
+                branch_real_A=float(branches.real), branch_imag_A=float(branches.imag),
+                **(dict(displacement_real_A=float(displacement.real),
+                        displacement_imag_A=float(displacement.imag)) if drive.stack.ncap else {}))
 
 
-def _frame(drive, probes, masks, strip_masks, frame, mutual):
+def _frame(drive, probes, masks, strip_masks, frame, mutual, distributed=None):
     stack = drive.stack
     sol = drive.solve(frame['frequency_Hz'])
     currents = sol.state_for(stack)[:stack.nb]
@@ -91,8 +102,15 @@ def _frame(drive, probes, masks, strip_masks, frame, mutual):
     for (name, probe), m in zip(probes, mutual, strict=True):
         z = model.transfer(probe, sol, currents, m)
         transfers.append(dict(receiver=name, real_mOhm=z.real, imag_mOhm=z.imag))
+    cut = _cut(drive, sol, masks, strip_masks, layers)
+    if distributed is not None:
+        from .peec_distributed import checks
+        _check(cut is not None, '分布电容回流截面需要不同位置的两个参考接点')
+        cut.setdefault('displacement_real_A',0.)
+        cut.setdefault('displacement_imag_A',0.)
+        frame = dict(frame, **checks(distributed,drive,sol.f,currents,sol.V[stack.node],sol.Z_loop))
     return dict(frame, iterations=int(sol.iterations), kcl_error_A=error,
-                cut=_cut(drive, sol, masks, strip_masks, layers),
+                cut=cut,
                 layers=layers, branches=branches, transfers=transfers)
 
 
@@ -112,6 +130,10 @@ def _sweep(p, d, board, settings, opts, records):
     count = sum(len(r['frequencies']) for r in records)
     progress.emit_now(message='GroundTruth 正在核对 PEEC 铜网、逐层钻孔与跨接')
     dc, ac, contact, masks, strips, info = model.build(p, d, board, settings, opts, count)
+    distributed = opts['mode']=='distributed'
+    if distributed:
+        from .peec_distributed import extend
+        ac = extend(p,d,dc,board,settings,info)
     def loops(stack, rows):
         return [(r['net'], model.excitation(p, stack, contact, r, settings['closure_mm'])) for r in rows]
     drives = loops(dc, settings['sources'])
@@ -127,7 +149,7 @@ def _sweep(p, d, board, settings, opts, records):
             hz = frame['frequency_Hz']
             progress.emit_now(message=f'PEEC {name} · {hz:g} Hz （{index}/{count}）')
             frames.append(_frame(ac_drive if hz else drive, ac_probes if hz else probes,
-                                 masks, strips, frame, mutual))
+                                 masks, strips, frame, mutual, p if distributed else None))
             if 'current_real_A' in frame:
                 _scale_cut(frames[-1])
         results.append(dict(record, source=name, frequencies=frames))
@@ -248,14 +270,25 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
     try:
         allowed = {'mode', 'mesh_mm', 'branches'}
         if mode == 'pair':
-            allowed.add('pair')
-        _check(isinstance(opts, dict) and mode in ('preview', 'replace', 'pair')
+            allowed.update(('pair','distributed'))
+        elif mode == 'distributed':
+            allowed.update(('confirmed','hz'))
+        _check(isinstance(opts, dict) and mode in ('preview', 'replace', 'pair', 'distributed')
                and not set(opts)-allowed, 'PEEC 配置无效')
         if mode == 'pair':
             from . import peec_pair
             rows = peec_pair.validate(cfg, settings, opts.get('pair'))
-            notes.append('双闭合回路集中近似，H 为独立电阻端接的电压比 V/V。未计分布电容、传播和瞬态接收负载。'
+            notes.append('双闭合回路近似，H 为独立电阻端接的电压比 V/V。未计传播和瞬态接收负载。'
                          '不提供四物理端口、功率 S 参数或完整 CAN 传输线模型。')
+        distributed = mode=='distributed' or 'distributed' in opts
+        if distributed:
+            from .peec_distributed import validate
+            hz = validate(cfg,settings,opts)
+            records = [dict(frequencies=[dict(frequency_Hz=f) for f in hz])]
+            notes.append('相邻层正投影平行板估算，统一 Dk、无介质损耗，不含边缘场、非相邻层、孔壁电容或未选网络。'
+                         '闭合回路强制等幅去返，未加入原集中 Cm 或接收 RC，不能推断实际开关波形或精度。')
+        elif mode == 'pair':
+            notes.append('本次未计分布电容。')
         elif cfg.get('engine') == 'ngspice':
             _check(mode == 'preview', 'ngspice 有限记录仅支持 PEEC 预览，不允许替换瞬态')
             from .peec_record import spectra
@@ -279,12 +312,25 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
                          f'每格拓扑子采样 {solved["geometry_subsamples"]}×{solved["geometry_subsamples"]}，'
                          f'前 {len(solved["mesh_retries"])} 次未通过接触或连通检查；未放宽预算或连通门槛。'
                          '这是均匀 PEEC 网格的受限细化，仍须更细网格收敛复核。')
+        if distributed:
+            meta = solved['distributed']
+            missed = meta['overlap_mm2']-meta['mapped_mm2']
+            if missed>1.e-9:
+                notes.append(f'选定铜面有 {missed:.5g} mm² 交叠未映射到唯一节点，未计入电容，请细化网格。')
+            if not any(q['count'] and q['top_net']!=q['bottom_net']
+                       for layer in meta['interfaces'] for q in layer['pairs']):
+                notes.append('仅映射到同一网络的层间电容，没有不同网络间的交叠支路。')
+            notes.append('孔沿按单点接触，接点偏离对称轴可能引入伪模态转换，请复核端口与网格敏感性。')
+            if mode=='distributed':
+                notes.append('截面平衡为回流起点半板的导电截面与流出参考铜的净位移电流之和。转移为开路感应电压，回路为正压降。')
         for issue in solved['mesh_fragments']:
             notes.append(f"{issue['net']} 栅格产生 {issue['islands']} 个无端口或过孔的孤立铜区，"
-                         f"共 {issue['nodes']} 个节点，仅保留感应电流。请细化 PEEC 网格复核。")
+                         f"共 {issue['nodes']} 个节点，" + ('浮置参与交流求解。' if distributed else '仅保留感应电流。')
+                         + '请细化 PEEC 网格复核。')
         if mode != 'pair':
             notes.append('云图和支路按每源 1 A 求解。分层占比为参考铜条带电流幅值之和的相对值，含环流。截面净电流按回程方向取正，另计跨截面支路。')
-        notes.append('只计所列铜网，端口与孔沿按单点接触，跨接为集中支路。未计平面间位移电流、孔壁间互感、跨接几何互感和未选铜屏蔽。请用更细网格复核。')
+        notes.append('只计所列铜网，端口与孔沿按单点接触，跨接为集中支路。未计' +
+                     ('' if distributed else '平面间位移电流、') + '孔壁间互感、跨接几何互感和未选铜屏蔽。请用更细网格复核。')
         if mode == 'replace':
             result = _replace(cfg, loaded, report, schedule)
             baseline = _replace(cfg, receivers, report, schedule) if output['baseline'] else None

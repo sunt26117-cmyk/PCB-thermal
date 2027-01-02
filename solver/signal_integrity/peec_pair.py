@@ -115,6 +115,10 @@ def loaded(z, pair):
 def solve(p, d, board, settings, opts, rows):
     pair = opts['pair']
     dc, ac, contact, _, _, info = model.build(p, d, board, settings, opts, 2*len(pair['hz']))
+    distributed = opts.get('distributed')
+    if distributed:
+        from .peec_distributed import extend, checks
+        ac = extend(p,d,dc,board,settings,info)
     loops = [model.excitation(p, dc, contact, row, settings['closure_mm']) for row in rows]
     _check(len({n for loop in loops for n, _ in loop.injections}) == 6, '端口节点冲突')
     mutual = _closure(p, loops)
@@ -124,7 +128,7 @@ def solve(p, d, board, settings, opts, rows):
         progress.emit_now(message=f'PEEC 双回路 · {f:g} Hz')
         active = ac_loops if f else loops
         z = np.empty((2, 2), complex)
-        residuals = []
+        residuals, audits = [], []
         for j, drive in enumerate(active):
             # Same equations as pinned RouteExcitation.solve / Z_loop, but
             # tighten the linear solve for cancellation-sensitive conversion.
@@ -144,7 +148,10 @@ def solve(p, d, board, settings, opts, rows):
                 flux = np.dot(probe.psi, currents) + (drive.L_trace if k == j else mutual)
                 z[k, j] = drop + jw*flux
             z[j, j] += p._trace_resistance(drive.trace, f, stack.sigma, drive.trace_t)
-        frames.append(dict(frequency_Hz=f, kcl_A=residuals, **loaded(z, pair)))
+            if distributed:
+                audits.append(checks(p,drive,f,currents,potentials,z[j,j]))
+        frames.append(dict(frequency_Hz=f, kcl_A=residuals, **loaded(z, pair),
+                           **(dict(audits=audits) if distributed else {})))
     ports = [dict(net=r['net'], reference=r['reference'], **r['port']) for r in rows]
     return dict(info, revision=model.REVISION, ports=ports, closure_mm=settings['closure_mm'],
                 termination_ohm={k: pair[k] for k in RESISTORS}, matrices=frames)

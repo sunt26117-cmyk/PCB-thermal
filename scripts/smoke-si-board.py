@@ -257,6 +257,80 @@ def check_advice(page, net, calls):
           result['waveform']['receivers'][0]['peak_abs_mV'], 'mV, omitted', result['omitted'])
 
 
+def distributed_artwork():
+    # Shared outer reference contacts with two vias to the lower plate under A/B.
+    from verify_si_peec import coupon
+    from verify_si_peec_pair import sample
+    data = coupon()
+    data['files'][0] = sample(True)['files'][0]
+    data['files'][1]['text'] = data['files'][1]['text'].replace('Y288000', 'Y220000').replace('8.4X0.9', '8.4X4.0')
+    data['drill']['text'] = data['drill']['text'].replace('Y28.80000', 'Y22.00000')
+    return data
+
+
+def check_distributed(page, run, calls):
+    page.get_by_label('仅计算已知项，保留缺项提示').check()
+    _, old = run()
+    tab(page, 'conditions')
+    page.locator('.si-peec-settings > summary').click()
+    page.select_option('#si-peec-mode', 'distributed')
+    page.fill('#si-peec-mesh', '.1')
+    page.fill('#si-distributed-mhz', '0,20,115.123')
+    draft = page.evaluate('panel.getDraft()')
+    assert 'confirmed' not in draft['board']['transient']['peec']
+    page.evaluate('draft => panel.restoreDraft(draft)', draft)
+    wait_ready(page)
+    tab(page, 'conditions')
+    assert page.input_value('#si-distributed-mhz') == '0,20,115.123'
+    assert not page.locator('.si-tr-submit input').last.is_checked()
+    assert '确认介电常数 Dk' in page.locator('.si-tr-consent').inner_text()
+    page.get_by_label('仅计算已知项，保留缺项提示').check()
+    cfg, result = run()
+    assert cfg['peec']['confirmed'] and cfg['peec']['hz'] == [0, 20000000, 115123000]
+    report = result['peec']
+    assert report['status'] == 'estimated' and not report['applied'], report['warnings']
+    assert result['waveform'] == old['waveform'] and result['matrix'] == old['matrix']
+    assert report['distributed']['total_pF'] > 0 and report['distributed']['er'] == 4.2
+    before = len(calls)
+    summary = page.locator('#si-peec-capacitance')
+    summary.locator('summary').click()
+    assert all(s in summary.inner_text() for s in ('L1–L2', 'L1 A', 'L1 B', 'L2 R'))
+    audit(page, 'distributed-capacitance', summary.locator('summary'))
+    freq = page.locator('#si-peec-frequency')
+    assert freq.locator('option').all_text_contents() == ['0 Hz', '20 MHz', '115.123 MHz']
+    freq.select_option('2')
+    assert freq.get_attribute('title') == '115123000 Hz'
+    page.locator('#si-peec-overlay').check()
+    page.select_option('#si-peec-layer', '1')
+    assert page.locator('#si-return-legend').is_visible() and len(calls) == before
+    host = page.locator('.si-peec-results')
+    assert all(s in host.inner_text() for s in ('位移净电流', '最大节点 KCL', '开路感应 Zt', '施扰 Z'))
+    assert report['drives'][0]['frequencies'][2]['cap_abs_A'] > 0
+    audit(page, 'distributed', host.get_by_text('导电 / 位移', exact=True))
+    from signal_integrity import peec_model
+    with patch.object(peec_model, 'backend', side_effect=ImportError('missing GroundTruth')):
+        _, fallback = run()
+    assert fallback['peec']['status'] == 'fallback' and fallback['waveform'] == old['waveform']
+    assert '已降级' in host.inner_text() and 'missing GroundTruth' in host.inner_text()
+    assert summary.is_hidden() and freq.is_hidden() and page.locator('#si-return-legend').is_hidden()
+    tab(page, 'conditions')
+    page.select_option('#si-peec-mode', 'pair')
+    page.select_option('#si-pair-order', '0')
+    for key, value in dict(mhz='0,115,175', rs_p='10', rs_n='10', rl_p='1000', rl_n='1000', rd='120').items():
+        page.fill(f'[data-pair-field="{key}"]', value)
+    page.check('#si-pair-distributed')
+    assert not page.locator('.si-tr-submit input').last.is_checked()
+    cfg, result = run()
+    assert cfg['peec']['distributed'] and cfg['peec']['pair']['confirmed']
+    report = result['peec']
+    assert report['status'] == 'estimated' and not report['applied'], report['warnings']
+    assert result['waveform'] == old['waveform'] and result['matrix'] == old['matrix']
+    assert '含分布电容' in page.locator('#si-peec-status').inner_text()
+    assert 'Hdc 共→差' in host.inner_text() and summary.is_visible() and freq.is_hidden()
+    audit(page, 'distributed-pair', host.get_by_text('Hdc 共→差', exact=True))
+    print('PASS Edge distributed sweep and loaded pair, saved inputs, frequency and layer selection, original transient')
+
+
 def check_pair(page, run):
     page.get_by_label('仅计算已知项，保留缺项提示').check()
     _, old = run()
@@ -813,7 +887,7 @@ def check_peec(page, screenshots, calls, baseline):
 
 
 def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False,
-          bldc_pwm=False, save_controls=False, peec=False, record=False, paired=False, advice=False):
+          bldc_pwm=False, save_controls=False, peec=False, record=False, paired=False, advice=False, distributed=False):
     if bldc or bldc_pwm:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -824,6 +898,8 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         if paired:
             from verify_si_peec_pair import sample
             payload = sample(True)
+        if distributed:
+            payload = distributed_artwork()
         if metadata:
             payload['files'][0]['text'] = re.sub(r'%TO\.[NP],[^%]+%', '', payload['files'][0]['text'])
         if save_controls:
@@ -1052,7 +1128,7 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
     pair('receivers', 'JB_1', 'JB_2')
     pick('sources.start', 1.5, 1.)
     tab(page, 'conditions')
-    if not paired:
+    if not paired and not distributed:
         pick('receivers.component', 5., 2.8)
         assert page.input_value('[data-component="shunt"]') == 'C7'
         page.fill('[data-setting="value_pF"]', '470')
@@ -1074,6 +1150,10 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         assert not failures, failures
         return
 
+    if distributed:
+        check_distributed(page, run, calls)
+        assert not failures, failures
+        return
     if paired:
         check_pair(page, run)
         assert not failures, failures
@@ -1222,6 +1302,7 @@ if __name__ == '__main__':
     scenario.add_argument('--metadata', action='store_true', help='Check a board exported without net or pin metadata')
     scenario.add_argument('--routes', action='store_true', help='Check PCBA reference jumper, legacy path retention and one-click reset')
     scenario.add_argument('--advice', action='store_true', help='BLDC candidate networks and directed pad confirmation')
+    scenario.add_argument('--distributed', action='store_true', help='Distributed capacitance and mixed-mode frequency previews')
     scenario.add_argument('--paired', action='store_true', help='Shared two-loop Z and loaded mixed-mode preview')
     scenario.add_argument('--record', action='store_true', help='Synthetic LTspice TXT preview using ngspice and GroundTruth')
     scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
@@ -1242,7 +1323,7 @@ if __name__ == '__main__':
         page = browser.new_page(viewport=dict(width=1366, height=768 if args.routes else 850))
         try:
             smoke(page, args.screenshots, args.bldc or args.peec or args.advice, args.spice_dir, args.ngspice,
-                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec, args.record, args.paired, args.advice)
+                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec, args.record, args.paired, args.advice, args.distributed)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

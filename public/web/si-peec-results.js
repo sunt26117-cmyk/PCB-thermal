@@ -49,6 +49,21 @@ function table(host, headers, rows) {
   return body;
 }
 
+function capacitanceSummary(host, cap) {
+  const box = node('details', null, 'si-chain');
+  box.id = 'si-peec-capacitance';
+  box.append(node('summary', '相邻层平行板 · εr ' + format(cap.er) + ' · ' + cap.count +
+    ' 条支路 · ΣC ' + format(cap.total_pF, 'pF')),
+    node('p', '重叠面积 ' + format(cap.overlap_mm2, 'mm²') + ' · 已映射 ' + format(cap.mapped_mm2, 'mm²') +
+      '。ΣC 是局部支路之和，不能作为端口等效电容。未计边缘场、介质损耗及未选铜网。', 'si-help'));
+  table(box, ['层间', '间距 mm', '重叠 mm²', '映射 mm²', '支路数', 'ΣC pF'], cap.interfaces.map(r =>
+    ['L' + r.upper + '–L' + r.lower, format(r.gap_mm), format(r.overlap_mm2), format(r.mapped_mm2), r.count, format(r.total_pF)]));
+  const pairs = cap.interfaces.flatMap(r => (r.pairs ?? []).map(p => [
+    'L' + r.upper + ' ' + p.top_net, 'L' + r.lower + ' ' + p.bottom_net, format(p.overlap_mm2), format(p.mapped_mm2), format(p.total_pF)]));
+  table(box, ['上层铜网', '下层铜网', '交叠 mm²', '映射 mm²', 'ΣC pF'], pairs);
+  host.append(box);
+}
+
 function pairResults(host, data) {
   const { ports, matrices, termination_ohm: r } = data;
   const ohm = value => value === 'open' ? '开路' : format(value, 'Ω');
@@ -84,6 +99,11 @@ function pairResults(host, data) {
     details.append(node('p', '最大节点 KCL ' + format(Math.max(...f.kcl_A), 'A') +
       ' · 互易差 ' + format(f.reciprocity_ohm, 'Ω') + ' · 损耗最小特征值 ' + format(f.min_loss_ohm, 'Ω') +
       ' · 1 V 加载 KCL ' + format(f.load_kcl_A, 'A') + ' · KVL ' + format(f.load_kvl_V, 'V'), 'si-help'));
+    if (f.audits) {
+      table(details, ['1 A 列', '平均有功 W', '功率差 W', '净位移残差 A'],
+        f.audits.map((audit,j) => [j ? 'N' : 'P', format(audit.loss_W),
+          format(audit.power_error_W), format(audit.conductor_balance_A)]));
+    }
     host.append(details);
   }
 }
@@ -152,8 +172,10 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     grid = returnGrid(current, point, index);
     shortcuts(index);
     const channel = point?.layers?.find(row => row.index === index);
-    figures.replaceChildren(node('p', (point?.selected_by ? '频格 n=' : '谐波 ') + (point?.harmonic ?? '—') + ' · 激励峰值 ' +
-      format(point?.current_peak_A, 'A') + ' · 当前层回流幅值占比 ' + format(channel?.share_pct, '%') +
+    const distributed = current?.mode === 'distributed';
+    const excitation = distributed ? frequencyLabels([point.frequency_Hz])[0] + ' · 1 A 单位激励' :
+      (point?.selected_by ? '频格 n=' : '谐波 ') + (point?.harmonic ?? '—') + ' · 激励峰值 ' + format(point?.current_peak_A, 'A');
+    figures.replaceChildren(node('p', excitation + ' · 当前层回流幅值占比 ' + format(channel?.share_pct, '%') +
       (grid ? ' · 1 A 云图最大值 ' + format(grid.max, 'A/m') : ' · 此层无可显示的回流网格'), 'si-help'));
     const drive = current?.drives?.[Number(source.value)];
     if (drive?.resolution_Hz) {
@@ -181,6 +203,30 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
           format(grid.max * point.current_peak_A, 'A/m'), 'si-help'));
       }
     }
+    if (distributed && point) {
+      const z = point.z_loop_mOhm;
+      table(figures, ['阻抗 (mΩ)', '实部', '虚部'], [
+        ['施扰 Z · 压降 / I', format(z.real), format(z.imag)],
+        ...point.transfers.map(r => [r.receiver + ' 开路感应 Zt', format(r.real_mOhm), format(r.imag_mOhm)]),
+      ]);
+      figures.append(node('p', '网格 ' + format(current.mesh_mm, 'mm') + ' · 最大节点 KCL 残差 ' +
+        format(point.kcl_error_A, 'A') + ' · 电容支路幅值之和 ' + format(point.cap_abs_A, 'A') + '（含环流）', 'si-help'));
+      const residuals = node('details', null, 'si-chain');
+      residuals.append(node('summary', '电荷与功率残差'),
+        node('p', '局部 I − jωCΔV 最大幅值 ' + format(point.cap_law_error_A, 'A') +
+          ' · 导体净位移电流最大幅值 ' + format(point.conductor_balance_A, 'A') +
+          ' · 有功损耗平衡误差 ' + format(point.power_error_W, 'W'), 'si-help'));
+      if (point.signal_drop_mV && point.return_drop_mV) {
+        table(residuals, ['端点电势差 (mV)', '实部', '虚部'], [
+          ['去程 · 起点减终点', format(point.signal_drop_mV.real), format(point.signal_drop_mV.imag)],
+          ['回程 · 回流方向', format(point.return_drop_mV.real), format(point.return_drop_mV.imag)],
+        ]);
+        residuals.append(node('p', '电势差未含外部闭合段。1 A ' + (point.frequency_Hz ? '峰值' : '直流') +
+          '激励的平均有功损耗 ' + format(point.loss_W, 'W'), 'si-help'));
+      }
+      figures.append(residuals);
+      if (!point.cut) figures.append(node('p', '无可用回流截面，无法分列导电与位移净电流。', 'si-help'));
+    }
     if (point?.cut) {
       const cut = point.cut;
       figures.append(node('p', cut.axis.toUpperCase() + ' = ' + format(cut.at_mm, 'mm') +
@@ -188,7 +234,11 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
       const rows = point.layers.map(row => ['L' + (row.index + 1) + ' · ' + row.name,
         format(row.cut_real_A), format(row.cut_imag_A)]);
       rows.push(['跨截面连接', format(cut.branch_real_A), format(cut.branch_imag_A)]);
-      table(figures, ['层 / 跨接', '实部 (A)', '虚部 (A)'], rows);
+      if (distributed) {
+        rows.push(['位移净电流', format(cut.displacement_real_A), format(cut.displacement_imag_A)]);
+        figures.append(node('p', '各层导电电流与跨截面连接按回程取正。位移净电流从回程起点一侧的参考铜流向其他网络，三项复数之和应为 1 A。', 'si-help'));
+      }
+      table(figures, [distributed ? '导电 / 位移' : '层 / 跨接', '实部 (A)', '虚部 (A)'], rows);
       if (drive?.resolution_Hz) {
         const actual = [...point.layers, cut].map((row, i) => [
           row === cut ? '跨截面连接' : 'L' + (i + 1) + ' · ' + row.name,
@@ -234,7 +284,7 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     const previous = remembered.get(current.drives[index].source);
     const selected = Math.max(0, frequencies.findIndex(row => row.frequency_Hz === previous));
     const labels = frequencyLabels(frequencies.map(row => row.frequency_Hz));
-    choices(freq, frequencies.map((row, i) => [i, labels[i] + (finite ? ' · n=' : ' · H') + row.harmonic]), selected);
+    choices(freq, frequencies.map((row, i) => [i, current.mode === 'distributed' ? labels[i] : labels[i] + (finite ? ' · n=' : ' · H') + row.harmonic]), selected);
     frequencies.forEach((row, i) => { freq.options[i].title = row.frequency_Hz + ' Hz'; });
     setPoint(focusLayer);
   }
@@ -246,6 +296,11 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
 
   function present(data, config) {
     current = data?.mode === config?.mode && ['estimated', 'fallback'].includes(data?.status) ? data : null;
+    const distributed = config?.mode === 'distributed' || config?.distributed;
+    if (distributed && current?.status === 'estimated' && (!current.distributed?.interfaces?.length ||
+        current.applied !== false || !(config.mode === 'pair' ? current.matrices?.length : current.drives?.[0]?.frequencies?.length))) {
+      current = null;
+    }
     point = grid = null;
     host.hidden = !config;
     expired = overlay.disabled = layer.disabled = overlay.checked = false;
@@ -264,9 +319,13 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     warnings.replaceChildren(...messages.map(message => node('li', message)));
     warnings.hidden = !warnings.childElementCount;
     pairHost.replaceChildren();
+    if (distributed && current?.status === 'estimated') {
+      status.textContent = '分布电容与回流预览 · 原瞬态波形及集中互容 Cm 不变';
+      capacitanceSummary(pairHost, current.distributed);
+    }
     if (current?.mode === 'pair' && current.status === 'estimated' && current.matrices?.length) {
       status.dataset.tone = '';
-      status.textContent = '双回路 Z 与加载共差模预览 · 原瞬态波形不变';
+      status.textContent = (distributed ? '含分布电容 · ' : '') + '双回路 Z 与加载共差模预览 · 原瞬态波形不变';
       pairResults(pairHost, current);
     }
     if (!available) return;
