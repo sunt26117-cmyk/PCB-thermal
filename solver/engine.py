@@ -920,10 +920,100 @@ def _large_steady_cpu_stats(d, context, observer):
     return stats
 
 
+def _pure_regular_gpu_reason(d, context, observer):
+    """Conservative explicit first step: bare, fixed linear regular heat only."""
+    net = context['net']
+    if context.get('joule') is not None or (d.get('electrical') or {}).get('enabled'):
+        return 'not_pure_thermal'
+    if hasattr(net, 'mesh') or hasattr(net, 'mixed_backend'):
+        return 'not_regular_grid'
+    if observer is not None:
+        return 'observer_owns_solver'
+    if (d.get('mode') != 'load' or d.get('runMode', 'pulse') not in ('steady', 'pulse')
+            or d.get('auditOnly') or d.get('checkOnly')):
+        return 'unsupported_thermal_mode'
+    if (d.get('nonlinear') or {}).get('enabled') or has_nonlinear(d):
+        return 'variable_thermal_operator'
+    if (getattr(net, 'correction', None) is not None
+            or (d.get('environment') or {}).get('mode', 'bare') != 'bare'
+            or d.get('ecu') or d.get('packages') or d.get('packagePaths')
+            or d.get('heatsinkBlocks') or d.get('focus')
+            or (d.get('thermal_rom') or {}).get('enabled')):
+        return 'extended_or_bordered_thermal_model'
+    return None
+
+
+def _pure_tree_gpu_reason(d, context, observer):
+    """Explicit legacy whole-board tree, fixed bare board, deferred flux only."""
+    net = context['net']
+    if context.get('joule') is not None or (d.get('electrical') or {}).get('enabled'):
+        return 'not_pure_thermal'
+    if not hasattr(net, 'mesh') or hasattr(net, 'mixed_backend'):
+        return 'not_legacy_tree'
+    if observer is not None:
+        return 'observer_owns_solver'
+    if (d.get('mode') != 'load' or d.get('runMode', 'pulse') not in ('steady', 'pulse')
+            or d.get('auditOnly') or d.get('checkOnly')):
+        return 'unsupported_thermal_mode'
+    if (d.get('nonlinear') or {}).get('enabled') or has_nonlinear(d) or net.boundary.variable or net.boundary.law is not None:
+        return 'variable_thermal_operator'
+    if ((d.get('environment') or {}).get('mode', 'bare') != 'bare'
+            or d.get('ecu') or d.get('packages') or d.get('packagePaths')
+            or d.get('heatsinkBlocks') or d.get('focus') or (d.get('thermal_rom') or {}).get('enabled')
+            or getattr(net, 'aggregate_steady', False)):
+        return 'extended_or_bordered_thermal_model'
+    if getattr(net, 'correction', None) is None:
+        return 'tree_no_deferred_flux'
+    return None
+
+
 def solve_prepared(d, context, observer=None):
     # Never share a CUDA session between trials, including failed steady solves.
     net = context['net']
     cfg = d.get('electrical') or {}
+    pure_request = d.get('pure_thermal_backend')
+    # The smart-board geometry selector can choose an equally fine regular
+    # board before any linear solve. Preserve that decision and allow the
+    # explicit pure GPU preference to use the regular path on its actual K.
+    fine_fallback = (pure_request == 'cudss_tree' and not hasattr(net, 'mesh')
+                     and (context['info'].get('adaptive_mesh') or {}).get('mode') == 'full_fine')
+    if fine_fallback:
+        pure_request = 'cudss'
+    if pure_request == 'cudss_tree':
+        reason = _pure_tree_gpu_reason(d, context, observer)
+        context = dict(context, pure_gpu_info=dict(requested='cudss', mesh='quadtree',
+                       eligible=reason is None, reason=reason))
+        if reason is None:
+            from electrical.transient_backend import TransientBackend
+            # Reuse the already validated quadtree admission and strict FP64
+            # residual gate. No electrical circuit is attached to the model.
+            gpu_data = dict(d, electrical=dict(transient_backend='gpu', quadtree_gpu=True))
+            gpu = TransientBackend(gpu_data, True, quadtree=True)
+            context['pure_gpu_info']['tree_backend'] = gpu.stats
+            try:
+                return _solve_prepared(d, context, observer, gpu, False)
+            finally:
+                factor = context.pop('thermal_factor', None)
+                if factor is not None:
+                    factor.close()
+                gpu.close()
+    elif pure_request is not None:
+        if pure_request != 'cudss':
+            raise ValueError('Unsupported explicit pure regular thermal backend')
+        reason = _pure_regular_gpu_reason(d, context, observer)
+        context = dict(context, pure_gpu_info=dict(requested='cudss',
+                       eligible=reason is None, reason=reason))
+        if fine_fallback:
+            context['pure_gpu_info'].update(mesh='regular', requested_mesh='quadtree')
+        if reason is None:
+            from adaptive.mixed_backend import Backend
+            gpu = Backend('cudss', {'retain_cudss_slots': d.get('retain_cudss_slots') is True})
+            context['pure_gpu_backend'] = gpu
+            context['pure_gpu_info']['backend'] = gpu.stats
+            try:
+                return _solve_prepared(d, context, observer, None, False)
+            finally:
+                gpu.close()
     if hasattr(net, 'mixed_backend'):
         # Use the same physical integration, event locator and output packer.
         # The mixed network owns both CPU and GPU sessions.
@@ -1136,6 +1226,9 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     nx, ny = net.nx, net.ny
     Q_unit_board, W_board = context['Q_unit_board'], context['W_board']
     info = dict(context['info'], notes=list(context['notes']))
+    pure_gpu = context.get('pure_gpu_backend')
+    if 'pure_gpu_info' in context:
+        info['pure_thermal_backend'] = context['pure_gpu_info']
     notes = info['notes']
     estimate = context['estimate']
     dx, dy = context['w'] / nx, context['h'] / ny
@@ -1279,7 +1372,11 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
         if adaptive:
             return net.factor(A)
         if bdr:
+            if pure_gpu is not None:
+                info['pure_thermal_backend'].update(reason='bordered_matrix', eligible=False)
             return Bordered(A, bdr)
+        if pure_gpu is not None and not is_nl and observer is None:
+            return pure_gpu.factor(A, kind='thermal')
         if not is_nl and observer is not None:
             return getattr(observer, 'linear_factor', fvm.lu_factor)(A)
         return fvm.lu_factor(A)
@@ -1321,7 +1418,8 @@ def _solve_prepared(d, context, observer, tree_backend, auto_time, native_stats=
     # --- Steady-state solve (linear or shared Picard nonlinear) ---
     progress.enter_phase('steady_picard', 'pre_steady', 'steady', 'steady_ref', reset_metrics=True)
     if progress.is_active():
-        _req_backend = (d.get('electrical') or {}).get('transient_backend') if joule is not None else None
+        _req_backend = (tree_backend.stats.get('requested') if tree_backend is not None else
+                        (d.get('electrical') or {}).get('transient_backend') if joule is not None else None)
         progress.emit_now(
             thermal_mesh='mixed' if hasattr(net, 'mixed_backend') else 'quadtree' if adaptive else 'regular',
             requested_backend=net.mixed_backend.requested if hasattr(net, 'mixed_backend') else _req_backend,

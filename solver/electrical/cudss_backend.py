@@ -41,6 +41,21 @@ def call(fn, *args):
         raise RuntimeError(f'{fn.__name__}: {code}')
 
 
+def _accept_solution(matrix, b, y, stats, acceptance=None):
+    """Legacy callers retain strict L1; mixed callers use the same outer FP64 gate."""
+    err=float(np.linalg.norm(matrix @ y - b, 1))
+    check(np.isfinite(y).all() and np.isfinite(err), 'cuDSS nonfinite result')
+    if acceptance is None:
+        check(err < 1.e-10, 'cuDSS residual rejected')
+    else:
+        accepted,diagnostics=acceptance(matrix,b,y)
+        stats['last_mixed_validation']=diagnostics
+        stats['max_mixed_relative_residual']=max(stats.get('max_mixed_relative_residual',0.),diagnostics['relative'])
+        stats['max_mixed_balance']=max(stats.get('max_mixed_balance',0.),diagnostics['balance'])
+        check(accepted, 'cuDSS mixed FP64 residual or balance rejected')
+    stats['max_l1_W']=max(stats['max_l1_W'],err)
+
+
 def libraries():
     override = os.environ.get('PCB_THERMAL_CUDA_ROOT')
     root = Path(override) if override else (Path(sys._MEIPASS) if getattr(sys, 'frozen', False)
@@ -57,7 +72,7 @@ def libraries():
     return paths
 
 
-def vram_limits(total_bytes, free_bytes):
+def vram_limits(total_bytes, free_bytes, profile='conservative'):
     """Return (reserve, maximum observed increase) in bytes, before the margin."""
     check(0 <= free_bytes <= total_bytes and 0 < total_bytes < 2**64-1, 'invalid NVML sample')
     # Round up to a nominal GiB so an 8 GiB board with some driver-reserved
@@ -66,7 +81,15 @@ def vram_limits(total_bytes, free_bytes):
     total_mib, free_mib = total_bytes // MIB, free_bytes // MIB
     gib = (total_mib + 1023) // 1024
     reserve = min(RESERVE, max(1536*MIB, gib*384*MIB))
-    budget = min(BUDGET, (total_mib*3//8)*MIB, max(0, free_mib*MIB - reserve))
+    if profile == 'balanced':
+        # Opt-in only: leave 2 GiB on nominal 8 GiB devices, never ask for
+        # more than half the physical VRAM or 4 GiB, retain all live guards.
+        reserve=min(RESERVE,max(1536*MIB,gib*256*MIB))
+        budget=min(4096*MIB,(total_mib//2)*MIB,max(0,free_mib*MIB-reserve))
+    elif profile == 'conservative':
+        budget=min(BUDGET,(total_mib*3//8)*MIB,max(0,free_mib*MIB-reserve))
+    else:
+        raise ValueError('Invalid GPU memory budget profile')
     return reserve, budget
 
 
@@ -115,6 +138,9 @@ def _select_device(cu, nv, stats):
     # CUDA_VISIBLE_DEVICES masks. NVML ordinal order can be entirely different.
     count = I()
     call(cu.cudaGetDeviceCount, ref(count))
+    profile=os.getenv('PCB_THERMAL_GPU_MEMORY_PROFILE','conservative')
+    check(profile in ('conservative','balanced'), 'invalid GPU memory budget profile')
+    stats['memory_profile']=profile
     requested = os.getenv('PCB_THERMAL_GPU_DEVICE')
     rows = []
     stats.update(visible_devices=count.value, device_candidates=rows,
@@ -154,7 +180,7 @@ def _select_device(cu, nv, stats):
             # cannot certify that a visible device owns the physical VRAM.
             check(code == 3 or (code == 0 and not current.value), 'unverified or active MIG mode')
             total, free = _memory(nv, handle)
-            reserve, budget = vram_limits(total, free)
+            reserve, budget = vram_limits(total, free, profile)
             name = ct.create_string_buffer(128)
             if nv.nvmlDeviceGetName(handle, name, len(name)) != 0:
                 name.value = b''
@@ -194,7 +220,7 @@ class Monitor:
         try:
             self.handle, self.total, self.base = _select_device(cu, self.nv, stats)
             self.low = self.base
-            self.reserve, self.budget = vram_limits(self.total, self.base)
+            self.reserve, self.budget = vram_limits(self.total, self.base, stats['memory_profile'])
             self.guard(PREFLIGHT)
             self.worker = threading.Thread(target=self.watch, daemon=True, name='PCB-NVML')
             self.worker.start()
@@ -311,8 +337,9 @@ class SymmetryIndex:
 
 class Slot:
     """One immutable host snapshot and one numeric factor for a fixed pattern."""
-    def __init__(self, owner):
+    def __init__(self, owner, *, timing_stats=None):
         self.owner = owner
+        self.timing_stats = timing_stats
         self.cu, self.ds = owner.cu, owner.ds
         self.guard = owner.monitor.guard
         self.stack = ExitStack()
@@ -349,9 +376,11 @@ class Slot:
             info = I()
             check(self.get(0, info) >= 4 and info.value == 0, 'cuDSS numerical failure')
         if self.extended:
-            main = self.owner.stats['main']
+            # Named mixed slots own their phase counters. The shared monitor
+            # intentionally has no legacy 'main' stats dictionary.
+            timing = self.timing_stats if self.timing_stats is not None else self.owner.stats['main']
             key = {3: 'analysis', 4: 'factor', 8: 'refactor', 1008: 'solve'}[phase] + '_seconds'
-            main[key] = main.get(key, 0.) + monotonic() - start
+            timing[key] = timing.get(key, 0.) + monotonic() - start
 
     def setup(self, upper):
         n = upper.shape[0]
@@ -493,9 +522,7 @@ class Slot:
         else:
             stats['reuse'] += 1
         y = self._factored_solve(b)
-        err = float(np.linalg.norm(matrix @ y - b, 1))
-        check(np.isfinite(y).all() and err < 1e-10, 'cuDSS residual rejected')
-        stats['max_l1_W'] = max(stats['max_l1_W'], err)
+        _accept_solution(matrix,b,y,stats,getattr(self.owner,'acceptance',None))
         return y
 
     def close(self):
@@ -507,7 +534,8 @@ class Slot:
 
 class Session:
     """Local to one PicardStepper. Never call CUDA from the sampling thread."""
-    def __init__(self, stats):
+    def __init__(self, stats, *, acceptance=None):
+        self.acceptance=acceptance
         self.stack = ExitStack()
         self.slots = {}
         self.stats = stats
@@ -566,6 +594,37 @@ class Session:
             self.monitor.guard()
             return None
 
+    def named_graph_matches(self, name, matrix):
+        """Only named mixed slots use this API; legacy main/probe stay separate."""
+        check(name in ('thermal', 'electric'), 'invalid cuDSS mixed slot')
+        slot = self.slots.get(name)
+        old = None if slot is None else slot.prev
+        return (old is not None and old.shape == matrix.shape
+                and np.array_equal(old.indptr, matrix.indptr)
+                and np.array_equal(old.indices, matrix.indices))
+
+    def close_named(self, name):
+        check(name in ('thermal', 'electric'), 'invalid cuDSS mixed slot')
+        slot = self.slots.pop(name, None)
+        if slot is not None:
+            slot.close()
+
+    def solve_named(self, name, matrix, rhs, stats):
+        """Two bounded matrix owners share one CUDA monitor and VRAM budget."""
+        self.check_device()
+        check(name in ('thermal', 'electric'), 'invalid cuDSS mixed slot')
+        if name in self.slots and not self.named_graph_matches(name, matrix):
+            self.close_named(name)
+        if name not in self.slots:
+            self.slots[name] = Slot(self, timing_stats=stats)
+        try:
+            # Slot.solve checks the complete CSR graph AND values before
+            # reusing or refactorizing the numeric factors.
+            return self.slots[name].solve(matrix, rhs, stats)
+        except BaseException:
+            self.close_named(name)
+            raise
+
     def close(self):
         for slot in self.slots.values():
             self.stack.callback(slot.close)
@@ -574,3 +633,6 @@ class Session:
             self.stack.close()
         except Exception as exc:
             self.stats['cleanup_error'] = str(exc)[:160]
+
+
+

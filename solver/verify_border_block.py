@@ -334,9 +334,21 @@ def check_pulses(library):
             with patch.object(native_amg, '_load_library', return_value=legacy):
                 old = probe_solver(deepcopy(data))
                 assert old['solver'] == 'direct' and old['auto_cpu_skip'] == 'old_library'
-            with patch.object(native_amg, 'block_required_bytes', return_value=1 << 55):
+            # Refuse the real live admission call, not the reporting-only
+            # block_required_bytes helper. All other allocation gates remain live.
+            growth = memory.check_desktop_growth
+            denied = []
+            def no_amg_auto(stage, extra_bytes, **kw):
+                ok, snapshot = growth(stage, extra_bytes, **kw)
+                if stage == 'amg_auto':
+                    denied.append(extra_bytes)
+                    return False, snapshot
+                return ok, snapshot
+            with patch.object(memory, 'check_desktop_growth', side_effect=no_amg_auto):
                 tight = probe_solver(deepcopy(data))
-                assert tight['solver'] == 'direct' and tight['auto_cpu_skip'] == 'memory_budget'
+            assert denied and all(x > 0 for x in denied), 'AMG admission refusal was not exercised'
+            assert tight['solver'] == 'direct' and tight['auto_cpu_skip'] == 'memory_budget', {
+                key:tight.get(key) for key in ('solver','auto_cpu_skip','auto_reason')}
             cfg['bordered_amg_cpu'] = False
             assert probe_solver(deepcopy(data))['solver'] == 'direct'
             cfg.pop('bordered_amg_cpu')

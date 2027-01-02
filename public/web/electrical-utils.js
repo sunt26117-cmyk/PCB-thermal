@@ -801,6 +801,23 @@ export function buildElectricalPayload(project, actionOverride = null, portsOver
     const mode = el.thermal_mode;
     const desktop = globalThis.window?.__NATIVE_DESKTOP__;
     const caps = globalThis.window?.__SOLVER_CAPS__;
+    // Reverse-current mixed mesh uses a distinct GPU route. Preserve the
+    // saved AMGX preference without enabling unsupported legacy-quadtree
+    // transient flags, or silently switching it to cuDSS.
+    if (desktop && mode === 'smart' && action === 'ampacity'
+        && project.hybrid_primary !== false && !project.mixed_backend
+        && el.transient_backend === 'gpu' && el.quadtree_gpu === true
+        && el.quadtree_gpu_extended === true && el.quadtree_amgx === true) {
+      if (caps?.amgx === true) {
+        out.mixed_backend = 'amgx';
+        out.amgx_reuse = 'resetup';
+        if (el.large_board_amgx === true) out.large_board_amgx = true;
+      } else {
+        out.mixed_backend = 'auto';
+        out.transient_backend = 'cpu';
+        out.gpu_route_reason = 'ampacity_amgx_not_ready';
+      }
+    }
     if (desktop && mode === 'smart' && action === 'coupled' && ['pulse', 'steady'].includes(project.runMode)
         && caps?.large_board_cpu === true && el.large_board_cpu && !el.cpu_opt_out?.includes('fast_pulse_cpu')) {
       out.large_board_cpu = true;
@@ -1143,3 +1160,4 @@ export function buildElectricalCsv(electrical) {
   }
   return '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
+

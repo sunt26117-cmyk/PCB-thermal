@@ -22,7 +22,7 @@ def verify_vram_stats(stats):
     reserve = stats.get('reserve_mib', 3072)
     budget = stats.get('budget_mib', 2048)
     if any(key in stats for key in ('reserve_mib', 'budget_mib', 'total_mib')):
-        expected = gpu.vram_limits(stats['total_mib']*MIB, stats['start_free_mib']*MIB)
+        expected = gpu.vram_limits(stats['total_mib']*MIB, stats['start_free_mib']*MIB, stats.get('memory_profile','conservative'))
         assert (stats['reserve_mib']*MIB, stats['budget_mib']*MIB) == expected, stats
         assert budget*MIB >= gpu.PREFLIGHT + gpu.MARGIN, stats
         # Free memory is rounded down, the observed drop is rounded up.
@@ -400,3 +400,4 @@ if __name__ == '__main__':
     test_library_paths()
     test_failures()
     print('PASS simulated CUDA visibility, PCI binding, VRAM limits, CPU fallback and cleanup')
+

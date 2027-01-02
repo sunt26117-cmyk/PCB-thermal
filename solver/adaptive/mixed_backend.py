@@ -55,9 +55,9 @@ def _gpu_session(route, stats):
         raise OSError('GPU disabled')
     if route == 'amgx':
         from electrical.amgx_backend import Session
-    else:
-        from electrical.cudss_backend import Session
-    return Session(stats)
+        return Session(stats)
+    from electrical.cudss_backend import Session
+    return Session(stats,acceptance=_mixed_gpu_acceptance)
 
 
 def _pyamg(matrix):
@@ -130,6 +130,15 @@ def _checked_defect(a, b, x, norm_b, roundoff):
     return bool(ok), absolute, relative, r
 
 
+def _mixed_gpu_acceptance(matrix,b,y):
+    """Use the existing CPU/mixed precision gate plus signed conservation."""
+    ok,absolute,relative,defect=_checked_defect(matrix,b,y,float(np.linalg.norm(b)),_stiff(matrix))
+    balance=float(abs(defect.sum()))
+    limit=1.e-8*float(np.linalg.norm(b,1))+1.e-12
+    passed=bool(ok and np.isfinite(balance) and balance<=limit)
+    return passed,dict(absolute=absolute,relative=relative,balance=balance,balance_limit=limit,accepted=passed)
+
+
 def _same_graph(a, b):
     return (a.shape == b.shape and np.array_equal(a.indptr, b.indptr)
             and np.array_equal(a.indices, b.indices))
@@ -148,6 +157,8 @@ class Backend:
         self.requested = requested
         self.config = dict(config or {})
         self.stats = dict(requested=requested)
+        if self.config.get('gpu_route_reason') == 'ampacity_amgx_not_ready':
+            self.stats.update(requested_preference='amgx',request_reason='ampacity_amgx_not_ready')
         for kind in ('thermal', 'electric'):
             self.stats[kind] = dict(actual=None, calls=0, factors=0, reuses=0, iterations=0,
                                     max_relative_residual=0., max_absolute_residual=0., calls_by_backend={}, fallbacks=[])
@@ -159,6 +170,12 @@ class Backend:
         self._factors = WeakSet()
         self.unavailable = {}
         self.session = self.gpu_key = None
+        # Opt-in only until native GPU lifetime and memory-pressure tests pass.
+        self._retain_cudss_slots = self.config.get('retain_cudss_slots') is True
+        self._retained_cudss = None
+        self._retained_stats = None
+        self._retained_details = {}
+        self._retained_owners = {}
         self._steady_cache_limit = 0
         self._cached_superlu = self._steady_factor = None
 
@@ -254,6 +271,107 @@ class Backend:
             session, self.session, self.gpu_key = self.session, None, None
             session.close()
 
+    def _release_retained_cudss(self):
+        session, self._retained_cudss = self._retained_cudss, None
+        shared, self._retained_stats = self._retained_stats, None
+        details = tuple(self._retained_details.values())
+        self._retained_details.clear()
+        self._retained_owners.clear()
+        try:
+            if session is not None:
+                session.close()
+        finally:
+            # NVML writes observed peak/minimum free and cleanup diagnostics at
+            # session close. Publish these after close without changing gates.
+            if shared is not None:
+                for detail in details:
+                    detail.update(shared)
+                if 'observed_delta_mib' in shared:
+                    self.stats['retained_peak_observed_delta_mib'] = max(
+                        self.stats.get('retained_peak_observed_delta_mib',0),shared['observed_delta_mib'])
+                if 'min_free_mib' in shared:
+                    self.stats['retained_min_free_mib'] = min(
+                        self.stats.get('retained_min_free_mib',shared['min_free_mib']),shared['min_free_mib'])
+                if shared.get('cleanup_error'):
+                    self.stats.setdefault('retained_cleanup_errors',[]).append(shared['cleanup_error'])
+
+    def _release_factor_gpu(self, factor, *, keep=False):
+        if self.gpu_key is factor.gpu_key:
+            self._release_gpu()
+        if self._retained_owners.get(factor.kind) is factor.gpu_key and not keep:
+            # A GPU exception or caller residual rejection invalidates the
+            # retained session. Never let a failed slot remain a reference.
+            self._release_retained_cudss()
+
+    def _retained_cudss_solve(self, factor, b):
+        a, kind = factor.matrix, factor.kind
+        n, nnz = a.shape[0], a.nnz
+        detail = self._retained_details.get(kind)
+        if detail is None:
+            detail = dict(main=dict(factors=0, refactors=0, reuse=0, max_l1_W=0.),
+                          retained_slots=True)
+            self._retained_details[kind] = detail
+        factor.stats['gpu'] = detail
+        try:
+            if self._retained_cudss is None:
+                _budget('gpu_host', (768 << 20) + 240*(nnz + n))
+                shared = dict(experimental_extended=True,
+                              cache_gpu_symmetry=self.config.get('cache_gpu_symmetry') is True)
+                self._retained_stats = shared
+                self._retained_cudss = _gpu_session('cudss', shared)
+                self.stats['retained_gpu_sessions'] = self.stats.get('retained_gpu_sessions', 0) + 1
+            session = self._retained_cudss
+            other = 'electric' if kind == 'thermal' else 'thermal'
+
+            def evict_other():
+                if other not in self._retained_owners:
+                    return False
+                session.close_named(other)
+                self._retained_owners.pop(other)
+                self.stats['retained_gpu_evictions'] = self.stats.get('retained_gpu_evictions', 0) + 1
+                return True
+
+            if session.named_graph_matches(kind, a):
+                # Even a warm call needs the finite CSR snapshot and RHS.
+                needed = 32*nnz + 64*n
+                self.stats['retained_gpu_graph_hits'] = self.stats.get('retained_gpu_graph_hits', 0) + 1
+            else:
+                # Retire a mismatched physical graph before charging new setup.
+                session.close_named(kind)
+                needed = (768 << 20) + 240*(nnz + n)
+            try:
+                _budget('gpu_host', needed)
+            except MemoryError:
+                if not evict_other():
+                    raise
+                _budget('gpu_host', needed)
+            main = detail['main']
+            before = main['factors']
+            self._retained_owners[kind] = factor.gpu_key
+            from electrical.cudss_backend import NoRoom
+            try:
+                x = session.solve_named(kind, a, b, main)
+            except NoRoom:
+                # Retention is optional. If a second slot cannot fit, evict
+                # it and retry the same requested RHS once under the same
+                # live GPU checks. No residual or memory guard is relaxed.
+                if not evict_other():
+                    raise
+                _budget('gpu_host', (768 << 20) + 240*(nnz + n))
+                x = session.solve_named(kind, a, b, main)
+            factor.stats['factors'] += main['factors'] - before
+            detail.update(self._retained_stats)
+            return x
+        except BaseException as exc:
+            # Preserve reason and device/monitor diagnostics. No retries
+            # using a damaged or incompatible retained numeric factor.
+            if self._retained_stats is not None:
+                detail.update(self._retained_stats)
+            self._release_retained_cudss()
+            if isinstance(exc, (OSError, ImportError)):
+                self.unavailable['cudss'] = str(exc)
+            raise
+
     def _gpu(self, factor, b):
         route, a = factor.route, factor.matrix
         if route in self.unavailable:
@@ -263,6 +381,8 @@ class Backend:
         max_n, max_nnz = (2000000, 16000000) if large else (700000, 6000000)
         if n > max_n or nnz > max_nnz:
             raise ValueError('矩阵超出 GPU 后端容量')
+        if route == 'cudss' and self._retain_cudss_slots:
+            return self._retained_cudss_solve(factor, b)
         if self.gpu_key is not factor.gpu_key:
             # AMGX has process-global state and accepts a single graph per
             # session. Retire it before switching between thermal/electric.
@@ -290,6 +410,7 @@ class Backend:
             factor.close()
         self._steady_factor = self._cached_superlu = None
         self._release_gpu()
+        self._release_retained_cudss()
 
 
 class MixedShellFactor:
@@ -422,17 +543,16 @@ class _Factor:
         if self.kind == 'thermal' and self.route == 'direct':
             self.stiff = _stiff(matrix)
 
-    def _release(self):
+    def _release(self, *, keep_cached_gpu=False):
         self.from_steady_cache = False
-        if self.backend.gpu_key is self.gpu_key:
-            self.backend._release_gpu()
+        self.backend._release_factor_gpu(self, keep=keep_cached_gpu)
         for handle in (self.solver, self.previous_lu):
             if hasattr(handle, 'close'):
                 handle.close()
         self.solver = self.previous_lu = self.preconditioner = None
 
     def close(self):
-        self._release()
+        self._release(keep_cached_gpu=self.actual == 'cudss' and self.route == 'cudss')
         self.matrix = None
 
     def __del__(self):
@@ -720,3 +840,5 @@ class _Factor:
         self.stats.update(actual=self.actual, calls=self.stats['calls']+1,
                           max_relative_residual=max(self.stats['max_relative_residual'], relative),
                           max_absolute_residual=max(self.stats['max_absolute_residual'], residual))
+
+

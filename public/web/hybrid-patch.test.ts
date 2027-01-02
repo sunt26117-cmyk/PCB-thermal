@@ -345,3 +345,42 @@ test('DC preview uses electric cells only. Picks retain it and stale solves hide
   store.markProjectDirty();
   assert.equal(banner.hidden,true);
 });
+
+test('pure regular GPU is explicit and scoped, with truthful final diagnostics', async () => {
+  const {pureRegularGpuRequest, automaticHybridSummary} = await import('./hybrid-patch.js');
+  const base = {submodel:{enabled:false}, electrical:{enabled:false}};
+  assert.deepEqual(pureRegularGpuRequest(base,null,true),{});
+  const selected={...base,pure_thermal_backend:'cudss'};
+  assert.deepEqual(pureRegularGpuRequest(selected,null,true),{pure_thermal_backend:'cudss'});
+  for(const p of [{...selected,submodel:{enabled:true}},{...selected,ecu:{enabled:true}},
+                  {...selected,electrical:{enabled:true}}])
+    assert.deepEqual(pureRegularGpuRequest(p,null,true),{});
+  assert.deepEqual(pureRegularGpuRequest(selected,{enabled:true},true),{});
+  assert.deepEqual(pureRegularGpuRequest(selected,null,false),{});
+  const smart={...selected,submodel:{enabled:true,smart_mesh:true}};
+  assert.deepEqual(pureRegularGpuRequest({...smart,hybrid_primary:false},null,true),{pure_thermal_backend:'cudss_tree'});
+  assert.deepEqual(pureRegularGpuRequest({...smart,hybrid_primary:true},null,true),{});
+  const tree=automaticHybridSummary({data:{pure_thermal_backend:{mesh:'quadtree',eligible:true,
+    tree_backend:{actual:'cpu',fallback:'outside_validated_size_range'}}}});
+  assert.match(tree.text,/四叉树.*实际 CPU.*超出已验证矩阵规模/);
+  const card=automaticHybridSummary({data:{pure_thermal_backend:{eligible:true,requested:'cudss',
+    backend:{thermal:{actual:'cudss',fallbacks:[]}}}}});
+  assert.match(card.text,/实际 GPU.*cuDSS/);
+  const rejected=automaticHybridSummary({data:{pure_thermal_backend:{eligible:false,requested:'cudss',
+    reason:'variable_thermal_operator'}}});
+  assert.match(rejected.text,/未尝试.*温度相关/);
+  const fallback=automaticHybridSummary({data:{pure_thermal_backend:{eligible:true,requested:'cudss',
+    backend:{thermal:{actual:'pardiso',fallbacks:['cudss: insufficient VRAM headroom']}}}}});
+  assert.match(fallback.text,/CPU.*Pardiso/);
+  assert.match(fallback.text,/回退.*显存预算/);
+});
+
+test('pure regular GPU preference round trips without changing legacy projects', async () => {
+  const {migrateProjectV061} = await import('./physics-utils.js');
+  const store = new StateStore();
+  assert.equal(store.state.project.pure_thermal_backend,'');
+  store.state.project.pure_thermal_backend='cudss';
+  const saved=migrateProjectV061(JSON.parse(store.serializeProject()));
+  assert.equal(saved.pure_thermal_backend,'cudss');
+  assert.equal(migrateProjectV061({...saved,pure_thermal_backend:'bad'}).pure_thermal_backend,'');
+});

@@ -170,6 +170,14 @@ test('AMGX opt-in is portable, cannot leak DLL paths, and never promotes a cuDSS
   assert.equal(solve({large_board_amgx:true, quadtree_amgx:false}).large_board_amgx, undefined);
   assert.equal(solve().cudss_refine_reuse, undefined);
   assert.equal(solve({}, 'ampacity').quadtree_amgx, undefined);
+  assert.equal(solve({}, 'ampacity').mixed_backend, 'amgx');
+  assert.equal(solve({large_board_amgx:true}, 'ampacity').large_board_amgx, true);
+  assert.equal(solve({large_board_amgx:true}, 'ampacity').quadtree_gpu, undefined);
+  caps.amgx=false;
+  assert.equal(solve({}, 'ampacity').transient_backend, 'cpu');
+  assert.equal(solve({}, 'ampacity').mixed_backend, 'auto');
+  assert.equal(solve({}, 'ampacity').gpu_route_reason, 'ampacity_amgx_not_ready');
+  caps.amgx=true;
   for (const opt of [{transient_backend:'auto'}, {transient_backend:'cpu'}, {quadtree_gpu:false},
     {quadtree_gpu_extended:false}, {thermal_mode:'board'}, {quadtree_amgx:'true'}]) {
     assert.equal(solve(opt).quadtree_amgx, undefined);
@@ -1022,3 +1030,4 @@ test('standalone electrical analyses cannot sample the previous thermal raster',
     assert.equal(standaloneElectricalView(state), false);
   }
 });
+

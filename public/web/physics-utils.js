@@ -1492,7 +1492,7 @@ export function createDefaultProject() {
       tLimitC: 175.0,
     },
     thermal_rom: { enabled: false },
-    hybrid_quality: 'balanced', hybrid_primary: true, mixed_backend: '',
+    hybrid_quality: 'balanced', hybrid_primary: true, mixed_backend: '', pure_thermal_backend: '',
     submodel: {
       enabled: false,
       ...submodelDesktopOptions(),
@@ -1531,6 +1531,7 @@ export function migrateProjectV061(raw) {
   p.hybrid_quality = normalizeHybridQuality(raw.hybrid_quality);
   p.hybrid_primary = raw.hybrid_primary !== false;
   p.mixed_backend = ['auto','direct','cg','amgcl','amgx','cudss','mkl'].includes(raw.mixed_backend) ? raw.mixed_backend : '';
+  p.pure_thermal_backend = raw.pure_thermal_backend === 'cudss' ? 'cudss' : '';
 
   p.layers = Math.max(1, Math.min(12, Math.round(Number(p.layers || (p.cu ? p.cu.length : 2)))));
   if (!Array.isArray(p.cu) || p.cu.length !== p.layers) {
