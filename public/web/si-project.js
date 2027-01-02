@@ -1,5 +1,6 @@
 // SI inputs are edited independently from the thermal project. Keep form values
 // as entered (including blank optional fields) and never persist sampled traces.
+import { reading } from './si-display.js';
 import { GROUND_ROLES, formatValue } from './signal-integrity-core.js';
 import { validateSetup } from './si-board-setup.js';
 import { multiDraft } from './signal-integrity-multi.js';
@@ -19,7 +20,7 @@ export function restoreForm(form, values) {
 }
 
 export function signalSummary(config, result) {
-  const mV = value => Number.isFinite(value) ? formatValue(value, 4) + ' mV' : '待复核';
+  const mV = value => Number.isFinite(value) ? reading(value) + ' mV' : '待复核';
   const pair = config.aggressor + ' → ' + config.victim;
   switch (config.action) {
     case 'board_transient': {

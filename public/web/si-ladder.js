@@ -1,6 +1,7 @@
 // Ordered, virtual components between the selected board outlet and Cin.
 // Numeric fields only. Never accept user-provided SPICE statements.
 import { node, button } from './signal-integrity-screen.js';
+import { reading, frequencyLabels } from './si-display.js';
 import { fitEditor } from './si-impedance-fit.js';
 
 const types = {
@@ -53,11 +54,14 @@ function checkedFit(part, fit) {
 }
 
 function fitNote(fit) {
-  const dcr = fit.kind === 'C' ? '' : ' · 固定 DCR ' + fit.params.dcr_ohm + ' Ω';
-  const pct = n => Number(n.toPrecision(5)) + '%';
-  return node('p', '拟合记录 · ' + fit.first_Hz + ' 至 ' + fit.last_Hz + ' Hz · ' + fit.points +
+  const dcr = fit.kind === 'C' ? '' : ' · 固定 DCR ' + reading(fit.params.dcr_ohm) + ' Ω';
+  const pct = n => reading(n) + '%';
+  const range = frequencyLabels([fit.first_Hz, fit.last_Hz]).join(' 至 ');
+  const note = node('p', '拟合记录 · ' + range + ' · ' + fit.points +
     ' 点 · 复阻抗相对 RMS ' + pct(fit.rms_pct) + ' · 最大 ' + pct(fit.max_pct) + dcr +
     '。频带之外为未经验证的外推。PWM 基频不能代表边沿频谱。', 'si-help si-fit-note');
+  note.title = fit.first_Hz + ' Hz 至 ' + fit.last_Hz + ' Hz';
+  return note;
 }
 
 export function readLadder(items, draft = false) {
@@ -87,7 +91,7 @@ export function describeElement(part) {
   const [name, , ...keys] = types[part.kind];
   const values = keys.map(k => {
     const [title, unit] = spec(part.kind, k);
-    const value = Number.isFinite(part[k]) ? Number(part[k].toPrecision(10)) : part[k];
+    const value = Number.isFinite(part[k]) ? reading(part[k], 5) : part[k];
     return title + ' ' + value + ' ' + unit;
   });
   return (part.connection === 'series' ? '串联' : '并联') + name + ' · ' + values.join(' / ');

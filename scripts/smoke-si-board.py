@@ -276,9 +276,10 @@ def check_pair(page, run):
     assert cfg['peec']['pair']['hz'] == [0, 115000000, 175000000]
     host = page.locator('#si-peec-matrices')
     assert 'Hdc 共→差' in host.inner_text() and 'Hcd 差→共' in host.inner_text()
-    assert '175000000' in host.inner_text() and 'P A' in host.inner_text()
+    assert '175 MHz' in host.inner_text() and 'P A' in host.inner_text()
     host.locator('summary').nth(1).click()
     audit(page, 'mixed', host.locator('summary').nth(1))
+    assert host.get_by_text('175 MHz', exact=True).get_attribute('title') == '175000000 Hz'
     assert 'Z (Ω) PN' in host.inner_text() and '互易差' in host.inner_text()
     assert page.locator('#si-peec-overlay').is_hidden()
     tab(page, 'conditions')
@@ -330,7 +331,9 @@ def check_record(page, run):
     page.locator('#si-return-legend').wait_for()
     for index in (1, 2):
         page.select_option('#si-peec-frequency', index=index)
-        assert str(int(frames[index]['frequency_Hz'])) in page.locator('#si-peec-frequency option:checked').inner_text()
+        option = page.locator('#si-peec-frequency option:checked')
+        assert ('115 MHz' if index == 1 else '175 MHz') in option.inner_text()
+        assert option.get_attribute('title') == str(int(frames[index]['frequency_Hz'])) + ' Hz'
         text = page.locator('.si-peec-results').inner_text()
         assert '实际截面净流' in text and '∠' in text and '实际面电流' in text
         assert '1 A 激励' in page.locator('#si-return-legend').inner_text()
@@ -421,7 +424,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     assert math.isclose(float(ladder.locator('[data-ladder-field="pF"]').input_value()), 330)
     assert math.isclose(float(ladder.locator('[data-ladder-field="esl_nH"]').input_value()), 2)
     note = ladder.locator('.si-fit-note')
-    assert '20000000 至 600000000 Hz · 59 点' in note.inner_text()
+    assert '20 MHz 至 600 MHz · 59 点' in note.inner_text()
     assert 'PWM 基频不能代表边沿频谱' in note.inner_text()
     part_expr = 'panel.getDraft().board.transient.receivers[0].ladder.at(-1)'
     previous = page.evaluate(part_expr)
@@ -440,7 +443,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     ladder.get_by_text('导入阻抗曲线并拟合').click()
     ladder.get_by_text('预览拟合').click()
     ladder.get_by_text('确认应用到此元件').click()
-    assert '10000000 至 550000000 Hz · 55 点' in note.inner_text()
+    assert '10 MHz 至 550 MHz · 55 点' in note.inner_text()
     applied_note = note.inner_text()
     page.fill('[data-setting="duration_ns"]', '1000')
     page.fill('[data-setting="step_ns"]', '1')
@@ -509,6 +512,8 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     assert pairs == list(zip(spectrum['frequency_kHz'], spectrum['amplitude_mV']))
     assert (spectrum['dominant_kHz'], spectrum['dominant_mV']) in pairs
     assert chart.locator('path').count() == 2
+    assert 'MHz' in view.locator('.si-spectrum-axis').inner_text()
+    assert '13.43 mV' in view.inner_text() and '86.02 mV' in view.inner_text()
     with page.expect_download() as pending:
         view.get_by_role('button', name='导出前后同频 CSV').click()
     lines = pending.value.path().read_text(encoding='utf-8-sig').splitlines()
@@ -784,7 +789,8 @@ def check_peec(page, screenshots, calls, baseline):
     assert len(calls) == count
     hz = preview['peec']['drives'][0]['frequencies'][1]['frequency_Hz']
     frequency_text = page.locator('#si-return-legend').inner_text().split(' · ')[1]
-    assert math.isclose(float(frequency_text.split()[0]), hz / 1000, rel_tol=1e-5)
+    number, unit = frequency_text.split()
+    assert math.isclose(float(number) * {'Hz': 1, 'kHz': 1e3, 'MHz': 1e6, 'GHz': 1e9}[unit], hz, rel_tol=1e-5)
     assert page.input_value('#si-layer') == page.input_value('#si-peec-layer')
     page.get_by_text('复转移阻抗 Zt（mΩ）', exact=True).click()
     assert page.locator('.si-peec-results details table').get_by_text('H_A', exact=True).is_visible()

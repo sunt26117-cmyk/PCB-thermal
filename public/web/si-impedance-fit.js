@@ -1,6 +1,5 @@
 import { node, button } from './signal-integrity-screen.js';
-
-const fmt = value => Number(value.toPrecision(5)).toString();
+import { reading as fmt, frequencyLabels } from './si-display.js';
 
 function plot(rows) {
   const x = rows.map(r => Math.log10(r[0]));
@@ -27,7 +26,12 @@ function plot(rows) {
     svg.append(path);
   });
   const ticks = node('div', null, 'si-spectrum-axis');
-  ticks.append(node('span', fmt(rows[0][0]) + ' Hz'), node('span', fmt(rows.at(-1)[0]) + ' Hz'));
+  const ends = [rows[0][0], rows.at(-1)[0]];
+  frequencyLabels(ends).forEach((text, i) => {
+    const tick = node('span', text);
+    tick.title = ends[i] + ' Hz';
+    ticks.append(tick);
+  });
   chart.append(axis, svg, ticks);
   return chart;
 }
@@ -89,13 +93,23 @@ export function fitEditor(part, request, apply) {
       const data = await request(cfg);
       if (token !== version) return;
       const rows = data.curve;
-      const values = Object.entries(data.params).map(([key, v]) =>
-        ({ohm:'Rp Ω', nH:'L nH', pF:'C pF', esr_ohm:'ESR Ω', esl_nH:'ESL nH', dcr_ohm:'DCR Ω'})[key] + ' ' + fmt(v));
+      const fields = { ohm: ['Rp', 'Ω'], nH: ['L', 'nH'], pF: ['C', 'pF'],
+        esr_ohm: ['ESR', 'Ω'], esl_nH: ['ESL', 'nH'], dcr_ohm: ['DCR', 'Ω'] };
+      const values = Object.entries(data.params).map(([key, v]) => {
+        const [label, unit] = fields[key];
+        return label + ' ' + fmt(v) + ' ' + unit;
+      });
       result.textContent = rows.length + ' 点 · 复阻抗相对 RMS ' + fmt(data.rms_pct) +
         '% · 最大 ' + fmt(data.max_pct) + '%';
       const table = node('details');
-      table.append(node('summary', '逐点 Hz / 原 R、X / 拟合 R、X（Ω）/ 误差 %'));
-      const pre = node('pre', rows.map(row => row.map(fmt).join('\t')).join('\n'));
+      table.append(node('summary', '逐点频率 / 原 R、X / 拟合 R、X（Ω）/ 误差 %'));
+      const labels = frequencyLabels(rows.map(row => row[0]));
+      const pre = node('pre');
+      rows.forEach(([hz, ...values], i) => {
+        const line = node('span', [labels[i], ...values.map(v => fmt(v))].join('\t') + '\n');
+        line.title = hz + ' Hz';
+        pre.append(line);
+      });
       pre.style.cssText = 'overflow:auto;max-height:180px';
       table.append(pre);
       result.append(node('p', values.join(' · ')), node('p', '|Z| 双对数图 · 蓝实线原始 / 橙虚线拟合'),

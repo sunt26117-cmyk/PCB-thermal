@@ -1,3 +1,4 @@
+import { measurement } from './si-display.js';
 import { GROUND_ROLES, boardHit, boardTransform, clamp, finite, formatValue, netBounds, portValue } from './signal-integrity-core.js';
 import { createBoardPainter } from './signal-integrity-canvas.js';
 import { createSignalDownloads } from './si-export.js';
@@ -571,8 +572,9 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     heatLegend.hidden = !view.returnGrid;
     if (view.returnGrid) {
       const { max, frequency, layer } = view.returnGrid;
-      heatLegend.textContent = 'L' + (layer + 1) + ' · ' + fmt(frequency / 1000, 'kHz', 6) +
-        ' · 1 A 激励下的回流面电流幅值 · 0 – ' + fmt(max, 'A/m', 6) + '（各层独立色标）';
+      heatLegend.title = frequency + ' Hz';
+      heatLegend.textContent = 'L' + (layer + 1) + ' · ' + measurement(frequency, 'Hz') +
+        ' · 1 A 激励下的回流面电流幅值 · 0 – ' + measurement(max, 'A/m') + '（各层独立色标）';
     }
     boardPainter({ ...state, ...view, preview: getBoard?.(), highlights: highlightCache });
   }

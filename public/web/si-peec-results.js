@@ -1,7 +1,5 @@
-import { formatValue } from './signal-integrity-core.js';
+import { frequencyLabels, measurement as format } from './si-display.js';
 import { node } from './signal-integrity-screen.js';
-
-const format = (value, unit = '') => Number.isFinite(value) ? formatValue(value, 6) + (unit && ' ' + unit) : '—';
 
 export function returnGrid(result, frequency, index) {
   if (result?.status !== 'estimated' || !Array.isArray(result.box_mm) || result.box_mm.length !== 4 ||
@@ -48,6 +46,7 @@ function table(host, headers, rows) {
   const scroll = node('div', null, 'si-grid-scroll');
   scroll.append(el);
   host.append(scroll);
+  return body;
 }
 
 function pairResults(host, data) {
@@ -64,13 +63,16 @@ function pairResults(host, data) {
     const mag = Math.hypot(re, im);
     return format(mag) + (mag < 1e-12 ? '\n∠ —' : '\n∠ ' + format(Math.atan2(im, re)*180/Math.PI) + '°');
   }
-  table(host, ['Hz', 'Hdd', 'Hdc 共→差', 'Hcd 差→共', 'Hcc'],
-    matrices.map(f => [String(f.frequency_Hz), ...f.h_mixed.flat().map(polar)]));
+  const labels = frequencyLabels(matrices.map(f => f.frequency_Hz));
+  const body = table(host, ['频率', 'Hdd', 'Hdc 共→差', 'Hcd 差→共', 'Hcc'],
+    matrices.map((f, i) => [labels[i], ...f.h_mixed.flat().map(polar)]));
   host.append(node('p', '幅值小于 1e−12 不显示相位。网格 ' + format(data.mesh_mm, 'mm') +
     ' · 端部闭合高度 ' + format(data.closure_mm, 'mm') + ' · 单位列解通过残差检查仍需细化网格复核。', 'si-help'));
-  for (const f of matrices) {
+  for (const [i, f] of matrices.entries()) {
+    body.rows[i].cells[0].title = f.frequency_Hz + ' Hz';
     const details = node('details', null, 'si-chain');
-    details.append(node('summary', f.frequency_Hz + ' Hz · 复矩阵与残差'));
+    details.append(node('summary', labels[i] + ' · 复矩阵与残差'));
+    details.firstChild.title = f.frequency_Hz + ' Hz';
     const rows = [];
     for (const [label, values, suffix] of [
       ['Z (Ω)', f.z_ohm, ['PP', 'PN', 'NP', 'NN']],
@@ -128,9 +130,10 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
       btn.onclick = click;
       scan.append(btn);
     }
+    const labels = frequencyLabels(drive.frequencies.map(f => f.frequency_Hz));
     for (const [i, frame] of drive.frequencies.entries()) {
       const hz = frame.frequency_Hz;
-      choice(hz ? format(hz / 1e6, 'MHz') : 'DC', frame === point, () => {
+      choice(hz ? labels[i] : '0 Hz · DC', frame === point, () => {
         freq.value = i;
         setPoint(false);
       });
@@ -211,6 +214,7 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
 
   function setPoint(focusLayer) {
     point = current?.drives?.[Number(source.value)]?.frequencies?.[Number(freq.value)];
+    freq.title = point ? point.frequency_Hz + ' Hz' : '';
     const layers = point?.layers ?? [];
     choices(layer, layers.map(row => [row.index, 'L' + (row.index + 1) + ' · ' + row.name + ' · ' + format(row.share_pct, '%')]));
     if (point) remembered.set(current.drives[Number(source.value)].source, point.frequency_Hz);
@@ -229,8 +233,9 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     const finite = current.drives[index].resolution_Hz;
     const previous = remembered.get(current.drives[index].source);
     const selected = Math.max(0, frequencies.findIndex(row => row.frequency_Hz === previous));
-    choices(freq, frequencies.map((row, i) => [i, finite ?
-      row.frequency_Hz + ' Hz · n=' + row.harmonic : format(row.frequency_Hz / 1000, 'kHz') + ' · H' + row.harmonic]), selected);
+    const labels = frequencyLabels(frequencies.map(row => row.frequency_Hz));
+    choices(freq, frequencies.map((row, i) => [i, labels[i] + (finite ? ' · n=' : ' · H') + row.harmonic]), selected);
+    frequencies.forEach((row, i) => { freq.options[i].title = row.frequency_Hz + ' Hz'; });
     setPoint(focusLayer);
   }
 

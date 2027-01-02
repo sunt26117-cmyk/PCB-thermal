@@ -1,4 +1,5 @@
-import { BASELINE_SERIES, WAVE_SERIES, finite, formatValue, nearestSample, zoomRange } from './signal-integrity-core.js';
+import { frequencyLabels, measurement as fmt } from './si-display.js';
+import { BASELINE_SERIES, WAVE_SERIES, finite, nearestSample, zoomRange } from './signal-integrity-core.js';
 import { graphFraction, paintWave } from './signal-integrity-canvas.js';
 import { multiWindow } from './signal-integrity-multi.js';
 import { button, node } from './signal-integrity-screen.js';
@@ -17,7 +18,6 @@ const TERM_LABELS = {
   cm_pF: '互容 Cm', cm_source_pF: '源侧互容 Cm', cm_input_pF: '接收侧互容 Cm',
   mutual_nH: '互感 M', transfer_mOhm: '回流转移电阻 Rt', drive_mOhm: '驱动端电阻',
 };
-const fmt = (value, unit, digits = 4) => finite(value) ? formatValue(value, digits) + ' ' + unit : '—';
 
 function pcbaClosureNote(message) {
   return message
@@ -32,12 +32,12 @@ export function boardPairTerms(pair, series) {
   const capacitive = series ? SERIES_CAP_TERMS : CAP_TERMS;
   const terms = [...capacitive, ...LOOP_TERMS].map(([key, label, unit]) => {
     const missing = !finite(pair[key]);
-    return { missing, text: label + ' ' + (missing ? '未取得' : fmt(pair[key], unit, 6)) };
+    return { missing, text: label + ' ' + (missing ? '未取得' : fmt(pair[key], unit)) };
   });
   const w = pair.harness_sensitivity;
   if (w) {
-    terms.push({ missing: !finite(w.direct_mutual_nH), text: '直连 M ' + fmt(w.direct_mutual_nH, 'nH', 6) },
-      { missing: !finite(w.delta_nH), text: '线束 ΔM ' + fmt(w.delta_nH, 'nH', 6) + (w.sign_change ? ' · 变号' : '') });
+    terms.push({ missing: !finite(w.direct_mutual_nH), text: '直连 M ' + fmt(w.direct_mutual_nH, 'nH') },
+      { missing: !finite(w.delta_nH), text: '线束 ΔM ' + fmt(w.delta_nH, 'nH') + (w.sign_change ? ' · 变号' : '') });
   }
   return terms;
 }
@@ -126,14 +126,17 @@ function spectrumPanel(s, index, partial, before, stale) {
   const compare = commonBins(s, before);
   const full = compare ? Math.max(before.dominant_mV, s.dominant_mV) : s.dominant_mV;
   // Keep quantities and units together when comparison lines wrap.
-  const quantity = (value, unit, digits) => fmt(value, unit, digits).replace(' ', '\u00a0');
-  const peak = '最强频点 ' + fmt(s.dominant_kHz, 'kHz', 6) + ' · ' + fmt(s.dominant_mV, 'mV', 6);
+  const labels = frequencyLabels(s.frequency_kHz.map(f => f * 1000));
+  const quantity = (value, unit) => fmt(value, unit).replace(' ', '\u00a0');
+  const strongest = data => labels[s.frequency_kHz.indexOf(data.dominant_kHz)] ?? fmt(data.dominant_kHz, 'kHz');
+  const peak = '最强频点 ' + strongest(s) + ' · ' + fmt(s.dominant_mV, 'mV');
   panel.append(node('summary', (partial ? '已知项 · ' : '') + (compare ? '滤波前后频谱 · 滤后' : '受扰端频谱') + ' · ' + peak));
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 500 100');
   svg.setAttribute('preserveAspectRatio', 'none');
   svg.setAttribute('role', 'img');
   svg.setAttribute('aria-label', '有限时窗单边幅度谱，' + peak);
+  panel.firstChild.title = s.dominant_kHz + ' kHz';
   const path = document.createElementNS(svg.namespaceURI, 'path');
   path.setAttribute('stroke', 'currentColor');
   path.setAttribute('vector-effect', 'non-scaling-stroke');
@@ -145,13 +148,16 @@ function spectrumPanel(s, index, partial, before, stale) {
     path.setAttribute('stroke', 'var(--si-after)');
     path.setAttribute('stroke-width', '2.5');
     svg.append(basePath);
-    panel.append(node('p', '橙色未滤波 · 最强频点 ' + fmt(before.dominant_kHz, 'kHz', 6) +
-      ' · ' + fmt(before.dominant_mV, 'mV', 6) + '。蓝色为滤后，峰值位置可不同。', 'si-help'));
+    panel.append(node('p', '橙色未滤波 · 最强频点 ' + strongest(before) +
+      ' · ' + fmt(before.dominant_mV, 'mV') + '。蓝色为滤后，峰值位置可不同。', 'si-help'));
+    panel.lastChild.title = before.dominant_kHz + ' kHz';
   }
+  const binTitle = document.createElementNS(svg.namespaceURI, 'title');
+  svg.prepend(binTitle);
   svg.append(path);
   const axis = node('div', null, 'si-help si-spectrum-axis');
   const cursor = node('p', null, 'si-help');
-  const help = '移入图中读取最近的频点。纵轴满幅 ' + fmt(full, 'mV', 6);
+  const help = '移入图中读取最近的频点。纵轴满幅 ' + fmt(full, 'mV');
   const focus = Math.min(s.bandwidth_kHz, Math.max(4 * Math.max(s.dominant_kHz, compare ? before.dominant_kHz : 0), 16 * s.resolution_kHz));
   const toggle = button('全频带', () => plot(end === focus ? s.bandwidth_kHz : focus));
   toggle.hidden = focus === s.bandwidth_kHz;
@@ -167,8 +173,12 @@ function spectrumPanel(s, index, partial, before, stale) {
       if (compare) base.push(stem + (95 * before.amplitude_mV[i] / full).toFixed(3));
     }
     if (compare) basePath.setAttribute('d', base.join(' '));
-    path.setAttribute('d', 'M1,2V98H499 ' + lines.join(' '));
-    axis.replaceChildren(...[0, .25, .5, .75, 1].map(t => node('span', fmt(max * t, 'kHz', 6))));
+    path.setAttribute('d', lines.join(' '));
+    axis.replaceChildren(...[0, .25, .5, .75, 1].map(t => {
+      const tick = node('span', fmt(max * t, 'kHz'));
+      tick.title = max * t + ' kHz';
+      return tick;
+    }));
     cursor.textContent = help;
   }
   svg.addEventListener('pointermove', event => {
@@ -176,16 +186,17 @@ function spectrumPanel(s, index, partial, before, stale) {
     const f = end * ((event.clientX - rect.left) / rect.width * 500 - 1) / 498;
     let i = nearestSample(s.frequency_kHz, f);
     if (i && s.frequency_kHz[i] > end) i--;
+    binTitle.textContent = s.frequency_kHz[i] + ' kHz';
     cursor.textContent = readBin(i);
   });
   svg.addEventListener('pointerleave', () => { cursor.textContent = help; });
   function readBin(i) {
     const a = s.amplitude_mV[i];
-    const label = quantity(s.frequency_kHz[i], 'kHz', 6) + ' · ';
-    if (!compare) return label + quantity(a, 'mV', 6);
+    const label = labels[i].replace(' ', '\u00a0') + ' · ';
+    if (!compare) return label + quantity(a, 'mV');
     const b = before.amplitude_mV[i];
-    return label + '未滤波 ' + quantity(b, 'mV', 6) + ' → 滤后 ' + quantity(a, 'mV', 6) +
-      ' · 差值 ' + quantity(a-b, 'mV', 6) + (b <= Math.max(1e-12, full*1e-9) ? ' · 基线过小，不计算比值' : '');
+    return label + '未滤波 ' + quantity(b, 'mV') + ' → 滤后 ' + quantity(a, 'mV') +
+      ' · 差值 ' + quantity(a-b, 'mV') + (b <= Math.max(1e-12, full*1e-9) ? ' · 基线过小，不计算比值' : '');
   }
   if (compare) {
     const indices = new Set([before, s].map(item => s.frequency_kHz.indexOf(item.dominant_kHz)));
@@ -193,11 +204,15 @@ function spectrumPanel(s, index, partial, before, stale) {
       const i = s.frequency_kHz.findIndex(f => Math.abs(f-target) <= 1e-9);
       if (i >= 0) indices.add(i);
     }
-    for (const i of indices) if (i >= 0) panel.append(node('p', readBin(i), 'si-help'));
+    for (const i of indices) if (i >= 0) {
+      const entry = node('p', readBin(i), 'si-help');
+      entry.title = s.frequency_kHz[i] + ' kHz';
+      panel.append(entry);
+    }
   }
   plot(focus);
   const reduced = s.frequency_kHz.length < s.bin_count ? '图和 CSV 按频段保留峰值。' : '';
-  panel.append(svg, axis, cursor, node('p', 'Hann 窗 · 频点间隔 ' + fmt(s.resolution_kHz, 'kHz', 6) +
+  panel.append(svg, axis, cursor, node('p', 'Hann 窗 · 频点间隔 ' + fmt(s.resolution_kHz, 'kHz') +
     ' · 单边峰值幅度。最强频点可能来自谐波或启动瞬态。' + reduced, 'si-help'));
   panel.append(toggle, button('导出频谱 CSV', () => {
     const data = s.frequency_kHz.map((f, i) => f + ',' + s.amplitude_mV[i]);
@@ -508,13 +523,15 @@ export function createBoardResults(root, { onLocate, onSelect }) {
       detail.append(grid);
     }
     const { grid, body: rows } = table(['施扰源', '频率', '贡献绝对峰值', '采样贡献']);
-    for (const source of row.contributions) {
+    const frequencies = frequencyLabels(row.contributions.map(s => s.frequency_kHz * 1000));
+    for (const [i, source] of row.contributions.entries()) {
       const tr = rows.insertRow();
       const sourceIndex = cfg.sources.findIndex(entry => entry.name === source.name);
       const link = sourceIndex < 0 ? source.name : button(source.name, () => onSelect?.(index, sourceIndex));
       if (sourceIndex >= 0) link.title = '在当前视图高亮该施扰网和受扰网';
       rowHeader(tr, link);
-      rowValues(tr, [fmt(source.frequency_kHz, 'kHz', 8), fmt(source.peak_abs_mV, 'mV'), fmt(source.sample_mV, 'mV')]);
+      rowValues(tr, [frequencies[i], fmt(source.peak_abs_mV, 'mV'), fmt(source.sample_mV, 'mV')]);
+      if (finite(source.frequency_kHz)) tr.cells[1].title = source.frequency_kHz + ' kHz';
     }
     if (row.contributions.length) detail.append(grid);
     if (!baseline) detail.append(node('p', '此通道没有同次未滤波基线。', 'si-help'));
@@ -576,7 +593,7 @@ export function createBoardResults(root, { onLocate, onSelect }) {
     if (cfg.reference_link) {
       const l = cfg.reference_link;
       reference.textContent += ' 单点跨接 ' + route(l.net + ' / ' + l.pad, l.other_net + ' / ' + l.other_pad) +
-        '，电阻 ' + fmt(l.resistance_mOhm, 'mΩ', 6) + '。';
+        '，电阻 ' + fmt(l.resistance_mOhm, 'mΩ') + '。';
     }
     makeMatrix();
     makeSummary();
