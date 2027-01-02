@@ -16,7 +16,7 @@ import { boardMask, thermalPoint } from './thermal-geometry.js';
 // Compare the submitted mesh inputs, not the result raster or a revision number.
 // Keep unknown settings in the key. Only operating conditions and display preferences
 // are excluded. Adaptive meshing may respond to a different load on the next run.
-function meshInputKey(project, legacy = false) {
+export function meshInputKey(project, legacy = false) {
   try {
     const input = {...project};
     // Cache eligibility is independent of the identity of the rendered mesh.

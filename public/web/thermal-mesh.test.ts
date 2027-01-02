@@ -4,7 +4,36 @@ import { createHash } from 'node:crypto';
 import { calculationReport } from './result-export.js';
 import { StateStore } from './state.js';
 import { drawHybridMesh } from './hybrid-patch.js';
-import { createMeshReview, curvedMeshTriangles, decodeThermalMesh, drawThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
+import { cancelledMixedReview, matchesCancelledReview, createMeshReview, curvedMeshTriangles, decodeThermalMesh, drawThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
+
+test('only a completed matching pure thermal mesh survives explicit stop, never a result or cache', () => {
+  const state = new StateStore().state;
+  const raw = {encoding:'mixed_xy',pitch:1,count:1,geometry:{xy:[[0,0],[0,1],[1,0]],tri:[[0,1,2]],quad:[]}};
+  const v = {jobId:'a',id:'final',payload:{mesh:'mixed',overlay:raw,nodes:3}};
+  const wp = {reviewAction:'thermal',userStopped:true,cancelAccepted:true,reviewKey:'board',jobId:'a',
+    reviewSource:state.result,reviewProject:state.project,revision:state.projectRevision,
+    liveOverlay:raw, meshVersion:v, showMesh:true};
+  const saved = cancelledMixedReview(wp,state,'board');
+  assert.equal(saved.raw,raw);
+  assert.ok(saved.visible && saved.active && saved.label.includes('仅供网格检查'));
+  assert.ok(matchesCancelledReview(saved,state));
+  assert.equal(cancelledMixedReview(wp,state,'other'),null);
+  for (const change of [{project:{...state.project}},{result:{...state.result}},
+                         {projectRevision:state.projectRevision+1}]) {
+    assert.ok(!matchesCancelledReview(saved,{...state,...change}));
+    assert.equal(cancelledMixedReview(wp,{...state,...change},'board'),null);
+  }
+  for (const change of [{jobId:'b'},{solvedMixed:true},{userStopped:false},{cancelAccepted:false},
+                         {reviewAction:'coupled'},{reviewAction:'dc'},{liveOverlay:null},{liveOverlay:{...raw}}])
+    assert.equal(cancelledMixedReview({...wp,...change},state,'board'),null);
+  for (const change of [{reading:true},{expired:true},{error:'timeout'},{payload:null},{jobId:'late'},
+                         {payload:{...v.payload,physics:'dc'}},{payload:{...v.payload,mesh:'fallback'}}])
+    assert.equal(cancelledMixedReview({...wp,meshVersion:{...v,...change}},state,'board'),null);
+  for (const invalid of [{...raw,count:1000001},{...raw,geometry:{...raw.geometry,tri:[[1,2,3]]}},
+                         {...raw,geometry:{...raw.geometry,xy:[[0,0],[-1,1],[1,0]]}}])
+    assert.equal(cancelledMixedReview({...wp,liveOverlay:invalid,
+      meshVersion:{...v,payload:{...v.payload,overlay:invalid}}},state,'board'),null);
+});
 
 function overlay(cells: number[][], pitch = [.5, .25]) {
   const bytes = Buffer.alloc(cells.length * 6);

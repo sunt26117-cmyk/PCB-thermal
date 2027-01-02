@@ -421,6 +421,28 @@ export function decodeThermalMesh(overlay, w, h) {
   return mesh;
 }
 
+// An explicit user stop may preserve the current board's fully received mixed
+// overlay. Never retain a running job, solver arrays, or a second mesh copy.
+export function cancelledMixedReview(wp, st, currentKey) {
+  const v = wp.meshVersion, raw = wp.liveOverlay;
+  if (wp.reviewAction !== 'thermal' || !wp.userStopped || !wp.cancelAccepted ||
+      wp.solvedMixed || wp.reviewSource !== st.result || wp.reviewProject !== st.project ||
+      wp.revision !== st.projectRevision || !currentKey || wp.reviewKey !== currentKey ||
+      !v?.id || !wp.jobId || v.jobId !== wp.jobId || v.reading || v.expired || v.error ||
+      v.payload?.mesh !== 'mixed' || v.payload.physics || raw?.encoding !== 'mixed_xy' ||
+      v.payload.overlay !== raw || raw.geometry?.layer || !Number.isInteger(v.payload.nodes) ||
+      v.payload.nodes <= 0 || !decodeThermalMesh(raw, st.board?.w ?? st.project.w, st.board?.h ?? st.project.h))
+    return null;
+  return { raw, project:st.project, revision:st.projectRevision, source:st.result,
+    jobId:v.jobId, meshId:v.id, active:true, visible:!!wp.showMesh, historyVisible:!!wp.priorMeshVisible,
+    label:'本次已建网 · 仿真已取消，仅供网格检查' };
+}
+
+export function matchesCancelledReview(saved, st) {
+  return !!saved && saved.project === st.project && saved.revision === st.projectRevision &&
+    saved.source === st.result && !st.project.electrical?.enabled;
+}
+
 // A solve can publish a replacement mesh. Reads are one-shot, and a delayed
 // reply from an earlier version must never enable or dismiss the new prompt.
 export function createMeshReview(jobId, bridge, valid, changed) {
@@ -439,7 +461,7 @@ export function createMeshReview(jobId, bridge, valid, changed) {
     }
     if (seen.has(id)) return;
     seen.add(id);
-    const version = latest = { id, paused: progress.mesh_paused === true,
+    const version = latest = { jobId, id, paused: progress.mesh_paused === true,
       reading: progress.mesh_ready === true, payload: null, resuming: false, error: '' };
     changed(version);
     if (!version.reading) return;

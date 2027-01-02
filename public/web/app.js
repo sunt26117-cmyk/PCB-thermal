@@ -4,12 +4,12 @@
 import { drawViaHistory, filterVias, importedViaSummary, parseViaHistoryIndices, pickViaChartStep, platedSlotTable, sectionHTML,
   viaHistory, viaHistoryMoment, viaPeaks } from './via-inspector.js';
 import { editPadGroup, validatePackagePaths } from './source-pads.js';
-import { StateStore } from './state.js';
+import { meshInputKey, StateStore } from './state.js';
 import { bindDeviceGeometryEditor, powerModelLabel } from './device-geometry.js';
 import { boardThumbnail, createProjectLibrary } from './project-library.js';
 import { createProjectLibraryUI } from './project-library-ui.js';
 import { confirmAction, setupDialogs, selectPowerTab, renderCauerDiagram } from './modal.js';
-import { createMeshReview, decodeThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
+import { cancelledMixedReview, matchesCancelledReview, createMeshReview, decodeThermalMesh, mixedOverlayTooLarge, preparedMeshOverlay, selectThermalMesh } from './thermal-mesh.js';
 import './electrical-panel.js';
 import { adaptiveFallbackLabel, adaptiveResultSolver, adaptiveSolverLabel, autoTimeStepLabel,
   completedSolverReport, directBudgetLabel, mixedRoute, picardStepLabel, progressCgLabel,
@@ -179,6 +179,7 @@ let syncAutomaticHybrid;
 let playTimer = 0;
 let solverRecommendation = null;
 let meshPreview = null;
+let stoppedMesh = null; // Local to this view. Never serialize or use as a solve input.
 // Explicit one-run consent for writing local input and board data.
 let stageArchiveOption;
 let solverProbePending = false;
@@ -1030,6 +1031,11 @@ function showToast(msg, ms = 3200) {
 
 function setBusy(busy, label = '', jobId = '', revision = null) {
   store.state.busy = busy;
+  if (busy && stoppedMesh) {
+    stoppedMesh = null;
+    syncThermalMesh(store.state);
+    renderAllViews();
+  }
   syncAutomaticHybrid?.();
   $('workProgress').hidden = !busy;
   if (busy) {
@@ -1241,11 +1247,34 @@ function setupHybridPatch() {
     document.querySelector('.tab-btn[data-rtab="log"]').click();
     $('thermalReuseLog')?.scrollIntoView({ block: 'nearest' });
   };
+  const inspect = $('btnCancelledMesh');
+  inspect.onclick = () => {
+    if (!matchesCancelledReview(stoppedMesh, store.state)) return;
+    if (stoppedMesh.active) store.state.showThermalMesh = stoppedMesh.historyVisible;
+    else stoppedMesh.historyVisible = !!store.state.showThermalMesh;
+    stoppedMesh.active = !stoppedMesh.active;
+    syncThermalMesh(store.state);
+    syncAutomaticHybrid();
+    renderAllViews();
+  };
   const syncHybridViewer = initAutomaticHybrid({ banner, summary, button, state: store.state });
   syncAutomaticHybrid = () => {
     syncHybridViewer();
     const { busy, result, electricalRuntime } = store.state;
     const standalone = electricalRuntime.data && ['dc', 'ampacity'].includes(electricalRuntime.action);
+    const canInspect = !busy && store.state.view.viewportTab === '2d' && matchesCancelledReview(stoppedMesh, store.state);
+    inspect.hidden = !canInspect;
+    if (canInspect) {
+      const active = stoppedMesh.active;
+      setTextIfChanged(inspect, active ? (result.data ? '查看上次结果' : '退出检查') : '复查已取消网格');
+      if (active) {
+        banner.hidden = false;
+        reuseButton.hidden = button.hidden = true;
+        setTextIfChanged($('solvedMeshLabel'), stoppedMesh.label);
+        setTextIfChanged(summary, result.data ? '下方读数为上次结果' : '');
+        return;
+      }
+    }
     const reuse = !busy && !standalone && thermalReuseReport(result.data);
     reuseButton.hidden = !reuse;
     if (reuse) {
@@ -1255,19 +1284,19 @@ function setupHybridPatch() {
     if (!busy && !standalone && result.stale) {
       const previous = selectThermalMesh(store.state,null);
       const retained = previous.historical && previous.raw;
-      banner.hidden = !retained;
+      banner.hidden = !retained && !canInspect;
       button.hidden = true;
       setTextIfChanged(summary, '');
-      setTextIfChanged($('solvedMeshLabel'), retained ? previous.label : '求解网格');
+      setTextIfChanged($('solvedMeshLabel'), retained ? previous.label : canInspect ? '上次结果 · 已过期' : '求解网格');
       return;
     }
     const mesh = !busy && !standalone && !result.stale && result.data ? solvedMesh(result.data) : null;
     const layer = mesh?.meshSource === 'independent' ? selectThermalMesh(store.state,null) : null;
     const label = layer ? (layer.raw ? `${layer.label} · CPU ${result.data.independent_thermal.backend.join('/')} · 云图逐层插值` : layer.reason) : mesh?.meshLabel;
-    setTextIfChanged($('solvedMeshLabel'), mesh ? `实际热网格 · ${label}`
+    setTextIfChanged($('solvedMeshLabel'), mesh ? `${canInspect ? '上次结果 · ' : ''}实际热网格 · ${label}`
       : standalone && electricalRuntime.action === 'dc' ? '冷态直流 · 实际电网格' : '求解网格');
     setTextIfChanged(button, mesh?.meshFallback ? '查看局部混合网格' : '查看混合网格');
-    if (mesh) banner.hidden = false;
+    if (mesh || canInspect) banner.hidden = false;
   };
   store.subscribe(syncAutomaticHybrid);
   syncAutomaticHybrid();
@@ -2253,6 +2282,7 @@ async function runSimulation() {
     if (!isCancel) {
       playSolveSound('error');
     }
+    if (isCancel && workProgress?.jobId === jobId) workProgress.cancelAccepted = true;
     if (!isCancel) $('workOutcome').textContent = `本次仿真失败 · ${msg}`;
     resetThermalScope(p);
     showToast(isCancel ? '仿真已停止，工程输入已保留。' : `仿真失败 · ${msg}`, 6000);
@@ -2759,6 +2789,10 @@ function cancelChangedMesh(wp) {
 function startMeshReview(wp, project, electrical) {
   const st = store.state;
   wp.reviewAction = electrical?.action ?? 'thermal';
+  if (wp.reviewAction === 'thermal') {
+    wp.reviewProject = project;
+    wp.reviewKey = meshInputKey(project);
+  }
   wp.reviewSource = ['dc','ampacity'].includes(wp.reviewAction) ? st.electricalRuntime : st.result;
   wp.priorMeshVisible = st.showThermalMesh && !!st.thermalMeshOverlay;
   const request = JSON.stringify(electrical);
@@ -2837,8 +2871,15 @@ function endMeshReview(wp) {
   document.querySelector('.right-stage').classList.remove('mesh-inspection');
   $('meshReviewInfo').hidden = true;
   $('continueThermalSolve').hidden = true;
+  if (wp.userStopped && wp.reviewKey)
+    stoppedMesh = cancelledMixedReview(wp, st, meshInputKey(st.project));
   syncElectricalForm();
   syncThermalMesh(st);
+  if (stoppedMesh) {
+    syncAutomaticHybrid();
+    renderAllViews();
+    return;
+  }
   // Very short DC jobs may finish before the first desktop status poll.
   // Use only the matching accepted result. Never redisplay a rejected mesh.
   if (wp.solvedMixed && !wp.cancelled && wp.revision === st.projectRevision
@@ -2855,6 +2896,12 @@ function endMeshReview(wp) {
 
 function syncThermalMesh(st) {
   const live = workProgress?.meshReview ? workProgress : null;
+  if (stoppedMesh && !matchesCancelledReview(stoppedMesh,st)) stoppedMesh = null;
+  const inspection = stoppedMesh?.active && st.view.viewportTab === '2d' ? stoppedMesh : null;
+  const switching = !!inspection !== !!st.cancelledMeshActive;
+  st.cancelledMeshActive = !!inspection;
+  st.meshInspecting = !!live || !!inspection;
+  if (switching) $('hoverBadge2D').textContent = inspection ? inspection.label : '就绪';
   const key = solverProbeInputKey();
   if (meshPreview && (meshPreview.project !== st.project || meshPreview.key !== key)) meshPreview = null;
   const preview = meshPreview?.probe ?? (solverRecommendation?.project === st.project && solverRecommendation.key === key
@@ -2864,13 +2911,14 @@ function syncThermalMesh(st) {
     label: '本次求解',
     reason: live.cancelled ? '本次求解已取消。' : live.meshVersion?.payload?.reason ||
       (live.meshVersion && !live.meshVersion.reading ? '本次网格预览不可用。' : '正在生成本次求解网格，请稍候。'),
-  } : selectThermalMesh(st, preview);
+  } : inspection || selectThermalMesh(st, preview);
   const mesh = raw && decodeThermalMesh(raw, st.board?.w ?? st.project.w, st.board?.h ?? st.project.h) ? raw : null;
   const toggle = $('chkThermalMesh');
-  const changed = st.thermalMeshOverlay !== mesh;
+  const changed = switching || st.thermalMeshOverlay !== mesh;
   st.thermalMeshOverlay = mesh;
   if (!mesh) st.showThermalMesh = false;
   else if (live && changed) st.showThermalMesh = live.showMesh;
+  else if (inspection) st.showThermalMesh = inspection.visible;
   // An unavailable overlay still needs a clickable, keyboard-accessible explanation.
   toggle.disabled = false;
   toggle.checked = st.showThermalMesh;
@@ -4697,10 +4745,11 @@ function renderAllViews(options) {
   const standalone = standaloneElectricalView(st);
   const geometry = thermalGeometry(st);
   const mismatch = Boolean(res.fieldData && !geometry);
-  const noField = (standalone || mismatch) && !hasJ && !hasDrop;
+  const noField = st.cancelledMeshActive || (standalone || mismatch) && !hasJ && !hasDrop;
   $('chkShowHeat2D').disabled = noField;
   $('chkShowHeat2D').checked = !noField && st.view.showThermalOverlay;
-  $('chkShowHeat2D').parentElement.title = mismatch && !standalone ? '板几何已变化，请重新仿真后查看温度场'
+  $('chkShowHeat2D').parentElement.title = st.cancelledMeshActive ? '请先退出网格检查，再查看温度场。'
+    : mismatch && !standalone ? '板几何已变化，请重新仿真后查看温度场'
     : noField ? '本次没有主图云图。试算温度可在「查看混合网格」中核对。' : '';
   if (overlaySel) {
     overlaySel.disabled = noField;
@@ -4834,7 +4883,7 @@ function renderKpiStrip() {
     const current = reportableAmpacity(amp)
       ? ` · ${amp.fixed_ratio ? '首路 ' : ''}${amp.allowable_A.toFixed(2)} A` : '';
     const label = rt.action === 'dc' ? '冷态直流' : `载流反推${current}`;
-    $('kpiStatus').textContent = standalone ? label + (rt.stale ? ' · 已过期' : '') : '待仿真';
+    $('kpiStatus').textContent = standalone ? label + (rt.stale ? ' · 已过期' : '') : stoppedMesh ? '已取消 · 无结果' : '待仿真';
     $('kpiStatus').className = '';
     if (dotEl) dotEl.className = 'kpi-status-dot';
     if (boardDeltaEl) boardDeltaEl.hidden = true;
@@ -4934,7 +4983,7 @@ function renderKpiStrip() {
   const staleSuffix = res.stale ? ' · 已过期' : '';
   const constraint = verdict.overDrop && verdict.verdict === 'exceeded'
     ? (verdict.marginK < 0 ? '温度和压降' : '压降') : '';
-  $('kpiStatus').textContent = `${transient ? '全程' : ''}${constraint}${verdict.label}${iterSuffix}${refineSuffix}${staleSuffix}`;
+  $('kpiStatus').textContent = `${stoppedMesh ? '上次结果 · ' : ''}${transient ? '全程' : ''}${constraint}${verdict.label}${iterSuffix}${refineSuffix}${staleSuffix}`;
   $('kpiStatus').className = vCls;
   if (dotEl) dotEl.className = `kpi-status-dot ${vCls}`;
   $('kpiStatus').title = `限值 ${tLimit}°C · ${meshNote} · ${stopTxt}${momentTjC === null ? ' · 无结温结论（未配器件封装热模型）' : ''}`;
@@ -8343,6 +8392,7 @@ function bindEvents() {
       return;
     }
     store.state.showThermalMesh = event.target.checked = requested;
+    if (store.state.cancelledMeshActive) stoppedMesh.visible = requested;
     if (workProgress?.meshReview) {
       workProgress.meshToggled = true;
       workProgress.showMesh = requested;
@@ -8822,6 +8872,7 @@ function init() {
       editor2d.render(store.state);
     },
     onHover: (info) => {
+      if (store.state.meshInspecting) return;
       if (store.state.view.lastPick && store.state.view.tool2d === 'inspect') return;
       const resTag = temperatureSampleTag(info);
       const elParts = [];
@@ -8938,7 +8989,7 @@ function init() {
   bindEvents();
   syncThermalMesh(store.state);
   document.addEventListener('keydown', event => {
-    if (!store.state.meshInspecting) return;
+    if (!workProgress?.meshReview) return;
     // Inert controls still respond to programmatic .click() from editor shortcuts.
     if (event.key.toLowerCase() !== 'f' || event.ctrlKey || event.metaKey) event.stopImmediatePropagation();
   }, { capture: true });
@@ -8955,14 +9006,14 @@ function init() {
   }
   if ($('btnSpStop')) {
     $('btnSpStop').onclick = () => {
-      if (workProgress) workProgress.cancelled = true;
+      if (workProgress) workProgress.userStopped = workProgress.cancelled = true;
       window.restartThermalEngine?.();
     };
   }
   const cancelBtn = $('cancelWork');
   if (cancelBtn) {
     cancelBtn.addEventListener('click', () => {
-      if (workProgress) workProgress.cancelled = true;
+      if (workProgress) workProgress.userStopped = workProgress.cancelled = true;
     }, { capture: true });
   }
   primeDesktopMemoryOnce();
@@ -9017,7 +9068,12 @@ function init() {
     }
     if (channel === 'board' || (channel === 'result-cleared' && !state.board)) syncViaDiameters(state);
     if (workProgress?.meshReview && workProgress.revision !== state.projectRevision) cancelChangedMesh(workProgress);
-    if (syncThermalMesh(state)) editor2d.render(state);
+    const inspectingStopped = state.cancelledMeshActive;
+    const hadStoppedMesh = !!stoppedMesh;
+    if (syncThermalMesh(state) || hadStoppedMesh !== !!stoppedMesh) {
+      if (inspectingStopped !== state.cancelledMeshActive || hadStoppedMesh !== !!stoppedMesh) renderAllViews();
+      else editor2d.render(state);
+    }
     const regionButton = $('btnElRegionPick');
     const picking = state.view.tool2d === 'el_region';
     if (picking && (!state.project.electrical?.enabled || state.project.electrical.thermal_mode !== 'region')) {
