@@ -1,0 +1,115 @@
+import { node, button } from './signal-integrity-screen.js';
+
+const fmt = value => Number(value.toPrecision(5)).toString();
+
+function plot(rows) {
+  const canvas = node('canvas');
+  canvas.width = 660;
+  canvas.height = 260;
+  canvas.style.width = '100%';
+  const ctx = canvas.getContext('2d');
+  const x = rows.map(r => Math.log10(r[0]));
+  const curves = [1, 3].map(i => rows.map(r => Math.log10(Math.max(1e-30, Math.hypot(r[i], r[i+1])))));
+  const low = Math.min(...curves.flat()), high = Math.max(...curves.flat());
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, 660, 260);
+  ctx.font = '18px sans-serif';
+  ctx.fillStyle = '#334155';
+  ctx.fillText(fmt(10**high) + ' Ω', 8, 22);
+  ctx.fillText(fmt(10**low) + ' Ω', 8, 220);
+  ctx.fillText(fmt(rows[0][0]) + ' Hz', 90, 248);
+  ctx.textAlign = 'right';
+  ctx.fillText(fmt(rows.at(-1)[0]) + ' Hz', 648, 248);
+  curves.forEach((ys, i) => {
+    ctx.strokeStyle = i ? '#c2410c' : '#0369a1';
+    ctx.lineWidth = i ? 3 : 5;
+    ctx.setLineDash(i ? [10, 6] : []);
+    ctx.beginPath();
+    ys.forEach((v, j) => ctx.lineTo(110 + 530*(x[j]-x[0])/(x.at(-1)-x[0]),
+      210 - 175*(v-low)/(high-low || 1)));
+    ctx.stroke();
+  });
+  return canvas;
+}
+
+export function fitEditor(part, request, apply) {
+  const box = node('details');
+  const file = node('input');
+  file.type = 'file';
+  file.accept = '.txt,.csv';
+  file.style.maxWidth = '100%';
+  const fields = node('div', null, 'si-fields');
+  const controls = {};
+  function field(key, title, value = '') {
+    const label = node('label', null, 'si-field');
+    const input = node('input');
+    input.type = 'number';
+    input.step = 'any';
+    input.value = value;
+    controls[key] = input;
+    label.append(node('span', title), input);
+    fields.append(label);
+  }
+  field('start_Hz', '起频 Hz（空为首点）');
+  field('stop_Hz', '止频 Hz（空为末点）');
+  if (part.kind !== 'C') field('dcr_ohm', '固定 DCR Ω（请核实）', part.dcr_ohm);
+  field('rms_pct', 'RMS 上限 %', 5);
+  field('max_pct', '最大误差上限 %', 10);
+  const result = node('div', null, 'si-help');
+  let version = 0;
+  function clear() {
+    version++;
+    result.replaceChildren();
+  }
+  box.invalidate = key => {
+    clear();
+    if (key === 'dcr_ohm') controls[key].value = part[key];
+  };
+  box.oninput = clear;
+  file.onchange = clear;
+  const cancel = button('取消', () => {
+    clear();
+    box.open = false;
+  });
+  const run = button('预览拟合', async () => {
+    clear();
+    const token = version;
+    try {
+      const source = file.files[0];
+      if (!source || source.size > 512000) throw Error('请选择 512 KB 以内的 UTF-8 TXT / CSV');
+      const cfg = { action: 'impedance_fit', kind: part.kind };
+      for (const [key, input] of Object.entries(controls)) {
+        if (!input.validity.badInput && !input.value && key.endsWith('_Hz')) continue;
+        if (!Number.isFinite(input.valueAsNumber)) throw Error('请检查频段、固定参数与误差上限');
+        cfg[key] = input.valueAsNumber;
+      }
+      result.textContent = '拟合中…';
+      cfg.text = await source.text();
+      if (token !== version) return;
+      const data = await request(cfg);
+      if (token !== version) return;
+      const rows = data.curve;
+      const values = Object.entries(data.params).map(([key, v]) =>
+        ({ohm:'Rp Ω', nH:'L nH', pF:'C pF', esr_ohm:'ESR Ω', esl_nH:'ESL nH', dcr_ohm:'DCR Ω'})[key] + ' ' + fmt(v));
+      result.textContent = rows.length + ' 点 · 复阻抗相对 RMS ' + fmt(data.rms_pct) +
+        '% · 最大 ' + fmt(data.max_pct) + '%';
+      const table = node('details');
+      table.append(node('summary', '逐点 Hz / 原 R、X / 拟合 R、X（Ω）/ 误差 %'));
+      const pre = node('pre', rows.map(row => row.map(fmt).join('\t')).join('\n'));
+      pre.style.cssText = 'overflow:auto;max-height:180px';
+      table.append(pre);
+      result.append(node('p', values.join(' · ')), node('p', '|Z| 双对数图 · 蓝实线原始 / 橙虚线拟合'),
+        plot(rows), table, node('p', data.reason || '达到选区数值门槛，不能保证物理精度或带外响应。'));
+      if (data.applicable) result.append(button('确认应用到此元件', () => {
+        if (token === version && box.isConnected) apply(data.params);
+      }));
+    } catch (error) {
+      if (token === version) result.textContent = error.message;
+    }
+  });
+  box.append(node('summary', '导入阻抗曲线并拟合'),
+    node('p', 'UTF-8 表头示例 Frequency(MHz),R(Ω),X(Ω) 或 Hz,|Z|(Ω),Phase(°)。支持 Hz/kHz/MHz/GHz，至少 6 个递增点。仅幅值不足。', 'si-help'),
+    file, fields, node('p', '按文件测量偏置和温度固定，小信号模型不外推工况。仅更新接收端等效参数，不改变板图连接。', 'si-help'),
+    run, cancel, result);
+  return box;
+}

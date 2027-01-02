@@ -1,6 +1,7 @@
 // Ordered, virtual components between the selected board outlet and Cin.
 // Numeric fields only. Never accept user-provided SPICE statements.
 import { node, button } from './signal-integrity-screen.js';
+import { fitEditor } from './si-impedance-fit.js';
 
 const types = {
   R: ['电阻', 'series', 'ohm'],
@@ -59,7 +60,7 @@ export function describeElement(part) {
   return (part.connection === 'series' ? '串联' : '并联') + name + ' · ' + values.join(' / ');
 }
 
-export function ladderEditor(row, change) {
+export function ladderEditor(row, change, fitRequest) {
   const box = node('details', null, 'si-ladder');
   const parts = row.ladder ?? [];
   const update = () => { row.ladder = parts; change(); };
@@ -100,6 +101,11 @@ export function ladderEditor(row, change) {
     }
     header.append(button('移除', () => { parts.splice(index, 1); update(); }));
     const fields = node('div', null, 'si-fields');
+    const fit = fitRequest && ['L', 'C', 'FB'].includes(kind) && fitEditor(part, fitRequest, params => {
+      const [checked] = readLadder([{ ...part, ...params }]);
+      Object.assign(part, checked);
+      update();
+    });
     for (const key of types[kind].slice(2)) {
       const [name, unit, , min, max] = spec(kind, key);
       const item = node('label', null, 'si-field');
@@ -113,6 +119,7 @@ export function ladderEditor(row, change) {
       input.dataset.ladderField = key;
       input.oninput = () => {
         part[key] = input.value;
+        fit?.invalidate?.(key);
         box.querySelector('.si-ladder-flow').children[index + 1].title = describeElement(part);
         change(false);
       };
@@ -120,6 +127,7 @@ export function ladderEditor(row, change) {
       fields.append(item);
     }
     group.append(header, fields);
+    if (fit) group.append(fit);
     if (kind === 'FB') group.append(node('p', '磁珠按直流电阻串联并联 RL 支路估算，参数需按阻抗曲线拟合。', 'si-help'));
     if (kind === 'TVS') group.append(node('p', '阴极接信号，阳极接参考。仅估算钳位，不能判断器件浪涌耐量。', 'si-help'));
     box.append(group);

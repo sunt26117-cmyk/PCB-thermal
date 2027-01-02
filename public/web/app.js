@@ -1244,8 +1244,8 @@ function setupSignalIntegrity() {
     if (store.state.busy || job) throw Error('请等当前任务结束后再运行信号耦合');
     if (!window.__NATIVE_DESKTOP__) throw Error('信号耦合需要 Windows 桌面版');
     const revision = store.state.projectRevision;
-    const payload = { ...artworkPayload(store.state.project), signal_integrity: cfg };
-    const labels = { board_pick: '核对所选网络与焊盘', board_transient: '从板图提取并计算串扰',
+    const payload = { ...(cfg.action === 'impedance_fit' ? {} : artworkPayload(store.state.project)), signal_integrity: cfg };
+    const labels = { impedance_fit: '拟合接收端阻抗', board_pick: '核对所选网络与焊盘', board_transient: '从板图提取并计算串扰',
       inspect: '识别铜网', pair: '分析铜网间距', ground: '计算共地电压',
       board_caps: '提取全板互容', loop: '估算闭合回路互感',
       screen: '筛查板上干扰路径', returns: '计算多端共地压降', field: '估算局部电场耦合' };

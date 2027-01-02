@@ -46,7 +46,7 @@ function check(text) {
   return { el, item };
 }
 
-export function createBoardTransient({ pane, map, getProject, run, edit, redraw, locate, navigate, switchLayer, getLayer }) {
+export function createBoardTransient({ fitRequest, pane, map, getProject, run, edit, redraw, locate, navigate, switchLayer, getLayer }) {
   const form = node('form', null, 'si-board-options si-tr-setup');
   form.noValidate = true;
   const fields = node('fieldset', null, 'si-tr-fields');
@@ -705,7 +705,7 @@ export function createBoardTransient({ pane, map, getProject, run, edit, redraw,
       inputs.append(ladderEditor(row, (rebuild = true) => {
         invalidate();
         if (rebuild) render();
-      }));
+      }, fitRequest));
     }
     return block('si-panel si-tr-' + role, head, tabs, ports, inputs);
   }

@@ -355,6 +355,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
 
   const map = find('.si-board-panel');
   const transient = createBoardTransient({
+    fitRequest: request,
     pane: id('view-transient'), map, getProject, redraw: drawBoard, switchLayer, getLayer: () => state.layer,
     navigate: tab => tab === 'board' ? matrixMode(null) : setTab(tab),
     edit() {

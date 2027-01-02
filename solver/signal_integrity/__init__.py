@@ -111,6 +111,9 @@ def run(d):
     if not isinstance(cfg, dict):
         raise ValueError("信号耦合参数格式无效")
     action = cfg.get("action")
+    if action == "impedance_fit":
+        from .impedance_fit import fit
+        return fit(cfg)
     if action == "waveform":
         from .waveform import solve_waveform
         return solve_waveform(cfg)
