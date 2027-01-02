@@ -34,6 +34,46 @@ def optional():
     print('PASS legacy default and missing or incompatible optional solver')
 
 
+def topology_retry():
+    calls = []
+    def attempt(p, d, board, settings, opts, count, pitch, sub):
+        calls.append((pitch, sub))
+        if len(calls) < 4:
+            raise peec_model._MeshResolutionError('unresolved physical contact')
+        return (None, None, None, None, None, {'mesh_mm': pitch, 'geometry_subsamples': sub})
+    with patch.object(peec_model, '_build_once', side_effect=attempt):
+        result = peec_model.build(None, None, None, None, {'mesh_mm': .6}, 7)[-1]
+    assert calls == [(.6, 5), (.6, 7), (.45, 5), (.45, 7)], calls
+    assert result['requested_mesh_mm'] == .6 and result['mesh_mm'] == .45
+    assert result['geometry_subsamples'] == 7 and len(result['mesh_retries']) == 3
+    for message in ('memory limit', 'unsupported via geometry'):
+        with patch.object(peec_model, '_build_once', side_effect=ValueError(message)) as trial:
+            try:
+                peec_model.build(None, None, None, None, {'mesh_mm': .6}, 7)
+            except ValueError as exc:
+                assert str(exc) == message
+            else:
+                raise AssertionError('Non-topology rejection was overridden')
+            assert trial.call_count == 1
+    with patch.object(peec_model, '_build_once', side_effect=[peec_model._MeshResolutionError('contact'), ValueError('memory limit')]) as trial:
+        try:
+            peec_model.build(None, None, None, None, {'mesh_mm': .6}, 7)
+        except ValueError as exc:
+            assert 'contact' in str(exc) and 'memory limit' in str(exc)
+        else:
+            raise AssertionError('Safety budget was overridden')
+        assert trial.call_count == 2
+    with patch.object(peec_model, '_build_once', side_effect=peec_model._MeshResolutionError('contact')) as trial:
+        try:
+            peec_model.build(None, None, None, None, {'mesh_mm': .6, 'mode': 'pair'}, 7)
+        except peec_model._MeshResolutionError:
+            pass
+        else:
+            raise AssertionError('Fixed-grid mixed-mode rejection was overridden')
+        assert trial.call_count == 1
+    print('PASS bounded topology retry, diagnostic, and budget/unsupported refusal')
+
+
 def spectral():
     # Compare edge integration with a uniform quadrature including wrapped delay.
     pulse = waveform._Pulse(-.08, 19., 27., 9996., 4000., 10000.)
@@ -193,6 +233,7 @@ if __name__ == '__main__':
     parser.add_argument('--required',action='store_true')
     args = parser.parse_args()
     optional()
+    topology_retry()
     spectral()
     try:
         peec_model.backend()

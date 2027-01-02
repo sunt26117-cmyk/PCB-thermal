@@ -274,6 +274,11 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
                 solved = _sweep(p, d, board, settings, opts, records)
         json.dumps(solved, allow_nan=False)
         report.update(solved, status='estimated')
+        if solved.get('mesh_retries'):
+            notes.append(f'铜连通几何复核：请求网格 {solved["requested_mesh_mm"]:g} mm，实际网格 {solved["mesh_mm"]:g} mm，'
+                         f'每格拓扑子采样 {solved["geometry_subsamples"]}×{solved["geometry_subsamples"]}，'
+                         f'前 {len(solved["mesh_retries"])} 次未通过接触或连通检查；未放宽预算或连通门槛。'
+                         '这是均匀 PEEC 网格的受限细化，仍须更细网格收敛复核。')
         for issue in solved['mesh_fragments']:
             notes.append(f"{issue['net']} 栅格产生 {issue['islands']} 个无端口或过孔的孤立铜区，"
                          f"共 {issue['nodes']} 个节点，仅保留感应电流。请细化 PEEC 网格复核。")
