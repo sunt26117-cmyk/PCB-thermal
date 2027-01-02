@@ -76,6 +76,15 @@ def _impedance(resistance, inductance, capacitance):
     return impedance
 
 
+class _MeshResolutionError(ValueError):
+    """Verified physical geometry could not be represented on this discretization."""
+
+
+def _resolution_check(ok, message):
+    if not ok:
+        raise _MeshResolutionError(message)
+
+
 def _via_node(grid, k, net, x, y, diameter, foil, occupied):
     # Require the selected grid cell to overlap copper on this verified rim.
     # Try a common +Y point first, then search around the circumference.
@@ -91,7 +100,7 @@ def _via_node(grid, k, net, x, y, diameter, foil, occupied):
         cx, cy = grid.xy(*ij)
         if max(abs(px-cx), abs(py-cy)) <= grid.d*.5001:
             return (k, *ij)
-    raise ValueError(f'{net} L{k+1} 孔沿 ({x:.3f}, {y:.3f}) 无独立接触节点，请细化 PEEC 网格')
+    raise _MeshResolutionError(f'{net} L{k+1} 孔沿 ({x:.3f}, {y:.3f}) 无独立接触节点，请细化 PEEC 网格')
 
 
 def _connectivity(stack, names):
@@ -109,37 +118,38 @@ def _connectivity(stack, names):
     for i,net in enumerate(names):
         indices = np.concatenate([stack.nid[k][layer.grid.label == i]
                                   for k,layer in enumerate(stack.layers)])
-        _check(len(indices), f'{net} 没有可用 PEEC 铜节点')
+        _resolution_check(len(indices), f'{net} 没有可用 PEEC 铜节点')
         groups, sizes = np.unique(labels[indices], return_counts=True)
         principal[net] = groups[np.argmax(sizes)]
         if len(groups) > 1:
             fragments.append(dict(net=net, islands=len(groups)-1, nodes=int(len(indices)-max(sizes))))
-    _check(len(set(principal.values())) == len(names), 'PEEC 网格存在非指定的跨网连接')
+    _resolution_check(len(set(principal.values())) == len(names), 'PEEC 网格存在非指定的跨网连接')
 
     def require(node):
         k,x,y = node
         net = names[stack.layers[k].grid.label[x,y]]
-        _check(labels[stack.node_id(node)] == principal[net],
+        _resolution_check(labels[stack.node_id(node)] == principal[net],
                f'{net} 的端口、跨接或过孔与主铜区在 PEEC 网格断开，请细化网格')
     return require, fragments
 
 
-def build(p, d, board, settings, options, count):
+def _build_once(p, d, board, settings, options, count, pitch, sub):
     refs, signals, parts = _parts(board, settings, options)
     names = refs + signals
     _check(not any(board['slots'].get(n) for n in names), '所选网有金属化槽，PEEC 不以圆孔代替槽壁')
-    pitch = _number(options.get('mesh_mm'), .05, 1.5, 'PEEC 网格 mm')
     box = (0., 0., board['width_mm'], board['height_mm'])
     size = max(3, math.ceil(box[2]/pitch)+1)*max(3, math.ceil(box[3]/pitch)+1)*len(board['layers'])
     _check(size <= 160000 and size*count <= 1200000, 'PEEC 网格或多频云图超出预算，请增大 PEEC 网格或减少施扰源')
     _check(sum(len(board['vias'][n]) for n in names) <= 2500, 'PEEC 选中镀孔超过 2500 个')
-    loop_inductance._budget(96*1024**2 + 8500*size)
+    # The fine raster is temporary, but a denser topology sampling must also
+    # fit the conservative memory guard; never raise node/frame limits.
+    loop_inductance._budget(96*1024**2 + 8500*size + 32*size*(sub*sub-25))
     thickness, z, plating = g._stack(d, len(board['layers']))
     sigma = 1/(1.724e-8*(1+.00393*(settings['temperature_C']-20.)))
     layers, masks, strip_masks = [], [], []
     for k, name in enumerate(board['layers']):
         surfaces = {n:board['nets'][n][k] for n in names}
-        grid = p.build_grid(surfaces, box, pitch, sub=5)
+        grid = p.build_grid(surfaces, box, pitch, sub=sub)
         mask = (grid.label >= 0) & (grid.label < len(refs))
         masks.append(mask)
         strip_masks.append((mask[:-1] & mask[1:], mask[:, :-1] & mask[:, 1:]))
@@ -171,11 +181,11 @@ def build(p, d, board, settings, options, count):
         else:
             grid = layers[k].grid
             ij = grid.nearest_node(pin['x'], pin['y'], max_dist=pitch*.708, net=net)
-            _check(ij is not None and max(abs(a-b) for a,b in zip(grid.xy(*ij), (pin['x'], pin['y'])))
+            _resolution_check(ij is not None and max(abs(a-b) for a,b in zip(grid.xy(*ij), (pin['x'], pin['y'])))
                    <= pitch*.5001, f"{pin['id']} 未落在本网络的 PEEC 网格，请细化")
             node = (k, *ij)
-            _check(node not in occupied, f"{pin['id']} 与相邻过孔落入同一 PEEC 节点，请细化")
-        _check(terminals.setdefault(node, pin['id']) == pin['id'], '不同焊盘落入同一 PEEC 网格，请细化')
+            _resolution_check(node not in occupied, f"{pin['id']} 与相邻过孔落入同一 PEEC 节点，请细化")
+        _resolution_check(terminals.setdefault(node, pin['id']) == pin['id'], '不同焊盘落入同一 PEEC 网格，请细化')
         return node
 
     for ((a,u), (b,v)), r, l, c in parts:
@@ -194,13 +204,50 @@ def build(p, d, board, settings, options, count):
         node = contact(net, pin)
         require(node)
         return node
-    info = dict(mesh_mm=pitch, box_mm=list(box), nx=dc.nx, ny=dc.ny, nodes=dc.n_nodes,
+    # Validate selected endpoints before a frequency solve. This also catches
+    # resolution failures from a lazily mapped reference contact.
+    for row in settings['sources'] + settings['receivers']:
+        _route_nodes(dc, verified_contact, row)
+    info = dict(mesh_mm=pitch, geometry_subsamples=sub, box_mm=list(box), nx=dc.nx, ny=dc.ny, nodes=dc.n_nodes,
                 reference_nets=refs, signal_nets=signals, unit_current_A=1., mesh_fragments=fragments)
     return dc, ac, verified_contact, masks, strip_masks, info
 
 
-def excitation(p, stack, contact, row, height):
-    """Only the explicitly accepted external closure uses filaments."""
+def build(p, d, board, settings, options, count):
+    """Bounded geometry-resolution retry, retaining the same signed PEEC formulation.
+
+    Denser sampling resolves narrow conductor borders without increasing the
+    number of unknowns; then try one smaller pitch if budget permits. This is
+    not a nonconforming mesh or a relaxed contact/connection test.
+    """
+    requested = _number(options.get('mesh_mm'), .05, 1.5, 'PEEC 网格 mm')
+    # Mixed-mode conversion has a separately calibrated fixed-grid contract.
+    # Do not change its mesh automatically; this retry is for the existing
+    # single-source frequency visualization / transient workflow.
+    if options.get('mode') == 'pair':
+        return _build_once(p, d, board, settings, options, count, requested, 5)
+    finer = max(.05, round(requested*.75, 6))
+    candidates = [(requested, 5), (requested, 7)]
+    if finer < requested:
+        candidates.extend([(finer, 5), (finer, 7)])
+    retries = []
+    for pitch, sub in candidates:
+        try:
+            result = _build_once(p, d, board, settings, options, count, pitch, sub)
+        except _MeshResolutionError as exc:
+            retries.append(dict(mesh_mm=pitch, geometry_subsamples=sub, reason=str(exc)))
+        except ValueError as exc:
+            if retries:
+                raise ValueError(f'{retries[-1]["reason"]}；后续细化检查：{exc}') from exc
+            raise
+        else:
+            result[-1].update(requested_mesh_mm=requested, mesh_retries=retries)
+            return result
+    raise _MeshResolutionError(retries[-1]['reason'])
+
+
+def _route_nodes(stack, contact, row):
+    """Check physical endpoint mappings before allocating any frequency solve."""
     a, b, c, d = row['contacts'][:4]
     bridge = row['loop'].get('bridge')
     end_net = bridge['other_net'] if bridge else row['net']
@@ -216,11 +263,18 @@ def excitation(p, stack, contact, row, height):
         links.append((left, right, []))
     else:
         pairs.append((start, end))
-    injections, trace = [], []
+    injections = []
     for u,v in pairs:
-        _check(stack.cond_label[stack.node_id(u)] == stack.cond_label[stack.node_id(v)],
+        _resolution_check(stack.cond_label[stack.node_id(u)] == stack.cond_label[stack.node_id(v)],
                f"{row['net']} 的去程或回程在 PEEC 网格断开，请细化网格")
         injections.extend([(u, 1.), (v, -1.)])
+    return injections, links
+
+
+def excitation(p, stack, contact, row, height):
+    """Only the explicitly accepted external closure uses filaments."""
+    injections, links = _route_nodes(stack, contact, row)
+    trace = []
     for u,v,waypoints in links:
         layer = stack.layers[u[0]]
         top = layer.z + (1 if u[0] == 0 else -1)*(height*.001 + layer.thickness/2)
