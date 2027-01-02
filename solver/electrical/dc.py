@@ -207,6 +207,11 @@ class Circuit:
         # are floating equipotential electrodes with specified total current.
         if self._last_resistance is not None and np.array_equal(resistance, self._last_resistance):
             return self._last_voltage
+        if self._factor is not None and getattr(self, 'refactor_on_resistance_change', False):
+            # The P3 feedback route does not use the previous numerical
+            # factor even as a preconditioner when branch values change.
+            fvm._close_factor(self._factor)
+            self._factor = None
         g = 1./resistance
         a, b = self.a, self.b
         matrix = sp.coo_matrix((np.concatenate((g,g,-g,-g)),

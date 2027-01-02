@@ -37,7 +37,7 @@ def _validated_inputs(d):
     if set(d) - _ALLOWED:
         raise ValueError('P3 未支持的输入项：' + ', '.join(sorted(set(d)-_ALLOWED)[:5]))
     cfg = d.get('independent_thermal')
-    if not isinstance(cfg, dict) or set(cfg) != {'pitch_mm'} or cfg['pitch_mm'] not in (.3, .4, .6, .8, 1.2):
+    if not isinstance(cfg, dict) or set(cfg) not in ({'pitch_mm'}, {'pitch_mm','dc'}) or cfg['pitch_mm'] not in (.3, .4, .6, .8, 1.2):
         raise ValueError('P3 需要明确的独立层网格间距')
     if not d.get('files') or len(d['files']) < 2 or d.get('vias'):
         raise ValueError('P3 仅支持至少两层的 Gerber，过孔须来自钻孔文件')
@@ -45,20 +45,21 @@ def _validated_inputs(d):
             or d.get('focus') or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') not in ('bare','metal','plastic')
             or d.get('auto_hybrid')
             or any((d.get(k) or {}).get('enabled') for k in ('electrical', 'thermal_rom', 'submodel'))):
-        raise ValueError('P3 仅支持固定参数热分析直算，不支持电热、STEP 或其它求解模式')
+        raise ValueError('P3 需同时发热直算，恒流铜损请在 P3 中单独勾选，暂不支持 STEP 或其它求解模式')
     if any(not isinstance(p,(list,tuple)) or len(p)!=6 for p in d.get('pads',[])):
         raise ValueError('P3 散热接触区格式无效')
     env = d.get('environment') or {}
     if env.get('mode','bare')!='bare' and not all(k in env for k in ('length','width','height','wall')):
         raise ValueError('P3 壳体尺寸不完整')
-    nl = d.get('nonlinear') or {}
-    if (nl.get('enabled') or nl.get('autoNaturalConv') or nl.get('powerModels')
-            or (nl.get('radiation') or {}).get('enabled') or (nl.get('copperK') or {}).get('enabled')):
-        raise ValueError('P3 需要固定材料和手动换热系数，关闭辐射、温变及功率模型')
+    from .independent_feedback import validate as validate_feedback
+    validate_feedback(d)
+    if 'dc' in cfg and not cfg['dc']:
+        raise ValueError('P3 需要明确的直流网络')
     # P3 validates its own static and dynamic contacts in plan().
     schedule = compile_schedule(d) if d['runMode'] == 'multistage' else None
     # The mixed preflight checks the static board, not P3's time integration.
-    mp._check(dict(d, heatsinkBlocks=[], runMode='steady' if schedule else d['runMode']), None)
+    mp._check(dict(d, heatsinkBlocks=[], runMode='steady' if schedule else d['runMode']),
+              cfg.get('dc'))
     ladders(d)
     if d['runMode'] == 'pulse':
         if (d.get('cool') != 0 or not isinstance(d.get('steps'), int) or not 4 <= d['steps'] <= 60
@@ -76,7 +77,8 @@ def _geometry(d, pitch):
     _, interfaces = mb._footprints(dict(d,pads=[],heatsinkBlocks=[]), case)
     if boundary:
         interfaces.extend(item[2] for item in boundary['items'])
-    if d['runMode'] != 'multistage' and not d.get('packages') and not any(row[-1] > 0 for row in d['sources']):
+    if (not d['nonlinear'].get('enabled') and d['runMode'] != 'multistage'
+            and not d.get('packages') and not any(row[-1] > 0 for row in d['sources'])):
         raise ValueError('P3 至少需要一个正功率热源')
     if len(case.copper) * math.ceil(case.bounds[2]/pitch) * math.ceil(case.bounds[3]/pitch) > 1500000:
         raise ValueError('P3 基础单元超过预算，请增大间距')
@@ -146,6 +148,9 @@ def run(request):
     started = monotonic()
     pitch, schedule = _validated_inputs(request)
     d = mp._inputs(request, None)
+    dc = d['independent_thermal'].get('dc')
+    if dc:
+        d['rasterMM'] = min(dc['pixel_mm'], d['cell']/10, d.get('rasterMM') or .2)
     if schedule:
         # Mean powers define the separate steady reference only. Nominal device
         # ratings never multiply a supplied sequence of absolute watts.
@@ -165,13 +170,22 @@ def run(request):
         problem, case, outline, options, ports, notes = _geometry(deepcopy(d), pitch)
         board = SimpleNamespace(board=problem.board, vias=tuple(problem.vias))
         geometry = SimpleNamespace(**{k:getattr(case,k) for k in
-                                      ('bounds','copper','domain','vias','passive_vias','slot_rims')})
+                                      ('bounds','copper','domain','vias','passive_vias','slot_rims','via_indices')})
         return board, geometry, outline, options, ports, notes
     with job_cache.board(d, prepare) as work:
-        return _solve(d, pitch, schedule, intervals, started, *work)
+        feedback = None
+        if d['nonlinear'].get('enabled'):
+            from .independent_feedback import Feedback
+            feedback = Feedback(d, work[1][1], work[1][-1])
+            work[2]['reason'] = '非线性仅在本次迭代内复用几何，逐步核对系数和分解'
+        try:
+            return _solve(d, pitch, schedule, intervals, started, *work, feedback)
+        finally:
+            if feedback is not None:
+                feedback.close()
 
 
-def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enabled):
+def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enabled, feedback):
     import engine
     n = len(intervals)
     problem, case, outline, options, ports, notes = prepared
@@ -179,6 +193,8 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
         if len(options['sources']) != len(schedule.names):
             raise ValueError('P3 多段功率每个热源需对应一个实际注热区')
         options['reserve_sources'] = True
+    if feedback is not None:
+        options.update(feedback=feedback,reserve_sources=True)
     packages = ladders(d)
     options['packages'] = packages
     names = ['Tj_'+name for _,name,_ in packages]
@@ -210,6 +226,11 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
     guard()
     model = session.model
     steady_residual = float(np.max(abs(model.K@ref.rise-model.power)))
+    if feedback is not None:
+        steady_residual = feedback.frames[0]['residual_W']
+        power = feedback.frames[0]['total_W']
+        for port,value in zip(ports,feedback.frames[0]['source_W']):
+            port['power_W'] = value
     if not math.isclose(ref.stats['watts'], power, rel_tol=1e-10, abs_tol=1e-12):
         raise ValueError('P3 注热功率与输入不符')
     if frames and not memory.check_desktop_growth('p3_sampling', pixels*120)[0]:
@@ -249,8 +270,11 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
             if schedule:
                 options['sources'] = [(k,region,p) for (k,region,_),p in zip(footprints,watts)]
             res = session.solve(**options, previous=previous, dt=dt, progress=guard)
+            if feedback is not None:
+                watts = feedback.frames[-1]['source_W']
+            total = math.fsum(watts) if feedback is None else feedback.frames[-1]['total_W']
             if not res.stats['assembly_reused'] or not math.isclose(
-                    res.stats['watts'], math.fsum(watts), rel_tol=1.e-10, abs_tol=1.e-12):
+                    res.stats['watts'], total, rel_tol=1.e-10, abs_tol=1.e-12):
                 raise ValueError('P3 时序注热映射或板模型发生变化')
             records.append(res.stats)
             aux.append([res.rise[aux_ids].tolist()])
@@ -260,7 +284,7 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
                 peak, peak_t = float(res.field.max()), times[i]
             transfers.append(flux(res.rise))
             rejected += dt*transfers[-1]['ambient_W']
-            supplied += dt*math.fsum(watts)
+            supplied += dt*total
             stored = float(model.C @ res.rise)
             error = abs(stored+rejected-supplied)
             if schedule:
@@ -270,6 +294,9 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
             if not np.isfinite(error) or error > 1.e-7*scale:
                 raise ValueError('P3 瞬态能量不闭合')
             energy = max(energy, error)
+            if feedback is not None:
+                feedback.frames[-1].update(t_s=end, dt_s=dt, input_J=supplied, stored_J=stored,
+                                           rejected_J=rejected, energy_error_J=error)
             previous = res
             progress.update(steps_done=i, steps_total=n)
     routes = sorted({backend for row in records for backend in row['actual']})
@@ -289,6 +316,11 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
                  max_residual=max(r['residual'] for r in records), solves=records,
                  elapsed_s=monotonic()-started)
     if schedule:
+        if feedback is not None:
+            profile.update(reference_energy_J=profile['energy_J'], reference_total_J=profile['total_J'])
+            profile['energy_J'] = [math.fsum(r['dt_s']*r['source_W'][j] for r in profile['steps'])
+                                   for j in range(len(schedule.names))]
+            profile['total_J'] = math.fsum(profile['energy_J'])
         if not math.isclose(supplied, profile['total_J'], rel_tol=1.e-12):
             raise ValueError('P3 时序输入能量与分段积分不符')
         stats['schedule'] = profile
@@ -296,8 +328,20 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
         from .independent_display import export_mesh
         stats['display_mesh'] = export_mesh(model)
     guard()
-    notes.append('P3 实验 · 独立层固定参数，云图为逐层有限元插值，孔内显示最近孔壁。测点按 13×13 有效板材采样。')
-    if schedule:
+    if feedback is not None:
+        stats['feedback'] = dict(frames=feedback.frames,names=[r[0] for r in d['sources']],
+                                 method='Picard + safeguarded Anderson(2)' if any(r['acceleration_trials'] for r in feedback.frames) else 'Picard',
+                                 limit_C=feedback.limit)
+        notes.append('P3 非线性 · 环境冷启动，检查步末温度、功率、热方程与热平衡。'
+                     '瞬态首帧是独立稳态参考。PCB 铜箔可温变，孔壁、介质、封装与壳体材料固定。'
+                     '云图逐层插值，孔内显示最近孔壁。未解析步内峰值。')
+        if feedback.rad:
+            notes.append('辐射仅计上下表面控制温度到环境或内壁，视角系数取 1，侧壁保留固定换热。')
+    else:
+        notes.append('P3 实验 · 独立层固定参数，云图为逐层有限元插值，孔内显示最近孔壁。测点按 13×13 有效板材采样。')
+    if schedule and feedback is not None:
+        notes.append('P3 多段表为参考温度绝对功率，替代原基准。稳态先取各源均值再温度反馈，瞬态按步末温度反馈。')
+    elif schedule:
         notes.append('P3 多段 · 各段采用起点绝对功率，末行只标记结束。初始温度为环境温度，未自动平均开关周期。'
                      '稳态对照使用各源全记录平均功率，瞬态按原断点积分，每步显示该步施加的功率。')
     elif n:
@@ -313,7 +357,7 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
                   vias=[[v.x*1000,v.y*1000,v.diameter*1000] for v in problem.vias],
                   notes=notes, ports=ports, independent_thermal=stats, refinement_status='independent',
                   steady=steady, balance=ref.stats['balance_W'], residual_W=steady_residual,
-                  runMode=d['runMode'], time_kind='transient' if n else 'steady', nonlinearMode=False,
+                  runMode=d['runMode'], time_kind='transient' if n else 'steady', nonlinearMode=feedback is not None,
                   t=times, z=z, aux_names=aux_names, aux_steady=aux_steady, aux=aux,
                   transient_balance_W=max(r['balance_W'] for r in records),
                   moment_labels=[], moment_times_s=[], default_moment_idx=0, snapshot_meta=None,

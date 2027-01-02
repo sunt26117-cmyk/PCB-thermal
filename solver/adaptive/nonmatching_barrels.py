@@ -90,7 +90,7 @@ def assemble_barrels(traces, contacts, area_m2, depth_m, slab_m, *,
     return BarrelCoupling(K,tuple(caps),count,int(active),capacity)
 
 
-def from_board(board,meshes,domain,copper,vias,*,walls=None,passive_vias=()):
+def from_board(board,meshes,domain,copper,vias,*,walls=None,passive_vias=(),receiver=None):
     """Reuse existing physical rim sampling and exact circular storage.
 
     Fail closed if independently curved/rim geometry describes different
@@ -135,6 +135,8 @@ def from_board(board,meshes,domain,copper,vias,*,walls=None,passive_vias=()):
         traces.append(trace)
         contacts.append(s.intersects_xy(copper[layer],*rim.T))
         sections.append(cap[layer]/(mat.rho_copper*mat.cp_copper*slab[layer]))
+    if receiver is not None:
+        receiver.rims(traces,contacts,n)
     depth=np.r_[0.,np.cumsum(viawell.barrel_length(board,board.gap_thicknesses()))]
     return assemble_barrels(traces,contacts,area,depth,slab,k_copper=mat.k_copper,
                             rho_cp=mat.rho_copper*mat.cp_copper,active_vias=active,sections=sections)

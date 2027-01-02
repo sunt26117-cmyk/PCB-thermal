@@ -161,7 +161,8 @@ def board(d, build):
         submodel_cache.clear()
     started = perf_counter()
     watts = _power(d)
-    enabled = bool(state and state['enabled'] and (d.get('submodel') or {}).get('reuse_cache') is not False)
+    enabled = bool(state and state['enabled'] and not d['nonlinear'].get('enabled')
+                   and (d.get('submodel') or {}).get('reuse_cache') is not False)
     key = _key(d) if enabled else None
     old = getattr(_local, 'board', None)
     _local.board = None

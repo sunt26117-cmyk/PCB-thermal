@@ -44,9 +44,11 @@ class IndependentHeat:
 
 def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_vias=(),
                       slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1,spatial_workers=1,mesh_workers=1,
-                      retain_sources=False, boundary=None, reserve_sources=False, timing=None):
+                      retain_sources=False, boundary=None, reserve_sources=False, timing=None, feedback=None):
     from time import perf_counter
     mesh_start = perf_counter()
+    if feedback is not None and not controls:
+        raise ValueError('P3 nonlinear feedback needs physical controls')
     L=board.layers
     if len(copper)!=L or L<2:
         raise ValueError('Prototype requires one geometry per plane, at least two layers')
@@ -170,6 +172,9 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
             g=P.T@g;q=P.T@q
         else:
             control_xy.append(m.xy)
+        if feedback is not None:
+            feedback.layer(op, P, metal, exposed if k in (0,L-1) else None,
+                           board.materials.k_copper)
         for owner,row,expected in projected:
             contact_maps.append((owner,k,row@P if controls else row,expected))
         for j,unit in projections:
@@ -228,7 +233,8 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
                 del c
                 next_pair=k+workers
                 if next_pair<L-1:pending[next_pair]=pool.submit(pair,next_pair)
-    barrel=from_board(board,meshes,domain,copper,vias,walls=walls,passive_vias=passive_vias)
+    barrel=from_board(board,meshes,domain,copper,vias,walls=walls,passive_vias=passive_vias,
+                      receiver=feedback)
     slots=assemble_slots(board,meshes,slot_rims)
     liner=barrel.K+slots.K
     capacities=[a+b+c for a,b,c in zip(caps,barrel.capacity,slots.capacity)]
