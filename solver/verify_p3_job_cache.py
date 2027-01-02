@@ -273,13 +273,24 @@ def lifecycle(d, reference):
     release_optional_caches()
     verify(False)
     # The model fits but a second independent direct factor would not.
-    job_cache.clear()
-    with patch('adaptive.job_cache.limit_bytes', return_value=36 << 20):
-        for hit in (False, True):
-            solved = run(d, 'A')
-            compare(reference, solved)
-            c = solved[0]['independent_thermal']['job_cache']
-            assert c['mesh_reused'] == hit and c['retained'] and not c['factor_reused'], c
+    for mib, both in ((38, True), (36, False)):
+        job_cache.clear()
+        cap = mib << 20
+        with patch('adaptive.job_cache.limit_bytes', return_value=cap):
+            assert job_cache._fits(cap) and not job_cache._fits(cap+1)
+            for hit in (False, True):
+                solved = run(d, 'A')
+                compare(reference, solved)
+                c = solved[0]['independent_thermal']['job_cache']
+                print('budget', cap, {k: c[k] for k in ('retained_bytes', 'mesh_reused',
+                      'assembly_reused', 'steady_factor_reused', 'transient_factor_reused', 'numeric_builds')})
+                assert c['retained'] and 0 < c['retained_bytes'] <= cap, c
+                assert c['mesh_reused'] == c['assembly_reused'] == hit, c
+                if both:
+                    check_flags(solved, hit, hit)
+                else:
+                    assert not c['factor_reused'] and not c['steady_factor_reused'], c
+                    assert not c['transient_factor_reused'] and c['numeric_builds'] == 4, c
     job_cache.clear()
     verify(False)
     for bad in (-1., float('nan')):
