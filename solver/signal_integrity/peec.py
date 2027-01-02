@@ -96,9 +96,20 @@ def _frame(drive, probes, masks, strip_masks, frame, mutual):
                 layers=layers, branches=branches, transfers=transfers)
 
 
-def _sweep(p, d, board, settings, opts, pulses):
-    spectra = [_spectrum(i) for _,i in pulses]
-    count = sum(map(len, spectra))
+def _scale_cut(frame):
+    """Preserve unit response fields. Scale signed flux by the complex input."""
+    cut = frame['cut']
+    if cut is None:
+        return
+    current = complex(frame['current_real_A'], frame['current_imag_A'])
+    for row in [*frame['layers'], cut]:
+        prefix = 'branch' if row is cut else 'cut'
+        flux = current * complex(row[prefix+'_real_A'], row[prefix+'_imag_A'])
+        row.update(actual_real_A=float(flux.real), actual_imag_A=float(flux.imag))
+
+
+def _sweep(p, d, board, settings, opts, records):
+    count = sum(len(r['frequencies']) for r in records)
     progress.emit_now(message='GroundTruth 正在核对 PEEC 铜网、逐层钻孔与跨接')
     dc, ac, contact, masks, strips, info = model.build(p, d, board, settings, opts, count)
     def loops(stack, rows):
@@ -107,17 +118,19 @@ def _sweep(p, d, board, settings, opts, pulses):
     probes = loops(dc, settings['receivers'])
     ac_probes = [(name, probe.on(ac)) for name,probe in probes] if ac is not dc else probes
     results, index = [], 0
-    for (name, drive), spectrum in zip(drives, spectra):
+    for (name, drive), record in zip(drives, records, strict=True):
         ac_drive = drive.on(ac) if ac is not dc else drive
         mutual = [model.closure_mutual(drive, probe) for _, probe in probes]
         frames = []
-        for frame in spectrum:
+        for frame in record['frequencies']:
             index += 1
             hz = frame['frequency_Hz']
             progress.emit_now(message=f'PEEC {name} · {hz:g} Hz （{index}/{count}）')
             frames.append(_frame(ac_drive if hz else drive, ac_probes if hz else probes,
                                  masks, strips, frame, mutual))
-        results.append(dict(source=name, frequencies=frames))
+            if 'current_real_A' in frame:
+                _scale_cut(frames[-1])
+        results.append(dict(record, source=name, frequencies=frames))
     return dict(info, drives=results, revision=model.REVISION)
 
 
@@ -235,12 +248,19 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
     try:
         _check(isinstance(opts, dict) and mode in ('preview', 'replace')
                and not set(opts)-{'mode','mesh_mm','branches'}, 'PEEC 配置无效')
-        _check(cfg.get('engine', 'analytic') == 'analytic', 'PEEC 只支持解析周期 PWM，未改动 ngspice')
-        schedule = waveform._schedule(cfg, cfg['sources'], cfg['receivers'], True, True)
+        if cfg.get('engine') == 'ngspice':
+            _check(mode == 'preview', 'ngspice 有限记录仅支持 PEEC 预览，不允许替换瞬态')
+            from .peec_record import spectra
+            notes.append('有限记录按 0 至仿真结束的矩形窗周期延拓，Δf = 1/T，余弦峰值相量以 0 ns 为基准。'
+                         '非整周期截断可能泄漏。请核对各源 V/I 触发原点，电压只参与选频，不代替电流。')
+            records = spectra(cfg, notes)
+        else:
+            schedule = waveform._schedule(cfg, cfg['sources'], cfg['receivers'], True, True)
+            records = [dict(frequencies=_spectrum(i)) for _, i in schedule[0]]
         p = model.backend()
         from threadpoolctl import threadpool_limits
         with threadpool_limits(limits=1, user_api='blas'), p.thread_budget(1):
-            solved = _sweep(p, d, board, settings, opts, schedule[0])
+            solved = _sweep(p, d, board, settings, opts, records)
         json.dumps(solved, allow_nan=False)
         report.update(solved, status='estimated')
         for issue in solved['mesh_fragments']:

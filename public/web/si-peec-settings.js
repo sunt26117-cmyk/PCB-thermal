@@ -99,12 +99,15 @@ export function peecEditor(setup, board, { change, update, needsSpice, open }) {
     change();
   });
   mode.id = 'si-peec-mode';
+  mode.options[2].disabled = needsSpice;
   panel.append(field('回流模型', mode));
   if (!peec) return panel;
   const mesh = number(peec.mesh_mm, .05, 1.5, value => { peec.mesh_mm = value; update(); });
   mesh.id = 'si-peec-mesh';
   panel.append(field('PEEC 网格 (mm)', mesh), node('p', needsSpice ?
-    '当前工况使用 ngspice。求解将沿用原模型并说明降级原因。' :
+    (peec.mode === 'replace' ? '当前替换请求将被拒绝，请改选预览。' : '') +
+    'ngspice 仅预览。按 0 至仿真结束的 V/I 折点选频，请统一触发时间，确保 TXT 覆盖全窗。' +
+    '按 |I|、|ωI|、|V|、|ωV| 自动选点，保留原瞬态。' :
     '由 PWM 电流谐波求解各层回流。替换模式用复转移阻抗取代原 M/R 波形项，互容仍单独计算。', 'si-help'));
   const nets = allowedNets(setup, board);
   const choices = [['', '选择参考铜网'], ...nets.map(n => [n.name, n.name])];

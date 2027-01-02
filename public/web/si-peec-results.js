@@ -81,9 +81,35 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     layer.value = index;
     grid = returnGrid(current, point, index);
     const channel = point?.layers?.find(row => row.index === index);
-    figures.replaceChildren(node('p', '谐波 ' + (point?.harmonic ?? '—') + ' · 激励峰值 ' +
+    figures.replaceChildren(node('p', (point?.selected_by ? '频格 n=' : '谐波 ') + (point?.harmonic ?? '—') + ' · 激励峰值 ' +
       format(point?.current_peak_A, 'A') + ' · 当前层回流幅值占比 ' + format(channel?.share_pct, '%') +
-      (grid ? ' · 云图最大值 ' + format(grid.max, 'A/m') : ' · 此层无可显示的回流网格'), 'si-help'));
+      (grid ? ' · 1 A 云图最大值 ' + format(grid.max, 'A/m') : ' · 此层无可显示的回流网格'), 'si-help'));
+    const drive = current?.drives?.[Number(source.value)];
+    if (drive?.resolution_Hz) {
+      if (!point) figures.replaceChildren();
+      const describe = (key, unit) => {
+        const meta = drive[key];
+        const gap = meta.max_gap_ns == null ? '已定义折点' :
+          '最大间隔 ' + format(meta.max_gap_ns, 'ns') + '，每周期至少 8 间隔，上限 ' + format(meta.limit_Hz, 'Hz');
+        return unit + ' · DC ' + format(meta.dc, unit) + ' · ' + gap + ' · 扫描至 ' + format(meta.last_Hz, 'Hz');
+      };
+      figures.prepend(node('p', '记录 0–' + format(drive.duration_ns, 'ns') +
+        ' · Δf ' + format(drive.resolution_Hz, 'Hz') + ' · 上限 500 MHz', 'si-help'),
+        node('p', describe('current', 'A'), 'si-help'), node('p', describe('voltage', 'V'), 'si-help'));
+      if (!point) {
+        figures.append(node('p', '无有效电流频点，未生成回流图。', 'si-help'));
+      } else {
+        const phasor = (key, unit) => {
+          if (!Number.isFinite(point[key + '_peak_' + unit])) return '超出扫描范围';
+          if (!point.harmonic) return format(point[key + '_real_' + unit], unit);
+          return format(point[key + '_peak_' + unit], unit) + ' ∠ ' + format(point[key + '_phase_deg'], '°');
+        };
+        figures.append(node('p', point.selected_by.join(' / ') + ' · I ' + phasor('current', 'A') +
+          ' · V ' + phasor('voltage', 'V'), 'si-help'));
+        if (grid) figures.append(node('p', '云图为 1 A 单位响应 · 本频点实际面电流幅值最大 ' +
+          format(grid.max * point.current_peak_A, 'A/m'), 'si-help'));
+      }
+    }
     if (point?.cut) {
       const cut = point.cut;
       figures.append(node('p', cut.axis.toUpperCase() + ' = ' + format(cut.at_mm, 'mm') +
@@ -92,11 +118,17 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
         format(row.cut_real_A), format(row.cut_imag_A)]);
       rows.push(['跨截面连接', format(cut.branch_real_A), format(cut.branch_imag_A)]);
       table(figures, ['层 / 跨接', '实部 (A)', '虚部 (A)'], rows);
+      if (drive?.resolution_Hz) {
+        const actual = [...point.layers, cut].map((row, i) => [
+          row === cut ? '跨截面连接' : 'L' + (i + 1) + ' · ' + row.name,
+          format(row.actual_real_A), format(row.actual_imag_A)]);
+        table(figures, ['实际截面净流 · 含相位', '实部 (A)', '虚部 (A)'], actual);
+      }
     }
     const branches = point?.branches ?? [];
     if (branches.length) {
       const details = node('details', null, 'si-chain si-peec-branches');
-      details.append(node('summary', '过孔与参考网跨接电流 · ' + branches.length + ' 条'));
+      details.append(node('summary', '过孔与参考网跨接电流 · 1 A 单位响应 · ' + branches.length + ' 条'));
       table(details, ['支路', '实部 (A)', '虚部 (A)'], branches.map(row =>
         [row.name, format(row.real_A), format(row.imag_A)]));
       figures.append(details);
@@ -125,7 +157,9 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     if (!current?.drives?.[index]) return;
     source.value = index;
     const frequencies = current.drives[index].frequencies;
-    choices(freq, frequencies.map((row, i) => [i, format(row.frequency_Hz / 1000, 'kHz') + ' · H' + row.harmonic]), 0);
+    const finite = current.drives[index].resolution_Hz;
+    choices(freq, frequencies.map((row, i) => [i, finite ?
+      row.frequency_Hz + ' Hz · n=' + row.harmonic : format(row.frequency_Hz / 1000, 'kHz') + ' · H' + row.harmonic]), 0);
     setPoint(focusLayer);
   }
 

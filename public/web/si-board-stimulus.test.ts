@@ -86,6 +86,17 @@ test('reports invalid records, repeated times, unit mismatches and oversized cap
   ]) assert.throws(() => read({ ...csv, ...props }));
 });
 
+test('LTspice time and V/I traces keep the same trigger and require seconds and matching units', () => {
+  const text = 'time\tV(out)\tI(L1)\n0\t-2\t1\n1e-6\t2\t-1';
+  const v = { ...csv, text, timeUnit: 's' };
+  const i = { ...v, valueUnit: 'A', valueColumn: 3 };
+  assert.deepEqual(read(v, i).current.points, [[0, 1], [1000, -1]]);
+  assert.throws(() => read(v, { ...i, valueColumn: 2 }), /LTspice/);
+  assert.throws(() => read({ ...v, timeUnit: 'ns' }), /LTspice/);
+  assert.deepEqual(read({ ...csv, text: 'time,V(mV)\n0,2\n1,3', valueUnit: 'mV' }).voltage.points,
+    [[0, .002], [1, .003]]);
+});
+
 test('independent PWM accepts signed levels and rejects overlapping ramps', () => {
   const pwm = { kind: 'pwm', frequency_kHz: 1000, duty_pct: 30, low: -2, high: 3, rise_ns: 20, fall_ns: 50, phase_deg: -90 };
   assert.deepEqual(read(pwm).voltage, pwm);

@@ -112,7 +112,14 @@ function parsedRecord(spec) {
   const header = first && isTimeLabel(first[ti]) && isValueLabel(first[yi]);
   if (header) {
     headerUnit(first[ti], spec.timeUnit, lines[0].number);
-    headerUnit(first[yi], spec.valueUnit, lines[0].number);
+    // LTspice transient exports name a trace V(node) or I(device).
+    // Parentheses here identify a trace, not a declared unit.
+    const trace = /^time$/i.test(first[ti].trim()) && /^([VI])\(([^()]+)\)$/.exec(first[yi].trim());
+    if (trace && !/^(?:m|µ|u|μ)?[VA]$/.test(trace[2].trim())) {
+      check(trace[1] === (spec.valueUnit.endsWith('V') ? 'V' : 'I') &&
+        spec.timeUnit === 's' && ['V', 'A'].includes(spec.valueUnit),
+        'LTspice TXT 请核对 V/I 列并选择 s 和 V 或 A');
+    } else headerUnit(first[yi], spec.valueUnit, lines[0].number);
   }
   const start = header ? 1 : 0;
   check(rows.length - start <= MAX_POINTS, 'PWL 须有 2 至 8192 个点');

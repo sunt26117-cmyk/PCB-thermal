@@ -173,6 +173,52 @@ def check_spice_download(page, spice_dir, filename, result, ngspice):
 
 
 
+def check_record(page, run):
+    source = page.locator('.si-tr-sources .si-tr-conditions')
+    if source.get_attribute('open') is None:
+        source.locator('summary').click()
+    source.locator('[data-stimulus-mode]').select_option('custom')
+    # Synthetic tab-delimited LTspice-style export, one common time column.
+    lines = ['time\tV(out)\tI(L1)']
+    for k in range(2001):
+        t = k*.5e-9
+        a = math.cos(2*math.pi*115e6*t+.3)
+        b = math.cos(2*math.pi*175e6*t-.7)
+        lines.append(f'{t:.12e}\t{3+a+2*b:.12e}\t{-.25-.8*a+.6*b:.12e}')
+    for channel, col in [('voltage', '2'), ('current', '3')]:
+        selector = source.locator(f'[data-stimulus-channel="{channel}"]')
+        selector.select_option('pwl')
+        panel = source.locator('.si-tr-component').filter(has=page.locator(f'[data-stimulus-channel="{channel}"]'))
+        panel.get_by_label('原始时间单位').select_option('s')
+        panel.locator('[data-stimulus-field="valueColumn"]').fill(col)
+        panel.locator('input[type=file]').set_input_files(
+            dict(name='synthetic.txt', mimeType='text/plain', buffer='\n'.join(lines).encode()))
+        panel.get_by_text('2001 点', exact=False).wait_for()
+    page.fill('[data-setting="duration_ns"]', '1000')
+    page.fill('[data-setting="step_ns"]', '0.1')
+    _, old = run()
+    tab(page, 'conditions')
+    page.locator('.si-peec-settings > summary').click()
+    assert page.locator('#si-peec-mode option[value=replace]').is_disabled()
+    page.select_option('#si-peec-mode', 'preview')
+    page.fill('#si-peec-mesh', '.2')
+    cfg, result = run()
+    preview = result['peec']
+    assert cfg['engine'] == 'ngspice' and result['waveform'] == old['waveform']
+    assert preview['status'] == 'estimated' and not preview['applied'], preview['warnings']
+    frames = preview['drives'][0]['frequencies']
+    assert [row['frequency_Hz'] for row in frames] == [0., 115e6, 175e6]
+    page.check('#si-peec-overlay')
+    page.locator('#si-return-legend').wait_for()
+    for index in (1, 2):
+        page.select_option('#si-peec-frequency', index=index)
+        assert str(int(frames[index]['frequency_Hz'])) in page.locator('#si-peec-frequency option:checked').inner_text()
+        text = page.locator('.si-peec-results').inner_text()
+        assert '实际截面净流' in text and '∠' in text and '实际面电流' in text
+        assert '1 A 激励' in page.locator('#si-return-legend').inner_text()
+    print('PASS synthetic LTspice TXT V/I -> DC, 115 and 175 MHz, unit overlay, signed cut, unchanged ngspice')
+
+
 def check_advanced(page, run, screenshots, spice_dir, calls):
     # Isolate the virtual ladder at B's outlet so that the baseline measures
     # precisely the effect of the ordered R and C added in the editor.
@@ -585,7 +631,7 @@ def check_peec(page, screenshots, calls, baseline):
 
 
 def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False,
-          bldc_pwm=False, save_controls=False, peec=False):
+          bldc_pwm=False, save_controls=False, peec=False, record=False):
     if bldc or bldc_pwm:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -838,6 +884,10 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         assert not failures, failures
         return
 
+    if record:
+        check_record(page, run)
+        assert not failures, failures
+        return
     if advanced:
         check_advanced(page, run, screenshots, spice_dir, calls)
         assert not failures, failures
@@ -976,6 +1026,7 @@ if __name__ == '__main__':
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument('--metadata', action='store_true', help='Check a board exported without net or pin metadata')
     scenario.add_argument('--routes', action='store_true', help='Check PCBA reference jumper, legacy path retention and one-click reset')
+    scenario.add_argument('--record', action='store_true', help='Synthetic LTspice TXT preview using ngspice and GroundTruth')
     scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
     scenario.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
     scenario.add_argument('--bldc-pwm', action='store_true', help='Check the real BLDC PWMUH partial extraction')
@@ -991,7 +1042,7 @@ if __name__ == '__main__':
         page = browser.new_page(viewport=dict(width=1366, height=768 if args.routes else 850))
         try:
             smoke(page, args.screenshots, args.bldc or args.peec, args.spice_dir, args.ngspice,
-                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec)
+                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec, args.record)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

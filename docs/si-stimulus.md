@@ -34,6 +34,8 @@ Time (us),CH1 (mV),CH2 (mA)
 
 可运行 `python -B solver/verify_si_stimulus.py` 核对波形数值和边界，运行 `node --experimental-strip-types --test public/web/si-board-stimulus.test.ts` 核对 CSV 与草稿转换。
 
+若要查看输入电流在不同频率下的板上回流，见[从 LTspice TXT 预览有限时窗回流](si-peec.md)。该预览用施扰端 V/I 的复系数，保留原 ngspice 瞬态。
+
 ## 接收端有限时窗频谱
 
 ngspice 结果中的主频来自当前受扰端的总扰动。频谱 CSV 使用 kHz 和单边峰值幅度 mV。默认把低频主峰附近放大，可切换查看全频带，移入图中可以读取频率和幅度。CSV 始终覆盖完整的有效频带。仅计算已知项时，文件名和列名均标注 partial。举例而言，10 µs 时窗的频点间隔为 100 kHz。一条恰好落在频点上、采样充分的 2 mV 峰值正弦，在对应频点的幅值约为 2 mV。非整周期正弦会在相邻频点间分布；脉冲、噪声或多个源叠加时，最强频点反映的是当前记录，不宜作为开关重复频率。
