@@ -35,7 +35,7 @@ class IndependentHeat:
 
     def reconstruct(self, temperature):
         if not self.maps:
-            return np.asarray(temperature)
+            return np.asarray(temperature)[:self.offsets[len(self.meshes)]]
         return np.concatenate([P@temperature[a:b] for P,a,b in zip(self.maps,self.offsets[:-1],self.offsets[1:])])
 
 def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_vias=(),

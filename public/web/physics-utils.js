@@ -1311,10 +1311,25 @@ export function buildColormapLUT(name = 'turbo') {
   return lut;
 }
 
-/**
- * Build clean starter sources, probes, packages, and multistage schedule sized to a newly
- * imported Gerber board so NO demo/previous board components leak onto the new Gerber.
- */
+// Validate before the legacy normalizer can discard invalid stages or truncate a ladder.
+function checkP3Packages(p) {
+  const seen = new Set();
+  const positive = v => Number.isFinite(v) && v > 0;
+  if (!Array.isArray(p.packages ?? [])) throw new Error('P3 封装格式无效');
+  for (const row of p.packages ?? []) {
+    const name = getPackageName(row);
+    const valid = Array.isArray(row)
+      ? row.length === 5 && row.slice(1).every(positive)
+      : row && Object.keys(row).every(k => k === 'name' || k === 'stages') &&
+        Array.isArray(row.stages) && row.stages.length >= 1 && row.stages.length <= 12 &&
+        row.stages.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(positive));
+    if (!valid || !name || name !== name.trim() || name === '__proto__' || seen.has(name) ||
+        !Array.isArray(p.sources) || p.sources.filter(s => s?.[0] === name).length !== 1)
+      throw new Error('P3 仅支持唯一绑定的固定 Cauer 正值热路，请核对热源与各级 R/C。');
+    seen.add(name);
+  }
+}
+
 export function independentThermalRequest(p, native) {
   const pitch_mm = p.independent_pitch_mm;
   if (pitch_mm == null) return null;
@@ -1323,9 +1338,19 @@ export function independentThermalRequest(p, native) {
     throw new Error('P3 需桌面版多层 Gerber 裸板、同时发热直算和有效间距，请关闭聚焦、电热、外壳、子模型和降阶。');
   if (p.runMode !== 'steady' && (p.runMode !== 'pulse' || p.cool !== 0))
     throw new Error('P3 仅支持稳态或冷却时间为 0 的恒功率瞬态。');
+  checkP3Packages(p);
+  if (p.packages?.length && p.copperOnly !== true) throw new Error('P3 封装需开启「热源仅注入铜焊盘」，热路终点为铜焊盘。');
+  if (p.packages?.some(row => ![1,p.files.length].includes(p.sources.find(s => s[0] === getPackageName(row))[1])))
+    throw new Error('P3 封装仅支持外层单矩形铜焊盘，请核对热源层号。');
+  if (Object.keys(p.packagePaths ?? {}).length || Object.keys(p.sourcePads ?? {}).length)
+    throw new Error('P3 暂不支持多焊盘或多端热路。');
   return { independent_thermal: { pitch_mm } };
 }
 
+/**
+ * Build clean starter sources, probes, packages, and multistage schedule sized to a newly
+ * imported Gerber board so NO demo/previous board components leak onto the new Gerber.
+ */
 export function buildStarterBoardItems(wMm, hMm, layers = 2, isSampleBldc = false) {
   const w = Math.max(10, Number(wMm) || 100);
   const h = Math.max(10, Number(hMm) || 72);
@@ -1561,6 +1586,11 @@ export function migrateProjectV061(raw) {
   p.mode = p.mode === 'unit' || p.mode === 'load' ? p.mode : 'load';
   p.pads = Array.isArray(p.pads) ? p.pads : [];
   p.heatsinkBlocks = Array.isArray(p.heatsinkBlocks) ? p.heatsinkBlocks : [];
+  if (p.independent_pitch_mm != null) {
+    // Never attach demo packages to an imported P3 board without a package list.
+    p.packages = raw.packages ?? [];
+    checkP3Packages(p);
+  }
   p.packages = Array.isArray(p.packages)
     ? p.packages.map((row) => normalizeCauerPackage(row)).filter(Boolean)
     : [];

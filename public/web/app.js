@@ -1130,6 +1130,7 @@ function setupHybridPatch() {
     $('p3Pitch').hidden = !p3;
     $('selP3Pitch').value = String(project.independent_pitch_mm ?? .6);
     $('legacySubmodelToggle').style.display = pure ? 'none' : '';
+    $('p3Pitch').style.display = p3 ? '' : 'none';
     $('selPureThermalMesh').value = selected;
     const local = $('selPureThermalMesh').querySelector('[value="local"]');
     local.disabled = local.hidden = step;
@@ -1138,6 +1139,7 @@ function setupHybridPatch() {
     $('stepPcbFineLabel').textContent = primary ? 'PCB 回退细格' : 'PCB 目标细格';
     $('pureMeshReview').hidden = !pure || selected !== 'smart';
     $('pureRegularGpuControl').hidden = !pure || step || (selected !== 'board' && !(selected === 'smart' && !primary));
+    $('pureRegularGpuControl').style.display = $('pureRegularGpuControl').hidden ? 'none' : '';
     $('selPureRegularGpu').value = project.pure_thermal_backend || '';
     $('pureRegularGpuHint').textContent = window.__SOLVER_CAPS__?.cudss === true
       ? '仅显式请求裸板固定系数整板稳态/脉冲；其他情况记录原因后使用 CPU。旧四叉树限已验证矩阵规模。'
@@ -1145,7 +1147,8 @@ function setupHybridPatch() {
 
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
     const smartRoute = `${primary ? '优先尝试整板混合网格，再尝试' : '先尝试'}整板四叉树。四叉树无法建网时尝试整板规则细网格，细网格建网失败时停止。`;
-    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立层网格，基础步长不参与分层建网。仅多层 Gerber 裸板，固定材料、手动换热、同时发热，聚焦和冷却设 0。瞬态按等步长逐步输出，替代快照间隔。云图逐层插值，测点按 13×13 采样。'
+    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber 裸板，固定材料、手动换热、同时发热，聚焦和冷却设 0。瞬态等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
+      + '固定 Cauer 须从结到焊盘，开启「热源仅注入铜焊盘」。限外层单矩形，框内同层所有铜按面积共同接触，请确认未跨入无关铜区。'
       : selected === 'board' ? '使用整板基础步长。'
       : step ? `PCB ${smartRoute}STEP 外壳使用独立的 ${project.ecu.pitch_mm} mm 分布式网格，接触位置按装配设置。`
       : selected === 'local' ? '粗板提供边界，只在选定的局部窗口使用细网格。'
@@ -2292,9 +2295,9 @@ function syncSnapshotControls() {
   const box = $('snapshotConfigBox');
   if (!box) return;
   const p = store.state.project;
-  const isSteady = p.runMode === 'steady';
-  box.style.display = isSteady ? 'none' : 'flex';
-  if (isSteady) return;
+  const fixedFrames = p.runMode === 'steady' || p.independent_pitch_mm != null;
+  box.style.display = fixedFrames ? 'none' : 'flex';
+  if (fixedFrames) return;
 
   if (!p.snapshot || typeof p.snapshot !== 'object') {
     p.snapshot = { auto: true, stepSec: 0.2, unit: 'ms' };
@@ -2739,7 +2742,8 @@ function syncSolverRecommendation() {
   if (!$('elSolverRecommendation')) return;
   const { project, busy, electricalRuntime: rt } = store.state;
   // Thermal controls and heatsink edits can change eligibility without a full form refresh.
-  const romAvailable = thermalRomEligible(project, window.__NATIVE_DESKTOP__);
+  const romAvailable = (project.independent_pitch_mm == null || project.thermal_rom?.enabled === true)
+    && thermalRomEligible(project, window.__NATIVE_DESKTOP__);
   $('thermalRomPanel').hidden = !romAvailable;
   $('chkThermalRom').checked = romAvailable && project.thermal_rom?.enabled === true;
   $('chkThermalRom').disabled = busy || !romAvailable;
@@ -3468,6 +3472,13 @@ function updateMeshCoverageDisplay() {
   const meshRec = recommendMeshForBoard(p.w, p.h, p.layers);
 
   const covBar = $('meshCoverageBar');
+  const p3 = p.independent_pitch_mm != null;
+  if (covBar) covBar.style.display = p3 ? 'none' : '';
+  $('btnApplyMeshRec').style.display = p3 ? 'none' : '';
+  if (p3) {
+    $('meshHint').textContent = '上方为基础网格。P3 分层建网请设置下方目标间距，瞬态按每段步数逐步输出。';
+    return;
+  }
   if (covBar) {
     const srcPart = stats.smallestSource
       ? ` · 最小热源 ${stats.smallestSource.name}: ${stats.smallestSource.cellsX}×${stats.smallestSource.cellsY} 格`

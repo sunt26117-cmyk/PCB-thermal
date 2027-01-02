@@ -58,13 +58,38 @@ try:
             page.click('[data-rail="devices"]')
             control('#btnAddSource').click()
             fill('.src-f[data-col="6"]',1)
-            control('#chkCopperOnly').uncheck()
+            package = os.getenv('P3_CAUER') == '1'
+            if package:
+                control('#chkCopperOnly').check()
+                page.click('.edit-cauer-btn')
+                page.click('#btnCauerPreset4')
+                page.click('#btnSaveCauer')
+            else:
+                control('#chkCopperOnly').uncheck()
             control('#btnAddProbe').click()
             page.click('[data-rail="solve"]')
             control('#selSolveMode').select_option('load')
             control('#selPureThermalMesh').select_option('p3')
             control('#selP3Pitch').select_option('0.6')
             fill('#inFocusMm',0)
+            def check_readings(data, d, mode):
+                board = data['independent_thermal']['frame_peak_C'][-1]
+                page.wait_for_function("t=>Math.abs(parseFloat(document.querySelector('#kpiMaxBoard').textContent)-t)<.051", arg=board)
+                if not package:
+                    assert page.locator('#kpiMaxTj').inner_text() == '—'
+                    return
+                assert data['aux_names']==['Tj_U1'] and len(d['packages']['U1'])==4
+                tj = (data['aux'][-1] if mode=='pulse' else data['aux_steady'])[0][0]+d['ambient']
+                probe = (data['z'][-1] if mode=='pulse' else data['steady'])[0][0]+d['ambient']
+                page.wait_for_function("t=>Math.abs(parseFloat(document.querySelector('#kpiMaxTj').textContent)-t)<.051",arg=tj)
+                if mode == 'pulse':
+                    for key,name,rows in [('probe:0','P1',data['z']), ('aux:0','Tj_U1',data['aux'])]:
+                        peak = max(row[0][0] for row in rows)+d['ambient']
+                        legend = page.locator(f'.legend-item-btn[data-series-key="{key}"]')
+                        legend.wait_for()
+                        assert f'{name}: 峰 {peak:.1f}°C' in legend.inner_text()
+                print('Tj °C',tj,'probe °C',probe,'board °C',board,flush=True)
+
             for mode in ('steady','pulse'):
                 control('#selRunMode').select_option(mode)
                 if mode == 'pulse':
@@ -87,11 +112,30 @@ try:
                 assert data['steady'][0][0]>0 and data['layers']==(2 if os.getenv('P3_SIMPLE') else 4)
                 if mode=='pulse':
                     assert data['t'][-1]==2 and len(data['z'])==9
-                page.wait_for_function("document.querySelector('#kpiMaxBoard').textContent.includes('°C')")
+                check_readings(data, d, mode)
                 page.locator('#layerStrip .layer-btn').nth(data['layers']-1).click()
                 page.wait_for_timeout(500)
                 page.screenshot(path=out/(mode+'.png'))
                 print(mode,data['nodes'],data['peak_ref_C'],data['independent_thermal']['backend'],flush=True)
+            if package:
+                page.click('#btnProjectMenu')
+                with page.expect_download(timeout=30000) as download:
+                    page.click('#btnSaveProject')
+                archive = out/'project.json'
+                download.value.save_as(archive)
+                saved = json.loads(archive.read_text(encoding='utf-8-sig'))
+                assert saved['packages'][0]['stages']==d['packages']['U1']
+                assert saved['savedSimulation']['data']['aux']==data['aux']
+                control('#selPureThermalMesh').select_option('board')
+                page.set_input_files('#fileOpenProject',archive)
+                page.click('#plDiscard')
+                page.wait_for_function("document.querySelector('#selPureThermalMesh').value==='p3'",timeout=30000)
+                page.wait_for_function("document.querySelector('#headerProjectName').textContent==='project'",timeout=30000)
+                check_readings(data,d,mode)
+                assert not page.locator('#snapshotConfigBox').is_visible()
+                assert not page.locator('#pureRegularGpuControl').is_visible()
+                page.screenshot(path=out/'reopened.png')
+                print('P3 Cauer project reopened',flush=True)
             assert not errors,errors
         finally:
             print(errors,page.locator('body').inner_text()[-400:])

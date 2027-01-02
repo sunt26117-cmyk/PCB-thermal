@@ -6,12 +6,13 @@ import numpy as np
 import shapely as s
 
 import progress
-from pcbthermal import memory
+from pcbthermal import memory, fvm
 from . import mixed_board as mb, mixed_primary as mp
 from .hybrid_fem import display_sampling, sampling
 from .hybrid_quality import compact_rims
 from .nonmatching_direct import compact_layer_arcs
 from .nonmatching_session import IndependentSession
+from .independent_package import ladders
 
 
 # Only accept the desktop's fixed thermal contract. Inactive editors (e.g.
@@ -35,14 +36,15 @@ def validate(d):
         raise ValueError('P3 仅支持至少两层的 Gerber，过孔须来自钻孔文件')
     if (d.get('mode') != 'load' or d.get('runMode') not in ('steady', 'pulse')
             or d.get('focus') or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') != 'bare'
-            or any(d.get(k) for k in ('pads', 'heatsinkBlocks', 'packages', 'auto_hybrid'))
+            or any(d.get(k) for k in ('pads', 'heatsinkBlocks', 'auto_hybrid'))
             or any((d.get(k) or {}).get('enabled') for k in ('electrical', 'thermal_rom', 'submodel'))):
-        raise ValueError('P3 仅支持裸板、固定功耗直算，不支持电热、外壳、封装、TIM、接触或其它求解模式')
+        raise ValueError('P3 仅支持裸板、固定功耗直算，不支持电热、外壳、TIM、接触或其它求解模式')
     nl = d.get('nonlinear') or {}
     if (nl.get('enabled') or nl.get('autoNaturalConv') or nl.get('powerModels')
             or (nl.get('radiation') or {}).get('enabled') or (nl.get('copperK') or {}).get('enabled')):
         raise ValueError('P3 需要固定材料和手动换热系数，关闭辐射、温变及功率模型')
     mp._check(d, None)
+    ladders(d)
     if d['runMode'] == 'pulse':
         if (d.get('cool') != 0 or not isinstance(d.get('steps'), int) or not 4 <= d['steps'] <= 60
                 or not isinstance(d.get('heat'), (float, int)) or not .01 <= d['heat'] <= 100000):
@@ -58,7 +60,7 @@ def _geometry(d, pitch):
     _, interfaces = mb._footprints(d, case)
     if case.contacts:
         raise ValueError('P3 不支持外部热接触')
-    if not any(row[-1] > 0 for row in d['sources']):
+    if not d.get('packages') and not any(row[-1] > 0 for row in d['sources']):
         raise ValueError('P3 至少需要一个正功率热源')
     if len(case.copper) * math.ceil(case.bounds[2]/pitch) * math.ceil(case.bounds[3]/pitch) > 1500000:
         raise ValueError('P3 基础单元超过预算，请增大间距')
@@ -74,11 +76,15 @@ def _geometry(d, pitch):
     case.original_copper, case.curved_rims, case.relaxed_vias = original.copper, {}, set()
     ports, _ = mb._loads(d, case)
     if any(port['warnings'] for port in ports):
-        raise ValueError('P3 铜面注热覆盖不足，请调整热源范围或取消仅铜面注热')
+        raise ValueError('P3 铜面覆盖需超过 1%，请调整热源范围。已绑封装时须保持仅铜面注热。')
     options = dict(board=case.board_template, domain=case.domain, copper=case.copper,
                    pitch=pitch, sources=case.sources, vias=case.vias, passive_vias=case.passive_vias,
                    slot_rims=case.slot_rims, walls=walls, origin=case.bounds[:2], controls=True,
                    fast_matching=True, spatial_workers=4, mesh_workers=2)
+    for port in ports:
+        if port['role'] == 'source' and port['name'] in (d.get('packages') or {}):
+            port.update(injection='junction', contact_area_mm2=port['area_mm2']*port['fill'],
+                        contact_mode='copper_area')
     return problem, case, outline, options, ports, notes
 
 
@@ -127,6 +133,9 @@ def run(request):
     dt = d['heat']/n if n else None
     progress.enter_phase('mesh', 'thermal_mesh', message='P3 · 解析实际铜、孔槽和热源')
     problem, case, outline, options, ports, notes = _geometry(d, pitch)
+    packages = ladders(d)
+    options['packages'] = packages
+    names = ['Tj_'+name for _,name,_ in packages]
     w, h = case.bounds[2:]
     layers = len(case.copper)
     step = max(pitch, max(w,h)/512)
@@ -145,6 +154,7 @@ def run(request):
     times, z, records = [], [], []
     power = sum(row[-1] for row in d['sources'])
     energy = rejected = 0.
+    initial_fallbacks = fvm.pardiso_stats()['fallbacks']
     with IndependentSession(coarse_mm=10.) as session:
         progress.enter_phase('steady', message='P3 · 各层独立建网、重叠积分与稳态求解')
         ref = session.solve(**options, progress=guard)
@@ -155,6 +165,10 @@ def run(request):
         if frames and not memory.check_desktop_growth('p3_sampling', pixels*120)[0]:
             raise MemoryError('P3 独立层显示插值超出内存预算')
         sample, counts = _samplers(model, case.domain, outline, d['probes'], w, h, nx, ny, frames)
+        sizes = [len(stages) for _,_,stages in packages]
+        junctions = model.offsets[layers] + np.cumsum([0]+sizes)[:-1]
+        aux_steady = [ref.rise[junctions].tolist()]
+        aux = []
         steady = sample(ref.field, images[0,0] if frames else None)
         records.append(ref.stats)
         peak = float(ref.field.max())
@@ -164,12 +178,14 @@ def run(request):
             progress.enter_phase('transient', message='P3 · 从环境温度开始等步长后向欧拉积分')
             peak = 0.
             previous = None
+            aux.append([[0.]*len(names)])
             times = [i*dt for i in range(n+1)]
             z.append([[0.]*len(d['probes'])])
             for i in range(1,n+1):
                 guard()
                 res = session.solve(**options, previous=previous, dt=dt, progress=guard)
                 records.append(res.stats)
+                aux.append([res.rise[junctions].tolist()])
                 z.append(sample(res.field, images[i,0] if frames else None))
                 frame_peaks.append(d['ambient']+float(res.field.max()))
                 if res.field.max() > peak:
@@ -182,12 +198,16 @@ def run(request):
                 previous = res
                 progress.update(steps_done=i, steps_total=n)
         routes = sorted({backend for row in records for backend in row['actual']})
+        if fvm.pardiso_stats()['fallbacks'] != initial_fallbacks:
+            raise ValueError('P3 Pardiso 发生回退，拒绝本次求解')
         if session.fallbacks:
             raise ValueError('P3 后端回退，停止计算：' + '; '.join(session.fallbacks))
-        if not routes or set(routes)-{'pardiso','superlu'}:
+        if (not routes and power != 0) or set(routes)-{'pardiso','superlu'}:
             raise ValueError('P3 未取得可验证的直接分解后端')
-        stats = dict(active=True, method='block_cg', frame_peak_C=frame_peaks, pitch_mm=pitch, backend=routes, fallback=False,
-                     layer_controls=np.diff(model.offsets).tolist(), probe_samples=counts,
+        stats = dict(active=True, method='block_cg', frame_peak_C=frame_peaks, pitch_mm=pitch, backend=routes or ['零功率 · 无迭代'], fallback=False,
+                     layer_controls=np.diff(model.offsets[:layers+1]).tolist(),
+                     package_nodes=int(len(model.C)-model.offsets[layers]),
+                     package_capacity_J_K=float(model.C[model.offsets[layers]:].sum()), probe_samples=counts,
                      layer_vertices=[len(m.xy) for m in model.meshes],
                      via_count=len(case.vias), passive_vias=len(case.passive_vias), slots=len(case.slot_rims),
                      capacity_J_K=float(model.C.sum()), peak_energy_error_J=energy,
@@ -198,15 +218,18 @@ def run(request):
     if n:
         notes.append('P3 采用固定等步长，每步输出一帧，首帧为独立的持续加热稳态对照。')
     lim = float(d['nonlinear'].get('tLimitC',175))
-    result = engine.evaluate_verdict(d['ambient']+peak, lim, converged=True, stop_reason='completed',
-                                     has_cauer_tj=False, fuse=False)
+    peak_tj = max((max(row[0]) for row in (aux if n else [aux_steady])), default=0.) if names else 0.
+    if names:
+        notes.append('P3 固定 Cauer：已绑定热源仅注入结节点，末级按框内同层全部铜面面积并联，未绑定热源直接注入铜面。热路须终止于焊盘，不含额外壳体或环境支路。')
+    result = engine.evaluate_verdict(d['ambient']+max(peak,peak_tj), lim, converged=True, stop_reason='completed',
+                                     has_cauer_tj=bool(names), fuse=False)
     result.update(power_W=[power], w=w, h=h, layers=layers, nx=nx, ny=ny, nodes=ref.stats['thermal_dofs'],
                   actual_grid=[w/nx,h/ny], stackup_gaps=list(problem.board.gap_thicknesses()*1000),
                   vias=[[v.x*1000,v.y*1000,v.diameter*1000] for v in problem.vias],
                   notes=notes, ports=ports, independent_thermal=stats, refinement_status='independent',
                   steady=steady, balance=ref.stats['balance_W'], residual_W=float(np.max(abs(model.K@ref.rise-model.power))),
                   runMode=d['runMode'], time_kind='transient' if n else 'steady', nonlinearMode=False,
-                  t=times, z=z, aux_names=[], aux_steady=[[]], aux=[[[]] for _ in times],
+                  t=times, z=z, aux_names=names, aux_steady=aux_steady, aux=aux,
                   transient_balance_W=max(r['balance_W'] for r in records),
                   moment_labels=[], moment_times_s=[], default_moment_idx=0, snapshot_meta=None,
                   boundary_flux=[], maps=[])

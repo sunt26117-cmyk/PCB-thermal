@@ -89,7 +89,7 @@ class IndependentSession:
             raise RuntimeError('P3 session requires exclusive ownership by its creating thread')
 
     def solve(self, board, domain, copper, pitch, *, sources=(), probes=(), dt=None,
-              previous=None, maxiter=400, progress=None, **geometry):
+              previous=None, maxiter=400, progress=None, packages=(), **geometry):
         self._check_owner()
         if self._closed:
             raise RuntimeError('Independent session is closed')
@@ -109,9 +109,14 @@ class IndependentSession:
                 raise ValueError('Invalid P3 source power')
             # On prescribed uniform meshes only positivity affects heated traces.
             # On adaptive meshes the planning radius can depend on power density.
+            # A zero-watt device still has a physical contact and thermal mass.
+            # Unit weights here only request the geometry maps. coupled() replaces
+            # all temporary loads before any solve.
+            if packages:
+                sources = tuple((k,r,1.) for k,r,_ in sources)
             adaptive = geometry.get('levels') is not None or geometry.get('detail') is not None
             footprints = tuple((i, r, w if adaptive else bool(w > 0)) for i, r, w in sources)
-            key = _snapshot((board, domain, copper, pitch, footprints, probes, geometry, self._coarse_mm))
+            key = _snapshot((board, domain, copper, pitch, footprints, probes, geometry, packages, self._coarse_mm))
             if previous is not None and (dt is None or not isinstance(previous, StepResult)
                                          or previous._key != key):
                 raise ValueError('Previous rise belongs to another P3 model or steady request')
@@ -120,6 +125,9 @@ class IndependentSession:
                 self._drop()
                 model = build_independent(board, domain, copper, pitch, sources=sources,
                                           retain_sources=True, backend=self._backend, **geometry)
+                if packages:
+                    from .independent_package import coupled
+                    model = coupled(model, packages, watts)
                 self._solver = BlockSolve(model, self._backend, self._coarse_mm)
                 self._key = key
             model = self._solver.model
@@ -138,6 +146,7 @@ class IndependentSession:
             ready = perf_counter()
             rise, stats = self._solver.solve(power, dt=dt, maxiter=maxiter, progress=progress,
                                             previous=None if previous is None else previous.rise)
+            model.power = power
             field = model.reconstruct(rise)
             rise.flags.writeable = field.flags.writeable = False
             stats.update(assembly_reused=hit, assembly_s=ready-start, elapsed_s=perf_counter()-start,

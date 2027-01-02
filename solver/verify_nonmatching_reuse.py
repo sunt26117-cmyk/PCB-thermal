@@ -29,6 +29,30 @@ class Reuse(unittest.TestCase):
         kw.setdefault('sources', [(0, self.domain, w)])
         return self.session.solve(**dict(self.args, **kw))
 
+    def test_cauer_session(self):
+        package = ((0, 'Q', ((2., .1),)),)
+        for controls in (True, False):
+            last = None
+            for power in (.01, .02, 0.):
+                step = self.solve(power, controls=controls, packages=package, dt=.25, previous=last)
+                m = self.session.model
+                self.assertEqual(len(step.field), sum(len(mesh.xy) for mesh in m.meshes))
+                self.assertAlmostEqual(m.power.sum(), power)
+                self.assertEqual(step.stats['matrix_reused'], last is not None)
+                # Whole-surface contact on insulated edges gives uniform T
+                # on each layer. Check the junction row independently.
+                tj = step.rise[-1]
+                pad = step.field[:len(m.meshes[0].xy)]
+                self.assertAlmostEqual(float(np.ptp(pad)), 0., places=7)
+                old = last.rise[-1] if last else 0.
+                self.assertAlmostEqual((tj-pad.mean())/2 + .1*(tj-old)/.25, power, places=8)
+                last = step
+            with self.assertRaises(ValueError):
+                self.solve(controls=controls, packages=((0,'Q',((3.,.1),)),), previous=last, dt=.25)
+        for bad in (package*2, ((0,'Q',((2.,-.1),)),)):
+            with self.assertRaises(ValueError):
+                self.solve(packages=bad)
+
     def test_uniform_rc(self):
         # Independent 1-D analytic slab network, temperature rises in K.
         b = self.board
