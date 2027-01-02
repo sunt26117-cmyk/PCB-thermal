@@ -4,10 +4,10 @@ import { powerProfileStats } from './profile-import.js';
 
 export const timeUnits = ['s', 'ms', 'us', 'ns', 'min'];
 export const wattUnits = ['W', 'mW', 'uW', 'kW'];
-const exponent = { s:0, ms:-3, us:-6, ns:-9, min:0, W:0, mW:-3, uW:-6, kW:3 };
+const exponent = { s:0, ms:-3, us:-6, ns:-9, min:0, W:0, mW:-3, uW:-6, kW:3, A:0, mA:-3 };
 const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
-function number(cell, unit, where) {
+export function p3Number(cell, unit, where) {
   const text = String(cell ?? '').trim();
   if (!decimal.test(text)) throw Error(where + ' 需填写十进制数字');
   // Shift decimal exponents before rounding. E.g. 700 ms and 0.7 s
@@ -106,7 +106,7 @@ export function mergeP3Tables(tables, sources, steps) {
     if (ti < 0 || columns.filter(c => c.role === 'time').length !== 1)
       throw Error(fileName + ' 请指定一列时间');
     if (!timeUnits.includes(columns[ti].unit)) throw Error(fileName + ' 请选择时间单位');
-    const times = data.map((r,i) => number(r[ti],columns[ti].unit,fileName+' 第 '+(i+1)+' 个时刻'));
+    const times = data.map((r,i) => p3Number(r[ti],columns[ti].unit,fileName+' 第 '+(i+1)+' 个时刻'));
     if (times.some((t,i) => i ? t <= times[i-1] : t !== 0))
       throw Error(fileName + ' 时间需从 0 开始严格递增，不允许重复或倒序');
     end ??= times.at(-1);
@@ -118,7 +118,7 @@ export function mergeP3Tables(tables, sources, steps) {
       if (!Number.isInteger(Number(role)) || !name || !wattUnits.includes(unit))
         throw Error(fileName + ' 请为“'+ header +'”选择热源及功率单位');
       if (traces.has(name)) throw Error('热源 ' + name + ' 重复指定');
-      const watts = data.map((r,i) => number(r[j],unit,name+' 第 '+(i+1)+' 个功率值'));
+      const watts = data.map((r,i) => p3Number(r[j],unit,name+' 第 '+(i+1)+' 个功率值'));
       traces.set(name,{times,watts,at:0});
     });
   }

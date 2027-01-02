@@ -429,7 +429,7 @@ class Circuit:
             restore()
 
 
-def _check(d, el):
+def _check(d, el, *, zero_drive=False):
     if d.get('ecu') or (d.get('environment') or {}).get('mode') == 'ecu':
         if (not isinstance(d.get('ecu'), dict) or d['ecu'].get('enabled') is not True
                 or (d.get('environment') or {}).get('mode') != 'ecu' or d.get('focus')):
@@ -447,7 +447,7 @@ def _check(d, el):
         raise ValueError('热源或测点数量无效')
     if el:
         from electrical.topology import number
-        number(el.get('current_A',0), 1.e-9, 1.e6, '入口电流')
+        number(el.get('current_A',0), 0. if zero_drive else 1.e-9, 1.e6, '入口电流')
         if el.get('transient_backend', 'cpu') not in ('auto', 'cpu', 'gpu'):
             raise ValueError('未知瞬态求解后端')
         if d.get('files') and (el.get('rects') or el.get('via_arrays')):

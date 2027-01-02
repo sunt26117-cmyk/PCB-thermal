@@ -1364,6 +1364,8 @@ export function independentThermalRequest(p, native) {
   if (Object.keys(p.packagePaths ?? {}).length || Object.keys(p.sourcePads ?? {}).length)
     throw new Error('P3 暂不支持多焊盘或多端热路。');
   const dc = p3DcRequest(p);
+  if (p.runMode === 'pulse' && p.heat < .01 && !(dc && [dc,...(dc.additional_networks ?? [])].some(n=>n.waveform)))
+    throw Error('P3 仅在导入 I(t) 时支持短于 0.01 s 的加热记录。');
   return { independent_thermal: { pitch_mm, ...(dc && {dc}) } };
 }
 

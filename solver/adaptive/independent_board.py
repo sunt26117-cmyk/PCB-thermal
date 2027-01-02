@@ -45,7 +45,7 @@ def _validated_inputs(d):
             or d.get('focus') or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') not in ('bare','metal','plastic')
             or d.get('auto_hybrid')
             or any((d.get(k) or {}).get('enabled') for k in ('electrical', 'thermal_rom', 'submodel'))):
-        raise ValueError('P3 需同时发热直算，恒流铜损请在 P3 中单独勾选，暂不支持 STEP 或其它求解模式')
+        raise ValueError('P3 需同时发热直算，板铜损请在 P3 中单独勾选，暂不支持 STEP 或其它求解模式')
     if any(not isinstance(p,(list,tuple)) or len(p)!=6 for p in d.get('pads',[])):
         raise ValueError('P3 散热接触区格式无效')
     env = d.get('environment') or {}
@@ -61,16 +61,22 @@ def _validated_inputs(d):
     dc = cfg.get('dc')
     # The generic preflight requires a positive excitation magnitude. Only
     # this check uses the peak. No nominal scaling enters the P3 equations.
+    rows = [dc,*dc.get('additional_networks',())] if dc else []
+    timed = any('waveform' in row for row in rows)
     if dc:
-        peak = max(abs(row['current_A']) for row in (dc, *dc.get('additional_networks', ())))
+        peak = max(max(abs(a) for point in row['waveform']['points'] for a in point[1:])
+                   if 'waveform' in row else abs(row['current_A']) for row in rows)
         dc = dict(dc, current_A=peak)
-    mp._check(dict(d, heatsinkBlocks=[], runMode='steady' if schedule else d['runMode']), dc)
+    mp._check(dict(d, heatsinkBlocks=[], runMode='steady' if schedule else d['runMode']), dc,
+              zero_drive=timed)
     ladders(d)
     if d['runMode'] == 'pulse':
-        if (d.get('cool') != 0 or not isinstance(d.get('steps'), int) or not 4 <= d['steps'] <= 60
-                or not isinstance(d.get('heat'), (float, int)) or not .01 <= d['heat'] <= 100000):
-            raise ValueError('P3 恒功率瞬态要求冷却时间 0，加热 0.01–100000 s，4–60 等步长')
-    return cfg['pitch_mm'], schedule
+        low = 1.e-9 if timed else .01
+        if (d.get('cool') != 0 or type(d.get('steps')) is not int or not 4 <= d['steps'] <= 60
+                or type(d.get('heat')) not in (float, int) or not low <= d['heat'] <= 100000):
+            raise ValueError(f'P3 瞬态要求冷却时间 0，加热 {low:g}–100000 s，4–60 个基础步')
+    from .independent_current import compile_record
+    return cfg['pitch_mm'], schedule, compile_record(d,schedule)
 
 
 def _geometry(d, pitch):
@@ -151,7 +157,7 @@ def _samplers(model, domain, outline, probes, w, h, nx, ny, images):
 
 def run(request):
     started = monotonic()
-    pitch, schedule = _validated_inputs(request)
+    pitch, schedule, record = _validated_inputs(request)
     d = mp._inputs(request, None)
     dc = d['independent_thermal'].get('dc')
     if dc:
@@ -167,6 +173,8 @@ def run(request):
         intervals = [(i*dt, dt, rated) for i in range(1,d['steps']+1)]
     else:
         intervals = ()
+    if record:
+        intervals, moments = record
     progress.enter_phase('mesh', 'thermal_mesh', message='P3 · 解析实际铜、孔槽和热源')
     def prepare():
         from types import SimpleNamespace
@@ -182,6 +190,8 @@ def run(request):
         if d['nonlinear'].get('enabled'):
             from .independent_feedback import Feedback
             feedback = Feedback(d, work[1][1], work[1][-1])
+            if record:
+                feedback.current_record = moments
             work[2]['reason'] = '非线性仅在本次迭代内复用几何，逐步核对系数和分解'
         try:
             return _solve(d, pitch, schedule, intervals, started, *work, feedback)
@@ -295,6 +305,8 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
             if schedule:
                 profile['steps'].append(dict(t_s=end, dt_s=dt, source_W=list(watts),
                                              input_J=supplied, stored_J=stored, rejected_J=rejected))
+                if feedback and feedback.current_record:
+                    profile['steps'][-1].update(copper_W=feedback.frames[-1]['joule_W'], total_W=total)
             scale = supplied if schedule else max(1., supplied)
             if not np.isfinite(error) or error > 1.e-7*scale:
                 raise ValueError('P3 瞬态能量不闭合')
@@ -326,6 +338,10 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
             profile['energy_J'] = [math.fsum(r['dt_s']*r['source_W'][j] for r in profile['steps'])
                                    for j in range(len(schedule.names))]
             profile['total_J'] = math.fsum(profile['energy_J'])
+        if feedback is not None and feedback.current_record:
+            profile['copper_J'] = math.fsum(r['dt_s']*r['joule_W'] for r in feedback.frames[1:])
+            profile['device_J'] = profile['total_J']
+            profile['total_J'] += profile['copper_J']
         if not math.isclose(supplied, profile['total_J'], rel_tol=1.e-12):
             raise ValueError('P3 时序输入能量与分段积分不符')
         stats['schedule'] = profile
@@ -344,12 +360,25 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
             notes.append('辐射仅计上下表面控制温度到环境或内壁，视角系数取 1，侧壁保留固定换热。')
     else:
         notes.append('P3 实验 · 独立层固定参数，云图为逐层有限元插值，孔内显示最近孔壁。测点按 13×13 有效板材采样。')
+    timed = feedback is not None and feedback.current_record is not None
+    if timed:
+        device = math.fsum(r['dt_s']*math.fsum(r['source_W']) for r in feedback.frames[1:])
+        copper = math.fsum(r['dt_s']*r['joule_W'] for r in feedback.frames[1:])
+        if not math.isclose(supplied,device+copper,rel_tol=1.e-12):
+            raise ValueError('P3 电流时序铜损与器件输入能量不闭合')
+        stats['current_schedule'] = dict(steps=n, duration_s=times[-1], initial='ambient',
+            device_J=device, copper_J=copper, total_J=supplied,
+            reference='mean_loss', networks=[
+                dict(name=m.name,energy_J=math.fsum(r['dt_s']*r['networks'][j]['joule_W'] for r in feedback.frames[1:]))
+                for j,m in enumerate(feedback.dc.members)])
+        notes.append('P3 I(t) · 逐断点积分电流二阶矩，步末温度更新电阻。电压电流为区间有符号均值，'
+                     '功率为区间平均损耗。稳态参考采用全记录平均损耗。未计算开关过程或频变阻抗。')
     if schedule and feedback is not None:
         notes.append('P3 多段表为参考温度绝对功率，替代原基准。稳态先取各源均值再温度反馈，瞬态按步末温度反馈。')
     elif schedule:
         notes.append('P3 多段 · 各段采用起点绝对功率，末行只标记结束。初始温度为环境温度，未自动平均开关周期。'
                      '稳态对照使用各源全记录平均功率，瞬态按原断点积分，每步显示该步施加的功率。')
-    elif n:
+    elif n and not timed:
         notes.append('P3 采用固定等步长，每步输出一帧，首帧为独立的持续加热稳态对照。')
     lim = float(d['nonlinear'].get('tLimitC',175))
     peak_tj = max((max(row[0][:len(names)]) for row in (aux if n else [aux_steady])), default=0.) if names else 0.
@@ -382,8 +411,8 @@ def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enab
         result.update(transient_board_peak_C=d['ambient']+peak, transient_board_peak_s=peak_t)
     if frames:
         result.update(fields_meta=dict(moments=frames, cases=1, layers=layers, ny=ny, nx=nx, dtype='float32'),
-                      moment_labels=['记录平均功率稳态' if schedule else '持续发热稳态']+
-                      [f'{i} · {t:.9g} s' if schedule else f'{t:.6g} s' for i,t in enumerate(times[1:],1)],
+                      moment_labels=['记录平均损耗稳态' if timed else '记录平均功率稳态' if schedule else '持续发热稳态']+
+                      [f'{i} · {t:.9g} s' if schedule or timed else f'{t:.6g} s' for i,t in enumerate(times[1:],1)],
                       moment_times_s=[None]+times[1:], default_moment_idx=n)
         if not memory.check_desktop_growth('p3_pack', images.nbytes*2)[0]:
             raise MemoryError('P3 帧打包超出内存预算')

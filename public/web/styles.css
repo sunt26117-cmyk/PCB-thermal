@@ -1322,6 +1322,18 @@ input[type="number"]::-webkit-inner-spin-button { appearance: none; }
   padding: 6px 8px;
 }
 
+#p3DcRails .field { margin-top: 8px; gap: 4px; }
+#p3DcRails .field > div { display: flex; gap: 4px; flex-wrap: wrap; }
+#p3DcRails .field select { min-width: 110px; flex: 1; }
+#dlgP3Current { width: min(680px,95vw); max-width: 680px; overflow-wrap: anywhere; }
+#p3CurrentMapping > div { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,1fr) 80px;
+  gap: 6px; align-items: center; margin: 4px 0; font-size: 12px; }
+#p3CurrentMapping select { min-width: 0; width: 100%; }
+#p3CurrentPreview { max-height: 23vh; overflow: auto; flex-shrink: 0; }
+#p3CurrentPreview table { width: 100%; font-size: 12px; white-space: nowrap; }
+#p3CurrentPreview :is(th,td) { text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--border-subtle); }
+#p3CurrentPreview th { position: sticky; top: 0; background: var(--bg-input); }
+
 #p3ProfileMapping {
   max-height: 26vh;
   overflow: auto;

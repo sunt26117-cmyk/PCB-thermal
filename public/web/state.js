@@ -33,6 +33,7 @@ export function meshInputKey(project, legacy = false) {
     for (const net of [input.electrical,...input.electrical.additional_networks]) {
       delete net.current_A;
       delete net.p3_direction;
+      delete net.p3_current;
       delete net.current_profile;
     }
     delete input.electrical.temperature_C;
@@ -189,6 +190,7 @@ export class StateStore {
       elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
       elName: p.electrical?.name, elCurrent: p.electrical?.current_A, elReturn: p.electrical?.return_mode,
       elProfile: p.electrical?.current_profile,
+      elP3Current: p.electrical?.p3_current, elDirection: p.electrical?.p3_direction,
       elRects: p.electrical?.rects,
       elViaArrays: p.electrical?.via_arrays,
     });
@@ -225,6 +227,7 @@ export class StateStore {
         elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
         elName: p.electrical?.name, elCurrent: p.electrical?.current_A, elReturn: p.electrical?.return_mode,
         elProfile: p.electrical?.current_profile,
+        elP3Current: p.electrical?.p3_current, elDirection: p.electrical?.p3_direction,
         elRects: p.electrical?.rects,
         elViaArrays: p.electrical?.via_arrays,
       })
@@ -246,6 +249,8 @@ export class StateStore {
       if ('elCurrent' in parsed) p.electrical.current_A = parsed.elCurrent;
       if (parsed.elReturn != null) p.electrical.return_mode = parsed.elReturn;
       p.electrical.current_profile = parsed.elProfile;
+      p.electrical.p3_current = parsed.elP3Current;
+      p.electrical.p3_direction = parsed.elDirection;
       if (p.electrical.search) delete p.electrical.search.fixed_ratio;
       if (Array.isArray(parsed.elPorts)) p.electrical.ports = parsed.elPorts;
       if (Array.isArray(parsed.elRects)) p.electrical.rects = parsed.elRects;
@@ -276,6 +281,7 @@ export class StateStore {
         elPorts: p.electrical?.ports, elNetworks: p.electrical?.additional_networks,
         elName: p.electrical?.name, elCurrent: p.electrical?.current_A, elReturn: p.electrical?.return_mode,
         elProfile: p.electrical?.current_profile,
+        elP3Current: p.electrical?.p3_current, elDirection: p.electrical?.p3_direction,
         elRects: p.electrical?.rects,
         elViaArrays: p.electrical?.via_arrays,
       })
@@ -297,6 +303,8 @@ export class StateStore {
       if ('elCurrent' in parsed) p.electrical.current_A = parsed.elCurrent;
       if (parsed.elReturn != null) p.electrical.return_mode = parsed.elReturn;
       p.electrical.current_profile = parsed.elProfile;
+      p.electrical.p3_current = parsed.elP3Current;
+      p.electrical.p3_direction = parsed.elDirection;
       if (p.electrical.search) delete p.electrical.search.fixed_ratio;
       if (Array.isArray(parsed.elPorts)) p.electrical.ports = parsed.elPorts;
       if (Array.isArray(parsed.elRects)) p.electrical.rects = parsed.elRects;

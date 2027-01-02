@@ -228,7 +228,7 @@ class Feedback:
         self.limit = min(500., fuse_temp_limit(self.nl))
         self.frames, self.layers, self.faces = [], [], []
         self.notes = notes
-        self.dc = None
+        self.dc = self.current_record = None
         cfg = d['independent_thermal'].get('dc')
         if cfg:
             from .independent_dc import DC
@@ -353,6 +353,9 @@ class Feedback:
 
     def solve(self, solver, rated, opts):
         m, nl = self.m, self.nl
+        if self.current_record is not None:
+            for member, series in zip(self.dc.members,self.current_record,strict=True):
+                member.moment = series[len(self.frames)] if series else None
         pieces = []
         start = perf_counter()
 

@@ -1,5 +1,6 @@
 // Pure electrical & electrothermal data helpers (shared by browser UI and unit tests).
 // Coordinates: board bottom-left origin, mm, 1-indexed copper layers.
+import { p3CurrentSettings } from './p3-current.js';
 
 // A standalone electrical result has no co-registered transient thermal
 // raster. Leave earlier runs available in history, never use them for a pick.
@@ -107,6 +108,7 @@ export function readElectricalLimit(raw, field) {
 
 // P3-only override travels with its network, never with the editor's selected index.
 function p3Direction(net) {
+  if (net?.p3_current !== undefined) return p3CurrentSettings(net);
   if (net?.p3_direction === undefined) return {};
   if (!['reverse', 'off'].includes(net.p3_direction)) throw Error('无效的 P3 恒流方向');
   return {p3_direction:net.p3_direction};
@@ -431,6 +433,7 @@ export function revalidateElectricalPorts(el, { clearAll = false, layers = 4, w 
     el.ports = [];
     el.additional_networks = [];
     delete el.p3_direction;
+    delete el.p3_current;
     if (el.current_profile?.length || el.return_mode === 'amps') el.current_A = null;
     delete el.current_profile;
     if (el.search) delete el.search.fixed_ratio;
@@ -464,10 +467,21 @@ export function revalidateElectricalPorts(el, { clearAll = false, layers = 4, w 
   };
 }
 
+// P3 binding uses exactly the ports and shares the solver receives, IN first.
+export function currentTerminals(project, index) {
+  const el = normalizeElectrical(project.electrical);
+  const n = [el,...el.additional_networks][index];
+  if (!n || n.return_mode === 'amps' || n.current_profile?.length)
+    throw Error('请在冷态直流中选择等电位回流或固定份额，并清空旧电流表。');
+  const ports = solverPortsFor(project,n,'dc');
+  if (ports.length > 64) throw Error('P3 每路最多 63 个出口。');
+  return {name:n.name,return_mode:n.return_mode,ports};
+}
+
 function solverNetwork(project, el, action, portsOverride) {
   try {
     const ports = solverPortsFor(project, el, action, portsOverride);
-    if (action !== 'pick' && el.current_A == null)
+    if (action !== 'pick' && el.current_A == null && !(action === 'p3' && el.p3_current))
       throw Error('请填写本路标称电流或导入时间电流表');
     return { name: el.name, current_A: el.current_A,
       return_mode: el.return_mode === 'amps' ? 'split' : el.return_mode, ports,

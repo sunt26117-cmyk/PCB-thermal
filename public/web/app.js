@@ -35,6 +35,7 @@ import { initPcba } from './pcba-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
 import { independentThermalRequest } from './physics-utils.js';
 import { p3DcRequest, p3FeedbackFrame, p3FeedbackLines, p3HasPowerLaw } from './p3-feedback.js';
+import { currentControls, editP3Current } from './p3-current-ui.js';
 import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
 import { resetThermalScope, thermalJobRequest, thermalReuseReport } from './thermal-reuse.js';
 import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch, pureRegularGpuRequest } from './hybrid-patch.js';
@@ -1153,7 +1154,11 @@ function setupHybridPatch() {
       const el = project.electrical;
       const nets = project.independent_dc && el ? [el,...(el.additional_networks ?? [])] : [];
       const rails = $('p3DcRails');
-      const signature = JSON.stringify(nets.map(n => [n.name,n.p3_direction,networkCurrent(n),n.ports.length,n.return_mode]));
+      const signature = JSON.stringify(nets.map(n => {
+        const wave = n.p3_current?.waveform;
+        return [n.name,n.p3_direction,networkCurrent(n),n.ports.length,n.return_mode,
+          wave?.mode,wave?.interpolation,wave?.points.length,wave?.points.at(-1)[0]];
+      }));
       if (rails.dataset.signature !== signature) {
         rails.dataset.signature = signature;
         rails.replaceChildren(...nets.map((n,i) => {
@@ -1171,16 +1176,16 @@ function setupHybridPatch() {
           const current = networkCurrent(n);
           const amps = n.p3_direction === 'off' ? 0 : current == null ? '待填' : n.p3_direction === 'reverse' ? -current : current;
           label.textContent = `${n.name} · 恒流 ${amps} A · ${n.ports.length} 端口 · ${n.return_mode === 'shared' ? '等电位回流' : '固定分流'}`;
-          row.append(label, select);
+          row.append(label, currentControls(n,i,label,select));
           return row;
         }));
       }
       if (project.independent_dc) {
         try {
           const dc = p3DcRequest(project);
-          hint.textContent = `${nets.length === 1 ? '恒流 ' + dc.current_A + ' A' : nets.length + ' 路恒流'} · α ${dc.alpha_per_K} /K @ ${dc.reference_C} °C。各网铜须独立，共用铜请设为同一路多出口。请从器件损耗中扣除板上铜损。仅支持完整圆孔接触，不支持通电镀槽、多段工况与电流表。`;
+          hint.textContent = `${nets.length} 路 · α ${dc.alpha_per_K} /K @ ${dc.reference_C} °C。各网铜须独立，共用铜请设为同一路多出口。器件功耗须扣除板铜损。仅支持完整圆孔接触，不支持通电镀槽。`;
         } catch (err) { hint.textContent = err.message; }
-        hint.textContent += ' 反向和关断仅作用于 P3，全端口同步变向，关断仍检查拓扑。';
+        hint.textContent += ' 反向、关断和 I(t) 仅在 P3 有效。单脉冲冷却设 0 或使用多段功耗，I(t) 与功率和热步合并后最多 600 步。';
       }
       $('p3FeedbackHint').textContent = feedback
         ? '非线性 · 每次从环境温度开始，不跨次复用。铜箔导热率与电阻率独立，孔壁及介质导热率固定。辐射需使用纯对流系数。多段功率若叠加器件温漂，表值须为参考温度下的功耗。'
@@ -1211,7 +1216,7 @@ function setupHybridPatch() {
 
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
     const smartRoute = `${primary ? '优先尝试整板混合网格，再尝试' : '先尝试'}整板四叉树。四叉树无法建网时尝试整板规则细网格，细网格建网失败时停止。`;
-    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber，支持裸板或集中金属／塑料壳，手动换热、同时发热，聚焦设 0。支持稳态、单次脉冲（冷却设 0）和多段功耗，暂不支持周期模式。每段内等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
+    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber，支持裸板或集中金属／塑料壳，手动换热、同时发热，聚焦设 0。支持稳态、单次脉冲（冷却设 0）和多段功耗，暂不支持周期模式。每段均分后插入 I(t) 断点，云图逐层插值，测点按 13×13 采样。'
       + '导热垫需完整落在板面，避开孔槽。散热块出口接内壁（裸板接环境），无 STEP 装配。'
       + '固定 Cauer 须从结到焊盘，开启「热源仅注入铜焊盘」。限外层单矩形，框内同层所有铜按面积共同接触，请确认未跨入无关铜区。'
       : selected === 'board' ? '使用整板基础步长。'
@@ -2153,6 +2158,9 @@ async function runSimulation() {
   }
 
   const useElectricalCoupled = Boolean(el.enabled);
+  const p3dc = p3?.independent_thermal.dc;
+  if (p3dc && p.sources?.length && [p3dc,...(p3dc.additional_networks ?? [])].some(n=>n.waveform) &&
+      !window.confirm('I(t) 仅计算板铜和孔壁损耗，不能推算 MOS 开关损耗或频变阻抗。器件功耗（含 P(t) 或温漂模型）将另行叠加。确认这些功耗未包含同一板铜损耗？')) return;
   if (p3 && p.runMode === 'multistage' && p3HasPowerLaw(p) && !window.confirm(
     '多段表将作为各器件参考温度下的绝对功率，替换基准功耗，再按温度模型修正。MOS 按导通损耗占比修正。若表中已含温漂，请取消并先移除相应器件的温漂模型。确认使用此基准？'
   )) return;
@@ -2674,6 +2682,8 @@ function syncFormFromState() {
     $('periodicPwmHint').style.display = Number(p.periodic?.period_s ?? 1) < 0.005 ? 'block' : 'none';
   }
   $('inHeatS').value = p.heat;
+  $('inHeatS').min = stagedP3 ? '1e-9' : '0.01';
+  $('inHeatS').step = stagedP3 ? 'any' : '0.5';
   $('inCoolS').value = p.cool;
   $('inPerPeriod').value = p.periodic.period_s;
   $('inPerDuty').value = p.periodic.duty_pct;
@@ -3260,8 +3270,8 @@ function syncElectricalForm() {
   $('elNetInfo').textContent = extra.length
     ? `${1+extra.length} 路同算 · 各路铜网须独立，共用材料、时钟和限值。选网只预览本路。`
     : '最多 8 路独立铜网 · 每路单独设置电流、回流和端口';
-  if ([el,...extra].some(n => n.p3_direction))
-    $('elNetInfo').textContent += ' · 电分析按原电流求解，P3 反向和关断在此无效。';
+  if ([el,...extra].some(n => n.p3_direction || n.p3_current))
+    $('elNetInfo').textContent += ' · 电分析按原电流求解，P3 反向、关断和 I(t) 在此无效。';
   syncCurrentProfile(net, extra, p);
   $('btnRunElAmpacity').disabled = extra.length > 0 && !el.search?.fixed_ratio;
   for (const [id, action] of [['btnRunElDc', 'dc'], ['btnRunElAmpacity', 'ampacity'], ['btnRunElCoupled', 'coupled']]) {
@@ -4584,7 +4594,7 @@ function renderMultistageEditor() {
         const count = p3 ? validateP3Schedule(schedule,p.sources,p.steps) : 0;
         const {energyJ, appliedPeakW} = powerProfileStats(schedule);
         sumEl.textContent = `${schedule.length} 点 · ${formatTimeLabel(dur)} · ${Number(energyJ.toPrecision(7))} J · 峰值 ${Number(appliedPeakW.toPrecision(5))} W · 末行仅标记结束`;
-        if (p3) sumEl.textContent += ` · 每段 ${p.steps} 步，共 ${count} 步`;
+        if (p3) sumEl.textContent += ` · 每段 ${p.steps} 步，共 ${count} 步` + (p.independent_dc ? '（另插入 I(t) 断点）' : '');
         if (p3 && p3HasPowerLaw(p)) sumEl.textContent += ' · 表中功率、能量按参考温度统计，温漂后以实际求解为准。';
       } catch (err) {
         valid = false;
@@ -5224,7 +5234,7 @@ function renderResultTabs() {
       ${feedback.map(line => `<div class="mono">${escapeHtml(line)}</div>`).join('')}
     </div>` : '';
     const feedbackEnergy = feedback.length && schedule ? `<div class="sub-box">
-      <div>时序表原始积分 ${fmt(schedule.reference_total_J)} J · 温度反馈后全程输入 ${fmt(schedule.total_J)} J</div>
+      <div>器件时序表原始积分 ${fmt(schedule.reference_total_J)} J · 温度反馈后全程输入 ${fmt(schedule.total_J)} J</div>
       ${step ? `<div>步末 ${fmt(step.t_s)} s · 累计输入 ${fmt(step.input_J)} J · 储热 ${fmt(step.stored_J)} J · 累计散热 ${fmt(step.rejected_J)} J</div>` : ''}
     </div>` : '';
     const p3Schedule = !feedback.length && watts?.values ? `<div id="p3ScheduleResult" class="sub-box">
@@ -7182,7 +7192,7 @@ function bindEvents() {
       showToast(
         pruned.removedPackages > 0
           ? `已清空所有热源，并同步清理 ${pruned.removedPackages} 项失效 Cauer 封装绑定`
-          : p.independent_dc ? '已清空器件热源，恒流铜损仍已启用' : '已清空所有热源（仿真前请重新添加至少 1 个热源）'
+          : p.independent_dc ? '已清空器件热源，板铜损耗仍已启用' : '已清空所有热源（仿真前请重新添加至少 1 个热源）'
       );
     };
   }
@@ -7533,7 +7543,15 @@ function bindEvents() {
     syncFormFromState();
   };
 
-  bindNum('inHeatS', (v) => { store.state.project.heat = Math.max(0.01, v); syncSnapshotControls(); });
+  bindNum('inHeatS', (v) => {
+    const p = store.state.project;
+    if (p.independent_pitch_mm != null && (v < 1e-9 || v > 1e5)) {
+      showToast('P3 加热时间须为 1 ns–100000 s，已恢复原值');
+      return;
+    }
+    p.heat = p.independent_pitch_mm != null ? v : Math.max(0.01,v);
+    syncSnapshotControls();
+  });
   bindNum('inCoolS', (v) => { store.state.project.cool = Math.max(0, v); syncSnapshotControls(); });
   bindNum('inPerPeriod', (v) => {
     store.state.project.periodic.period_s = v;
@@ -7685,10 +7703,27 @@ function bindEvents() {
       showDesktopOptions();
       syncElectricalForm();
     }, { once: true });
+    $('p3DcRails').onclick = event => {
+      const {importCurrent,clearCurrent} = event.target.dataset;
+      if (store.state.busy) return;
+      if (importCurrent != null) {
+        try { editP3Current(store,Number(importCurrent),syncElectricalForm); }
+        catch (err) { showToast(err.message,6000); }
+      } else if (clearCurrent != null) {
+        const el = store.state.project.electrical;
+        const net = [el,...el.additional_networks][Number(clearCurrent)];
+        if (!net?.p3_current || !window.confirm('删除本路 I(t)，恢复冷态直流中配置的正向电流？')) return;
+        store.pushUndo();
+        delete net.p3_current;
+        store.markProjectDirty('excitation');
+        syncElectricalForm();
+      }
+    };
     $('p3DcRails').onchange = event => {
       const el = store.state.project.electrical;
       const net = [el,...el.additional_networks][Number(event.target.dataset.railIndex)];
       if (!net) return;
+      store.pushUndo();
       if (event.target.value === 'forward') delete net.p3_direction;
       else net.p3_direction = event.target.value;
       store.markProjectDirty('excitation');
