@@ -173,6 +173,38 @@ def check_spice_download(page, spice_dir, filename, result, ngspice):
 
 
 
+def check_pair(page, run):
+    page.get_by_label('仅计算已知项，保留缺项提示').check()
+    _, old = run()
+    tab(page, 'conditions')
+    page.locator('.si-peec-settings > summary').click()
+    page.select_option('#si-peec-mode', 'pair')
+    page.fill('#si-peec-mesh', '.1')
+    page.select_option('#si-pair-order', '0')
+    for key, value in dict(mhz='0,115,175', rs_p='10', rs_n='10', rl_p='1000', rl_n='1000', rd='120').items():
+        page.fill(f'[data-pair-field="{key}"]', value)
+    assert not page.locator('.si-tr-submit input').last.is_checked()
+    assert '共用参考脚' in page.locator('.si-tr-consent').inner_text()
+    cfg, result = run()
+    report = result['peec']
+    assert report['status'] == 'estimated' and not report['applied'], report['warnings']
+    assert result['waveform'] == old['waveform'] and result['omitted'] == old['omitted']
+    assert cfg['peec']['pair']['hz'] == [0, 115000000, 175000000]
+    host = page.locator('#si-peec-matrices')
+    assert 'Hdc 共→差' in host.inner_text() and 'Hcd 差→共' in host.inner_text()
+    assert '175000000' in host.inner_text() and 'P A' in host.inner_text()
+    host.locator('summary').nth(1).click()
+    assert 'Z (Ω) PN' in host.inner_text() and '互易差' in host.inner_text()
+    assert page.locator('#si-peec-overlay').is_hidden()
+    tab(page, 'conditions')
+    page.select_option('#si-pair-order', '1')
+    assert not page.locator('.si-tr-submit input').last.is_checked()
+    _, swapped = run()
+    assert 'P B' in host.inner_text()
+    assert swapped['peec']['matrices'][1]['h_mixed'][0][1][1]*report['matrices'][1]['h_mixed'][0][1][1] < 0
+    print('PASS Edge explicit P/N assignment, independent loads, actual frequency rows, sign swap, original transient')
+
+
 def check_record(page, run):
     source = page.locator('.si-tr-sources .si-tr-conditions')
     if source.get_attribute('open') is None:
@@ -631,7 +663,7 @@ def check_peec(page, screenshots, calls, baseline):
 
 
 def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False, routes=False, metadata=False,
-          bldc_pwm=False, save_controls=False, peec=False, record=False):
+          bldc_pwm=False, save_controls=False, peec=False, record=False, paired=False):
     if bldc or bldc_pwm:
         from verify_si_board_caps import bldc_input
         from verify_submodel import _base_payload
@@ -639,6 +671,9 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         preview = engine.run(dict(_base_payload(), **payload, rasterMM=.1), preview=True)
     else:
         payload = artwork(with_series=True)
+        if paired:
+            from verify_si_peec_pair import sample
+            payload = sample(True)
         if metadata:
             payload['files'][0]['text'] = re.sub(r'%TO\.[NP],[^%]+%', '', payload['files'][0]['text'])
         if save_controls:
@@ -863,9 +898,10 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
     pair('receivers', 'JB_1', 'JB_2')
     pick('sources.start', 1.5, 1.)
     tab(page, 'conditions')
-    pick('receivers.component', 5., 2.8)
-    assert page.input_value('[data-component="shunt"]') == 'C7'
-    page.fill('[data-setting="value_pF"]', '470')
+    if not paired:
+        pick('receivers.component', 5., 2.8)
+        assert page.input_value('[data-component="shunt"]') == 'C7'
+        page.fill('[data-setting="value_pF"]', '470')
     page.fill('[data-setting="er"]', '4.2')
     if screenshots:
         page.screenshot(path=screenshots / 'ports.png')
@@ -884,6 +920,10 @@ def smoke(page, screenshots, bldc, spice_dir=None, ngspice=None, advanced=False,
         assert not failures, failures
         return
 
+    if paired:
+        check_pair(page, run)
+        assert not failures, failures
+        return
     if record:
         check_record(page, run)
         assert not failures, failures
@@ -1026,6 +1066,7 @@ if __name__ == '__main__':
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument('--metadata', action='store_true', help='Check a board exported without net or pin metadata')
     scenario.add_argument('--routes', action='store_true', help='Check PCBA reference jumper, legacy path retention and one-click reset')
+    scenario.add_argument('--paired', action='store_true', help='Shared two-loop Z and loaded mixed-mode preview')
     scenario.add_argument('--record', action='store_true', help='Synthetic LTspice TXT preview using ngspice and GroundTruth')
     scenario.add_argument('--advanced', action='store_true', help='Run synthetic board with a custom source and virtual RC in ngspice')
     scenario.add_argument('--bldc', action='store_true', help='Use the repository BLDC archive and trial RC conditions')
@@ -1042,7 +1083,7 @@ if __name__ == '__main__':
         page = browser.new_page(viewport=dict(width=1366, height=768 if args.routes else 850))
         try:
             smoke(page, args.screenshots, args.bldc or args.peec, args.spice_dir, args.ngspice,
-                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec, args.record)
+                  args.advanced, args.routes, args.metadata, args.bldc_pwm, args.save_controls, args.peec, args.record, args.paired)
         except Exception:
             print(page.locator('body').inner_text()[-750:])
             if args.screenshots:

@@ -308,6 +308,7 @@ export function transientConfig(s, board, confirmed, partial) {
   }
   assert([.5, PCBA_CLOSURE_MM, 1.5].includes(config.closure_mm), '端部闭合高度须为 0.5、1 或 1.5 mm');
   assert(confirmed === true, '请先确认叠层、端口方向、闭合假设和实际工况');
+  if (peec?.pair) peec.pair.confirmed = true;
   return { ...config, confirmed: true, known_terms_only: partial === true };
 }
 

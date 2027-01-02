@@ -1,6 +1,6 @@
 import { node, button } from './signal-integrity-screen.js';
 
-const modes = ['preview', 'replace'];
+const modes = ['preview', 'replace', 'pair'];
 const limits = [
   ['resistance_mOhm', '电阻 / ESR (mΩ)', 0, 1e6],
   ['inductance_nH', 'ESL (nH)', 0, 1e6],
@@ -19,11 +19,85 @@ export function checkPeecDraft(value) {
         !names.every(key => string(branch[key])) || !limits.every(([key]) => input(branch[key])))) {
     throw Error('多频 PEEC 设置无效。');
   }
+  if (value.mode === 'pair') {
+    const pair = value.pair;
+    if (!pair || !string(pair.p) || !string(pair.n) || typeof pair.mhz !== 'string' || pair.mhz.length > 160 ||
+        resistanceKeys.some(([k]) => typeof pair[k] !== 'string' || pair[k].length > 32))
+      throw Error('双回路设置无效。');
+  }
 }
 
 function allowedNets(setup, board) {
   const signals = new Set([...setup.sources, ...setup.receivers].flatMap(row => [row.name, row.series?.other_net]));
   return board?.nets?.filter(net => !signals.has(net.name) && net.pins.length) ?? [];
+}
+
+const resistanceKeys = [
+  ['rs_p', 'P 源串阻'], ['rs_n', 'N 源串阻'], ['rl_p', 'P 对参考负载'],
+  ['rl_n', 'N 对参考负载'], ['rd', 'P–N 跨线负载'],
+];
+
+function readPair(setup, pair) {
+  const [src] = setup.sources, [rx] = setup.receivers;
+  if (setup.sources.length !== 1 || setup.receivers.length !== 1 || !pair?.p || !pair.n ||
+      pair.p === pair.n || ![pair.p, pair.n].every(n => n === src.name || n === rx.name))
+    throw Error('请选择一条施扰和一条受扰路径并指定 P/N。');
+  const ref = src.reference || setup.reference;
+  if (!ref || [src, rx].some(r => (r.reference || setup.reference) !== ref || (r.end_reference || ref) !== ref) ||
+      ['ref_start', 'ref_end'].some(k => !src.port[k] || src.port[k] !== rx.port[k]))
+    throw Error('P/N 必须共用同一参考网及同向的入口、出口参考脚。');
+  if (src.harness || rx.harness || rx.series || rx.component || rx.extra_component || rx.ladder?.length)
+    throw Error('双回路只支持直接闭合的裸路径，请移除线束、已绑定器件与外接电路。');
+  const decimal = /^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+  const values = pair.mhz.trim().split(/[,，]/).map(s => s.trim());
+  const hz = values.map(s => Number(s)*1e6);
+  if (hz.length > 8 || values.some((s, i) => !decimal.test(s) || !Number.isFinite(hz[i]) ||
+      hz[i] > 5e8 || (i && hz[i] <= hz[i-1]))) throw Error('请输入 1 至 8 个递增频率，范围 0 至 500 MHz。');
+  const result = { p: pair.p, n: pair.n, hz };
+  for (const [key, label] of resistanceKeys) {
+    const raw = pair[key].trim();
+    const source = key.startsWith('rs');
+    if (!source && raw === '开路') result[key] = 'open';
+    else {
+      if (!decimal.test(raw) || !numeric(raw, source ? 0 : .0001, source ? 1e6 : 1e9))
+        throw Error(label + (source ? '请输入 0 至 1e6 Ω。' : '请输入 0.0001 至 1e9 Ω 或“开路”。'));
+      result[key] = Number(raw);
+    }
+  }
+  return result;
+}
+
+function pairFields(panel, setup, pair, update) {
+  const rows = [...setup.sources, ...setup.receivers];
+  const names = rows.map(r => r.name);
+  panel.append(node('p', '仅一条施扰与一条受扰裸路径。两线同向，共用入口和出口参考脚。下列端接独立于原瞬态，结果为双闭合回路 V/V。未计分布电容或传播，不能作为四端口 S 参数或完整 CAN 传输线。', 'si-help'));
+  const options = [['', '请选择 P / N']];
+  if (names.length === 2 && names.every(Boolean) && names[0] !== names[1])
+    names.forEach((n, i) => options.push([String(i), 'P ' + n + ' / N ' + names[1-i]]));
+  const idx = names.indexOf(pair.p);
+  const order = select(options, idx >= 0 && names[1-idx] === pair.n ? String(idx) : '', value => {
+    pair.p = value === '' ? '' : names[Number(value)];
+    pair.n = value === '' ? '' : names[1-Number(value)];
+    update();
+  });
+  order.id = 'si-pair-order';
+  panel.append(field('双回路极性', order));
+  for (const row of rows) {
+    const p = row.port;
+    panel.append(node('p', row.name + ' · ' + p.start + ' → ' + p.end + ' · 回程 ' +
+      (row.reference || setup.reference) + ' ' + p.ref_end + ' → ' + p.ref_start, 'si-help'));
+  }
+  const fields = node('div', null, 'si-fields');
+  for (const [key, label] of [['mhz', '频率 MHz · 逗号分隔'], ...resistanceKeys]) {
+    const input = node('input');
+    input.dataset.pairField = key;
+    input.maxLength = key === 'mhz' ? 160 : 32;
+    input.placeholder = key === 'mhz' ? '例如 0,115,175' : key.startsWith('rs') ? 'Ω，允许 0' : 'Ω 或 开路';
+    input.value = pair[key];
+    input.oninput = () => { pair[key] = input.value; update(); };
+    fields.append(field(label, input));
+  }
+  panel.append(fields);
 }
 
 export function readPeec(setup, board) {
@@ -60,7 +134,9 @@ export function readPeec(setup, board) {
     }
     return { net, pad, other_net: otherNet, other_pad: otherPad, ...impedance };
   });
-  return { mode: peec.mode, mesh_mm: Number(peec.mesh_mm), branches };
+  const result = { mode: peec.mode, mesh_mm: Number(peec.mesh_mm), branches };
+  if (peec.mode === 'pair') result.pair = readPair(setup, peec.pair);
+  return result;
 }
 
 const field = (label, control) => {
@@ -93,9 +169,14 @@ export function peecEditor(setup, board, { change, update, needsSpice, open }) {
   panel.open = open;
   const peec = setup.peec;
   panel.append(node('summary', '多频 PEEC 回流 · ' + (peec ? '已启用' : '关闭')));
-  const mode = select([['', '关闭'], ['preview', '预览回流与转移阻抗'], ['replace', '用转移阻抗计算瞬态']], peec?.mode ?? '', value => {
+  const mode = select([['', '关闭'], ['preview', '预览回流与转移阻抗'], ['replace', '用转移阻抗计算瞬态'],
+    ['pair', '双回路 Z 与加载共差模 · 仅预览']], peec?.mode ?? '', value => {
     if (!value) delete setup.peec;
-    else setup.peec = { mesh_mm: .6, branches: [], ...peec, mode: value };
+    else {
+      setup.peec = { mesh_mm: .6, branches: [], ...peec, mode: value };
+      if (value === 'pair') setup.peec.pair = { p: '', n: '', mhz: '', rs_p: '', rs_n: '', rl_p: '', rl_n: '', rd: '' };
+      else delete setup.peec.pair;
+    }
     change();
   });
   mode.id = 'si-peec-mode';
@@ -104,7 +185,9 @@ export function peecEditor(setup, board, { change, update, needsSpice, open }) {
   if (!peec) return panel;
   const mesh = number(peec.mesh_mm, .05, 1.5, value => { peec.mesh_mm = value; update(); });
   mesh.id = 'si-peec-mesh';
-  panel.append(field('PEEC 网格 (mm)', mesh), node('p', needsSpice ?
+  panel.append(field('PEEC 网格 (mm)', mesh));
+  if (peec.mode === 'pair') pairFields(panel, setup, peec.pair, update);
+  else panel.append(node('p', needsSpice ?
     (peec.mode === 'replace' ? '当前替换请求将被拒绝，请改选预览。' : '') +
     'ngspice 仅预览。按 0 至仿真结束的 V/I 折点选频，请统一触发时间，确保 TXT 覆盖全窗。' +
     '按 |I|、|ωI|、|V|、|ωV| 自动选点，保留原瞬态。' :

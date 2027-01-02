@@ -246,9 +246,17 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
     notes = []
     report = dict(backend='GroundTruth fb4bde8', status='fallback', mode=mode, applied=False, warnings=notes)
     try:
-        _check(isinstance(opts, dict) and mode in ('preview', 'replace')
-               and not set(opts)-{'mode','mesh_mm','branches'}, 'PEEC 配置无效')
-        if cfg.get('engine') == 'ngspice':
+        allowed = {'mode', 'mesh_mm', 'branches'}
+        if mode == 'pair':
+            allowed.add('pair')
+        _check(isinstance(opts, dict) and mode in ('preview', 'replace', 'pair')
+               and not set(opts)-allowed, 'PEEC 配置无效')
+        if mode == 'pair':
+            from . import peec_pair
+            rows = peec_pair.validate(cfg, settings, opts.get('pair'))
+            notes.append('双闭合回路集中近似，H 为独立电阻端接的电压比 V/V。未计分布电容、传播和瞬态接收负载。'
+                         '不提供四物理端口、功率 S 参数或完整 CAN 传输线模型。')
+        elif cfg.get('engine') == 'ngspice':
             _check(mode == 'preview', 'ngspice 有限记录仅支持 PEEC 预览，不允许替换瞬态')
             from .peec_record import spectra
             notes.append('有限记录按 0 至仿真结束的矩形窗周期延拓，Δf = 1/T，余弦峰值相量以 0 ns 为基准。'
@@ -260,13 +268,17 @@ def apply(d, board, cfg, settings, loaded, receivers, output):
         p = model.backend()
         from threadpoolctl import threadpool_limits
         with threadpool_limits(limits=1, user_api='blas'), p.thread_budget(1):
-            solved = _sweep(p, d, board, settings, opts, records)
+            if mode == 'pair':
+                solved = peec_pair.solve(p, d, board, settings, opts, rows)
+            else:
+                solved = _sweep(p, d, board, settings, opts, records)
         json.dumps(solved, allow_nan=False)
         report.update(solved, status='estimated')
         for issue in solved['mesh_fragments']:
             notes.append(f"{issue['net']} 栅格产生 {issue['islands']} 个无端口或过孔的孤立铜区，"
                          f"共 {issue['nodes']} 个节点，仅保留感应电流。请细化 PEEC 网格复核。")
-        notes.append('云图和支路按每源 1 A 求解。分层占比为参考铜条带电流幅值之和的相对值，含环流。截面净电流按回程方向取正，另计跨截面支路。')
+        if mode != 'pair':
+            notes.append('云图和支路按每源 1 A 求解。分层占比为参考铜条带电流幅值之和的相对值，含环流。截面净电流按回程方向取正，另计跨截面支路。')
         notes.append('只计所列铜网，端口与孔沿按单点接触，跨接为集中支路。未计平面间位移电流、孔壁间互感、跨接几何互感和未选铜屏蔽。请用更细网格复核。')
         if mode == 'replace':
             result = _replace(cfg, loaded, report, schedule)

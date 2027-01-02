@@ -57,6 +57,28 @@ function fixture() {
   return { board, setup };
 }
 
+test('paired PEEC preserves explicit terminations and polarity but not consent', () => {
+  const { board, setup } = fixture();
+  const pair = { p: 'H_A', n: 'PWMUH', mhz: '0,115,175', rs_p: '0', rs_n: '7',
+    rl_p: '开路', rl_n: '1000', rd: '120' };
+  const draft = { ...setup, sources: [setup.sources[0]], receivers: [setup.receivers[0]],
+    peec: { mode: 'pair', mesh_mm: '.2', branches: [], pair } };
+  const bound = bindSetup(JSON.parse(JSON.stringify(draft)), board).setup;
+  assert.deepEqual(bound.peec.pair, pair);
+  assert.throws(() => transientConfig(bound, board, false), /确认/);
+  assert.deepEqual(transientConfig(bound, board, true).peec.pair, {
+    p: 'H_A', n: 'PWMUH', hz: [0, 115e6, 175e6], confirmed: true,
+    rs_p: 0, rs_n: 7, rl_p: 'open', rl_n: 1000, rd: 120,
+  });
+  assert.equal(bound.peec.pair.confirmed, undefined);
+  for (const bad of [{ p: 'PWMUH' }, { rs_n: '' }, { rd: '0' }, { rs_p: '开路' },
+    { mhz: '115,' }, { mhz: '115,115' }, { mhz: '501' }, { mhz: '0,1,2,3,4,5,6,7,8' }]) {
+    assert.throws(() => transientConfig({ ...draft, peec: { ...draft.peec, pair: { ...pair, ...bad } } }, board, true));
+  }
+  bound.receivers[0].port.ref_start = 'C6_1';
+  assert.throws(() => transientConfig(bound, board, true), /参考脚/);
+});
+
 test('board setup builds a numeric periodic request in selected source and receiver order', () => {
   const { board, setup } = fixture();
   const draft = { ...setup, matrix: [[99]], known_terms_only: true, confirmed: true };

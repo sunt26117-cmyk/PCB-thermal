@@ -773,6 +773,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     const closureInfo = legacy ? '本次使用旧工程保存的端部闭合设定。' :
       '在当前 PCBA 的回路模型中，每端信号脚与参考脚按 ' + PCBA_CLOSURE_MM + ' mm 等效高度直连闭合。';
     confirm.item.lastChild.textContent = legacy ? '已核实叠层、工况、回流方向，并确认沿用旧工程的端部闭合设定' : pcbaConfirmation;
+    if (setup.peec?.mode === 'pair') confirm.item.lastChild.textContent += '，并确认 P/N、共用参考脚、闭合方向和独立频域端接';
     const peec = peecEditor(setup, board, { change, update: invalidate, open: peecOpen,
       needsSpice: needsSpice(setup) || setup.engine === 'ngspice' });
     fields.replaceChildren(nets,

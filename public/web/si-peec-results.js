@@ -50,6 +50,42 @@ function table(host, headers, rows) {
   host.append(scroll);
 }
 
+function pairResults(host, data) {
+  const { ports, matrices, termination_ohm: r } = data;
+  const ohm = value => value === 'open' ? '开路' : format(value, 'Ω');
+  for (const [i, port] of ports.entries()) {
+    host.append(node('p', (i ? 'N ' : 'P ') + port.net + ' · ' + port.start + ' → ' + port.end +
+      ' · 回程 ' + port.reference + ' ' + port.ref_end + ' → ' + port.ref_start, 'si-help'));
+  }
+  host.append(node('p', '源串阻 P/N ' + ohm(r.rs_p) + ' / ' + ohm(r.rs_n) +
+    ' · 对参考负载 ' + ohm(r.rl_p) + ' / ' + ohm(r.rl_n) + ' · 跨线 ' + ohm(r.rd), 'si-help'),
+    node('p', '加载电压传输 · 幅值 V/V ∠ 相位 °。行是输出，列是激励。差模电压 P−N，共模电压 (P+N)/2。', 'si-help'));
+  function polar([re, im]) {
+    const mag = Math.hypot(re, im);
+    return format(mag) + (mag < 1e-12 ? ' ∠ —' : ' ∠ ' + format(Math.atan2(im, re)*180/Math.PI) + '°');
+  }
+  table(host, ['Hz', 'Hdd', 'Hdc 共→差', 'Hcd 差→共', 'Hcc'],
+    matrices.map(f => [String(f.frequency_Hz), ...f.h_mixed.flat().map(polar)]));
+  host.append(node('p', '幅值小于 1e−12 不显示相位。网格 ' + format(data.mesh_mm, 'mm') +
+    ' · 端部闭合高度 ' + format(data.closure_mm, 'mm') + ' · 单位列解通过残差检查仍需细化网格复核。', 'si-help'));
+  for (const f of matrices) {
+    const details = node('details', null, 'si-chain');
+    details.append(node('summary', f.frequency_Hz + ' Hz · 复矩阵与残差'));
+    const rows = [];
+    for (const [label, values, suffix] of [
+      ['Z (Ω)', f.z_ohm, ['PP', 'PN', 'NP', 'NN']],
+      ['Zm (Ω)', f.zm_ohm, ['dd', 'dc', 'cd', 'cc']],
+      ['H (V/V)', f.h_se, ['PP', 'PN', 'NP', 'NN']],
+      ['H (V/V)', f.h_mixed, ['dd', 'dc', 'cd', 'cc']],
+    ]) values.flat().forEach(([re, im], i) => rows.push([label + ' ' + suffix[i], format(re), format(im)]));
+    table(details, ['输出 / 输入', '实部', '虚部'], rows);
+    details.append(node('p', '最大节点 KCL ' + format(Math.max(...f.kcl_A), 'A') +
+      ' · 互易差 ' + format(f.reciprocity_ohm, 'Ω') + ' · 损耗最小特征值 ' + format(f.min_loss_ohm, 'Ω') +
+      ' · 1 V 加载 KCL ' + format(f.load_kcl_A, 'A') + ' · KVL ' + format(f.load_kvl_V, 'V'), 'si-help'));
+    host.append(details);
+  }
+}
+
 export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
   const heading = node('h4', '多频 PEEC 回流');
   const status = node('p', null, 'si-notice');
@@ -73,7 +109,9 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
   overlay.id = 'si-peec-overlay';
   const show = node('label', null, 'si-check');
   show.append(overlay, document.createTextNode('在左侧显示单位激励回流云图'));
-  host.append(heading, status, warnings, controls, show, figures, zt);
+  const pairHost = node('div');
+  pairHost.id = 'si-peec-matrices';
+  host.append(heading, status, warnings, pairHost, controls, show, figures, zt);
   let current, point, grid;
 
   function update() {
@@ -182,6 +220,12 @@ export function createPeecResults({ host, redraw, switchLayer, getLayer }) {
     const messages = current?.warnings ?? (config ? ['求解器未返回 PEEC 结果。'] : []);
     warnings.replaceChildren(...messages.map(message => node('li', message)));
     warnings.hidden = !warnings.childElementCount;
+    pairHost.replaceChildren();
+    if (current?.mode === 'pair' && current.status === 'estimated' && current.matrices?.length) {
+      status.dataset.tone = '';
+      status.textContent = '双回路 Z 与加载共差模预览 · 原瞬态波形不变';
+      pairResults(pairHost, current);
+    }
     if (!available) return;
     choices(source, current.drives.map((row, index) => [index, row.source]), 0);
     setSource(0, false);
