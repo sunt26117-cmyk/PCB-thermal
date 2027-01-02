@@ -199,7 +199,9 @@ def test(page):
     page.click('[data-solve-mode="thermal"]')
     rail('solve')
     control('#chkP3Dc').check()
-    assert '恒流 6 A' in page.inner_text('#p3DcHint'),page.inner_text('#p3DcHint')
+    # The network row carries the actual drive. The shared hint describes limits.
+    rails = page.locator('#p3DcRails')
+    assert rails.is_visible() and '恒流 6 A' in rails.inner_text(), rails.inner_text()
     combined = solve('combined', True)
     capture('combined')
     archive=out/'project.json'
