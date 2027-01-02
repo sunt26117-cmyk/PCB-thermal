@@ -315,7 +315,8 @@ def excitation(p, stack, contact, row, height, cad_anchor=False):
                    np.r_[y[:2],top], y])
         trace.extend(p.TraceSegment(m, n, 2*loop_inductance._RADIUS*.001)
                      for m,n in zip(points, points[1:]) if np.linalg.norm(n-m) > 1e-12)
-    drive = p.RouteExcitation(stack, trace, injections=injections)
+    drive = p.RouteExcitation(stack, trace, injections=injections,
+                              branch_psi=peec_via.coupling(p,stack,trace))
     drive.closure_geometry = ("cad_anchor_approx" if cad is not None else "legacy_snapped")
     return drive
 
