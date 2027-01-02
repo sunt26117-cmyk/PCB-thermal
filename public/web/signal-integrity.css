@@ -193,6 +193,11 @@ dialog.si-modal[open] { display: grid; grid-template-rows: auto auto minmax(0, 1
 .si-victim { --dot: #6acaff; }
 .si-ground { --dot: #c7a2ff; }
 .si-candidate { --dot: #5fe1c7; }
+/* Only the HTML markers sit on a light surface. The artwork stays dark. */
+[data-theme="light"] .si-modal :is(.si-dot, .si-net-chip).si-aggressor { --dot: #9a4700; }
+[data-theme="light"] .si-modal :is(.si-dot, .si-net-chip).si-victim { --dot: #005d83; }
+[data-theme="light"] .si-modal :is(.si-dot, .si-net-chip).si-ground { --dot: #6838a1; }
+[data-theme="light"] .si-modal :is(.si-dot, .si-net-chip).si-candidate { --dot: #006c58; }
 .si-wave-form fieldset { border: 1px solid var(--border-subtle); border-radius: 4px; margin: 0 0 7px; min-width: 0; padding: 5px 7px 7px; }
 .si-wave-form legend { padding: 0 3px; color: var(--text-primary); font-weight: 600; }
 .si-series { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 8px; }
@@ -401,7 +406,7 @@ dialog.si-modal[open] { grid-template-rows: auto minmax(0, 1fr); }
 .si-header p { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .si-workspace {
   position: relative;
-  grid-template-columns: minmax(0, 3fr) minmax(405px, 2fr);
+  grid-template-columns: minmax(0, 3fr) minmax(min(490px, 46vw), 2fr);
   grid-template-rows: minmax(0, 1fr);
   align-items: stretch;
   overflow: hidden;
@@ -585,3 +590,119 @@ body:has(#btnQuickSave) dialog.si-modal.si-workspace-docked #si-save-project {
 .si-return-legend[hidden], .si-peec-results[hidden] { display: none; }
 .si-peec-settings > :not(summary), .si-peec-results > :not(h4) { margin-block: .45rem; }
 .si-peec-branches .si-grid-scroll { max-height: min(28vh, 18rem); }
+
+/* Board SI uses the same comparison inks for canvas, SVG and legend. */
+.si-modal {
+  --si-before: #ffb454;
+  --si-after: #64c5ff;
+  --si-threshold: #ef939c;
+}
+[data-theme="light"] .si-modal {
+  --si-before: #a44800;
+  --si-after: #0066a3;
+  --si-threshold: #b13451;
+}
+.si-modal .si-wave-stage {
+  background: var(--bg-panel);
+  --chart-grid: var(--border-strong);
+}
+.si-modal :is(.si-help, .si-wave-cursor, .si-results-table th, .si-return-legend) {
+  font-size: 12px;
+}
+.si-modal :is(.si-tr-view, .si-tr-scroll, .si-tr-submit) {
+  font-variant-numeric: tabular-nums;
+}
+.si-modal .si-tr-scroll :is(input[type="file"], textarea) {
+  width: 100%;
+  max-width: 100%;
+  margin-block: 4px 8px;
+}
+.si-modal .si-tr-scroll textarea {
+  padding: 6px;
+  color: var(--text-primary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font: 12px/1.55 Consolas, "Microsoft YaHei UI", monospace;
+  white-space: pre;
+  resize: vertical;
+}
+.si-modal .si-tr-scroll input::file-selector-button {
+  font: inherit;
+  background: var(--bg-card-elev);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  padding: 3px 8px;
+  border-radius: 3px;
+  margin-right: 8px;
+}
+.si-tr-reference { grid-template-columns: minmax(55px, 1fr) minmax(75px, 2fr) auto 74px; }
+.si-tr-reference strong { overflow-wrap: anywhere; }
+.si-modal .si-tr-reference .si-button { min-height: 28px; }
+.si-tr-reference .si-control-group { gap: 4px; }
+.si-candidate-list { padding-right: 4px; }
+.si-candidate-list .si-control-group {
+  display: grid;
+  grid-template-columns: minmax(108px, 32%) 1fr;
+  gap: 10px;
+  margin-block: 5px;
+}
+.si-modal .si-candidate-list button[data-victim] {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: 5px 8px;
+}
+.si-fit-editor > button + button { margin-left: 6px; }
+.si-fit-chart {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 8px;
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--text-secondary);
+  background: var(--bg-input);
+}
+.si-fit-axis { display: flex; flex-direction: column; justify-content: space-between; text-align: right; }
+.si-fit-chart svg { display: block; width: 100%; height: 140px; }
+.si-fit-chart .si-spectrum-axis { grid-column: 2; flex-wrap: wrap; }
+.si-fit-chart svg, .si-spectrum svg {
+  background: linear-gradient(to top, var(--border-subtle) 1px, transparent 1px) 0 0 / 100% 25%;
+  border-left: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+}
+.si-modal #si-tr-snapshot {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-strong);
+  line-height: 1.5;
+}
+.si-modal #si-tr-snapshot[data-tone="warn"] { border-left: 3px solid currentColor; }
+.si-tr-view { scroll-padding-top: 90px; }
+.si-record-editor > .si-field { margin-top: 8px; }
+.si-modal .si-record-editor textarea { tab-size: 4; }
+.si-board-results .si-result-scroll { max-width: 100%; }
+.si-peec-results .si-screen-table {
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+.si-peec-results .si-screen-table :is(th, td) {
+  min-width: 0;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-family: var(--font-sans);
+  text-align: right;
+  white-space: pre;
+  line-height: 1.45;
+}
+.si-peec-results .si-screen-table tr > :first-child { text-align: left; }
+.si-peec-results .si-screen-table thead th { background: var(--bg-card-elev); }
+.si-board-results .si-results-table { table-layout: auto; }
+.si-board-results .si-results-table tr > :not(:first-child) {
+  text-align: right;
+  white-space: nowrap;
+}
+.si-board-results .si-results-table thead { background: var(--bg-card-elev); }
+.si-board-results .si-results-table th:first-child { min-width: 56px; }
+.si-board-results .si-results-table td { padding-block: 7px; }

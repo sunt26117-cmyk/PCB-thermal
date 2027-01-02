@@ -87,7 +87,8 @@ export function describeElement(part) {
   const [name, , ...keys] = types[part.kind];
   const values = keys.map(k => {
     const [title, unit] = spec(part.kind, k);
-    return title + ' ' + part[k] + ' ' + unit;
+    const value = Number.isFinite(part[k]) ? Number(part[k].toPrecision(10)) : part[k];
+    return title + ' ' + value + ' ' + unit;
   });
   return (part.connection === 'series' ? '串联' : '并联') + name + ' · ' + values.join(' / ');
 }

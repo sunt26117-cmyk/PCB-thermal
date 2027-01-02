@@ -357,7 +357,7 @@ export function paintWave(canvas, result, range, enabled, thresholds, cursor, ex
   max += span * 0.10;
   const y = v => top + (max - v) * plotHeight / (max - min);
 
-  ctx.font = '11px Consolas, monospace';
+  ctx.font = '12px Consolas, monospace';
   ctx.strokeStyle = style.getPropertyValue('--chart-grid').trim() || '#555';
   ctx.fillStyle = style.getPropertyValue('--chart-axis-text').trim() || '#aab';
   ctx.lineWidth = 1;
@@ -392,7 +392,7 @@ export function paintWave(canvas, result, range, enabled, thresholds, cursor, ex
   ctx.rect(left, top, plotWidth, plotHeight);
   ctx.clip();
   ctx.setLineDash([4, 4]);
-  ctx.strokeStyle = '#d9898c';
+  ctx.strokeStyle = style.getPropertyValue('--si-threshold').trim() || '#d9898c';
   if (thresholds.limit > 0) {
     for (const limit of [-thresholds.limit, thresholds.limit]) {
       ctx.beginPath();
@@ -409,8 +409,10 @@ export function paintWave(canvas, result, range, enabled, thresholds, cursor, ex
   }
   ctx.setLineDash([]);
   for (const [key, , color] of [...series].reverse()) {
-    ctx.strokeStyle = color;
-    ctx.lineWidth = key === 'total_mV' ? 2.3 : 1.35;
+    const ink = key === 'baseline_mV' ? '--si-before' :
+      key === 'total_mV' && result.baseline_mV ? '--si-after' : '';
+    ctx.strokeStyle = (ink && style.getPropertyValue(ink).trim()) || color;
+    ctx.lineWidth = key === 'total_mV' ? 2.3 : key === 'baseline_mV' ? 1.8 : 1.35;
     ctx.setLineDash(key === 'baseline_mV' ? [6, 4] : []);
     ctx.beginPath();
     for (let index = minIndex; index <= maxIndex; index++) {

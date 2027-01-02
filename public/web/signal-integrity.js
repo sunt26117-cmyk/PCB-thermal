@@ -1428,6 +1428,9 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   }
 
   const resize = new ResizeObserver(paintVisible);
+  new MutationObserver(paintVisible).observe(document.documentElement, {
+    attributes: true, attributeFilter: ['data-theme'],
+  });
   resize.observe(boardCanvas);
   resize.observe(id('view-transient'));
   quiet(() => {

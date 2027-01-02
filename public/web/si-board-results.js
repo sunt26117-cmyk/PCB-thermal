@@ -125,6 +125,8 @@ function spectrumPanel(s, index, partial, before, stale) {
   const panel = node('details', null, 'si-chain si-spectrum');
   const compare = commonBins(s, before);
   const full = compare ? Math.max(before.dominant_mV, s.dominant_mV) : s.dominant_mV;
+  // Keep quantities and units together when comparison lines wrap.
+  const quantity = (value, unit, digits) => fmt(value, unit, digits).replace(' ', '\u00a0');
   const peak = '最强频点 ' + fmt(s.dominant_kHz, 'kHz', 6) + ' · ' + fmt(s.dominant_mV, 'mV', 6);
   panel.append(node('summary', (partial ? '已知项 · ' : '') + (compare ? '滤波前后频谱 · 滤后' : '受扰端频谱') + ' · ' + peak));
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -138,10 +140,10 @@ function spectrumPanel(s, index, partial, before, stale) {
   path.setAttribute('fill', 'none');
   const basePath = path.cloneNode();
   if (compare) {
-    basePath.setAttribute('stroke', '#e99134');
-    basePath.setAttribute('stroke-width', '3');
-    path.setAttribute('stroke', '#238bcb');
-    path.setAttribute('stroke-width', '1.5');
+    basePath.setAttribute('stroke', 'var(--si-before)');
+    basePath.setAttribute('stroke-width', '4');
+    path.setAttribute('stroke', 'var(--si-after)');
+    path.setAttribute('stroke-width', '2.5');
     svg.append(basePath);
     panel.append(node('p', '橙色未滤波 · 最强频点 ' + fmt(before.dominant_kHz, 'kHz', 6) +
       ' · ' + fmt(before.dominant_mV, 'mV', 6) + '。蓝色为滤后，峰值位置可不同。', 'si-help'));
@@ -179,11 +181,11 @@ function spectrumPanel(s, index, partial, before, stale) {
   svg.addEventListener('pointerleave', () => { cursor.textContent = help; });
   function readBin(i) {
     const a = s.amplitude_mV[i];
-    const label = fmt(s.frequency_kHz[i], 'kHz', 6) + ' · ';
-    if (!compare) return label + fmt(a, 'mV', 6);
+    const label = quantity(s.frequency_kHz[i], 'kHz', 6) + ' · ';
+    if (!compare) return label + quantity(a, 'mV', 6);
     const b = before.amplitude_mV[i];
-    return label + '未滤波 ' + fmt(b, 'mV', 6) + ' → 滤后 ' + fmt(a, 'mV', 6) +
-      ' · 差值 ' + fmt(a-b, 'mV', 6) + (b <= Math.max(1e-12, full*1e-9) ? ' · 基线过小，不计算比值' : '');
+    return label + '未滤波 ' + quantity(b, 'mV', 6) + ' → 滤后 ' + quantity(a, 'mV', 6) +
+      ' · 差值 ' + quantity(a-b, 'mV', 6) + (b <= Math.max(1e-12, full*1e-9) ? ' · 基线过小，不计算比值' : '');
   }
   if (compare) {
     const indices = new Set([before, s].map(item => s.frequency_kHz.indexOf(item.dominant_kHz)));
@@ -221,7 +223,11 @@ function table(headings, className = 'si-results-table') {
     th.scope = 'col';
     header.append(th);
   }
-  return { grid, body: grid.createTBody() };
+  const body = grid.createTBody();
+  if (className !== 'si-results-table') return { grid, body };
+  const scroll = node('div', null, 'si-result-scroll');
+  scroll.append(grid);
+  return { grid: scroll, body };
 }
 
 function rowHeader(row, content) {
@@ -474,7 +480,8 @@ export function createBoardResults(root, { onLocate, onSelect }) {
       };
       const item = node('label');
       const dot = node('i', null, 'si-dot');
-      dot.style.setProperty('--dot', color);
+      dot.style.setProperty('--dot', key === 'baseline_mV' ? 'var(--si-before)' :
+        key === 'total_mV' && baseline ? 'var(--si-after)' : color);
       item.append(control, dot, document.createTextNode(label));
       legend.append(item);
     }

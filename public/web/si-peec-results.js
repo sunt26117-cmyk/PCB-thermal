@@ -62,7 +62,7 @@ function pairResults(host, data) {
     node('p', '加载电压传输 · 幅值 V/V ∠ 相位 °。行是输出，列是激励。差模电压 P−N，共模电压 (P+N)/2。', 'si-help'));
   function polar([re, im]) {
     const mag = Math.hypot(re, im);
-    return format(mag) + (mag < 1e-12 ? ' ∠ —' : ' ∠ ' + format(Math.atan2(im, re)*180/Math.PI) + '°');
+    return format(mag) + (mag < 1e-12 ? '\n∠ —' : '\n∠ ' + format(Math.atan2(im, re)*180/Math.PI) + '°');
   }
   table(host, ['Hz', 'Hdd', 'Hdc 共→差', 'Hcd 差→共', 'Hcc'],
     matrices.map(f => [String(f.frequency_Hz), ...f.h_mixed.flat().map(polar)]));

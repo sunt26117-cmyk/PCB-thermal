@@ -3,37 +3,37 @@ import { node, button } from './signal-integrity-screen.js';
 const fmt = value => Number(value.toPrecision(5)).toString();
 
 function plot(rows) {
-  const canvas = node('canvas');
-  canvas.width = 660;
-  canvas.height = 260;
-  canvas.style.width = '100%';
-  const ctx = canvas.getContext('2d');
   const x = rows.map(r => Math.log10(r[0]));
   const curves = [1, 3].map(i => rows.map(r => Math.log10(Math.max(1e-30, Math.hypot(r[i], r[i+1])))));
   const low = Math.min(...curves.flat()), high = Math.max(...curves.flat());
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, 660, 260);
-  ctx.font = '18px sans-serif';
-  ctx.fillStyle = '#334155';
-  ctx.fillText(fmt(10**high) + ' Ω', 8, 22);
-  ctx.fillText(fmt(10**low) + ' Ω', 8, 220);
-  ctx.fillText(fmt(rows[0][0]) + ' Hz', 90, 248);
-  ctx.textAlign = 'right';
-  ctx.fillText(fmt(rows.at(-1)[0]) + ' Hz', 648, 248);
+  const chart = node('div', null, 'si-fit-chart');
+  const axis = node('div', null, 'si-fit-axis');
+  axis.append(node('span', fmt(10**high) + ' Ω'), node('span', fmt(10**low) + ' Ω'));
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 500 180');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', '原始与拟合阻抗幅值双对数图');
   curves.forEach((ys, i) => {
-    ctx.strokeStyle = i ? '#c2410c' : '#0369a1';
-    ctx.lineWidth = i ? 3 : 5;
-    ctx.setLineDash(i ? [10, 6] : []);
-    ctx.beginPath();
-    ys.forEach((v, j) => ctx.lineTo(110 + 530*(x[j]-x[0])/(x.at(-1)-x[0]),
-      210 - 175*(v-low)/(high-low || 1)));
-    ctx.stroke();
+    const path = document.createElementNS(svg.namespaceURI, 'polyline');
+    path.setAttribute('points', ys.map((v, j) => [
+      3 + 494*(x[j]-x[0])/(x.at(-1)-x[0]), 176 - 172*(v-low)/(high-low || 1),
+    ].join(',')).join(' '));
+    path.setAttribute('vector-effect', 'non-scaling-stroke');
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', i ? 'var(--si-before)' : 'var(--si-after)');
+    path.setAttribute('stroke-width', i ? '2' : '3');
+    if (i) path.setAttribute('stroke-dasharray', '7 5');
+    svg.append(path);
   });
-  return canvas;
+  const ticks = node('div', null, 'si-spectrum-axis');
+  ticks.append(node('span', fmt(rows[0][0]) + ' Hz'), node('span', fmt(rows.at(-1)[0]) + ' Hz'));
+  chart.append(axis, svg, ticks);
+  return chart;
 }
 
 export function fitEditor(part, request, apply) {
-  const box = node('details');
+  const box = node('details', null, 'si-fit-editor');
   const file = node('input');
   file.type = 'file';
   file.accept = '.txt,.csv';

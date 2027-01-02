@@ -4,7 +4,7 @@ import { parseDelimitedLines } from './profile-import.js';
 import { node } from './signal-integrity-screen.js';
 
 const types = new Map(Object.entries({
-  pwm: 'PWM · 独立梯形波', dc: '直流', sine: '正弦', triangle: '三角', sawtooth: '锯齿', noise: '均匀随机噪声', pwl: '任意折线 / 示波器 CSV',
+  pwm: 'PWM · 独立梯形波', dc: '直流', sine: '正弦', triangle: '三角', sawtooth: '锯齿', noise: '均匀随机噪声', pwl: '任意折线 · LTspice TXT / 示波器 CSV',
 }));
 const channels = { voltage: '电压', current: '电流' };
 const units = {
@@ -183,7 +183,7 @@ function numeric(spec, name, unit, changed) {
 }
 
 function recordEditor(spec, key, save) {
-  const section = node('div');
+  const section = node('div', null, 'si-record-editor');
   const settings = node('div', null, 'si-fields');
   const status = node('p', null, 'si-help');
   status.setAttribute('role', 'status');
@@ -245,7 +245,7 @@ function recordEditor(spec, key, save) {
     }
   };
   preview();
-  section.append(settings, field('粘贴采样点或编辑 CSV', area), field('从本机读取示波器 CSV', file),
+  section.append(settings, field('粘贴采样点或编辑 TXT / CSV', area), field('从本机读取 LTspice TXT / 示波器 CSV', file),
     node('p', '逐点线性插值，记录两端以外保持端值。支持逗号、制表符、分号和空格，最多 8192 点。', 'si-help'), status);
   return section;
 }

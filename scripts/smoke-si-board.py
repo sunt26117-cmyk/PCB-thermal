@@ -4,6 +4,9 @@ Uses the same optional Playwright installation as smoke-full-ui.py. The browser
 runs project sources in memory and calls the real Python engine for every solve.
 """
 import argparse
+import base64
+import json
+import struct
 import math
 import re
 import subprocess
@@ -11,6 +14,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
+AUDIT_DIR = None
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'solver'))
 from verify_si_board_transient import artwork
@@ -173,6 +177,46 @@ def check_spice_download(page, spice_dir, filename, result, ngspice):
 
 
 
+def audit(page, name, target):
+    """Optional reproducible viewport checks on the live dialog, including its inner scroll areas."""
+    if not AUDIT_DIR:
+        return
+    target.wait_for()
+    initial = page.viewport_size
+    session = page.context.new_cdp_session(page)
+    for width, height, theme in [(1366, 768, 'dark'), (1920, 1080, 'dark'), (1100, 700, 'dark'),
+                                 (1366, 768, 'light'), (1093, 614, 'light')]:
+        # Approximate 1366 × 768 at 125% without changing Windows settings.
+        scale = 1.25 if width == 1093 else 1
+        session.send('Emulation.setDeviceMetricsOverride', dict(
+            width=width, height=height, deviceScaleFactor=scale, mobile=False))
+        page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
+        target.evaluate("el => el.scrollIntoView({block:'center',inline:'nearest'})")
+        page.evaluate("() => document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))")
+        metrics = page.evaluate("""() => [...document.querySelectorAll(
+            'dialog.si-modal, .si-tr-view, .si-tr-scroll, .si-tr-submit, .si-grid-scroll, .si-result-scroll, .si-board-results, .si-tr-component, .si-peec-results'
+        )].filter(el => el.clientWidth).map(el => [el.id || el.className, el.clientWidth, el.scrollWidth,
+            el.clientHeight, el.scrollHeight, getComputedStyle(el).overflowY])""")
+        stem = AUDIT_DIR / f'{name}-{width}x{height}-{theme}'
+        if scale > 1:
+            stem = stem.with_name(stem.name + '-125pct')
+        # Playwright's screenshot helper can restore its cached viewport on CDP overrides.
+        image = base64.b64decode(session.send('Page.captureScreenshot', {'format': 'png'})['data'])
+        size = struct.unpack('>II', image[16:24])
+        assert all(abs(actual - css * scale) < 1 for actual, css in zip(size, (width, height))), (stem, size)
+        stem.with_suffix('.png').write_bytes(image)
+        stem.with_suffix('.json').write_text(json.dumps(metrics), encoding='utf8')
+        for label, w, content, h, total, overflow in metrics:
+            # These fixtures fit horizontally. Longer user matrices may scroll locally.
+            assert content <= w + 1, (stem, label, w, content)
+            if label in ('si-tr-view', 'si-tr-scroll') and total > h:
+                assert overflow in ('auto', 'scroll'), (stem, label, overflow)
+    session.send('Emulation.clearDeviceMetricsOverride')
+    session.detach()
+    page.evaluate("delete document.documentElement.dataset.theme")
+    page.set_viewport_size(initial)
+
+
 def check_advice(page, net, calls):
     net('sources', 'W')
     page.click('#si-recommend-victim')
@@ -181,11 +225,13 @@ def check_advice(page, net, calls):
     report = next(r for c, r in reversed(calls) if c['action'] == 'board_candidates')
     assert report['scope'] == 'geometry_only' and len(report['rows']) <= 24
     assert '同层' in page.locator('.si-candidate-list').inner_text()
+    audit(page, 'nets', pick)
     pick.click()
     assert page.input_value('[data-net-role="receivers"]') == 'H_B'
     refs = page.locator('.si-tr-reference')
     assert refs.filter(has_text='PGND').count()
     refs.filter(has=page.get_by_text('GND', exact=True)).get_by_text('设为默认').click()
+    audit(page, 'reference', refs.filter(has=page.get_by_text('GND', exact=True)))
     for role, direction in [('sources', 'P7_1 → U1_12'), ('receivers', 'P2_1 → R4_1')]:
         box = page.locator(f'.si-tr-{role} .si-port-advice')
         box.locator('summary').click()
@@ -232,6 +278,7 @@ def check_pair(page, run):
     assert 'Hdc 共→差' in host.inner_text() and 'Hcd 差→共' in host.inner_text()
     assert '175000000' in host.inner_text() and 'P A' in host.inner_text()
     host.locator('summary').nth(1).click()
+    audit(page, 'mixed', host.locator('summary').nth(1))
     assert 'Z (Ω) PN' in host.inner_text() and '互易差' in host.inner_text()
     assert page.locator('#si-peec-overlay').is_hidden()
     tab(page, 'conditions')
@@ -266,6 +313,7 @@ def check_record(page, run):
         panel.get_by_text('2001 点', exact=False).wait_for()
     page.fill('[data-setting="duration_ns"]', '1000')
     page.fill('[data-setting="step_ns"]', '0.1')
+    audit(page, 'txt', panel.get_by_label('原始时间单位'))
     _, old = run()
     tab(page, 'conditions')
     page.locator('.si-peec-settings > summary').click()
@@ -286,6 +334,7 @@ def check_record(page, run):
         text = page.locator('.si-peec-results').inner_text()
         assert '实际截面净流' in text and '∠' in text and '实际面电流' in text
         assert '1 A 激励' in page.locator('#si-return-legend').inner_text()
+    audit(page, 'peec', page.locator('#si-peec-frequency'))
     print('PASS synthetic LTspice TXT V/I -> DC, 115 and 175 MHz, unit overlay, signed cut, unchanged ngspice')
 
 
@@ -339,6 +388,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
             dict(name='part.txt', mimeType='text/plain', buffer='\n'.join(data).encode()))
         item.get_by_label('固定 DCR', exact=False).fill('0.08')
         item.get_by_text('预览拟合').click()
+        audit(page, 'fit-' + kind, item.get_by_text('确认应用到此元件').locator('..'))
         item.get_by_text('确认应用到此元件').click()
         for field, expected in [('nH', 220), ('dcr_ohm', .08), ('ohm', 330)]:
             if field != 'ohm' or kind == 'FB':
@@ -362,6 +412,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     ladder.get_by_label('起频 Hz', exact=False).fill('15000000')
     ladder.get_by_text('预览拟合').click()
     ladder.get_by_text('59 点 · 复阻抗', exact=False).wait_for()
+    audit(page, 'fit-C', ladder.get_by_text('59 点 · 复阻抗', exact=False))
     ladder.get_by_text('取消', exact=True).click()
     assert ladder.locator('[data-ladder-field="pF"]').input_value() == '1000'
     ladder.get_by_text('导入阻抗曲线并拟合').click()
@@ -442,6 +493,10 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     assert spectrum['available'] and spectrum['dominant_mV'] > 0
     view.locator('.si-spectrum summary').click()
     chart = view.locator('.si-spectrum svg')
+    audit(page, 'spectrum', chart)
+    audit(page, 'table', view.locator('.si-results-table').first)
+    audit(page, 'wave', view.locator('canvas'))
+    audit(page, 'compare', view.locator('.si-results-table').filter(has_text='滤波对照'))
     chart.hover()
     assert 'mV' in view.locator('.si-spectrum p').first.inner_text()
     view.get_by_role('button', name='查看全频带').click()
@@ -500,6 +555,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     edited = page.evaluate('panel.getDraft().board.transient')
     assert edited['receivers'][0]['ladder'][0]['ohm'] == '270'
     page.get_by_text('查看上次结果（已过期）').click()
+    audit(page, 'stale', view.locator('.si-results-table').first)
     assert '已过期' in stamp.inner_text() and '220' in view.locator('[data-detail]').inner_text()
     assert view.locator('.si-grid-cell').first.is_disabled()
     assert view.locator('[data-si-spice]').is_disabled()
@@ -1152,6 +1208,7 @@ if __name__ == '__main__':
     from playwright.sync_api import sync_playwright
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--browser', help='Local Chromium executable, defaults to Microsoft Edge')
+    parser.add_argument('--audit', type=Path, help='Save layout audit screenshots and viewport measurements')
     parser.add_argument('--screenshots', type=Path)
     parser.add_argument('--ngspice', help='Optional external ngspice executable to compare peak and sample')
     parser.add_argument('--spice-dir', type=Path, help='Save the checked ngspice download to this directory')
@@ -1167,6 +1224,9 @@ if __name__ == '__main__':
     scenario.add_argument('--peec', action='store_true', help='Check live PEEC preview, replacement and fallback on the BLDC board')
     scenario.add_argument('--save-controls', action='store_true', help='Check saving focused net names and ground independence')
     args = parser.parse_args()
+    if args.audit:
+        AUDIT_DIR = args.audit
+        AUDIT_DIR.mkdir(parents=True, exist_ok=True)
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
     if args.spice_dir:
