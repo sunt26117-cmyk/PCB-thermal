@@ -97,7 +97,7 @@ function checkDocument(raw) {
   return raw;
 }
 
-export function createProjectLibrary({ store, request: send, createUI, panel, load, notify, onStatus, recover, thumbnail }) {
+export function createProjectLibrary({ store, request: send, createUI, panel, load, notify, onStatus, recover, thumbnail, onIdentityChange = () => {} }) {
   let current = null;
   let suggested = '未命名工程';
   let dirty = false;
@@ -191,6 +191,7 @@ export function createProjectLibrary({ store, request: send, createUI, panel, lo
       const payload = { ...metadata(next), libraryToken: next.libraryToken, project, summary };
       if (current && !asCopy) Object.assign(payload, key(current));
       const { item } = await request('save', payload);
+      if (asCopy) onIdentityChange();
       current = item;
       types = summary.types;
       dirty = stamp !== changes;
@@ -270,6 +271,7 @@ export function createProjectLibrary({ store, request: send, createUI, panel, lo
       try {
         const result = await request(useDefault ? 'defaultDirectory' : 'chooseDirectory');
         if (!result.changed) return false;
+        onIdentityChange();
         // An id and optimistic revision are valid only in their original catalogue.
         if (current) {
           suggested = current.name;
@@ -293,6 +295,7 @@ export function createProjectLibrary({ store, request: send, createUI, panel, lo
       if (active && dirty) throw Error('当前工程有未保存的改动。请先保存或另存为副本。');
       const result = await request('trash', key(item));
       if (active) {
+        onIdentityChange();
         current = null;
         suggested = item.name + ' 副本';
         status();

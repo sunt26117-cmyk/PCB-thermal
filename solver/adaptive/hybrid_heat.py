@@ -607,6 +607,8 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         raise ValueError('Invalid thermal stack or boundary conditions')
     allowance = (memory.FEM_DIRECT_BYTES*memory.FEM_TRANSIENT_FACTOR_DIRECT
                  if backend is None else PLAN_NODE_BYTES)
+    from time import perf_counter
+    mesh_start = perf_counter()
     mesh = build_mesh(domain, pitch, interfaces=(*copper, *interfaces), origin=origin,
                       levels=levels, detail=detail, fan_node_bytes=layers*allowance,
                       curved_rims=curved_rims, grade_junctions=grade_junctions,
@@ -623,6 +625,9 @@ def build_heat(domain, pitch, copper, *, thickness_um, dielectric_mm, h, ambient
         backend.check_assembly(layers * len(mesh.xy), layered=full_board and plan_controls is None)
     if triangulate:
         mesh = triangulated(mesh)
+    timing = getattr(backend, 'job_timings', None)
+    if timing is not None:
+        timing['mesh_s'] += perf_counter()-mesh_start
     op = operators(mesh)
     width, height = np.ptp(mesh.xy, axis=0)*1.e-3
     thickness = foil.sum()+gap.sum()

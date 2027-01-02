@@ -16,9 +16,12 @@ import { boardMask, thermalPoint } from './thermal-geometry.js';
 // Compare the submitted mesh inputs, not the result raster or a revision number.
 // Keep unknown settings in the key. Only operating conditions and display preferences
 // are excluded. Adaptive meshing may respond to a different load on the next run.
-function meshInputKey(project) {
+function meshInputKey(project, legacy = false) {
   try {
     const input = {...project};
+    // Cache eligibility is independent of the identity of the rendered mesh.
+    // Keep the old default key and migrate disabled-cache archives on load.
+    if (!legacy && project.submodel) input.submodel = {...project.submodel, reuse_cache:true};
     for (const key of ['ambient','topH','botH','sideH','heat','cool','steps','runMode','snapshot','periodic','multistage',
       'timelineSyncBound','version']) delete input[key];
     if (project.environment) {
@@ -543,6 +546,8 @@ export class StateStore {
     this.state.projectRevision++;
     this.state.project = migrated;
     this.state.meshInputKey = meshInputKey(migrated);
+    const priorKey = migrated.submodel?.reuse_cache === false && meshInputKey(migrated, true);
+    const restoredKey = key => priorKey && priorKey === key ? this.state.meshInputKey : key;
     this.state.history = { undo: [], redo: [] };
     this.state.board = null;
     this.state.measuredCsv = null;
@@ -551,12 +556,12 @@ export class StateStore {
     this.clearResult({ clearBoard: true });
     this.state.view.timelineSyncBound = Boolean(migrated.timelineSyncBound);
     if (savedSim && typeof savedSim === 'object' && savedSim.data) {
-      this.restoreSavedSimulation(savedSim, fields);
+      this.restoreSavedSimulation({...savedSim, meshInputKey: restoredKey(savedSim.meshInputKey)}, fields);
     }
     const saved = rawObj?.savedElectrical;
     if (['dc', 'ampacity'].includes(saved?.action) && saved.data && typeof saved.data === 'object') {
       Object.assign(this.state.electricalRuntime, {
-        meshInputKey: saved.meshInputKey,
+        meshInputKey: restoredKey(saved.meshInputKey),
         action: saved.action, data: { ...electricalSnapshot(saved.data), ...fields.standalone },
         meshView: fields.standaloneHybrid ? { data: {
           auto_hybrid: fields.standaloneHybrid, mixed_mesh: saved.data.mixed_mesh,

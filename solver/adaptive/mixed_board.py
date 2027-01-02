@@ -1076,6 +1076,7 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
                              diagnostics=geometry, guard_gaps=variable_k)
 
     monitor = bool(case.vias)
+    heat_start = perf_counter()
     heat = build_heat(case.domain, pitch, case.copper, thickness_um=case.cu,
                       dielectric_mm=case.gaps, thickness_mm=case.thickness, h=0.,
                       ambient_C=problem.board.ambient, origin=case.bounds[:2],
@@ -1088,6 +1089,9 @@ def build(d, problem, *, backend=None, feedback=None, previous=None):
                       monitor_vias=monitor, slot_rims=case.slot_rims,
                       contacts=case.contacts, interfaces=interfaces, backend=backend,
                       plan_controls=plan_controls)
+    timing = getattr(backend, 'job_timings', None)
+    if timing is not None:
+        timing['heat_s'] += perf_counter()-heat_start
     removed = len(heat.integration_mesh.xy) - len(heat.mesh.xy)
     c = heat.integration_mesh.curves
     geometry.update(getattr(heat,'material_audit',{}))

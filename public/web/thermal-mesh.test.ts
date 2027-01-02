@@ -618,9 +618,10 @@ test('changed conditions keep exact historical P3, mixed and quadtree topology t
     const raw = selectThermalMesh(st,null).raw;
     st.thermalMeshOverlay = raw;
     st.showThermalMesh = true;
-    for (const key of ['power','ambient','topH','botH','sideH','heat','cool','steps','runMode']) {
+    for (const key of ['power','ambient','topH','botH','sideH','heat','cool','steps','runMode','reuse_cache']) {
       if (key==='power') st.project.sources[0][6] = 2;
       else if (key==='runMode') st.project.runMode = 'steady';
+      else if (key==='reuse_cache') st.project.submodel.reuse_cache = false;
       else st.project[key]++;
       store.markProjectDirty(key==='power' ? 'source-power':'project');
       const selection = selectThermalMesh(st,null);

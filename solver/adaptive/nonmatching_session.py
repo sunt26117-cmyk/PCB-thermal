@@ -50,6 +50,8 @@ class IndependentSession:
     def __init__(self, *, coarse_mm=None):
         self._coarse_mm = coarse_mm
         self._backend = Backend('direct')
+        self._backend.mesh_tag = 'independent'
+        self._transient = None
         self._solver = self._key = None
         self._closed = False
         self._owner = get_ident()
@@ -73,7 +75,33 @@ class IndependentSession:
             raise RuntimeError('Independent model is not assembled')
         return self._solver.model
 
+    def begin_request(self):
+        self._check_owner()
+        for solver in (self._solver,self._transient):
+            if solver is not None:
+                solver.from_prior_job = bool(solver.factors and all(f.solver is not None for f in solver.factors))
+
+    def retained_bytes(self):
+        model = self.model
+        # CAD, overlap maps, sparse operators, thermal and geometric controls.
+        size = (32 << 20) + 1152*sum(len(m.xy) for m in model.meshes) + 48*model.K.nnz
+        return int(size + sum(s.factor_bytes() for s in (self._solver,self._transient) if s is not None))
+
+    def separate_transient(self):
+        """Do not duplicate a large steady factor on constrained desktops."""
+        from .job_cache import _fits
+        self._check_owner()
+        # The second solver also owns a full transient CSR, unlike steady K.
+        K = self.model.K
+        csr = sum(a.nbytes for a in (K.data,K.indices,K.indptr)) + 16*K.shape[0]
+        if self._transient is None and _fits(self.retained_bytes()+self._solver.factor_bytes()+csr):
+            self._transient = BlockSolve(self.model, self._backend, self._coarse_mm)
+        return self._transient is not None
+
     def _drop(self):
+        if self._transient is not None:
+            self._transient.close()
+            self._transient = None
         if self._solver is not None:
             self._solver.close()
         self._solver = self._key = None
@@ -126,10 +154,11 @@ class IndependentSession:
                                          or previous._key != key):
                 raise ValueError('Previous rise belongs to another P3 model or steady request')
             hit = self._key == key
+            timing = {}
             if not hit:
                 self._drop()
                 model = build_independent(board, domain, copper, pitch, sources=sources,
-                                          retain_sources=True, backend=self._backend, **geometry)
+                                          retain_sources=True, backend=self._backend, timing=timing, **geometry)
                 if packages:
                     from .independent_package import coupled
                     model = coupled(model, packages, watts)
@@ -152,12 +181,13 @@ class IndependentSession:
             if not hit:
                 np.testing.assert_allclose(power, model.power, rtol=1.e-10, atol=1.e-12)
             ready = perf_counter()
-            rise, stats = self._solver.solve(power, dt=dt, maxiter=maxiter, progress=progress,
+            solver = self._transient if dt is not None and self._transient is not None else self._solver
+            rise, stats = solver.solve(power, dt=dt, maxiter=maxiter, progress=progress,
                                             previous=None if previous is None else previous.rise, incremental=reserved)
             model.power = power
             field = model.reconstruct(rise)
             rise.flags.writeable = field.flags.writeable = False
-            stats.update(assembly_reused=hit, assembly_s=ready-start, elapsed_s=perf_counter()-start,
+            stats.update(assembly_reused=hit, mesh_s=timing.get('mesh_s',0.), assembly_s=ready-start, elapsed_s=perf_counter()-start,
                          overlap_blocks_reused=len(model.overlap_pairs) if hit else 0,
                          source_maps_reused=len(model.source_maps) if hit else 0,
                          thermal_dofs=len(rise), nnz=model.K.nnz, watts=float(power.sum()),

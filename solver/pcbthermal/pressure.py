@@ -27,6 +27,9 @@ def release_optional_caches():
         if callable(getattr(cached, 'cache_info', None)) and callable(getattr(cached, 'cache_clear', None)):
             entries += cached.cache_info().currsize
             cached.cache_clear()
+    release_thermal = getattr(sys.modules.get('adaptive.job_cache'), 'release_idle', None)
+    if release_thermal is not None:
+        release_thermal()
     release_rom = getattr(sys.modules.get('thermal_rom_cache'), 'release_basis_cache', None)
     rom_entries = release_rom() if release_rom is not None else 0
     return dict(derived_entries=entries, rom_entries=rom_entries, gc_collected=gc.collect())

@@ -519,8 +519,11 @@ class _SolverRuntime:
                  mesh_emit=None) -> tuple[bytes, bytes | None]:
         """Run a solver action and return (json_utf8_bytes, optional_float32_bytes)."""
         self.ensure_loaded()
-        with self._lock:
+        from adaptive import job_cache
+        with self._lock, job_cache.guard():
             self._engine.LAST_FIELD_BYTES = None
+            if action in STEP_ACTIONS or action == 'archive':
+                job_cache.clear()
             with self._cpu_scope(), self._progress.progress_scope(progress_emit, job_id=job_id):
                 if action in STEP_ACTIONS:
                     # The parent retires this worker after importing, including
@@ -540,6 +543,10 @@ class _SolverRuntime:
                         value = self._archive(raw_body)
                 else:
                     payload = json.loads(raw_body.decode("utf-8"))
+                    if action in ('run', 'submodel', 'preview'):
+                        scope = payload.pop('_thermal_cache_scope', None)
+                        if action == 'preview' and scope is not None:
+                            job_cache.select_project(scope)
                     if action in ('run', 'submodel'):
                         self._gpu_policy(payload)
                     if action == "parts":
@@ -552,7 +559,9 @@ class _SolverRuntime:
                     elif action == "preview":
                         value = self._engine.run(payload, True)
                     elif action in ("run", "submodel"):
-                        with self._progress.mesh_scope(mesh_emit):
+                        route = ('p3' if action == 'run' and 'independent_thermal' in payload
+                                 else 'mixed' if payload.get('hybrid_primary') is True else 'other')
+                        with job_cache.job(scope, route), self._progress.mesh_scope(mesh_emit):
                             if action == "submodel":
                                 value = self._submodel.run_submodel_ui(payload)
                             else:
@@ -617,6 +626,8 @@ def _solver_child(pipe, resume_reader):
     except (EOFError, OSError):
         pass
     finally:
+        if 'adaptive.job_cache' in sys.modules:
+            sys.modules['adaptive.job_cache'].clear()
         resume_reader.close()
         pipe.close()
 

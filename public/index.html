@@ -844,6 +844,10 @@
                 <label class="check-label"><input type="checkbox" id="subAutoContinueMesh" checked> 网格生成后自动继续</label>
                 <p class="note-hint">取消勾选可在整板网格生成后暂停检查。局部细窗不支持暂停。</p>
               </div>
+              <div id="thermalReuseControl" hidden>
+                <label class="check-label"><input id="chkSubReuseCache" type="checkbox" checked> 复用求解缓存</label>
+                <p id="thermalReuseHint" class="note-hint">再次仿真时校验缓存。切换图层或查看历史网格不触发求解。</p>
+              </div>
               <div class="sub-box-title" id="legacySubmodelToggle">
                 <label class="check-label" title="整板粗算 + 热源局部 Gerber 细网格重栅格化（单向热边界 + 可选双向功耗反馈）">
                   <input id="chkSubmodel" type="checkbox">
@@ -888,19 +892,13 @@
                   </select>
                 </div>
                 <div id="subDesktopOptions" hidden>
-                  <div class="form-grid-2">
-                    <div class="field">
-                      <label for="selSubCpuSolver">局部 CPU 求解器</label>
-                      <select id="selSubCpuSolver" aria-describedby="subCpuHint">
-                        <option value="auto">自动</option>
-                        <option value="direct">直接法</option>
-                        <option value="amgcl">AMGCL / PCG</option>
-                      </select>
-                    </div>
-                    <label class="check-label">
-                      <input id="chkSubReuseCache" type="checkbox" checked>
-                      <span>复用求解缓存</span>
-                    </label>
+                  <div class="field">
+                    <label for="selSubCpuSolver">局部 CPU 求解器</label>
+                    <select id="selSubCpuSolver" aria-describedby="subCpuHint">
+                      <option value="auto">自动</option>
+                      <option value="direct">直接法</option>
+                      <option value="amgcl">AMGCL / PCG</option>
+                    </select>
                   </div>
                   <p class="note-hint" id="subCpuHint">原生四叉树和均匀网格均可使用 AMGCL。细网格投影使用直接法。AMGCL 不可用或校验失败时回退到直接法。</p>
                 </div>
@@ -1434,6 +1432,7 @@
           <section id="autoHybridResult" class="auto-hybrid-result" aria-label="求解网格结果" hidden>
             <strong id="solvedMeshLabel">求解网格</strong>
             <span id="autoHybridSummary" role="status"></span>
+            <button id="thermalReuseSummary" type="button" class="btn btn-xs" hidden></button>
             <button id="btnAutoHybrid" type="button" class="btn btn-xs btn-primary" aria-haspopup="dialog" hidden>查看混合网格</button>
           </section>
 

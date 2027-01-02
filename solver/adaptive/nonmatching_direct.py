@@ -44,7 +44,9 @@ class IndependentHeat:
 
 def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_vias=(),
                       slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1,spatial_workers=1,mesh_workers=1,
-                      retain_sources=False, boundary=None, reserve_sources=False):
+                      retain_sources=False, boundary=None, reserve_sources=False, timing=None):
+    from time import perf_counter
+    mesh_start = perf_counter()
     L=board.layers
     if len(copper)!=L or L<2:
         raise ValueError('Prototype requires one geometry per plane, at least two layers')
@@ -83,6 +85,8 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
     from .nonmatching_repair import repair_collinear
     fixed=[repair_collinear(m) for m in meshes]
     meshes=tuple(m for m,n in fixed)
+    if timing is not None:
+        timing['mesh_s'] = perf_counter()-mesh_start
     counts=[len(m.xy) for m in meshes]
     off=np.r_[0,np.cumsum(counts)]
     if backend is None:

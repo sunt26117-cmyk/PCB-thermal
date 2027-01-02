@@ -19,7 +19,7 @@ test('saved simulation restores locked temperature limits without inheriting an 
   assert.equal(restored.state.view.lockMinC, 25);
   assert.equal(restored.state.view.lockMaxC, 125);
 });
-function rig() {
+function rig(onIdentityChange = () => {}) {
   const store = new StateStore();
   const writes: any[] = [];
   const documents = new Map<string, string>();
@@ -37,7 +37,7 @@ function rig() {
   };
   let saveHook = async () => {};
   const library = createProjectLibrary({
-    store, panel, thumbnail: () => undefined, notify() {}, recover() {}, onStatus() {},
+    store, panel, onIdentityChange, thumbnail: () => undefined, notify() {}, recover() {}, onStatus() {},
     createUI(methods: any) { actions = methods; return ui; },
     load(raw: any) {
       store.loadProject(raw);
@@ -103,6 +103,18 @@ test('cold DC and ampacity restore with the last thermal result but no derived d
     store.loadProject(blankProject());
     assert.equal(store.state.electricalRuntime.data,null);
   }
+});
+
+test('a successful save-as and detachment rotate the project scope, normal saves do not', async () => {
+  let changes = 0;
+  const {library, actions} = rig(() => { changes++; });
+  await library.save();
+  await library.save();
+  assert.equal(changes, 0);
+  await library.save(true);
+  assert.equal(changes, 1);
+  await actions.trash({id:actions.currentId(), revision:1});
+  assert.equal(changes, 2);
 });
 
 test('metadata edits do not stale results and JSON imports never inherit the library id', async () => {

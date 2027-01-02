@@ -46,6 +46,35 @@ class BlockSolve:
         self.factors.clear()
         self.matrix = self.P = self.coarse = self.dt = None
 
+    def factor_bytes(self):
+        from pcbthermal import fvm
+        size = 0
+        if self.P is not None:
+            size += 24*self.P.nnz
+        if self.coarse is not None:
+            size += self.coarse[0].nbytes
+        # The steady CSR is model.K itself, already counted by the session.
+        # Account separately for the transient CSR, including its index width.
+        if self.matrix is not None and self.matrix is not self.model.K:
+            size += sum(a.nbytes for a in (self.matrix.data,self.matrix.indices,self.matrix.indptr))
+        for f in self.factors:
+            n = f.matrix.shape[0]
+            size += 32*f.matrix.nnz + 128*n
+            for lu in (f.solver, f.previous_lu):
+                if lu is None:
+                    continue
+                if isinstance(lu, fvm._PardisoFactor):
+                    mem = [lu._iparm(i) for i in (15,16,17)]
+                    if all(v and v > 0 for v in mem):
+                        size += 1024*max(mem[0],mem[1]+mem[2])
+                    else:
+                        size += f.direct_bytes
+                elif hasattr(lu, 'nnz'):
+                    size += 24*lu.nnz+(1<<20)
+                else:
+                    size += f.direct_bytes
+        return int(size)
+
     def _prepare(self, dt):
         from pcbthermal import memory
         import scipy.sparse as sp
@@ -54,6 +83,7 @@ class BlockSolve:
             return True
         model = self.model
         # Only the static physical K and one active integration matrix survive.
+        self.from_prior_job = False
         self.matrix = self.coarse = None
         K = model.K
         if dt is not None:
@@ -73,7 +103,10 @@ class BlockSolve:
             if not memory.check_desktop_budget('nonmatching_coarse', estimate)[0]:
                 raise MemoryError('Coarse correction exceeds desktop memory budget')
             A = (P.T@K@P).toarray()
+            from time import perf_counter
+            start = perf_counter()
             self.coarse = cho_factor(.5*(A+A.T), lower=True, check_finite=True)
+            self.coarse_s = perf_counter()-start
         for i, (a, b) in enumerate(zip(model.offsets[:-1], model.offsets[1:])):
             if i == len(self.factors):
                 self.factors.append(self.backend.factor(K[a:b, a:b], kind='thermal'))
@@ -106,6 +139,8 @@ class BlockSolve:
             raise ValueError('Invalid independent time step')
         if previous is not None and (dt is None or previous.shape != power.shape or not np.isfinite(previous).all()):
             raise ValueError('Invalid previous rise')
+        factor_start = stats.get('numeric_factor_s',0.)
+        self.coarse_s = 0.
         reused = self._prepare(dt)
         K = self.matrix
         # For a short pulse on a hot board, solving for absolute rise makes
@@ -143,7 +178,13 @@ class BlockSolve:
                 or residual > 1.e-7 or balance > 1.e-7):
             raise ValueError(f'Block CG rejected: status={info}, iterations={iteration}, residual={residual:g}, balance={balance:g} W')
         built = stats['factors']-numeric
+        local_s = stats.get('numeric_factor_s',0.) - factor_start
+        prior = bool(iteration and reused and self.from_prior_job and not built)
+        if iteration:
+            self.from_prior_job = False
         return result, dict(iterations=iteration, residual=residual, balance_W=balance,
+                            cross_job_factor_reused=prior, factor_s=local_s+self.coarse_s,
+                            local_factor_s=local_s, coarse_factor_s=self.coarse_s,
                             coarse_nodes=0 if self.P is None else self.P.shape[1],
                             matrix_reused=reused, coarse_reused=reused and self.coarse is not None,
                             numeric_builds=built, numeric_reuses=len(self.factors)-built if iteration else 0,

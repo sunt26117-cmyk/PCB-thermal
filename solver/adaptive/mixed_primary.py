@@ -617,22 +617,51 @@ def _view(result, net, load, d, timings):
 def _run(d, el, backend):
     import engine
     from electrical.coupling import JouleLoad
+    from . import job_cache
 
     started = perf_counter()
+    state = job_cache.current()
+    if state is not None:
+        job_cache.drop_board()
+        import submodel_cache
+        submodel_cache.clear()
+    backend.job_timings = dict(mesh_s=0.,heat_s=0.)
     _check(d, el)
     d = _inputs(d, el)
     progress.enter_phase('mesh','thermal_mesh',message='识别板框、钻孔和铜面，生成整板混合网格')
     rom = d.get('thermal_rom')
+    fixed = (el is None and not d['nonlinear'].get('enabled') and not d.get('ecu')
+             and not d['nonlinear'].get('autoNaturalConv')
+             and not any((d['nonlinear'].get(k) or {}).get('enabled') for k in ('radiation','copperK')))
+    scoped = state is not None and state['enabled']
+    candidate = d
+    if scoped and fixed:
+        # Time integration and output frames are rebuilt by solve_prepared.
+        # Preserve the exact implicit predictor duration for balanced/fine.
+        candidate = {k:v for k,v in d.items() if k not in
+                     ('steps','cool','snapshotStep','snapshotMaxFrames','fields','pause_after_mesh')}
+        if d.get('hybrid_quality') == 'fast':
+            candidate.pop('heat',None)
+        elif d['runMode'] == 'pulse':
+            candidate['heat'] = min(.25,d['heat'])
     check_load = (el is None and not d['nonlinear'].get('enabled') and d.get('hybrid_quality') == 'fast'
-                  and isinstance(rom, dict) and rom.get('enabled') is True)
-    key = _mesh_key(d, check_load=check_load)
+                  and ((scoped and fixed) or (isinstance(rom, dict) and rom.get('enabled') is True)))
+    key = None if state is not None and not scoped else _mesh_key(candidate, check_load=check_load)
+    reason = '首次计算或已切换工程' if key else '未启用跨次复用'
+    if key and getattr(_worker,'last',None) is not None:
+        reason = '输入或自适应预测条件已变，重新建网'
     system, cached_factor = _take_mesh(key)
+    if system is not None and (_mesh_bytes(system) > _cache_limit() or not memory.check_desktop_budget(
+            'mixed_cache', memory.process_rss_bytes()+_mesh_bytes(system))[0]):
+        reason = '网格保留预算不足，已释放上次模型'
+        system = cached_factor = None
     searching = el and el.get('action') == 'ampacity'
     artwork = {} if searching else None
     problem, notes = engine.board(d, artwork=artwork)
     if system is not None and check_load:
         from .mixed_board import refresh_fast_load
         if not refresh_fast_load(d, problem, system, backend):
+            reason = '活动热源或自适应加密计划改变，重新建网'
             system = cached_factor = None
     if searching:
         # Once per request, before trials and also on a geometry cache hit.
@@ -643,6 +672,9 @@ def _run(d, el, backend):
         mixed_cold._conflicts(problem, artwork, dict(el, pixel_mm=pixel), mixed_dc._configs(el))
         del artwork
     hit = system is not None
+    if hit:
+        reason = '已核对热源与快速加密计划' if check_load else '同工程且网格预测条件一致'
+        progress.emit_now(message='复用整板混合网格，重新组装本次热网络')
     stages = dict(initial_build_s=0., predictor_s=0., rebuild_s=0.,
                   feedback_rebuilt=False, cached_circuit_s=0.)
     if hit:
@@ -652,7 +684,9 @@ def _run(d, el, backend):
         stages['cached_circuit_s'] = perf_counter()-before
     else:
         system, dc = _build(d, problem, el, backend, stages)
+    network_start = perf_counter()
     net = Network(system, problem, d, backend)
+    network_s = perf_counter()-network_start
     factor_budget = _cache_limit() - _mesh_bytes(system) if key is not None else 0
     if (factor_budget > 0 and d['runMode'] == 'steady'
             and not net.boundary.variable and net.boundary.law is None):
@@ -689,6 +723,7 @@ def _run(d, el, backend):
         wait = perf_counter()-before if pause else 0.
         del shape, overlay
     prepared = perf_counter()
+    pre_factor = backend.stats['thermal'].get('numeric_factor_s',0.)
     try:
         if searching:
             from .mixed_ampacity import solve
@@ -731,6 +766,27 @@ def _run(d, el, backend):
         details.update(import_s=0., geometry_reused=True)
     _view(result,net,load,d,timings)
     details['cached_factor_estimated_bytes'] = _retain_mesh(key, system, cached_factor)
+    if state is not None:
+        state['route'] = 'mixed'
+    retained = getattr(_worker,'last',None) is not None
+    heat = backend.stats['thermal']
+    cpu = heat.get('actual') in ('superlu','pardiso')
+    prior = bool(heat.get('cross_run_reuses'))
+    durations = backend.job_timings
+    factor_s = heat.get('numeric_factor_s',0.)
+    if key and not retained:
+        reason += '。保留预算不足，本次不保存'
+    details['job_cache'] = dict(
+        mesh_reused=hit, assembly_reused=False, factor_reused=prior, retained=retained,
+        reason=reason, worker_pid=os.getpid(), rss_end_bytes=int(memory.process_rss_bytes()),
+        factor_detail=('稳态 SuperLU 数值矩阵逐项相同' if prior else
+                       '本次重新求解，瞬态分解仅限本次任务' if d['runMode'] == 'pulse' else
+                       '本次未使用上次稳态分解'),
+        geometry_s=durations['mesh_s'], assembly_s=network_s + durations['heat_s']-durations['mesh_s'],
+        board_operator_reused=hit, network_s=network_s,
+        factor_s=factor_s if cpu else None,
+        solve_s=max(0.,timings['solve_s']-(factor_s-pre_factor)) if cpu else None,
+        total_s=elapsed)
     return result
 
 

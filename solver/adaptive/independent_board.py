@@ -1,5 +1,6 @@
-"""Explicit experimental P3 desktop route. No fallback or inter-job state."""
+"""Explicit experimental P3 desktop route. No fallback or inter-job temperature state."""
 import math
+from copy import deepcopy
 from time import monotonic
 
 import numpy as np
@@ -11,7 +12,7 @@ from . import mixed_board as mb, mixed_primary as mp
 from .hybrid_fem import display_sampling, sampling
 from .hybrid_quality import compact_rims
 from .nonmatching_direct import compact_layer_arcs
-from .nonmatching_session import IndependentSession
+from . import job_cache
 from .independent_package import ladders
 from .independent_enclosure import plan
 from .independent_power import compile_schedule
@@ -142,7 +143,6 @@ def _samplers(model, domain, outline, probes, w, h, nx, ny, images):
 
 
 def run(request):
-    import engine
     started = monotonic()
     pitch, schedule = _validated_inputs(request)
     d = mp._inputs(request, None)
@@ -157,9 +157,24 @@ def run(request):
         intervals = [(i*dt, dt, rated) for i in range(1,d['steps']+1)]
     else:
         intervals = ()
-    n = len(intervals)
     progress.enter_phase('mesh', 'thermal_mesh', message='P3 · 解析实际铜、孔槽和热源')
-    problem, case, outline, options, ports, notes = _geometry(d, pitch)
+    def prepare():
+        from types import SimpleNamespace
+        # Do not retain the imported raster, case scratch or caller's mutable
+        # boundary tables. Only the exact spatial inputs are needed next time.
+        problem, case, outline, options, ports, notes = _geometry(deepcopy(d), pitch)
+        board = SimpleNamespace(board=problem.board, vias=tuple(problem.vias))
+        geometry = SimpleNamespace(**{k:getattr(case,k) for k in
+                                      ('bounds','copper','domain','vias','passive_vias','slot_rims')})
+        return board, geometry, outline, options, ports, notes
+    with job_cache.board(d, prepare) as work:
+        return _solve(d, pitch, schedule, intervals, started, *work)
+
+
+def _solve(d, pitch, schedule, intervals, started, session, prepared, diag, enabled):
+    import engine
+    n = len(intervals)
+    problem, case, outline, options, ports, notes = prepared
     if schedule:
         if len(options['sources']) != len(schedule.names):
             raise ValueError('P3 多段功率每个热源需对应一个实际注热区')
@@ -187,95 +202,99 @@ def run(request):
     energy = rejected = supplied = 0.
     profile = schedule.metadata() if schedule else None
     initial_fallbacks = fvm.pardiso_stats()['fallbacks']
-    with IndependentSession(coarse_mm=10.) as session:
+    if diag['mesh_reused']:
+        progress.enter_phase('steady', message='P3 · 已复用独立层几何，核对固定热路及稳态分解')
+    else:
         progress.enter_phase('steady', message='P3 · 各层独立建网、重叠积分与稳态求解')
-        ref = session.solve(**options, progress=guard)
-        guard()
-        model = session.model
-        steady_residual = float(np.max(abs(model.K@ref.rise-model.power)))
-        if not math.isclose(ref.stats['watts'], power, rel_tol=1e-10, abs_tol=1e-12):
-            raise ValueError('P3 注热功率与输入不符')
-        if frames and not memory.check_desktop_growth('p3_sampling', pixels*120)[0]:
-            raise MemoryError('P3 独立层显示插值超出内存预算')
-        sample, counts = _samplers(model, case.domain, outline, d['probes'], w, h, nx, ny, frames)
-        sizes = [len(stages) for _,_,stages in packages]
-        junctions = model.offsets[layers] + np.cumsum([0]+sizes)[:-1]
-        aux_ids = np.concatenate([junctions,np.asarray(model.boundary_ids,dtype=int)])
-        aux_names = names + list(model.boundary_names)
-        def flux(rise):
-            flows = []
-            if model.boundary_info:
-                for (_,k,row,_),target in zip(model.contact_maps,model.boundary_info['targets']):
-                    sink = 0. if target is None else rise[target]
-                    flows.append(float(row.data @ (rise[model.offsets[k]+row.indices]-sink)))
-            return dict(contact_W=flows,ambient_W=float(model.g @ rise))
-        transfers = [flux(ref.rise)]
-        aux_steady = [ref.rise[aux_ids].tolist()]
-        aux = []
-        steady = sample(ref.field, images[0,0] if frames else None)
-        records.append(ref.stats)
-        peak = float(ref.field.max())
-        frame_peaks = [d['ambient']+peak]
-        peak_t = None
-        if n:
-            progress.enter_phase('transient', message='P3 · 从环境温度开始后向欧拉积分')
-            peak = 0.
-            previous = None
-            aux.append([[0.]*len(aux_names)])
-            times = [0.] + [t for t,_,_ in intervals]
-            z.append([[0.]*len(d['probes'])])
-            footprints = options['sources']
-            for i,(end,dt,watts) in enumerate(intervals, 1):
-                guard()
-                if schedule:
-                    options['sources'] = [(k,region,p) for (k,region,_),p in zip(footprints,watts)]
-                res = session.solve(**options, previous=previous, dt=dt, progress=guard)
-                if not res.stats['assembly_reused'] or not math.isclose(
-                        res.stats['watts'], math.fsum(watts), rel_tol=1.e-10, abs_tol=1.e-12):
-                    raise ValueError('P3 时序注热映射或板模型发生变化')
-                records.append(res.stats)
-                aux.append([res.rise[aux_ids].tolist()])
-                z.append(sample(res.field, images[i,0] if frames else None))
-                frame_peaks.append(d['ambient']+float(res.field.max()))
-                if res.field.max() > peak:
-                    peak, peak_t = float(res.field.max()), times[i]
-                transfers.append(flux(res.rise))
-                rejected += dt*transfers[-1]['ambient_W']
-                supplied += dt*math.fsum(watts)
-                stored = float(model.C @ res.rise)
-                error = abs(stored+rejected-supplied)
-                if schedule:
-                    profile['steps'].append(dict(t_s=end, dt_s=dt, source_W=list(watts),
-                                                 input_J=supplied, stored_J=stored, rejected_J=rejected))
-                scale = supplied if schedule else max(1., supplied)
-                if not np.isfinite(error) or error > 1.e-7*scale:
-                    raise ValueError('P3 瞬态能量不闭合')
-                energy = max(energy, error)
-                previous = res
-                progress.update(steps_done=i, steps_total=n)
-        routes = sorted({backend for row in records for backend in row['actual']})
-        if fvm.pardiso_stats()['fallbacks'] != initial_fallbacks:
-            raise ValueError('P3 Pardiso 发生回退，拒绝本次求解')
-        if session.fallbacks:
-            raise ValueError('P3 后端回退，停止计算：' + '; '.join(session.fallbacks))
-        if (not routes and power != 0) or set(routes)-{'pardiso','superlu'}:
-            raise ValueError('P3 未取得可验证的直接分解后端')
-        stats = dict(active=True, method='block_cg', frame_peak_C=frame_peaks, pitch_mm=pitch, backend=routes or ['零功率 · 无迭代'], fallback=False,
-                     layer_controls=np.diff(model.offsets[:layers+1]).tolist(),
-                     package_nodes=sum(sizes), boundary_nodes=len(model.boundary_ids),
-                     package_capacity_J_K=float(model.C[model.offsets[layers]:model.offsets[layers]+sum(sizes)].sum()), probe_samples=counts,
-                     layer_vertices=[len(m.xy) for m in model.meshes],
-                     via_count=len(case.vias), passive_vias=len(case.passive_vias), slots=len(case.slot_rims),
-                     capacity_J_K=float(model.C.sum()), peak_energy_error_J=energy,
-                     max_residual=max(r['residual'] for r in records), solves=records,
-                     elapsed_s=monotonic()-started)
-        if schedule:
-            if not math.isclose(supplied, profile['total_J'], rel_tol=1.e-12):
-                raise ValueError('P3 时序输入能量与分段积分不符')
-            stats['schedule'] = profile
-        if frames:
-            from .independent_display import export_mesh
-            stats['display_mesh'] = export_mesh(model)
+    ref = session.solve(**options, progress=guard)
+    guard()
+    model = session.model
+    steady_residual = float(np.max(abs(model.K@ref.rise-model.power)))
+    if not math.isclose(ref.stats['watts'], power, rel_tol=1e-10, abs_tol=1e-12):
+        raise ValueError('P3 注热功率与输入不符')
+    if frames and not memory.check_desktop_growth('p3_sampling', pixels*120)[0]:
+        raise MemoryError('P3 独立层显示插值超出内存预算')
+    sample, counts = _samplers(model, case.domain, outline, d['probes'], w, h, nx, ny, frames)
+    sizes = [len(stages) for _,_,stages in packages]
+    junctions = model.offsets[layers] + np.cumsum([0]+sizes)[:-1]
+    aux_ids = np.concatenate([junctions,np.asarray(model.boundary_ids,dtype=int)])
+    aux_names = names + list(model.boundary_names)
+    def flux(rise):
+        flows = []
+        if model.boundary_info:
+            for (_,k,row,_),target in zip(model.contact_maps,model.boundary_info['targets']):
+                sink = 0. if target is None else rise[target]
+                flows.append(float(row.data @ (rise[model.offsets[k]+row.indices]-sink)))
+        return dict(contact_W=flows,ambient_W=float(model.g @ rise))
+    transfers = [flux(ref.rise)]
+    aux_steady = [ref.rise[aux_ids].tolist()]
+    aux = []
+    steady = sample(ref.field, images[0,0] if frames else None)
+    records.append(ref.stats)
+    peak = float(ref.field.max())
+    frame_peaks = [d['ambient']+peak]
+    peak_t = None
+    if n:
+        if enabled and not session.separate_transient():
+            diag['reason'] += '。受内存预算限制，稳态和瞬态共用一个分解槽'
+        progress.enter_phase('transient', message='P3 · 从环境温度开始后向欧拉积分')
+        peak = 0.
+        previous = None
+        aux.append([[0.]*len(aux_names)])
+        times = [0.] + [t for t,_,_ in intervals]
+        z.append([[0.]*len(d['probes'])])
+        footprints = options['sources']
+        for i,(end,dt,watts) in enumerate(intervals, 1):
+            guard()
+            if schedule:
+                options['sources'] = [(k,region,p) for (k,region,_),p in zip(footprints,watts)]
+            res = session.solve(**options, previous=previous, dt=dt, progress=guard)
+            if not res.stats['assembly_reused'] or not math.isclose(
+                    res.stats['watts'], math.fsum(watts), rel_tol=1.e-10, abs_tol=1.e-12):
+                raise ValueError('P3 时序注热映射或板模型发生变化')
+            records.append(res.stats)
+            aux.append([res.rise[aux_ids].tolist()])
+            z.append(sample(res.field, images[i,0] if frames else None))
+            frame_peaks.append(d['ambient']+float(res.field.max()))
+            if res.field.max() > peak:
+                peak, peak_t = float(res.field.max()), times[i]
+            transfers.append(flux(res.rise))
+            rejected += dt*transfers[-1]['ambient_W']
+            supplied += dt*math.fsum(watts)
+            stored = float(model.C @ res.rise)
+            error = abs(stored+rejected-supplied)
+            if schedule:
+                profile['steps'].append(dict(t_s=end, dt_s=dt, source_W=list(watts),
+                                             input_J=supplied, stored_J=stored, rejected_J=rejected))
+            scale = supplied if schedule else max(1., supplied)
+            if not np.isfinite(error) or error > 1.e-7*scale:
+                raise ValueError('P3 瞬态能量不闭合')
+            energy = max(energy, error)
+            previous = res
+            progress.update(steps_done=i, steps_total=n)
+    routes = sorted({backend for row in records for backend in row['actual']})
+    if fvm.pardiso_stats()['fallbacks'] != initial_fallbacks:
+        raise ValueError('P3 Pardiso 发生回退，拒绝本次求解')
+    if session.fallbacks:
+        raise ValueError('P3 后端回退，停止计算：' + '; '.join(session.fallbacks))
+    if (not routes and power != 0) or set(routes)-{'pardiso','superlu'}:
+        raise ValueError('P3 未取得可验证的直接分解后端')
+    stats = dict(active=True, method='block_cg', frame_peak_C=frame_peaks, pitch_mm=pitch, backend=routes or ['零功率 · 无迭代'], fallback=False,
+                 layer_controls=np.diff(model.offsets[:layers+1]).tolist(),
+                 package_nodes=sum(sizes), boundary_nodes=len(model.boundary_ids),
+                 package_capacity_J_K=float(model.C[model.offsets[layers]:model.offsets[layers]+sum(sizes)].sum()), probe_samples=counts,
+                 layer_vertices=[len(m.xy) for m in model.meshes],
+                 via_count=len(case.vias), passive_vias=len(case.passive_vias), slots=len(case.slot_rims),
+                 capacity_J_K=float(model.C.sum()), peak_energy_error_J=energy,
+                 max_residual=max(r['residual'] for r in records), solves=records,
+                 elapsed_s=monotonic()-started)
+    if schedule:
+        if not math.isclose(supplied, profile['total_J'], rel_tol=1.e-12):
+            raise ValueError('P3 时序输入能量与分段积分不符')
+        stats['schedule'] = profile
+    if frames:
+        from .independent_display import export_mesh
+        stats['display_mesh'] = export_mesh(model)
     guard()
     notes.append('P3 实验 · 独立层固定参数，云图为逐层有限元插值，孔内显示最近孔壁。测点按 13×13 有效板材采样。')
     if schedule:
@@ -305,7 +324,7 @@ def run(request):
         notes.append('P3 接触按实际板材面积积分。热流以离开 PCB 为正，散热块出口接内壁或裸板环境。集中壳体未检查三维干涉。')
         for key in ('shell','heatsink_paths'):
             if key in model.boundary_info:
-                result[key] = model.boundary_info[key]
+                result[key] = deepcopy(model.boundary_info[key])
         stats['contacts'] = [dict(layer=k+1,area_mm2=r.area,coefficient_W_m2K=h,
                                   conductance_W_K=h*r.area*1.e-6,block=owner)
                              for owner,k,r,h in options['boundary']['items']]
@@ -319,4 +338,22 @@ def run(request):
                       moment_times_s=[None]+times[1:], default_moment_idx=n)
         if not memory.check_desktop_growth('p3_pack', images.nbytes*2)[0]:
             raise MemoryError('P3 帧打包超出内存预算')
-    return result, images.tobytes() if frames else None
+    steady_hit = records[0]['cross_job_factor_reused']
+    transient_hit = any(rec['cross_job_factor_reused'] for rec in records[1:])
+    built = sum(rec['numeric_builds'] for rec in records)
+    used = sum(rec['numeric_reuses'] for rec in records if rec['cross_job_factor_reused'])
+    if diag['mesh_reused'] and n and not transient_hit and built:
+        diag['reason'] += '。未命中可用的相同步长分解'
+    diag.update(assembly_reused=records[0]['assembly_reused'],
+                steady_factor_reused=steady_hit, transient_factor_reused=transient_hit,
+                factor_reused=steady_hit or transient_hit, numeric_builds=built,
+                factor_detail=f'跨次使用 {used} 个分块分解，新建 {built} 个' if built or used else '零右端，无分块分解调用',
+                geometry_s=diag['geometry_s']+records[0]['mesh_s'],
+                assembly_s=records[0]['assembly_s']-records[0]['mesh_s'] if not diag['mesh_reused'] else 0.,
+                factor_s=sum(rec['factor_s'] for rec in records),
+                solve_s=sum(rec['cg_s']-rec['local_factor_s'] for rec in records),
+                prepare_s=sum(rec['prepare_s']-rec['coarse_factor_s'] for rec in records))
+    stats['job_cache'] = diag
+    output = images.tobytes() if frames else None
+    diag['total_s'] = monotonic()-started
+    return result, output

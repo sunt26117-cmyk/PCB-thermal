@@ -1,5 +1,6 @@
 """Checked FP64 linear solves for grounded mixed-mesh electric and heat systems."""
 import os
+from time import perf_counter
 import sys
 from weakref import WeakSet
 
@@ -608,7 +609,9 @@ class _Factor:
             return self.backend._gpu(self, b)
         if self.solver is None:
             if route == 'direct':
+                started = perf_counter()
                 self.solver = self._direct_factor(a)
+                self.stats['numeric_factor_s'] = self.stats.get('numeric_factor_s', 0.) + (perf_counter()-started)
                 if self.solver is self.previous_lu and self.solver._use_phases:
                     self.stats['symbolic_reuses'] = self.stats.get('symbolic_reuses', 0) + 1
                 self.previous_lu = None
@@ -831,7 +834,7 @@ class _Factor:
             import progress
             if progress.is_active():
                 gpu = self.actual in ('amgx', 'cudss')
-                progress.emit_now(thermal_mesh='mixed', requested_backend=self.backend.requested,
+                progress.emit_now(thermal_mesh=getattr(self.backend, 'mesh_tag', 'mixed'), requested_backend=self.backend.requested,
                                   actual_backend='gpu' if gpu else 'cpu', adaptive_solver=self.actual,
                                   gpu_solver=self.actual if gpu else None,
                                   fallback_reason=next(reversed(self.stats['fallbacks']), None))

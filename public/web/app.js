@@ -35,6 +35,7 @@ import { initPcba } from './pcba-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
 import { independentThermalRequest } from './physics-utils.js';
 import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
+import { resetThermalScope, thermalJobRequest, thermalReuseReport } from './thermal-reuse.js';
 import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch, pureRegularGpuRequest } from './hybrid-patch.js';
 import { estimateHybridSizes, HYBRID_QUALITY_LABELS, hybridPeakCurrent, hybridSizeText,
   normalizeHybridQuality, validHybridSizes } from './hybrid-quality.js';
@@ -198,7 +199,7 @@ const BACKEND_REQ_LABELS = {
 function requestedBackendLabel(prog) {
   const key = prog?.requested_backend;
   if (!key) return '';
-  if (prog.thermal_mesh === 'mixed') return ({
+  if (['mixed','independent'].includes(prog.thermal_mesh)) return ({
     auto: 'CPU 自动', direct: '直接法', cg: '迭代法', amgcl: 'AMGCL',
     mkl: 'MKL PARDISO', amgx: 'NVIDIA AMGX', cudss: 'cuDSS',
   })[key] || key;
@@ -206,6 +207,7 @@ function requestedBackendLabel(prog) {
 }
 
 const MESH_SHORT_LABELS = {
+  independent: 'P3 独立分层 · ',
   mixed: '整板混合网格 · ',
   quadtree: '四叉树 · ',
   regular: '',
@@ -337,14 +339,14 @@ function buildHardwareText(prog, info, meshPhase) {
   const solverTxt = adaptiveSolverLabel(prog);
   if (solverTxt) {
     const fb = prog.adaptive_fallback ? ` · ${adaptiveFallbackLabel(prog)}` : '';
-    if (prog.adaptive_solver === 'direct') {
+    if (prog.adaptive_solver === 'direct' && prog.thermal_mesh === 'quadtree') {
       return `CPU · 四叉树直接法 · ${cpuName}${cpuFallback} · ${memPart}${fb}`;
     }
     return [`CPU · ${meshPrefix}${solverTxt}${cpuFallback}${fb}`,
       progressCgLabel(prog), `实测 ${coresText}`, memPart].filter(Boolean).join(' · ');
   }
 
-  if (prog?.thermal_mesh === 'mixed' && !actual) return `整板混合网格 · 后端待确认 · ${memPart}`;
+  if (['mixed','independent'].includes(prog?.thermal_mesh) && !actual) return `${meshPrefix}后端待确认 · ${memPart}`;
   return `CPU · ${meshPrefix}${cpuName}${cpuFallback} · ${threads} 线程 · ${coresText} · ${memPart}`;
 }
 
@@ -364,7 +366,7 @@ function detailedBackendLabel(prog, cpuName) {
   if (gpu) return mesh + (prog.actual_backend === 'mixed' ? `GPU（${gpu}）+ CPU` : `GPU · ${gpu}`);
   const adaptive = adaptiveSolverLabel(prog);
   if (adaptive) return `CPU · ${mesh}${adaptive}`;
-  if (prog?.thermal_mesh === 'mixed') return mesh + (prog.status ? '未记录后端' : '后端待确认');
+  if (['mixed','independent'].includes(prog?.thermal_mesh)) return mesh + (prog.status ? '未记录后端' : '后端待确认');
   return prog?.actual_backend === 'cpu' ? `CPU · ${cpuName || '常规 CPU'}` : cpuName || '—';
 }
 
@@ -502,7 +504,7 @@ function renderSolveProgressPanel({ clockOnly = false } = {}) {
 
   const staleS = Number(prog?.stale_s ?? 0);
   const isStale = Boolean(prog && staleS > 6 && !paused);
-  const subState = prog?.sub_state || '';
+  const subState = prog?.sub_state || prog?.message || '';
   if (subPill) {
     if (paused) {
       subPill.hidden = false;
@@ -598,6 +600,7 @@ function renderSolveProgressPanel({ clockOnly = false } = {}) {
         const coarsen = netCoarsenResultLabel(prog?.net_coarsen ?? wp.meshVersion?.payload?.net_coarsen);
         const lines = [
           `请求后端：${reqLabel} · 实际后端：${actLabel}`,
+          prog?.message,
           coarsen ? `远处铜边网格：${coarsen}` : null,
           prog?.fallback_label ? `回退原因：${prog.fallback_label}` : null,
           prog?.amgcl_reason,
@@ -762,7 +765,11 @@ async function finalizeAndArchiveProgress(jobId, status, errorMsg = '') {
   }
   if (archived && wp === workProgress && wp?.jobId === jobId) {
     if (status === 'done' && archived.status === 'done' && !wp.cancelled
-        && wp.revision === store.state.projectRevision) archived.solverReport = wp.solverReport;
+        && wp.revision === store.state.projectRevision) {
+      archived.solverReport = wp.solverReport;
+      // A whole-board mixed solve may have entered via the local-window endpoint.
+      if (wp.acceptedThermalRoute) archived.task_label = wp.acceptedThermalRoute;
+    }
     lastRunDiagnostics = archived;
     renderResultTabs();
   }
@@ -1139,6 +1146,12 @@ function setupHybridPatch() {
     $('stepPcbFineMm').value = String(project.submodel?.fine_cell_mm ?? .5);
     $('stepPcbFineLabel').textContent = primary ? 'PCB 回退细格' : 'PCB 目标细格';
     $('pureMeshReview').hidden = !pure || selected !== 'smart';
+    $('thermalReuseControl').hidden = !native || (pure ? selected === 'board'
+      : !(el.thermal_mode === 'smart' ||
+        (project.submodel?.enabled && el.thermal_mode === 'legacy' && !step)));
+    $('thermalReuseHint').textContent = p3 || (selected === 'smart' && primary)
+      ? '重新仿真时分项校验网格、矩阵与分解。实际复用情况见「求解诊断」。'
+      : '重新仿真时检查可用缓存。查看历史网格不触发求解。';
     $('pureRegularGpuControl').hidden = !pure || step || (selected !== 'board' && !(selected === 'smart' && !primary));
     $('pureRegularGpuControl').style.display = $('pureRegularGpuControl').hidden ? 'none' : '';
     $('selPureRegularGpu').value = project.pure_thermal_backend || '';
@@ -1205,11 +1218,22 @@ function setupHybridPatch() {
   window.addEventListener('pcb-desktop-ready', () => syncQuality(store.state), { once: true });
   syncQuality(store.state);
   const banner = $('autoHybridResult'), summary = $('autoHybridSummary'), button = $('btnAutoHybrid');
+  const reuseButton = $('thermalReuseSummary');
+  reuseButton.onclick = () => {
+    document.querySelector('.tab-btn[data-rtab="log"]').click();
+    $('thermalReuseLog')?.scrollIntoView({ block: 'nearest' });
+  };
   const syncHybridViewer = initAutomaticHybrid({ banner, summary, button, state: store.state });
   syncAutomaticHybrid = () => {
     syncHybridViewer();
     const { busy, result, electricalRuntime } = store.state;
     const standalone = electricalRuntime.data && ['dc', 'ampacity'].includes(electricalRuntime.action);
+    const reuse = !busy && !standalone && thermalReuseReport(result.data);
+    reuseButton.hidden = !reuse;
+    if (reuse) {
+      setTextIfChanged(reuseButton, `${result.stale ? '已过期 · ' : ''}上次求解 · ${reuse.summary} ›`);
+      reuseButton.title = [reuse.times, reuse.detail, reuse.kept, '点击查看求解诊断'].filter(Boolean).join('\n');
+    }
     if (!busy && !standalone && result.stale) {
       const previous = selectThermalMesh(store.state,null);
       const retained = previous.historical && previous.raw;
@@ -1555,7 +1579,7 @@ async function previewSolverBoard() {
   const { project, projectRevision } = store.state;
   const peak = hybridPeakCurrent(project.electrical);
   const payload = buildSolverPayload(window.__NATIVE_DESKTOP__ ? { hybrid_peak_A: peak } : {}, true);
-  const board = await apiJson('/preview', payload);
+  const board = await apiJson('/preview', thermalJobRequest(project, payload, window.__NATIVE_DESKTOP__));
   hybridPreviewInputs.set(board, { projectRevision, peak });
   return board;
 }
@@ -1931,9 +1955,11 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
       startMeshReview(workProgress, p, elPayload);
     }
     setWorkStage(labelMap[action] || '电学求解中');
-    const res = await apiJson('/run', payload, { jobId });
+    const request = ['dc','ampacity'].includes(action) ? thermalJobRequest(p, payload, window.__NATIVE_DESKTOP__) : payload;
+    const res = await apiJson('/run', request, { jobId });
     if (workProgress?.jobId !== jobId || workProgress.cancelled) throw Error('已取消');
     if (revision !== store.state.projectRevision || p !== store.state.project) {
+      resetThermalScope(p);
       archiveStatus = 'cancelled';
       archiveErr = '计算期间工程已修改，已丢弃过期电学结果';
       showToast(archiveErr, 4000);
@@ -2005,6 +2031,7 @@ async function runElectricalAction(action, { portsOverride = null } = {}) {
     const isCancel = /已停止|已取消|cancelled|abort/i.test(msg);
     archiveStatus = isCancel ? 'cancelled' : 'error';
     archiveErr = msg;
+    if (action !== 'pick') resetThermalScope(p);
     if (action !== 'pick' && !isCancel) {
       playSolveSound('error');
     }
@@ -2135,7 +2162,8 @@ async function runSimulation() {
           : p3 ? 'P3 · 独立分层求解中' : 'FVM 求解中',
       lastSolve?.revision === revision ? lastSolve.duration : null
     );
-    const res = await apiJson(useSubmodel ? '/submodel' : '/run', payload, { jobId });
+    const request = thermalJobRequest(p, payload, window.__NATIVE_DESKTOP__);
+    const res = await apiJson(useSubmodel ? '/submodel' : '/run', request, { jobId });
     if (workProgress?.cancelled || workProgress?.jobId !== jobId) throw Error('已取消');
     if (revision !== store.state.projectRevision || p !== store.state.project
         || (reviewMesh && !workProgress.matchesRequest())) throw Error('计算期间工程已更改，已丢弃过期结果');
@@ -2153,6 +2181,8 @@ async function runSimulation() {
     const artifacts = { copper: files.map((file) => file.name), outline: edge?.name, drill: drill?.name };
     workProgress.solverReport = completedSolverReport(res);
     workProgress.solvedMixed = res.mixed_mesh?.active === true;
+    if (res.independent_thermal?.active) workProgress.acceptedThermalRoute = 'P3 独立分层';
+    else if (workProgress.solvedMixed && !res.electrical) workProgress.acceptedThermalRoute = '整板混合网格';
     store.setResult(res, fieldData, summary, structuredClone({ ...modelInputs, artifacts }));
     if (res.electrical) {
       const elWithNotes = Array.isArray(res.notes) && res.notes.length && !res.electrical.notes
@@ -2203,6 +2233,7 @@ async function runSimulation() {
       playSolveSound('error');
     }
     if (!isCancel) $('workOutcome').textContent = `本次仿真失败 · ${msg}`;
+    resetThermalScope(p);
     showToast(isCancel ? '仿真已停止，工程输入已保留。' : `仿真失败 · ${msg}`, 6000);
   } finally {
     await finalizeAndArchiveProgress(jobId, archiveStatus, archiveErr);
@@ -5319,7 +5350,14 @@ function renderResultTabs() {
       <div class="sub-box-title">${res.data.thermal_rom.kind === 'coupled' ? '电热耦合降阶模型' : '线性热降阶模型'} · ${escapeHtml(romLines[0])}</div>
       <div class="mono">${romLines.slice(1).map(escapeHtml).join('<br>')}</div>
     </div>` : '';
-    logHost.innerHTML = p3Schedule + archiveHtml + romHtml + ecuResults(res) + subHtml + p3Flux + fluxHtml + nlHtml;
+    const reuse = thermalReuseReport(res.data);
+    const reuseHtml = reuse ? `<div id="thermalReuseLog" class="sub-box sp-archive-box">
+      <div class="sub-box-title">上次热求解 · 跨次缓存${res.stale ? ' · 结果已过期' : ''}</div>
+      <div>${escapeHtml(reuse.summary)}${reuse.detail ? ' · ' + escapeHtml(reuse.detail) : ''}</div>
+      <div class="mono">${escapeHtml(reuse.times)}</div>
+      <div class="note-hint">${escapeHtml(reuse.kept)}切层或浏览历史结果不会触发求解。</div>
+    </div>` : '';
+    logHost.innerHTML = reuseHtml + p3Schedule + archiveHtml + romHtml + ecuResults(res) + subHtml + p3Flux + fluxHtml + nlHtml;
   }
 
   // Tab: Electrical, Vias Top-10, Ampacity & Precise Exceedance Event Locator
@@ -6279,6 +6317,7 @@ async function importGerberZip(fileOrUint8, displayName = 'Gerber.zip', { isSamp
     // 2. Run initial /preview on candidate Gerber payload to discover exact board w × h
     const probeCell = 2.0;
     const probePayload = buildSolverPayload({
+      ...(window.__NATIVE_DESKTOP__ ? { _thermal_cache_scope: '' } : {}),
       files: parsedFiles,
       sources: [], sourcePads: {}, packages: {}, packagePaths: {},
       edge: parsed.edge || null,
@@ -6452,6 +6491,7 @@ function bindEvents() {
     const title = document.title;
     projectLibrary = createProjectLibrary({
       store, request: window.desktopProjectRequest, createUI: createProjectLibraryUI,
+      onIdentityChange: () => resetThermalScope(store.state.project),
       panel: signalPanel, load, notify: showToast, recover: scheduleRecovery,
       thumbnail: () => store.state.board && boardThumbnail($('canvas2d')),
       onStatus(name, dirty, saving) {
@@ -7549,7 +7589,9 @@ function bindEvents() {
     };
     $('chkSubReuseCache').onchange = () => {
       ensureSub().reuse_cache = $('chkSubReuseCache').checked;
+      if (!$('chkSubReuseCache').checked) resetThermalScope(store.state.project);
       store.markProjectDirty();
+      renderAllViews();
     };
     $('chkSubmodel').onchange = () => {
       const sub = ensureSub();
@@ -8895,8 +8937,9 @@ function init() {
         hybridPatchApi?.reopen();
       } else hybridWinDraft = null;
     }
-    if (channel === 'project-loaded') {
+    if (channel === 'project-loaded' || channel === 'result-cleared') {
       lastRunDiagnostics = null;
+      $('workOutcome').textContent = '';
       stageArchiveOption.clear();
     } else if (channel === 'geometry') stageArchiveOption.selected();
     if (channel === 'board' || channel === 'result-cleared') renderLayerStrip();
