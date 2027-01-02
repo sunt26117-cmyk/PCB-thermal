@@ -19,6 +19,7 @@ from .errors import GerberError, UnsupportedFeatureError
 _TOKEN = re.compile(r"\s*(?:(\d+\.?\d*|\.\d+)|\$(\d+)|([-+*/()xX]))")
 MAX_EXPRESSION_CHARS = 1000    # longest macro expression accepted (real macros hold a few dozen characters)
 MAX_NESTING = 50               # deepest nesting of parentheses and unary signs (the recursive parser must not reach Python's recursion limit)
+MAX_MACRO_PARTS = 512          # bounded local constructive geometry per aperture
 MAX_OUTLINE_VERTICES = 5000    # the specification's limit for the outline primitive (4)
 
 
@@ -89,7 +90,9 @@ def evaluate(expr, variables):
         while peek() in ("*", "/"):
             op = take()
             w = factor()
-            v = v * w if op == "*" else (v / w if w != 0 else 0.0)        # a zero divisor gives 0 (the specification leaves it undefined)
+            if op == "/" and w == 0:
+                raise GerberError("aperture macro division by zero")
+            v = v * w if op == "*" else v / w
         return v
 
     def add():
@@ -249,10 +252,20 @@ def macro_primitive(code, args, file=""):
     if not all(math.isfinite(a) for a in args):
         raise GerberError(f"{where}aperture macro primitive {code} has a parameter that is not finite")
     given = len(args)
-    args = list(args) + [0.0] * 8                                    # a missing optional parameter (centre, rotation) is zero
+    if code != 4:
+        required = {1: 4, 20: 7, 21: 6, 22: 6, 5: 6, 7: 6}[code]
+        if given != required and not (code == 1 and given == 5):
+            raise GerberError(f"{where}aperture macro primitive {code} has {given} parameters")
+    args = list(args) + [0.0] * 8                                    # an omitted circle rotation is zero
     if code != 7 and args[0] not in (0.0, 1.0):
         raise GerberError(f"{where}aperture macro primitive {code} has the exposure {args[0]:g} (0 or 1)")
     exp = bool(int(args[0])) if code != 7 else True
+    if ((code in (1, 20, 21, 22) and args[1] <= 0) or
+            (code in (21, 22) and args[2] <= 0) or
+            (code == 20 and args[2:4] == args[4:6]) or
+            (code == 5 and args[4] <= 0) or
+            (code == 7 and not 0 < args[4] < args[3] < args[2])):
+        raise GerberError(f"{where}aperture macro primitive {code} has invalid dimensions")
     if code == 1:                                                    # circle: exposure, diameter, cx, cy, [rotation]
         d, cx, cy, rot = args[1], args[2], args[3], args[4]
         a = math.radians(rot)                                        # the rotation is about the macro origin, so the centre turns too
@@ -283,10 +296,11 @@ def macro_primitive(code, args, file=""):
     if code == 4:                                                    # outline: exposure, n, x0, y0, x1, y1, ..., xn, yn, rotation
         n = int(args[1])
         # The specification: n >= 3 subsequent vertices, at most 5000; every coordinate must be written (a missing one is not a zero, the file is broken)
-        if args[1] != n or not 3 <= n <= MAX_OUTLINE_VERTICES or given < 2 + 2 * (n + 1):
+        if args[1] != n or not 3 <= n <= MAX_OUTLINE_VERTICES or given not in (2*n + 4, 2*n + 5):
             raise GerberError(f"{where}aperture macro outline with {args[1]:g} vertices and {given} parameters (3 to {MAX_OUTLINE_VERTICES} vertices, 2n + 4 coordinates)")
-        args = args + [0.0]                                          # the rotation may be left out
         pts = [(args[2 + 2 * i], args[3 + 2 * i]) for i in range(n + 1)]
+        if pts[0] != pts[-1]:
+            raise GerberError(f"{where}aperture macro outline must be closed")
         rot = args[2 + 2 * (n + 1)]
         return {"exposure": exp, "radius": max(math.hypot(x, y) for x, y in pts),
                 "vector": ("outline", pts, rot), "inside": lambda u, v: in_polygon(*rotate_points(u, v, rot), pts)}

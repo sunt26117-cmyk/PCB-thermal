@@ -550,7 +550,7 @@ export function smartMeshDiagnostics(result, action) {
   const dc = action === 'dc' || mixed?.physics === 'dc';
   const route = mixed?.active ? (dc ? '整板混合电网格' : '整板混合网格')
     : dc && Number.isSafeInteger((el ?? result)?.nodes) ? '栅格电网'
-    : result?.submodel ? '局部热子模型'
+    : result?.submodel ? '局部热子模型（整板粗网格 + 局部细网格）'
     : ({quadtree: '整板四叉树', full_fine: '整板规则细网格', board: '整板基础网格', regular: '整板规则网格'})[mode] ?? '';
   const reason = mixed?.active === false && (mixed.reason || '求解器未提供具体原因');
   const decision = result?.window_decision?.reason ?? el?.window_decision?.reason ?? adaptive?.reason;

@@ -24,38 +24,8 @@ from .geometry import axis_segments_blocked_by_rings, points_in_rings
 
 def _foil_primitive(op):
     """Reuse the normal artwork operation order, including local macro erasures."""
-    from signal_integrity.geometry_artwork import primitive, QUADRANTS
-    from shapely.affinity import rotate, translate
-    kind, _, args = op
-    if kind != 'flash' or args[0].kind != 'M':
-        return primitive(op)
-    ap, x, y = args
-    aperture = Polygon()
-    for part in ap.macro:
-        shape, *p = part['vector']
-        if shape == 'disk':
-            cx, cy, r = p
-            g = shapely.Point(cx, cy).buffer(r, quad_segs=QUADRANTS)
-        elif shape == 'box':
-            cx, cy, w, h, angle = p
-            g = rotate(shapely_box(cx-w, cy-h, cx+w, cy+h), angle, (cx, cy))
-        elif shape == 'outline':
-            pts, angle = p
-            g = rotate(Polygon(pts), angle, (0., 0.))
-        elif shape == 'regular':
-            cx, cy, r, n, angle = p
-            a = np.arange(n)*(math.tau/n) + math.radians(angle)
-            g = Polygon(np.column_stack((cx+r*np.cos(a), cy+r*np.sin(a))))
-        else:
-            cx, cy, outer, inner, gap, angle = p
-            center = shapely.Point(cx, cy)
-            g = center.buffer(outer, quad_segs=QUADRANTS) - center.buffer(inner, quad_segs=QUADRANTS)
-            if gap > 0:
-                cross = (shapely_box(cx-gap, cy-outer, cx+gap, cy+outer) |
-                         shapely_box(cx-outer, cy-gap, cx+outer, cy+gap))
-                g = g - rotate(cross, angle, (cx, cy))
-        aperture = aperture.union(g) if part['exposure'] else aperture.difference(g)
-    return translate(aperture, x, y)
+    from signal_integrity.geometry_artwork import primitive
+    return primitive(op)
 
 
 def cut_reentrant_gaps(metal, x, y, foil, blocked_x, blocked_y, *, unresolved=None, cuts=None):

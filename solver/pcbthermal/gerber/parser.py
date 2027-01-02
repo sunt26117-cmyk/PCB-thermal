@@ -27,7 +27,7 @@ from typing import NamedTuple, Optional
 import numpy as np
 
 from .errors import GerberError, UnsupportedFeatureError
-from .macros import Aperture, evaluate, macro_primitive, scale_macro
+from .macros import Aperture, MAX_MACRO_PARTS, evaluate, macro_primitive, scale_macro
 
 ARC_TOLERANCE = 0.005          # mm, largest chord error when an arc is cut into straight pieces
 MAX_OPERATIONS = 2_000_000     # drawing operations of one layer (raster.BYTES_PER_OP each with its margin, 1.2 GB); real layers of 1.5 MB hold 30 000, a step and repeat must not multiply a few bytes into a hang
@@ -427,6 +427,8 @@ class Layer:
                 if text not in self.warnings:
                     self.warnings.append(text)
             args = [float(v) for v in re.split(r"[xX]", par)] if par else []
+            if not all(math.isfinite(v) for v in args):
+                raise GerberError(f"{self.name}: non-finite macro parameter")
             prims = [macro_primitive(code, nums, self.name) for code, nums in st["macros"][name](args, unit)]
             aper = Aperture("M", [], [q for q in prims if q])
         else:
@@ -457,6 +459,8 @@ class Layer:
                 nums = [evaluate(p, var) for p in parts[1:]]
                 if code in (1, 20, 21, 22, 4, 5, 7, 6):
                     nums = scale_macro(code, nums, unit)
+                if len(out) >= MAX_MACRO_PARTS:
+                    raise GerberError(f"{self.name}: aperture macro exceeds {MAX_MACRO_PARTS} primitives")
                 out.append((code, nums))
             return out
         return build

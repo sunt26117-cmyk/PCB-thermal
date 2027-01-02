@@ -7,7 +7,7 @@ import shapely as s
 from shapely.affinity import translate
 
 from pcbthermal.slotwall import PlatedSlot
-from .geometry_artwork import artwork, islands, slot_profile
+from .geometry_artwork import artwork, islands, primitive, slot_profile
 from . import geometry_risk as risk
 
 
@@ -45,11 +45,16 @@ def _anchors(d, layers, declared):
             row = (str(net), pin_id, k, float(x), float(y))
             if row not in seen:
                 seen.add(row)
-                yield (*row, True)
+                yield (*row, True, None)
     for k, layer in enumerate(layers):
         if layer.negative:
             continue
-        for flash in layer.flashes():
+        for i, op in enumerate(layer.ops):
+            kind, dark, args = op
+            if kind != 'flash' or not dark:
+                continue
+            ap, x, y = args
+            flash = layer.attrs(i)
             pin = '_'.join(map(str,flash.pin)) if flash.pin else None
             if pin:
                 declared.setdefault(flash.pin[0], set()).add(pin)
@@ -58,7 +63,7 @@ def _anchors(d, layers, declared):
                 declared.setdefault(flash.ref, set()).add(None)
             if not flash.net or flash.net == 'N/C':
                 continue
-            yield flash.net, pin, k, flash.x, flash.y, False
+            yield flash.net, pin, k, x, y, False, primitive(op) if ap.kind == 'M' else None
 
 
 def _pad_sites(layer):
@@ -72,7 +77,12 @@ def _pad_sites(layer):
             ap, x, y = args
             if 'Via' in ap.func:
                 continue
-            centres.append(s.Point(x,y))
+            center = s.Point(x,y)
+            if ap.kind == 'M':
+                shape = primitive(layer.ops[i])
+                if shape.geom_type != 'Polygon' or not shape.contains(center):
+                    continue
+            centres.append(center)
             attrs = layer.attrs(i)
             if attrs.net and attrs.pin:
                 pin = '_'.join(map(str,attrs.pin))
@@ -142,7 +152,7 @@ def _build(d):
     excluded, missed = set(), []
     drill_tree = s.STRtree(discs)
     pad_sites, unverified, declared = {}, [], {}
-    for index, (net, pin, k, x, y, external) in enumerate(_anchors(d, layers, declared)):
+    for index, (net, pin, k, x, y, external, macro) in enumerate(_anchors(d, layers, declared)):
         if index >= 100000 or len(net) > 256 or (pin and len(pin) > 256):
             raise ValueError('网络或引脚数据超过信号分析上限')
         if not math.isfinite(x) or not math.isfinite(y):
@@ -150,6 +160,15 @@ def _build(d):
         point = s.Point(x,y)
         through = [int(i) for i in drill_tree.query(point, predicate='covered_by')
                    if math.dist(centers[i], (x, y)) <= .001]
+        # D03 is a placement origin, not necessarily part of a macro's copper.
+        # A track already under a local opening cannot inherit the pad label.
+        if macro is not None:
+            anchored = (macro.intersection(discs[through[0]].exterior).length > 1e-6
+                        if len(through) == 1 else macro.contains(point))
+            if macro.geom_type != 'Polygon' or not anchored:
+                missed.append(pin or net)
+                excluded.add(net)
+                continue
         if external and not through:
             if k not in pad_sites:
                 pad_sites[k] = _pad_sites(layers[k])

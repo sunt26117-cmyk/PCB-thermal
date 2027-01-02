@@ -4,11 +4,57 @@ import math
 
 import numpy as np
 import shapely as s
+from shapely.affinity import rotate, translate
 from intake import combined_drills
 from pcbthermal import gerber, slotwall
 
 
 QUADRANTS = 24
+
+
+def _macro(ap):
+    """Compose in aperture coordinates. Clear primitives affect only this flash.
+
+    The importer already evaluated parameters in file units, converted lengths
+    to mm and rotated centres about the macro origin. A rectangle's dimensions
+    are half-extents and its angle already includes any vector-line heading.
+    """
+    from pcbthermal.gerber.macros import MAX_MACRO_PARTS
+    if not ap.macro or len(ap.macro) > MAX_MACRO_PARTS:
+        raise ValueError('宏光圈为空或超过图元数量限制')
+    result = s.Polygon()
+    for part in ap.macro:
+        kind, *p = part['vector']
+        if kind == 'disk':
+            cx, cy, radius = p
+            g = s.Point(cx, cy).buffer(radius, quad_segs=QUADRANTS)
+        elif kind == 'box':
+            cx, cy, dx, dy, angle = p
+            g = rotate(s.box(cx-dx, cy-dy, cx+dx, cy+dy), angle, (cx, cy))
+        elif kind == 'outline':
+            pts, angle = p
+            g = rotate(s.Polygon(pts), angle, (0., 0.))
+        elif kind == 'regular':
+            cx, cy, radius, n, angle = p
+            a = np.arange(n)*(math.tau/n) + math.radians(angle)
+            g = s.Polygon(np.column_stack((cx+radius*np.cos(a), cy+radius*np.sin(a))))
+        elif kind == 'thermal':
+            cx, cy, outer, inner, gap, angle = p
+            center = s.Point(cx, cy)
+            ring = center.buffer(outer, quad_segs=QUADRANTS) - center.buffer(inner, quad_segs=QUADRANTS)
+            cross = (s.box(cx-gap, cy-outer, cx+gap, cy+outer) |
+                     s.box(cx-outer, cy-gap, cx+outer, cy+gap))
+            g = ring - rotate(cross, angle, (cx, cy))
+        else:
+            raise ValueError('不支持的宏光圈图元，请转换为标准光圈或铜区轮廓')
+        if not g.is_valid or not 0 < g.area < math.inf:
+            raise ValueError('宏光圈图元自交、退化或尺寸无效')
+        result = result.union(g) if part['exposure'] else result.difference(g)
+        if s.get_num_coordinates(result) > 65536:
+            raise ValueError('单个宏光圈合成后超过 65536 点，请简化图元')
+    if not result.is_valid or not 0 < result.area < math.inf:
+        raise ValueError('宏光圈合成后为空或几何无效')
+    return result
 
 
 def primitive(op):
@@ -26,7 +72,13 @@ def primitive(op):
     ap, x, y, *end = args
     p = ap.p
     if ap.kind == 'M':
-        raise ValueError('信号几何暂不支持宏光圈，请使用标准光圈或区域轮廓重新导出')
+        if kind != 'flash' or end:
+            raise ValueError('宏光圈仅支持 D03 闪绘，无法作为走线截面')
+        # Definitions are immutable during drawing. Scope reuse to this parsed
+        # aperture, so no global cache retains a previous project.
+        if not hasattr(ap, '_local_shape'):
+            ap._local_shape = _macro(ap)
+        return translate(ap._local_shape, x, y)
     if kind == 'stroke':
         if ap.kind == 'C' and len(p) == 1:
             return s.LineString([(x, y), end]).buffer(p[0]/2, quad_segs=QUADRANTS)
@@ -74,9 +126,22 @@ def polygons(shape):
 def islands(layer, domain, cut, *, draw=primitive):
     if 'Negative' in layer.attributes.get('FilePolarity', ()) and not layer.negative:
         raise ValueError('文件标有负极性，请导出正片铜层再分析')
+    # Count expanded flash vertices, including repeated use of one aperture.
+    # A file with just a few definitions can otherwise exhaust memory during union.
+    remaining = 2_000_000
+
+    def checked(op):
+        nonlocal remaining
+        shape = draw(op)
+        if op[0] == 'flash' and op[2][0].kind == 'M':
+            remaining -= s.get_num_coordinates(shape)
+            if remaining < 0:
+                raise ValueError('宏光圈展开后超过每层 200 万点，请精简铜图')
+        return shape
+
     copper = s.Polygon()
     for dark, ops in itertools.groupby(layer.ops, key=lambda op: op[1]):
-        group = s.union_all([draw(op) for op in ops])
+        group = s.union_all([checked(op) for op in ops])
         copper = copper.union(group) if dark else copper.difference(group)
     copper = domain.difference(copper) if layer.negative else domain.intersection(copper)
     return list(polygons(copper.difference(cut)))

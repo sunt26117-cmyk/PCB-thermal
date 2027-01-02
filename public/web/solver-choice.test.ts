@@ -1299,3 +1299,9 @@ test('mixed GPU diagnostics preserve requested device, reason and measured budge
     thermal:{actual:'pardiso',fallbacks:['untrusted arbitrary saved exception path']}}}},'coupled');
   assert.ok(!u.detail.join(' ').includes('untrusted arbitrary'));
 });
+
+test('fixed window fallback names the actual local mesh and preserves the reason', () => {
+  const result = smartMeshDiagnostics({submodel:{}, mixed_mesh:{active:false,reason:'不支持的宏图元'}}, 'thermal');
+  assert.match(result.route,/整板粗网格.*局部细网格/);
+  assert.match(result.detail.join(' '),/混合网格回退原因.*不支持的宏图元/);
+});
