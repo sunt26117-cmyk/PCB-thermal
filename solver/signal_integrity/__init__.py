@@ -118,7 +118,7 @@ def run(d):
         from .waveform import solve_waveform
         return solve_waveform(cfg)
     if action not in ("inspect", "pair", "ground", "screen", "returns", "field", "board_caps", "loop",
-                      "board_pick", "board_transient", "board_candidates"):
+                      "board_pick", "board_transient", "board_candidates", "peec_convergence"):
         raise ValueError("未知信号耦合分析类型")
 
     import progress
@@ -135,6 +135,9 @@ def run(d):
     elif action == "board_pick":
         from .board_contacts import pick
         result = pick(board, cfg)
+    elif action == "peec_convergence":
+        from .peec_convergence import solve
+        result = solve(d, board, cfg)
     elif action == "board_transient":
         from .board_transient import solve
         result = solve(d, board, cfg, extraction)

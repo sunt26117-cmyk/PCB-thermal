@@ -361,7 +361,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     pane: id('view-transient'), map, getProject, redraw: drawBoard, switchLayer, getLayer: () => state.layer,
     navigate: tab => tab === 'board' ? matrixMode(null) : setTab(tab),
     edit() {
-      if (working?.kind === 'transient' && working.action === 'board_transient') cancelWork();
+      if (working?.kind === 'transient' && ['board_transient', 'peec_convergence'].includes(working.action)) cancelWork();
       edited();
     },
     run: (config, receive) => solve('transient', config, receive),
@@ -693,6 +693,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     generation[working.kind]++;
     setStatus(working.statusKey, '已取消当前请求。');
     if (working.action === 'board_transient') transient.failed('已取消');
+    if (working.action === 'peec_convergence') transient.gridFailed('已取消');
     cancel?.();
   }
 
@@ -709,6 +710,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
     const statusKey = kind;
     working = { kind, token, statusKey, action: config.action };
     setStatus(statusKey, ({board_candidates: '核对同层铜距与相邻层投影…', board_pick: '核对当前层的铜面和焊盘…',
+      peec_convergence: '正在按指定网格逐档验证转移阻抗和截面电流…',
       board_transient: '提取互容、互感与转移电阻，计算受扰波形…', board_caps: '计算全板互容与网格敏感性…', loop: '计算有向闭合回路互感…'})[config.action] || ({
       inspect: '读取铜层和网表…', pair: '分析铜边间距和覆盖…', ground: '求解共地回路…',
       screen: '筛查铜网与接收脚…', returns: '计算单位回流响应…', field: '计算局部电场灵敏度…',
@@ -737,6 +739,7 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
         const failure = error?.message || '求解请求失败，请重试。';
         setStatus(statusKey, failure, 'error');
         if (config.action === 'board_transient') transient.failed(failure);
+        if (config.action === 'peec_convergence') transient.gridFailed(failure);
       }
     } finally {
       working = null;

@@ -10,6 +10,7 @@ import { createBoardResults } from './si-board-results.js';
 import { dielectricAdvice, dielectricLabel } from './si-board-advice.js';
 import { shortlist, candidateList, portAdvice } from './si-board-candidates.js';
 import { peecEditor, readPeec } from './si-peec-settings.js';
+import { createGridCheck } from './si-grid-check.js';
 import { createPeecResults } from './si-peec-results.js';
 
 const roles = ['sources', 'receivers'];
@@ -71,6 +72,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
   const editor = block('si-tr-scroll', fields);
   form.append(editor, actions);
 
+  const grid = createGridCheck(run, prepare);
   const output = block('si-tr-output');
   const peecPanel = node('section', null, 'si-panel si-peec-results');
   const peecResults = createPeecResults({ host: peecPanel, redraw, switchLayer, getLayer });
@@ -172,6 +174,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     status.dataset.tone = tone;
   }
   function invalidate() {
+    grid.expire();
     revision++;
     if (snapshot && !snapshot.stale) {
       snapshot.stale = true;
@@ -849,11 +852,12 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
       confirm.item.lastChild.textContent += '，并确认介电常数 Dk、频点及相邻层平行板近似仅用于独立频域预览';
     const peec = peecEditor(setup, board, { change, update: invalidate, open: peecOpen,
       needsSpice: needsSpice(setup) || setup.engine === 'ngspice' });
+    grid.update(setup.peec?.mode);
     fields.replaceChildren(nets,
       ...(legacy ? [legacyClosurePanel('board'), legacyClosurePanel('conditions')] : []),
       page('board', referencePanel()),
       page('conditions', block('si-panel', common, node('p', closureInfo, 'si-help'), settings)),
-      ...roles.map(pathPanel), page('conditions', block('si-panel', simulation(), peec)));
+      ...roles.map(pathPanel), page('conditions', block('si-panel', simulation(), peec, grid.host)));
     fields.querySelector('.si-tr-link').open = !!linkOpen;
     fields.querySelectorAll('.si-tr-route').forEach((d, i) => { d.open = routeOpen[i] ?? false; });
     fields.querySelector('.si-ladder').open = ladderOpen;
@@ -947,8 +951,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
     return false;
   }
   partial.el.onchange = invalidate;
-  form.onsubmit = event => {
-    event.preventDefault();
+  function prepare() {
     if (busy || active !== 'conditions' || !commitSearch()) return;
     // Reveal the right tab and any collapsed editor before asking the browser
     // to focus an invalid control. All unselected paths are checked below.
@@ -961,8 +964,13 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
       invalid.reportValidity();
       return;
     }
+    return transientConfig(setup, board, confirm.el.checked, partial.el.checked);
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
     try {
-      const config = transientConfig(setup, board, confirm.el.checked, partial.el.checked);
+      const config = prepare();
+      if (!config) return;
       const pageVisit = visit, draftRevision = revision;
       const project = getProject?.();
       const captured = structuredClone({ ...config, stack: { copper_um: project?.cu, gaps_mm: project?.gaps,
@@ -992,6 +1000,8 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
   };
 
   function reset(data, saved, keepResult = false) {
+    if (!keepResult || !data || data !== board) grid.reset();
+    else if (!snapshot) grid.expire();
     const retain = keepResult && data && data === board && snapshot;
     revision++;
     visibility.clear();
@@ -1083,7 +1093,7 @@ export function createBoardTransient({ fitRequest, pane, map, getProject, run, e
       returnGrid: active === 'results' ? peecResults.drawing() : null };
   }
   return {
-    activate, selectPair, getSelection, commitSearch, pick, reset, setBusy, drawing, failed: describeSnapshot,
+    activate, selectPair, getSelection, commitSearch, pick, reset, setBusy, drawing, failed: describeSnapshot, gridFailed: grid.failed,
     layerChanged: peecResults.layerChanged, getDraft: () => structuredClone(setup),
     paint() { if (!resultsView.hidden) results.paint(); },
   };

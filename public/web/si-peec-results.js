@@ -29,7 +29,7 @@ const choices = (element, values, index) => {
   if (index !== undefined) element.value = index;
 };
 
-function table(host, headers, rows) {
+export function table(host, headers, rows) {
   if (!rows.length) return;
   const el = node('table', null, 'si-screen-table');
   const head = el.createTHead().insertRow();

@@ -683,11 +683,14 @@ body:has(#btnQuickSave) dialog.si-modal.si-workspace-docked #si-save-project {
 .si-record-editor > .si-field { margin-top: 8px; }
 .si-modal .si-record-editor textarea { tab-size: 4; }
 .si-board-results .si-result-scroll { max-width: 100%; }
-.si-peec-results .si-screen-table {
+.si-grid-check .si-fields { align-items: end; }
+.si-grid-check[hidden], .si-grid-check .si-fields[hidden] { display: none; }
+.si-grid-check details[data-stale] > summary { color: var(--text-secondary); }
+:is(.si-peec-results, .si-grid-check) .si-screen-table {
   border-spacing: 0;
   font-variant-numeric: tabular-nums;
 }
-.si-peec-results .si-screen-table :is(th, td) {
+:is(.si-peec-results, .si-grid-check) .si-screen-table :is(th, td) {
   min-width: 0;
   padding: 6px 4px;
   border-bottom: 1px solid var(--border-subtle);
@@ -696,8 +699,8 @@ body:has(#btnQuickSave) dialog.si-modal.si-workspace-docked #si-save-project {
   white-space: pre;
   line-height: 1.45;
 }
-.si-peec-results .si-screen-table tr > :first-child { text-align: left; }
-.si-peec-results .si-screen-table thead th { background: var(--bg-card-elev); }
+:is(.si-peec-results, .si-grid-check) .si-screen-table tr > :first-child { text-align: left; }
+:is(.si-peec-results, .si-grid-check) .si-screen-table thead th { background: var(--bg-card-elev); }
 .si-board-results .si-results-table { table-layout: auto; }
 .si-board-results .si-results-table tr > :not(:first-child) {
   text-align: right;
