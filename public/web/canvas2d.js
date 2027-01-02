@@ -13,6 +13,7 @@ import { sampleBoardTemperature, thermalGeometry } from './thermal-geometry.js';
 import { copperPath, paintCopper } from './copper-artwork.js';
 import { nearbyVias } from './via-inspector.js';
 import { drawThermalMesh } from './thermal-mesh.js';
+import { p3PowerFrame } from './p3-power.js';
 import { activeNetwork, refinementRegion, sampleElectricalAtMM, standaloneElectricalView } from './electrical-utils.js';
 
 import { cursors, gridValue, handles, hitMarker, labelBox, markerRect, moveRect, resizeRect } from './canvas-geometry.js';
@@ -1280,6 +1281,10 @@ export class PCBEditor2D {
     });
 
     // 6. Heat Sources (MOS / Shunt)
+    const schedule = st.result?.data?.independent_thermal?.schedule;
+    const scheduled = schedule || (st.project.independent_pitch_mm != null && st.project.runMode === 'multistage');
+    const applied = schedule && !st.result.stale && !standaloneElectricalView(st)
+      ? p3PowerFrame(schedule,st.view.momentIdx) : null;
     const nowMs = performance.now();
     const isPulsing = nowMs < this.highlightPulseUntil;
     const pulseWave = isPulsing ? 0.5 + 0.5 * Math.sin(((this.highlightPulseUntil - nowMs) / 140) * Math.PI) : 0;
@@ -1315,7 +1320,10 @@ export class PCBEditor2D {
         ctx.strokeRect(sx - g, sy - g, sw + g * 2, sh + g * 2);
       }
       if (isHere) {
-        this._drawPillLabel(ctx, `${name} (${pw}W)`, sx + 2, sy - 5, {
+        const watts = applied?.values?.[schedule.names.indexOf(name)];
+        const label = !scheduled ? `${name} (${pw}W)` : !Number.isFinite(watts) ? name
+          : `${name} (${applied.step ? '' : '平均 '}${Number(watts.toPrecision(5))} W)`;
+        this._drawPillLabel(ctx, label, sx + 2, sy - 5, {
           bg: sel ? 'rgba(15, 23, 42, 0.92)' : isLightBg ? 'rgba(255, 255, 255, 0.92)' : 'rgba(15, 23, 42, 0.84)',
           fg: sel ? '#fef08a' : isLightBg ? '#0f172a' : '#f8fafc',
           border: sel ? '#fde047' : '#fb7185',

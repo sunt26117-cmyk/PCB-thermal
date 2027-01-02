@@ -317,7 +317,7 @@ export async function parseXlsxBuffer(arrayBuffer, { strictSpreadsheetCells = fa
   return rows;
 }
 
-export function splitCsvLine(line, delimiter) {
+export function splitCsvLine(line, delimiter, strict = false) {
   const out = [];
   let cur = '';
   let inQuotes = false;
@@ -328,6 +328,8 @@ export function splitCsvLine(line, delimiter) {
         cur += '"';
         i++;
       } else {
+        if (strict && (inQuotes ? (i + 1 < line.length && line[i+1] !== delimiter) : cur.length > 0))
+          throw Error('引号必须包围完整字段，请检查文件分隔符');
         inQuotes = !inQuotes;
       }
     } else if (ch === delimiter && !inQuotes) {
@@ -337,6 +339,7 @@ export function splitCsvLine(line, delimiter) {
       cur += ch;
     }
   }
+  if (strict && inQuotes) throw Error('文件中有未闭合的引号');
   out.push(cur.trim());
   return out;
 }
@@ -375,7 +378,7 @@ function parseHtmlTableRows(html) {
 /**
  * Parse TXT / CSV / TSV / HTML-table .xls text into string[][] rows.
  */
-export function parseDelimitedRows(text) {
+export function parseDelimitedRows(text, strict = false) {
   const cleaned = String(text ?? '').replace(/^\uFEFF/, '');
   if (/<table\b/i.test(cleaned) && /<tr\b/i.test(cleaned)) {
     const htmlRows = parseHtmlTableRows(cleaned);
@@ -385,16 +388,16 @@ export function parseDelimitedRows(text) {
   const lines = cleaned
     .split(/\r?\n/)
     .filter((l) => l.trim() && !l.trimStart().startsWith('#') && !l.trimStart().startsWith('//'));
-  return parseDelimitedLines(lines);
+  return parseDelimitedLines(lines,strict);
 }
 
-export function parseDelimitedLines(lines) {
+export function parseDelimitedLines(lines, strict = false) {
   const delim = detectDelimiter(lines);
   return lines.map((line) => {
     if (delim === 'whitespace') {
       return line.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
     }
-    return splitCsvLine(line, delim);
+    return splitCsvLine(line, delim, strict);
   });
 }
 
@@ -423,6 +426,12 @@ export async function parseProfileFile(fileOrBuffer, fileName = '', options) {
 
   const extMatch = /\.([a-zA-Z0-9]+)$/.exec(name || '');
   const ext = extMatch ? extMatch[1].toLowerCase() : 'txt';
+  if (options?.textOnly) {
+    const text = decodeTextWithFallback(bytes);
+    if (/[\x00\uFFFD]/.test(text) || /<table\b/i.test(text) || text.startsWith('PK\x03\x04'))
+      throw Error('请导入 UTF-8 或 GBK 编码的纯文本功率表');
+    return { rows:parseDelimitedRows(text,true), fileName:name, format:ext.toUpperCase() };
+  }
 
   // Detect ZIP magic (PK\x03\x04) -> .xlsx
   if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {

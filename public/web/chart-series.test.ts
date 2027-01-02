@@ -94,3 +94,17 @@ test('CSV distinguishes same-named columns and preserves their temperature value
     assert.deepEqual(rows.at(-1)?.split(',').slice(2), ['35', '36', '37', '125']);
   }
 });
+
+test('short records keep their exact extent and do not project a steady reference onto t=0', () => {
+  const {host} = chartFixture();
+  const snapshot = thermalSnapshot(['P1']);
+  Object.assign(snapshot.data, {t:[0, 1e-6], moment_times_s:[null, 1e-6]});
+  renderTransientChart(host,snapshot,{caseIdx:0, timelineSyncBound:true, momentIdx:0});
+  assert.match(host.innerHTML, />1 µs<\/text>/);
+  assert.doesNotMatch(host.innerHTML, /chart-cursor-readout/);
+  renderTransientChart(host,snapshot,{caseIdx:0,chartCursorT:50e-6});
+  assert.doesNotMatch(host.innerHTML, /chart-cursor-readout/);
+  snapshot.data.t = [0,1e-12];
+  renderTransientChart(host,snapshot,{caseIdx:0,chartCursorT:5e-13});
+  assert.match(host.innerHTML, /P1 30.0°C/);
+});

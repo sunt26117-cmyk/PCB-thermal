@@ -84,9 +84,10 @@ function getChartTheme() {
 
 function interpSeriesAt(times, values, targetT) {
   if (!Array.isArray(times) || !Array.isArray(values) || !times.length) return null;
-  if (targetT <= times[0]) return values[0];
   const last = times.length - 1;
-  if (targetT >= times[last]) return values[last];
+  if (targetT < times[0] || targetT > times[last]) return null;
+  if (targetT === times[0]) return values[0];
+  if (targetT === times[last]) return values[last];
   let lo = 0;
   let hi = last;
   while (hi - lo > 1) {
@@ -95,7 +96,7 @@ function interpSeriesAt(times, values, targetT) {
     else hi = mid;
   }
   const dt = times[hi] - times[lo];
-  if (dt <= 1e-12) return values[hi];
+  if (!(dt > 0)) return null;
   const f = (targetT - times[lo]) / dt;
   return values[lo] + f * (values[hi] - values[lo]);
 }
@@ -195,7 +196,11 @@ export function renderTransientChart(
 
   const allSeries = [...visibleDefaults, ...pickedSeries];
 
-  let maxT = Math.max(t[t.length - 1], 1e-4);
+  let maxT = t.at(-1);
+  if (!Number.isFinite(maxT) || maxT <= 0) {
+    host.textContent = '瞬态时间范围无效';
+    return;
+  }
   for (const ps of pickedSeries) {
     const ptLast = ps.times[ps.times.length - 1];
     if (Number.isFinite(ptLast) && ptLast > maxT) maxT = ptLast;
@@ -233,14 +238,15 @@ export function renderTransientChart(
   const isBound = Boolean(view?.timelineSyncBound);
   const momentTimes = Array.isArray(resultData.moment_times_s) ? resultData.moment_times_s : null;
   const activeMomentT =
-    momentTimes && Number.isFinite(Number(momentTimes[view?.momentIdx]))
+    momentTimes?.[view?.momentIdx] != null && Number.isFinite(Number(momentTimes[view.momentIdx]))
       ? Number(momentTimes[view.momentIdx])
       : null;
-  const cursorT = isBound
+  const selectedT = isBound
     ? activeMomentT
-    : Number.isFinite(Number(view?.chartCursorT))
+    : view?.chartCursorT != null && Number.isFinite(Number(view.chartCursorT))
       ? Number(view.chartCursorT)
       : activeMomentT;
+  const cursorT = selectedT !== null && selectedT >= 0 && selectedT <= maxT ? selectedT : null;
 
   const W = Math.max(520, host.clientWidth || 720);
   const availH = host.clientHeight || 215;
@@ -468,7 +474,7 @@ export function renderCouplingMatrix(container, snapshot) {
   }
   const rows = isUnit
     ? snapshot.snapshotInputs.sources.map((s) => `${s[0]} (1 W)`)
-    : ['实际同时发热总工况'];
+    : [resultData.independent_thermal?.schedule ? '各源全程平均功率' : '实际同时发热总工况'];
   const cols = snapshot.snapshotProbes ?? snapshot.snapshotInputs?.probes?.map(p => p[0]) ?? [];
   if (!cols.length) {
     container.innerHTML =
@@ -505,12 +511,15 @@ export function renderCouplingMatrix(container, snapshot) {
   container.innerHTML = `
     <div class="matrix-caption">
       <strong>${
-        isUnit ? '稳态热耦合阻抗矩阵 Z_ij (K/W)' : '实际负载工况各测点稳态温升 ΔT (K)'
+        isUnit ? '稳态热耦合阻抗矩阵 Z_ij (K/W)' : resultData.independent_thermal?.schedule
+          ? '平均功率稳态参考 · 测点温升 ΔT (K)' : '实际负载工况各测点稳态温升 ΔT (K)'
       }</strong>
       <span>${
         isUnit
           ? '每行对应一个热源单独施加 1 W，每列对应一个测点。'
-          : '如需查看每个器件 1 W 独立耦合阻抗，请在「求解设置」切换为单器件 1 W 矩阵模式'
+          : resultData.independent_thermal?.schedule
+            ? '此行对应全记录的平均耗散。各时刻的测点和结温请查看温升曲线。'
+            : '如需查看每个器件 1 W 独立耦合阻抗，请在「求解设置」切换为单器件 1 W 矩阵模式'
       }</span>
     </div>
     <table class="matrix-table"><thead>${header}</thead><tbody>${body}</tbody></table>

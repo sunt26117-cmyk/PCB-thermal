@@ -666,6 +666,11 @@
               </div>
               <svg id="multistageMiniChart" class="ms-sparkline" viewBox="0 0 300 48" preserveAspectRatio="none" style="display:none;"></svg>
               <div id="multistageSummary" class="note-hint" style="display:none;"></div>
+              <div id="p3StageHelp" hidden>
+                <p class="note-hint">从环境温度启动。按左端功耗保持到下个时刻，末行仅结束。冷却段填 0 W。保留全部短脉冲边沿，每段 4–60 步，共 ≤600 步。</p>
+                <label class="field">编辑热源功耗（W）<select id="selStageSource"></select></label>
+                <button type="button" id="resetStageSources" class="btn btn-xs" hidden>保留时间，按当前热源重建功率表</button>
+              </div>
               <div id="multistageList" style="display:flex;flex-direction:column;gap:4px;max-height:220px;overflow-y:auto;"></div>
             </div>
 
@@ -1747,7 +1752,7 @@
               <span id="kpiMaxTjDelta" class="kpi-delta" hidden></span>
             </button>
             <button type="button" class="kpi-cell" data-kpi-tab="log">
-              <span class="kpi-label">ΣP</span>
+              <span class="kpi-label" id="kpiPowerLabel">ΣP</span>
               <span id="kpiTotalP" class="kpi-val">—</span>
             </button>
             <button type="button" class="kpi-cell" data-kpi-tab="verify">
@@ -1812,7 +1817,7 @@
                   </div>
                 </div>
                 <div class="hotspots-col">
-                  <div style="font-weight:600;font-size:11.5px;margin-bottom:4px;color:var(--text-secondary);">测点、结温与散热块节点读数</div>
+                  <div id="probeSummaryTitle" style="font-weight:600;font-size:11.5px;margin-bottom:4px;color:var(--text-secondary);">测点、结温与散热块节点读数</div>
                   <div class="mini-table-wrap">
                     <table class="mini-table">
                       <thead>
@@ -2303,7 +2308,12 @@
     <div class="modal-content">
       <div id="profileFileMeta" class="closure-bar info">未选择文件</div>
 
-      <div class="form-grid">
+      <div id="p3ProfilePanel" hidden>
+        <p class="note-hint">每个文件选一列时间，各热源各选一列耗散功率。可同时选择多个 TXT/CSV，均须从 0 开始并同时结束，合并全部断点。每段取左端值，末行只标结束。</p>
+        <p class="note-hint">仅导入功耗。电压或电流不能直接当作瓦数。若输入已是周期平均损耗，结果不包含周期内的温度波动。</p>
+        <div id="p3ProfileMapping"></div>
+      </div>
+      <div class="form-grid" id="standardProfilePanel">
         <div class="field">
           <label for="selProfileTimeUnit">时间列单位</label>
           <select id="selProfileTimeUnit">

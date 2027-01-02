@@ -26,6 +26,7 @@ import { renderColorbar, renderCouplingMatrix, renderTransientChart } from './ch
 import { isUnitResponse, mixProbeTemperatures, solvedVerdict, steadyOnly } from './thermal-response.js';
 import { initUiShell, unlockAudio, playSolveSound, refreshRunButtonLabel } from './ui-shell.js';
 import { parseProfileFile, buildMultistageFromTable, powerProfileStats } from './profile-import.js';
+import { inspectP3Table, mergeP3Tables, p3PowerFrame, timeUnits, validateP3Schedule, wattUnits } from './p3-power.js';
 import { parseMeasuredCsv } from './measured-csv.js';
 import { parsePackageLibrary } from './package-library.js';
 import { setupPackageLibrary } from './package-library-ui.js';
@@ -1147,7 +1148,7 @@ function setupHybridPatch() {
 
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
     const smartRoute = `${primary ? '优先尝试整板混合网格，再尝试' : '先尝试'}整板四叉树。四叉树无法建网时尝试整板规则细网格，细网格建网失败时停止。`;
-    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber，支持裸板或集中金属／塑料壳，固定材料、手动换热、同时发热，聚焦和冷却设 0。瞬态等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
+    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立分层。多层 Gerber，支持裸板或集中金属／塑料壳，固定材料、手动换热、同时发热，聚焦设 0。支持稳态、单次脉冲（冷却设 0）和多段功耗，暂不支持周期模式。每段内等步长逐步输出，云图逐层插值，测点按 13×13 采样。'
       + '导热垫需完整落在板面，避开孔槽。散热块出口接内壁（裸板接环境），无 STEP 装配。'
       + '固定 Cauer 须从结到焊盘，开启「热源仅注入铜焊盘」。限外层单矩形，框内同层所有铜按面积共同接触，请确认未跨入无关铜区。'
       : selected === 'board' ? '使用整板基础步长。'
@@ -1646,7 +1647,7 @@ function renderProfileSparklineSvg(svgEl, schedule) {
     Object.values(st.powers || {}).reduce((acc, v) => acc + Math.max(0, Number(v || 0)), 0)
   );
   const tMax = schedule[schedule.length - 1].t || 1;
-  const pMax = totals.slice(0, -1).reduce((max, p) => Math.max(max, p), 1) * 1.1;
+  const pMax = (totals.slice(0, -1).reduce((max, p) => Math.max(max, p), 0) || 1) * 1.1;
   const xOf = (t) => padL + (t / tMax) * (W - padL - padR);
   const yOf = (p) => H - padB - (p / pMax) * (H - padT - padB);
 
@@ -1658,11 +1659,52 @@ function renderProfileSparklineSvg(svgEl, schedule) {
     <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--chart-grid-sub)" stroke-width="1" stroke-dasharray="3 3"/>
     <polygon points="${areaPts}" fill="var(--accent-soft)"/>
     <polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"/>
-    <text x="${padL - 4}" y="${padT + 4}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">${pMax.toFixed(0)}W</text>
+    <text x="${padL - 4}" y="${padT + 4}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">${Number(pMax.toPrecision(3))}W</text>
     <text x="${padL - 4}" y="${H - padB}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">0</text>
     <text x="${padL}" y="${H - 6}" text-anchor="start" fill="var(--chart-axis-text)" font-size="9.5">0 s</text>
-    <text x="${W - padR}" y="${H - 6}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">${tMax.toFixed(tMax >= 10 ? 1 : 2)} s</text>
+    <text x="${W - padR}" y="${H - 6}" text-anchor="end" fill="var(--chart-axis-text)" font-size="9.5">${formatTimeLabel(tMax)}</text>
   `;
+}
+
+function renderP3Columns(tables, sources) {
+  const host = $('p3ProfileMapping');
+  host.replaceChildren();
+  for (const {fileName, columns, data} of tables) {
+    const title = document.createElement('strong');
+    title.textContent = fileName + ' · ' + data.length + ' 点';
+    host.append(title);
+    for (const c of columns) {
+      const row = document.createElement('label');
+      row.textContent = c.header;
+      const role = document.createElement('select');
+      const unit = document.createElement('select');
+      role.setAttribute('aria-label',c.header + ' 用途');
+      unit.setAttribute('aria-label',c.header + ' 单位');
+      role.add(new Option('请选择列用途',''));
+      if (!c.fixedUnit || timeUnits.includes(c.unit)) role.add(new Option('时间','time'));
+      if (!c.time && !timeUnits.includes(c.unit))
+        sources.forEach(([name],i) => role.add(new Option(name,String(i))));
+      role.value = c.role;
+      role.disabled = c.time;
+      const updateUnits = () => {
+        unit.replaceChildren(new Option('单位',''));
+        const units = c.role === 'time' ? timeUnits : wattUnits;
+        for (const u of units) unit.add(new Option(u,u));
+        unit.value = c.unit;
+        unit.disabled = c.fixedUnit || !c.role;
+      };
+      updateUnits();
+      role.onchange = () => {
+        if ((role.value === 'time') !== (c.role === 'time')) c.unit = '';
+        c.role = role.value;
+        updateUnits();
+        refreshProfileImportPreview();
+      };
+      unit.onchange = () => { c.unit = unit.value; refreshProfileImportPreview(); };
+      row.append(role,unit);
+      host.append(row);
+    }
+  }
 }
 
 function refreshProfileImportPreview() {
@@ -1675,6 +1717,17 @@ function refreshProfileImportPreview() {
 
   let res;
   try {
+    if (_profileImportState.tables) {
+      if (_profileImportState.project !== p || store.state.projectRevision !== _profileImportState.revision)
+        throw Error('工程已修改，请重新导入');
+      res = mergeP3Tables(_profileImportState.tables, p.sources, p.steps);
+      $('btnConfirmProfileImport').disabled = false;
+      $('profileImportWarnings').style.display = 'none';
+      $('profilePreviewStats').textContent = `${res.schedule.length} 点 · ${formatTimeLabel(res.schedule.at(-1).t)} · 输入 ${Number(res.energyJ.toPrecision(7))} J · 峰值 ${Number(res.appliedPeakW.toPrecision(5))} W`;
+      $('profileStatus').textContent = `每段 ${p.steps} 步，共 ${res.count} 步 · 末行不计能量`;
+      renderProfileSparklineSvg($('profilePreviewChart'),res.schedule);
+      return res;
+    }
     res = buildMultistageFromTable(_profileImportState.rows, p.sources, {
       preview: true,
       columnTargets: _profileImportState.targets,
@@ -1684,6 +1737,8 @@ function refreshProfileImportPreview() {
       maxPoints,
     });
   } catch (err) {
+    $('profilePreviewStats').textContent = '—';
+    renderProfileSparklineSvg($('profilePreviewChart'),[]);
     if ($('profileImportWarnings')) {
       $('profileImportWarnings').style.display = 'block';
       $('profileImportWarnings').textContent = err.message;
@@ -1744,7 +1799,8 @@ function refreshProfileImportPreview() {
   return res;
 }
 
-async function openProfileImportFile(file) {
+async function openProfileImportFile(files) {
+  const file = files[0];
   if (!file) return;
   const p = store.state.project;
   if (!p.sources || !p.sources.length) {
@@ -1752,7 +1808,30 @@ async function openProfileImportFile(file) {
     return;
   }
   try {
+    const p3 = p.independent_pitch_mm != null;
+    const revision = store.state.projectRevision;
+    $('p3ProfilePanel').hidden = !p3;
+    $('standardProfilePanel').style.display = p3 ? 'none' : '';
+    if (p3) {
+      if (files.length > p.sources.length || files.some(f => !/\.(txt|csv|tsv)$/i.test(f.name)) ||
+          files.reduce((sum,f) => sum + f.size,0) > 2 ** 20)
+        throw Error('请为每个热源至多选择一个 TXT/CSV/TSV，合计不超过 1 MiB');
+      const tables = [];
+      for (const f of files) {
+        const parsed = await parseProfileFile(f,f.name,{ textOnly:true });
+        tables.push(inspectP3Table(parsed,p.sources));
+      }
+      if (store.state.project !== p || revision !== store.state.projectRevision) throw Error('工程已修改，请重新导入');
+      _profileImportState = {tables, project:p, revision, fileName:`${files.length} 份功率记录`};
+      $('profileFileMeta').textContent = `P3 · ${files.length} 个文件 · ${p.sources.length} 个热源 · 从环境温度启动`;
+      $('profileMappingWrap').style.display = $('profileDecimateRow').style.display = 'none';
+      renderP3Columns(tables,p.sources);
+      refreshProfileImportPreview();
+      $('dlgProfileImport').showModal();
+      return;
+    }
     const parsed = await parseProfileFile(file, file.name);
+    if (store.state.project !== p || revision !== store.state.projectRevision) throw Error('工程已修改，请重新导入');
     const initial = buildMultistageFromTable(parsed.rows, p.sources, { decimate: false, preview: true });
     _profileImportState = {
       fileName: parsed.fileName,
@@ -2189,7 +2268,7 @@ function getMaxTjForMoment(res, amb, momentIdx, caseIdx, project) {
     const rowLo = auxSeries[lo]?.[cIdx] || auxSeries[lo]?.[0];
     const rowHi = auxSeries[hi]?.[cIdx] || auxSeries[hi]?.[0];
     const dt = tArr[hi] - tArr[lo];
-    const f = dt > 1e-12 ? (targetMomentT - tArr[lo]) / dt : 1;
+    const f = dt > 0 ? (targetMomentT - tArr[lo]) / dt : 1;
     let mx = null;
     for (const idx of tjIndices) {
       const v0 = rowLo?.[idx];
@@ -2477,6 +2556,11 @@ function syncFormFromState() {
   $('selSolveMode').value = p.mode || 'load';
   $('modePulsePanel').style.display = p.runMode === 'pulse' ? 'flex' : 'none';
   $('modeMultistagePanel').style.display = p.runMode === 'multistage' ? 'flex' : 'none';
+  const stagedP3 = p.independent_pitch_mm != null;
+  $('fileProfile').multiple = stagedP3;
+  $('fileProfile').accept = stagedP3 ? '.txt,.csv,.tsv' : '.txt,.csv,.tsv,.xlsx,.xls';
+  $('btnImportProfileQuick').textContent = stagedP3 ? '导入 TXT/CSV' : '导入 TXT/Excel';
+  $('btnImportProfileQuick').title = stagedP3 ? '可多选，示例 time_ms,Q1(mW),Q2(W)。每列指定实际热源和单位，保留所有断点。' : '导入 TXT / CSV / Excel (.xlsx) 时间-功率文档';
   $('modePeriodicPanel').style.display = p.runMode === 'periodic' ? 'flex' : 'none';
   if ($('periodicPwmHint')) {
     $('periodicPwmHint').style.display = Number(p.periodic?.period_s ?? 1) < 0.005 ? 'block' : 'none';
@@ -4036,7 +4120,7 @@ function renderSourcesTable() {
           <td><div class="region-identity">
             <button type="button" class="btn btn-locate locate-src-btn" data-idx="${idx}" title="在画布居中高亮定位 ${escName}" aria-label="定位热源 ${escName}">${LOCATE_SVG}</button>
             <input class="name-in src-f" data-col="0" value="${escName}" title="${escName}" aria-label="热源名称">
-            <label class="region-value region-power" title="P(T) · ${pmLabel}"><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}" aria-label="功耗瓦特"
+            <label class="region-value region-power" title="${p.independent_pitch_mm != null && p.runMode === 'multistage' ? '额定值，多段求解只使用时间-功率表' : 'P(T) · ' + pmLabel}"><input type="number" class="src-f" data-col="6" step="0.1" min="0" value="${pw}" aria-label="功耗瓦特"
               ${byTable ? 'readonly title="温度功耗表已启用，实际功耗见求解结果。"' : ''}><span>W</span></label>
             <label class="region-value">L<input type="number" class="src-f" data-col="1" min="1" max="${p.layers}" value="${l}" aria-label="铜层"></label>
             <button type="button" class="${injCls}" data-name="${escName}" title="${escapeHtml(injTitle)}">${injLabel}</button>
@@ -4148,7 +4232,7 @@ function renderSourceAuditSummary() {
     const warnTxt = r.warnings.length ? ` <span class="audit-warn-tag">⚠ ${escapeHtml(r.warnings.join('、'))}</span>` : '';
     const modeTag = r.copperOnly ? '仅铜焊盘' : '几何面';
     return `<div class="mono audit-item-line">` +
-      `<strong>${escapeHtml(r.name)}</strong> L${r.layer} ${r.powerW}W · 铜覆盖 ${r.rawPct ?? '—'}% / 网格 ${r.fillPct ?? '—'}% · ${modeTag} · 过孔 ${r.viaCount ?? 0}${warnTxt}` +
+      `<strong>${escapeHtml(r.name)}</strong> L${r.layer} ${store.state.result?.data?.independent_thermal?.schedule ? '平均 ' : ''}${r.powerW}W · 铜覆盖 ${r.rawPct ?? '—'}% / 网格 ${r.fillPct ?? '—'}% · ${modeTag} · 过孔 ${r.viaCount ?? 0}${warnTxt}` +
       `</div>`;
   }).join('');
   const details = store.state.result.stale ? '' : ports.filter(pt=>pt.role === 'source' && pt.pad_shares?.length)
@@ -4334,15 +4418,43 @@ function renderMultistageEditor() {
   if (!host) return;
   const schedule = p.multistage || [];
   const baseSum = p.sources.reduce((s, r) => s + Number(r[6] || 0), 0);
+  const p3 = p.independent_pitch_mm != null;
+  const source = $('selStageSource');
+  const selected = source.value;
+  source.replaceChildren(...p.sources.map(([name]) => new Option(name,name)));
+  if (p.sources.some(([name]) => name === selected)) source.value = selected;
+  source.onchange = renderMultistageEditor;
+  const idxSource = source.selectedIndex;
+  $('p3StageHelp').hidden = !p3;
+  host.classList.toggle('p3-stages',p3);
+  const reset = $('resetStageSources');
+  reset.hidden = !p3 || !p.sources.length || (schedule.length >= 2 && schedule.every(row =>
+    row.powers && Object.keys(row.powers).length === p.sources.length &&
+    p.sources.every(([name]) => Object.hasOwn(row.powers,name))));
+  reset.textContent = schedule.length >= 2 ? '保留时间，按当前热源重建功率表' : '新建 0–1 s 零功率表';
+  reset.onclick = () => {
+    store.pushUndo();
+    const rows = schedule.length >= 2 ? schedule : [{t:0},{t:1}];
+    p.multistage = rows.map(row => ({t:row.t,powers:Object.fromEntries(
+      p.sources.map(([name]) => [name, Object.hasOwn(row.powers ?? {},name) ? row.powers[name] : 0])
+    )}));
+    store.markProjectDirty();
+    renderMultistageEditor();
+    showToast(schedule.length >= 2 ? '已保留同名热源的功耗，删除旧名称列并将新增热源设为 0 W，请核对全部热源。' : '已新建 0–1 s 零功率表，请填写各热源功率。');
+  };
+  let valid = true;
 
   if (sumEl) {
-    if (schedule.length > 0) {
+    if (schedule.length > 0 || p3) {
       const dur = schedule[schedule.length - 1]?.t ?? 0;
       sumEl.style.display = 'block';
       try {
+        const count = p3 ? validateP3Schedule(schedule,p.sources,p.steps) : 0;
         const {energyJ, appliedPeakW} = powerProfileStats(schedule);
         sumEl.textContent = `${schedule.length} 点 · ${formatTimeLabel(dur)} · ${Number(energyJ.toPrecision(7))} J · 峰值 ${Number(appliedPeakW.toPrecision(5))} W · 末行仅标记结束`;
+        if (p3) sumEl.textContent += ` · 每段 ${p.steps} 步，共 ${count} 步`;
       } catch (err) {
+        valid = false;
         sumEl.textContent = err.message;
       }
     } else {
@@ -4350,16 +4462,19 @@ function renderMultistageEditor() {
     }
   }
 
-  const headHtml = `<div class="ms-head"><span>t (s)</span><span>倍率 ×P</span><span style="text-align:right;">总功率</span><span></span></div>`;
+  const headHtml = `<div class="ms-head"><span>t (s)</span><span>${p3 ? '功耗 (W)' : '倍率 ×P'}</span><span style="text-align:right;">总功率</span><span></span></div>`;
   const rowsHtml = schedule
     .map((st, idx) => {
       const sumP = Object.values(st.powers || {}).reduce((a, b) => a + Number(b || 0), 0);
       const scaleVal = baseSum > 0 ? (sumP / baseSum).toFixed(2) : '1.00';
+      const terminal = p3 && idx === schedule.length - 1;
+      const watts = st.powers?.[source.value];
       return `
         <div class="ms-row">
-          <input type="number" class="ms-t mono" data-idx="${idx}" step="0.5" min="0" value="${st.t}" aria-label="时间节点 s">
-          <input type="number" class="ms-scale mono" data-idx="${idx}" step="0.1" min="0" value="${scaleVal}" aria-label="功率倍率">
-          <span class="ms-total">${sumP.toFixed(1)} W</span>
+          <input type="number" class="ms-t mono" data-idx="${idx}" step="${p3?'any':0.5}" min="0" value="${escapeHtml(st.t)}" aria-label="时间节点 s">
+          ${p3 ? `<input type="number" class="ms-watts mono" data-source="${idxSource}" data-idx="${idx}" step="any" min="0" max="1000" value="${Number.isFinite(watts)?watts:''}" ${idxSource < 0?'disabled':''} aria-label="${escapeHtml(source.value)} 功耗 W">`
+            : `<input type="number" class="ms-scale mono" data-idx="${idx}" step="0.1" min="0" value="${scaleVal}" aria-label="功率倍率">`}
+          <span class="ms-total">${terminal ? '结束' : formatHeatPower(sumP)}</span>
           <button type="button" class="btn btn-xs del-ms-btn" data-idx="${idx}" aria-label="删除节点">×</button>
         </div>
       `;
@@ -4369,7 +4484,7 @@ function renderMultistageEditor() {
 
   const miniSvg = $('multistageMiniChart');
   if (miniSvg) {
-    if (schedule.length >= 2) {
+    if (schedule.length >= 2 && valid) {
       const sorted = [...schedule].sort((a, b) => Number(a.t || 0) - Number(b.t || 0));
       const totals = sorted.map((st) =>
         Object.values(st.powers || {}).reduce((a, b) => a + Math.max(0, Number(b || 0)), 0)
@@ -4379,7 +4494,7 @@ function renderMultistageEditor() {
       const padX = 6;
       const padY = 6;
       const tMax = Number(sorted[sorted.length - 1].t || 1);
-      const pMax = totals.slice(0, -1).reduce((max, p) => Math.max(max, p), 1) * 1.12;
+      const pMax = (totals.slice(0, -1).reduce((max, p) => Math.max(max, p), 0) || 1) * 1.12;
       const xOf = (tv) => padX + (Number(tv || 0) / tMax) * (W - padX * 2);
       const yOf = (pv) => H - padY - (pv / pMax) * (H - padY * 2);
       const pts = heldPowerPoints(sorted, totals, xOf, yOf);
@@ -4394,9 +4509,20 @@ function renderMultistageEditor() {
     }
   }
 
-  host.querySelectorAll('.ms-t').forEach((inp) => {
+  host.querySelectorAll('.ms-t, .ms-watts').forEach((inp) => {
     inp.onchange = () => {
-      p.multistage[Number(inp.dataset.idx)].t = Math.max(0, Number(inp.value) || 0);
+      const row = p.multistage[Number(inp.dataset.idx)];
+      if (p3) {
+        const value = inp.valueAsNumber;
+        if (!Number.isFinite(value) || !inp.validity.valid) {
+          showToast('请输入非负时间或 0–1000 W 功率，已保留原值');
+          renderMultistageEditor();
+          return;
+        }
+        store.pushUndo();
+        if (inp.classList.contains('ms-watts')) row.powers = {...row.powers,[p.sources[Number(inp.dataset.source)][0]]:value};
+        else row.t = value;
+      } else row.t = Math.max(0, Number(inp.value) || 0);
       store.markProjectDirty();
       renderMultistageEditor();
       syncSnapshotControls();
@@ -4629,6 +4755,7 @@ function renderKpiStrip() {
   const boardDeltaEl = $('kpiMaxBoardDelta');
   const tjDeltaEl = $('kpiMaxTjDelta');
   const standalone = standaloneElectricalView(st);
+  $('kpiPowerLabel').textContent = 'ΣP';
   if (!res.data || standalone) {
     // The last thermal solve remains available for comparison. Do not give
     // an independent DC or search result its temperatures or pass verdict.
@@ -4640,10 +4767,11 @@ function renderKpiStrip() {
     $('kpiPeak').hidden = $('kpiDropMargin').hidden = true;
     $('kpiFrameLabel').textContent = '板面最高';
     const rt = st.electricalRuntime;
-    const watts = standalone ? (rt.action === 'dc' ? rt.data.copper_W : null)
+    const staged = st.project.independent_pitch_mm != null && st.project.runMode === 'multistage';
+    const watts = standalone ? (rt.action === 'dc' ? rt.data.copper_W : null) : staged ? null
       : st.project.sources.reduce((s, r) => s + Number(r[6] || 0), 0);
     $('kpiTotalP').textContent = Number.isFinite(watts) ? `${watts.toFixed(standalone ? 4 : 2)} W` : '—';
-    $('kpiTotalP').title = standalone && rt.action === 'dc' ? '当前冷态直流铜耗' : '';
+    $('kpiTotalP').title = standalone && rt.action === 'dc' ? '当前冷态直流铜耗' : staged ? '待求解，多段功率见时间-功率表' : '';
     const amp = rt.data?.ampacity;
     const current = reportableAmpacity(amp)
       ? ` · ${amp.fixed_ratio ? '首路 ' : ''}${amp.allowable_A.toFixed(2)} A` : '';
@@ -4705,7 +4833,12 @@ function renderKpiStrip() {
   $('kpiMaxBoard').title = meshNote;
   $('kpiMaxTj').textContent = momentTjC !== null ? `${momentTjC.toFixed(1)} °C` : '—';
   $('kpiMaxTj').title = momentTjC !== null ? '最高结温 Tj' : '无结温结论（未配器件封装热模型）';
-  $('kpiTotalP').textContent = formatHeatPower(snapshotHeatPower(res, st.view.caseIdx));
+  const powerFrame = p3PowerFrame(res.data.independent_thermal?.schedule,st.view.momentIdx);
+  if (powerFrame) {
+    $('kpiPowerLabel').textContent = powerFrame.label;
+    $('kpiTotalP').title = powerFrame.step ? '本步结束前施加的总功耗，点击查看各热源与累计能量' : '按各热源全记录均值计算稳态参考';
+  }
+  $('kpiTotalP').textContent = formatHeatPower(powerFrame ? powerFrame.total : snapshotHeatPower(res, st.view.caseIdx));
   $('kpiMargin').textContent = verdict.marginK != null
     ? `${verdict.marginK >= 0 ? '+' : ''}${verdict.marginK.toFixed(1)} K`
     : '无法判定';
@@ -4792,6 +4925,8 @@ function renderResultTabs() {
   // Tab 2: Top-5 Spaced Hotspots & Probe Table
   const hsBody = $('tbodyHotspots');
   const prbBody = $('tbodyProbeSummary');
+  $('probeSummaryTitle').textContent = '测点、结温与散热块节点读数' +
+    (res.data?.independent_thermal?.schedule ? ' · 稳态按各热源全程均值计算' : '');
   if (thermalGeometry(st)) {
     const hasTr = getTransientMomentIndices(res.data).length >= 2;
     const hotspots = boardHotspots(st);
@@ -4942,6 +5077,16 @@ function renderResultTabs() {
         ${nl.transient_end_powers_W ? `<div class="note-hint">最后时间步平均功耗 · ${loadSummary(nl.transient_end_powers_W)}</div>` : ''}
       </div>` : '';
     const p3 = res.data.independent_thermal;
+    const schedule = p3?.schedule;
+    const watts = p3PowerFrame(schedule,st.view.momentIdx);
+    const step = watts?.step;
+    const fmt = v => Number.isFinite(v) ? Number(v.toPrecision(6)) : '—';
+    const p3Schedule = watts?.values ? `<div id="p3ScheduleResult" class="sub-box">
+      <div class="sub-box-title">P3 · ${step ? '本步结束前的施加功率' : '平均功率稳态参考'}${res.stale ? ' · 结果已过期' : ''}</div>
+      <div>从环境温度启动，左端功率保持至下一节点。全程输入 ${fmt(schedule.total_J)} J，稳态按各热源全程均值计算。</div>
+      ${step ? `<div>步末 ${fmt(step.t_s)} s · 步长 ${fmt(step.dt_s)} s · 累计输入 ${fmt(step.input_J)} J · 储热 ${fmt(step.stored_J)} J · 累计散热 ${fmt(step.rejected_J)} J</div>` : ''}
+      ${schedule.names.map((name,i) => `<div class="mono">${escapeHtml(name)} · ${watts.label} ${fmt(watts.values[i])} W · 全程 ${fmt(schedule.energy_J?.[i])} J</div>`).join('')}
+    </div>` : '';
     const frame = p3?.boundary_frames?.[st.view.momentIdx];
     const p3Flux = frame ? `<div class="sub-box">
       <div class="sub-box-title">P3 · 当前帧热流（离开板面为正）</div>
@@ -5174,7 +5319,7 @@ function renderResultTabs() {
       <div class="sub-box-title">${res.data.thermal_rom.kind === 'coupled' ? '电热耦合降阶模型' : '线性热降阶模型'} · ${escapeHtml(romLines[0])}</div>
       <div class="mono">${romLines.slice(1).map(escapeHtml).join('<br>')}</div>
     </div>` : '';
-    logHost.innerHTML = archiveHtml + romHtml + ecuResults(res) + subHtml + p3Flux + fluxHtml + nlHtml;
+    logHost.innerHTML = p3Schedule + archiveHtml + romHtml + ecuResults(res) + subHtml + p3Flux + fluxHtml + nlHtml;
   }
 
   // Tab: Electrical, Vias Top-10, Ampacity & Precise Exceedance Event Locator
@@ -7235,11 +7380,14 @@ function bindEvents() {
   if ($('btnImportProfileQuick')) $('btnImportProfileQuick').onclick = triggerProfilePick;
   if ($('fileProfile')) {
     $('fileProfile').onchange = async (e) => {
-      const f = e.target.files?.[0];
-      if (f) await openProfileImportFile(f);
+      await openProfileImportFile(Array.from(e.target.files || []));
       e.target.value = '';
     };
   }
+  $('dlgProfileImport').addEventListener('close', () => {
+    _profileImportState = null;
+    $('p3ProfileMapping').replaceChildren();
+  });
   ['selProfileTimeUnit', 'selProfileTwoColMode', 'chkProfileDecimate', 'inProfileMaxPts'].forEach((id) => {
     const node = $(id);
     if (node) node.onchange = () => refreshProfileImportPreview();
@@ -7327,9 +7475,12 @@ function bindEvents() {
   $('btnAddStage').onclick = () => {
     const p = store.state.project;
     const lastT = p.multistage.length ? p.multistage[p.multistage.length - 1].t : 0;
-    const powers = {};
-    for (const s of p.sources) powers[s[0]] = Number(s[6]);
-    p.multistage.push({ t: lastT + 2.0, powers });
+    const powers = Object.fromEntries(p.sources.map(s => [s[0],p.independent_pitch_mm == null ? Number(s[6]) : 0]));
+    if (p.independent_pitch_mm != null) {
+      store.pushUndo();
+      if (p.multistage.length) showToast('原结束行开始生效，已追加 0 W 结束行。请核对原结束行的各路功率。');
+    }
+    p.multistage.push({ t: p.independent_pitch_mm != null && !p.multistage.length ? 0 : lastT + 2.0, powers });
     store.markProjectDirty();
     renderMultistageEditor();
     syncSnapshotControls();
@@ -8198,6 +8349,11 @@ function bindEvents() {
     if (store.state.busy) return;
     $('verifyHost').textContent = '';
     if (!result.data || result.stale) return showToast('请先按当前参数完成主仿真');
+    if (result.data.independent_thermal || store.state.project.independent_pitch_mm != null) {
+      const reason = '自动加密复核不支持 P3。请保持 P3 模式，手动调整目标间距或每段步数后重新求解并比较。';
+      $('verifyHost').textContent = reason;
+      return showToast(reason,5500);
+    }
     if (result.data.electrical) return showToast('自动复核仅适用于纯热分析。请保持端口和电流不变，调整电热网格或时间步后重新仿真。');
     const mesh = kind === 'mesh';
     const title = mesh ? '网格复核' : '时间步复核';
@@ -8335,7 +8491,8 @@ function bindEvents() {
     if (report.meshFallback) add('p', `混合网格回退原因为${report.meshFallback}`);
     add('p', `板卡 ${inputs.width} × ${inputs.height} mm · ${inputs.layers} 层 · ${inputs.runMode} · 工程基础步长 ${inputs.cell} mm · 环境模式 ${report.environment?.mode || 'bare'}`);
     const boardPeak = snapshot.data.transient_board_peak_C ?? snapshot.data.electrical?.board_peak_C ?? report.summary?.maxBoardC;
-    add('p', `判定峰值 ${report.peakRef_C?.toFixed(2) ?? '—'} °C · 板面峰值 ${boardPeak?.toFixed(2) ?? '—'} °C · ${inputs.mode === 'unit' ? '每工况独立激励' : '总功率'} ${formatHeatPower(report.summary?.totalP, 3)} · 能量差额 ${report.summary?.balanceW?.toExponential(3) ?? '—'} W`);
+    add('p', `判定峰值 ${report.peakRef_C?.toFixed(2) ?? '—'} °C · 板面峰值 ${boardPeak?.toFixed(2) ?? '—'} °C · ${inputs.mode === 'unit' ? '每工况独立激励' : mesh?.schedule ? '全程平均总功率' : '总功率'} ${formatHeatPower(report.summary?.totalP, 3)} · 能量差额 ${report.summary?.balanceW?.toExponential(3) ?? '—'} W`);
+    if (mesh?.schedule) add('p', `各源功率按左端值保持，末行仅结束。从环境温度启动，总输入 ${Number(mesh.schedule.total_J.toPrecision(7))} J。稳态参考按各源全程平均值计算。`);
     add('p', `内存统计：${memInfo.summary}`);
     if ((report.sourceAudit || []).length) {
       add('h2', '热源铜皮/焊盘与过孔校验');
@@ -8343,7 +8500,7 @@ function bindEvents() {
         const wTxt = (pt.warnings || []).length ? ` · ⚠ ${pt.warnings.join('、')}` : '';
         const row = report.nonlinear_log?.table_feedback?.[pt.name];
         const watts = row ? `稳态参考 ${row.node === 'Junction' ? '结温' : '焊盘'} ${Number(row.temperature_C).toFixed(2)} °C · ${Number(Number(row.power_W).toPrecision(6))} W${row.clamped ? '（表外取端点）' : ''}`
-          : `${pt.power_W ?? pt.powerW ?? '—'} W`;
+          : `${mesh?.schedule ? '平均 ' : ''}${pt.power_W ?? pt.powerW ?? '—'} W`;
         add('p', `${pt.name} (L${pt.layer}, ${watts}) · 铜覆盖 ${(Number(pt.raw ?? 0) * 100).toFixed(1)}% / 网格 ${(Number(pt.fill ?? 0) * 100).toFixed(1)}% · ${pt.copperOnly ? '仅铜焊盘' : '几何面'} · 过孔 ${pt.via_count ?? 0}${wTxt}`);
       });
     }

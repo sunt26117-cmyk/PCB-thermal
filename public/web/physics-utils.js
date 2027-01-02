@@ -5,6 +5,7 @@ import { createDefaultElectrical, normalizeElectrical } from './electrical-utils
 import { normalizeHybridQuality } from './hybrid-quality.js';
 import { validatePackagePaths } from './source-pads.js';
 import { powerUnitScale } from './power-units.js';
+import { validateP3Schedule } from './p3-power.js';
 
 export const STACKUP_TEMPLATES = {
   1: { name: '单面板 (1L)', ratios: [], labels: [] },
@@ -923,6 +924,9 @@ export function pruneOrphanedSourceBindings(project, renameMap = null) {
     for (const key of Object.keys(st.powers)) {
       if (!validNames.has(key)) delete st.powers[key];
     }
+    // A new source has no recorded load. The P3 editor requires an explicit
+    // rebuild or import before calculating with the changed source list.
+    if (project.independent_pitch_mm != null) continue;
     for (const s of sources) {
       if (!Object.prototype.hasOwnProperty.call(st.powers, s[0])) {
         st.powers[s[0]] = Number(s[6] || 0);
@@ -1336,8 +1340,9 @@ export function independentThermalRequest(p, native) {
   if (!native || ![.3,.4,.6,.8,1.2].includes(pitch_mm) || p.electrical?.enabled || p.ecu?.enabled ||
       p.thermal_rom?.enabled || p.submodel?.enabled || p.mode !== 'load' || p.focus || !(p.files?.length >= 2))
     throw new Error('P3 需桌面版多层 Gerber、同时发热直算和有效间距，请关闭聚焦、电热、STEP 装配、子模型和降阶。');
-  if (p.runMode !== 'steady' && (p.runMode !== 'pulse' || p.cool !== 0))
-    throw new Error('P3 仅支持稳态或冷却时间为 0 的恒功率瞬态。');
+  if (p.runMode === 'multistage') validateP3Schedule(p.multistage, p.sources ?? [], p.steps);
+  else if (p.runMode !== 'steady' && (p.runMode !== 'pulse' || p.cool !== 0))
+    throw new Error('P3 支持稳态、冷却时间为 0 的单次脉冲及多段功耗。冷却请在多段表内填 0 W。');
   if (!['bare','metal','plastic','sealed'].includes(p.environment?.mode ?? 'bare'))
     throw new Error('P3 仅支持裸板、集中金属壳或塑料壳。');
   if (p.nonlinear?.enabled || p.nonlinear?.autoNaturalConv ||
@@ -1592,7 +1597,12 @@ export function migrateProjectV061(raw) {
   p.pads = Array.isArray(p.pads) ? p.pads : [];
   p.heatsinkBlocks = Array.isArray(p.heatsinkBlocks) ? p.heatsinkBlocks : [];
   if (p.independent_pitch_mm != null) {
-    // Never attach demo packages to an imported P3 board without a package list.
+    // Preserve incomplete drafts for repair. Missing records must not inherit
+    // example loads or be replaced with an implicit nominal-power pulse.
+    p.sources = Array.isArray(raw.sources) ? raw.sources : [];
+    p.multistage = Array.isArray(raw.multistage)
+      ? raw.multistage.map(row => row && typeof row === 'object' && !Array.isArray(row) ? row : {})
+      : [];
     p.packages = raw.packages ?? [];
     checkP3Packages(p);
   }
@@ -1601,7 +1611,7 @@ export function migrateProjectV061(raw) {
     : [];
   p.vias = Array.isArray(p.vias) ? p.vias : [];
   p.silkscreen = raw.silkscreen && typeof raw.silkscreen === 'object' ? raw.silkscreen : { top: null, bottom: null };
-  p.sources = Array.isArray(raw.sources) ? raw.sources : base.sources;
+  if (!Array.isArray(p.sources)) p.sources = base.sources;
   p.sourcePads = Object.fromEntries(Object.entries(raw.sourcePads || {}).filter(([key,pads]) =>
     p.sources.some(row=>row[0]===key) && Array.isArray(pads) && pads.length));
   p.packagePaths = validatePackagePaths({...p, packagePaths: raw.packagePaths});
@@ -1634,7 +1644,7 @@ export function migrateProjectV061(raw) {
     window_strategy: windowStrategy,
     adaptive: windowStrategy === 'adaptive',
   };
-  if (!Array.isArray(p.multistage) || p.multistage.length < 2) {
+  if (p.independent_pitch_mm == null && (!Array.isArray(p.multistage) || p.multistage.length < 2)) {
     const pMap = {};
     for (const s of p.sources) pMap[s[0]] = Number(s[6] || 0);
     const zMap = {};
@@ -1680,6 +1690,8 @@ function round5(n) {
 
 
 export function verificationRequest(payload, result, kind) {
+  if (payload.independent_thermal || result.independent_thermal)
+    throw Error('自动加密复核不支持 P3，请保持 P3 模式手动加密并重新求解。');
   const local = Boolean(result.submodel);
   if (local !== Boolean(payload.submodel?.enabled)) throw Error('求解模式已变更，请重新仿真');
   const path = local ? '/submodel' : '/run';
@@ -2396,7 +2408,9 @@ export function estimateSnapshotFrames(
 export function formatTimeLabel(sec) {
   if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return '稳态';
   const v = Number(sec);
-  if (Math.abs(v) < 1e-9) return '0 s';
+  if (v === 0) return '0 s';
+  if (Math.abs(v) < 1e-6) return Number((v * 1e9).toPrecision(5)) + ' ns';
+  if (Math.abs(v) < 1e-3) return Number((v * 1e6).toPrecision(5)) + ' µs';
   if (Math.abs(v) < 1.0) {
     const ms = round2(v * 1000);
     return `${ms} ms`;
