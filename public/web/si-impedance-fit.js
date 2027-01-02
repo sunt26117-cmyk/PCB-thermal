@@ -100,8 +100,17 @@ export function fitEditor(part, request, apply) {
       table.append(pre);
       result.append(node('p', values.join(' · ')), node('p', '|Z| 双对数图 · 蓝实线原始 / 橙虚线拟合'),
         plot(rows), table, node('p', data.reason || '达到选区数值门槛，不能保证物理精度或带外响应。'));
-      if (data.applicable) result.append(button('确认应用到此元件', () => {
-        if (token === version && box.isConnected) apply(data.params);
+      if (data.applicable === true) result.append(button('确认应用到此元件', () => {
+        if (token !== version || !box.isConnected) return;
+        try {
+          apply(data.params, {
+            first_Hz: rows[0][0], last_Hz: rows.at(-1)[0], points: rows.length,
+            rms_pct: data.rms_pct, max_pct: data.max_pct,
+            rmsLimit: cfg.rms_pct, maxLimit: cfg.max_pct,
+          });
+        } catch (error) {
+          result.textContent = error.message;
+        }
       }));
     } catch (error) {
       if (token === version) result.textContent = error.message;

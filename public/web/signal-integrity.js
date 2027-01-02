@@ -2,6 +2,7 @@ import { GROUND_ROLES, boardHit, boardTransform, clamp, finite, formatValue, net
 import { createBoardPainter } from './signal-integrity-canvas.js';
 import { createSignalDownloads } from './si-export.js';
 import { prepareDialog, confirmAction } from './modal.js';
+import { readLadder } from './si-ladder.js';
 import { createBoardTransient } from './si-board-transient.js';
 import { emptyMultiDraft } from './signal-integrity-multi.js';
 import { selectionForScreen, setupFromScreen, boardTab, createOutlineQueue } from './si-workspace.js';
@@ -1396,6 +1397,10 @@ export function initSignalIntegrity({ button, request, getBoard, getProject, has
   function restoreDraft(raw) {
     validateSignalDraft(raw);
     const saved = raw ? structuredClone(raw) : null;
+    // A pending board can be saved again before its first geometry bind.
+    for (const row of saved?.board?.transient?.receivers ?? []) {
+      if (row.ladder) row.ladder = readLadder(row.ladder, true);
+    }
     quiet(() => {
       cancelWork();
       clearBoard();

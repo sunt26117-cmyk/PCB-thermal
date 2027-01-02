@@ -324,6 +324,29 @@ test('board custom drive and external circuit survive draft restore and switch t
   assert.throws(() => transientConfig({ ...bound, step_ns: '5000' }, board, true), /最大步长/);
 });
 
+test('fit history survives JSON rebinding but never enters numeric ladder requests', () => {
+  const { board, setup } = fixture();
+  const params = { nH: 220, ohm: 330, dcr_ohm: .08 };
+  const part = { kind: 'FB', connection: 'series', ...params };
+  const fit = { kind: 'FB', params, first_Hz: 1e6, last_Hz: 1e9, points: 101,
+    rms_pct: .2, max_pct: .6, rmsLimit: 5, maxLimit: 10 };
+  function restore(record: unknown) {
+    const ladder = [{ ...part, fit: record }];
+    Object.assign(setup.receivers[0], { ladder });
+    const restored = bindSetup(JSON.parse(JSON.stringify(setup)), board).setup;
+    assert.deepEqual(transientConfig(setup, board, true).receivers[0].ladder, [part]);
+    assert.deepEqual(transientConfig(restored, board, true).receivers[0].ladder, [part]);
+    return restored.receivers[0].ladder[0];
+  }
+  assert.deepEqual(restore({ ...fit, path: 'ignore', text: 'ignore' }), { ...part, fit });
+  for (const record of [undefined, null, true, [], {}, { ...fit, kind: 'L' },
+    { ...fit, points: 5 }, { ...fit, points: 6.5 }, { ...fit, last_Hz: 1e5 },
+    { ...fit, first_Hz: '100' }, { ...fit, rms_pct: -1 }, { ...fit, max_pct: .1 },
+    { ...fit, max_pct: 11 }, { ...fit, maxLimit: Infinity }, { ...fit, params: null },
+    { ...fit, params: { ...params, dcr_ohm: .09 } }, { ...fit, params: { ...params, nH: 221 } }])
+    assert.deepEqual(restore(record), part);
+});
+
 test('board engine selection and external component validation do not affect legacy PWM jobs', () => {
   const { board, setup } = fixture();
   assert.equal(transientConfig({ ...setup, engine: 'ngspice' }, board, true).periodic, false);

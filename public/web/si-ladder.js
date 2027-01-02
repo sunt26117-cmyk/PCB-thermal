@@ -30,6 +30,36 @@ export function newElement(kind) {
   return { kind, connection, ...Object.fromEntries(keys.map(key => [key, spec(kind, key)[2]])) };
 }
 
+// Draft only. Never reconstruct electrical values from a saved record.
+function checkedFit(part, fit) {
+  if (!fit || !['L', 'FB', 'C'].includes(part.kind) || fit.kind !== part.kind) return;
+  const { kind, first_Hz, last_Hz, points, rms_pct, max_pct, rmsLimit, maxLimit, params } = fit;
+  if (![first_Hz, last_Hz, rms_pct, max_pct, rmsLimit, maxLimit].every(Number.isFinite) ||
+      first_Hz < .001 || last_Hz > 1e12 || last_Hz / first_Hz < 1.2 ||
+      !Number.isInteger(points) || points < 6 || points > 5000 ||
+      rmsLimit < .001 || rmsLimit > maxLimit || maxLimit > 100 ||
+      rms_pct < 0 || rms_pct > rmsLimit || max_pct > maxLimit || max_pct < rms_pct ||
+      max_pct > rms_pct * Math.sqrt(points) * (1 + 1e-12)) return;
+  const keys = types[kind].slice(2);
+  if (!params || Object.keys(params).length !== keys.length) return;
+  for (const key of keys) {
+    const [, , , min, max] = spec(kind, key);
+    const value = params[key];
+    if (!Number.isFinite(value) || value < min || value > max ||
+        !String(part[key]).trim() || Number(part[key]) !== value) return;
+  }
+  return { kind, first_Hz, last_Hz, points, rms_pct, max_pct, rmsLimit, maxLimit,
+    params: Object.fromEntries(keys.map(key => [key, params[key]])) };
+}
+
+function fitNote(fit) {
+  const dcr = fit.kind === 'C' ? '' : ' · 固定 DCR ' + fit.params.dcr_ohm + ' Ω';
+  const pct = n => Number(n.toPrecision(5)) + '%';
+  return node('p', '拟合记录 · ' + fit.first_Hz + ' 至 ' + fit.last_Hz + ' Hz · ' + fit.points +
+    ' 点 · 复阻抗相对 RMS ' + pct(fit.rms_pct) + ' · 最大 ' + pct(fit.max_pct) + dcr +
+    '。频带之外为未经验证的外推。PWM 基频不能代表边沿频谱。', 'si-help si-fit-note');
+}
+
 export function readLadder(items, draft = false) {
   if (!Array.isArray(items) || items.length > 12) throw Error('接收端外接电路最多允许 12 个元件');
   return items.map((item, index) => {
@@ -47,6 +77,8 @@ export function readLadder(items, draft = false) {
         throw Error('外接元件 ' + (index + 1) + ' · ' + name + ' 应为 ' + min + ' 至 ' + max + ' ' + unit);
       part[key] = draft ? raw : Number(raw);
     }
+    const record = draft && checkedFit(part, item.fit);
+    if (record) part.fit = record;
     return part;
   });
 }
@@ -101,9 +133,12 @@ export function ladderEditor(row, change, fitRequest) {
     }
     header.append(button('移除', () => { parts.splice(index, 1); update(); }));
     const fields = node('div', null, 'si-fields');
-    const fit = fitRequest && ['L', 'C', 'FB'].includes(kind) && fitEditor(part, fitRequest, params => {
-      const [checked] = readLadder([{ ...part, ...params }]);
-      Object.assign(part, checked);
+    const note = part.fit && fitNote(part.fit);
+    const fit = fitRequest && ['L', 'C', 'FB'].includes(kind) && fitEditor(part, fitRequest, (params, stats) => {
+      const [checked] = readLadder([{ ...params, kind, connection: part.connection }]);
+      const record = checkedFit(checked, { ...stats, kind, params });
+      if (!record) throw Error('拟合记录无效，请重新拟合');
+      Object.assign(part, checked, { fit: record });
       update();
     });
     for (const key of types[kind].slice(2)) {
@@ -119,6 +154,8 @@ export function ladderEditor(row, change, fitRequest) {
       input.dataset.ladderField = key;
       input.oninput = () => {
         part[key] = input.value;
+        delete part.fit;
+        note?.remove();
         fit?.invalidate?.(key);
         box.querySelector('.si-ladder-flow').children[index + 1].title = describeElement(part);
         change(false);
@@ -127,6 +164,7 @@ export function ladderEditor(row, change, fitRequest) {
       fields.append(item);
     }
     group.append(header, fields);
+    if (note) group.append(note);
     if (fit) group.append(fit);
     if (kind === 'FB') group.append(node('p', '磁珠按直流电阻串联并联 RL 支路估算，参数需按阻抗曲线拟合。', 'si-help'));
     if (kind === 'TVS') group.append(node('p', '阴极接信号，阳极接参考。仅估算钳位，不能判断器件浪涌耐量。', 'si-help'));

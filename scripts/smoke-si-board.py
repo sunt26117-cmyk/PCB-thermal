@@ -227,6 +227,10 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
         for field, expected in [('nH', 220), ('dcr_ohm', .08), ('ohm', 330)]:
             if field != 'ohm' or kind == 'FB':
                 assert math.isclose(float(item.locator(f'[data-ladder-field="{field}"]').input_value()), expected)
+        assert '固定 DCR 0.08 Ω' in item.locator('.si-fit-note').inner_text()
+        item.locator('[data-ladder-field="nH"]').fill('221')
+        assert item.locator('.si-fit-note').count() == 0
+        assert 'fit' not in page.evaluate('panel.getDraft().board.transient.receivers[0].ladder.at(-1)')
         item.get_by_text('移除', exact=True).click()
     ladder.locator('[data-add-part="C"]').click()
     ladder.get_by_text('导入阻抗曲线并拟合').click()
@@ -239,7 +243,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
         w = 2*math.pi*mhz*1e6
         data.append(f'{mhz},0.12,{w*2e-9-1/(w*330e-12)}')
     upload.set_input_files(dict(name='part.csv', mimeType='text/csv', buffer='\n'.join(data).encode()))
-    ladder.get_by_label('起频 Hz', exact=False).fill('20000000')
+    ladder.get_by_label('起频 Hz', exact=False).fill('15000000')
     ladder.get_by_text('预览拟合').click()
     ladder.get_by_text('59 点 · 复阻抗', exact=False).wait_for()
     ladder.get_by_text('取消', exact=True).click()
@@ -249,6 +253,28 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     ladder.get_by_text('确认应用到此元件').click()
     assert math.isclose(float(ladder.locator('[data-ladder-field="pF"]').input_value()), 330)
     assert math.isclose(float(ladder.locator('[data-ladder-field="esl_nH"]').input_value()), 2)
+    note = ladder.locator('.si-fit-note')
+    assert '20000000 至 600000000 Hz · 59 点' in note.inner_text()
+    assert 'PWM 基频不能代表边沿频谱' in note.inner_text()
+    part_expr = 'panel.getDraft().board.transient.receivers[0].ladder.at(-1)'
+    previous = page.evaluate(part_expr)
+    ladder.get_by_text('导入阻抗曲线并拟合').click()
+    upload.set_input_files(dict(name='bad.txt', mimeType='text/plain', buffer=b'Hz,Z(ohm)\n1e8,600'))
+    ladder.get_by_text('预览拟合').click()
+    ladder.get_by_text('单点无法拟合', exact=False).wait_for()
+    assert page.evaluate(part_expr) == previous
+    replacement = '\n'.join(data).replace(',0.12,', ',0.15,')
+    upload.set_input_files(dict(name='new.csv', mimeType='text/csv', buffer=replacement.encode()))
+    ladder.get_by_label('止频 Hz', exact=False).fill('555000000')
+    ladder.get_by_text('预览拟合').click()
+    ladder.get_by_text('确认应用到此元件').wait_for()
+    ladder.get_by_text('取消', exact=True).click()
+    assert page.evaluate(part_expr) == previous
+    ladder.get_by_text('导入阻抗曲线并拟合').click()
+    ladder.get_by_text('预览拟合').click()
+    ladder.get_by_text('确认应用到此元件').click()
+    assert '10000000 至 550000000 Hz · 55 点' in note.inner_text()
+    applied_note = note.inner_text()
     page.fill('[data-setting="duration_ns"]', '1000')
     page.fill('[data-setting="step_ns"]', '1')
     assert page.input_value('[data-si-engine]') == 'auto'
@@ -272,7 +298,8 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     r, c = cfg['receivers'][0]['ladder']
     assert (r['kind'], r['connection'], r['ohm']) == ('R', 'series', 220)
     assert (c['kind'], c['connection']) == ('C', 'shunt') and math.isclose(c['pF'], 330)
-    assert math.isclose(c['esr_ohm'], .12) and math.isclose(c['esl_nH'], 2)
+    assert 'fit' not in c
+    assert math.isclose(c['esr_ohm'], .15) and math.isclose(c['esl_nH'], 2)
     wave = result['waveform']
     assert wave['engine'] == 'ngspice' and wave['raw_points'] > 20 and wave['duration_ns'] == 1000
     active, baseline = [result[key]['receivers'][0] for key in ('waveform', 'baseline')]
@@ -328,6 +355,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
     tab(page, 'conditions')
     saved = page.evaluate('panel.getDraft().board.transient')
     assert saved == draft['board']['transient']
+    assert saved['receivers'][0]['ladder'][-1]['fit']['points'] == 55
     assert saved['sources'][0]['stimulus']['voltage']['text'] == csv
     assert not page.locator('.si-tr-submit input').last.is_checked()
     if source.get_attribute('open') is None:
@@ -338,6 +366,7 @@ def check_advanced(page, run, screenshots, spice_dir, calls):
         ladder.locator(':scope > summary').click()
     assert ladder.locator('[data-ladder-field="ohm"]').input_value() == '220'
     assert math.isclose(float(ladder.locator('[data-ladder-field="pF"]').input_value()), 330)
+    assert note.inner_text() == applied_note
     restored_cfg, restored = run()
     assert restored_cfg == cfg
     assert math.isclose(restored['waveform']['receivers'][0]['peak_abs_mV'], active['peak_abs_mV'], rel_tol=1e-9)
