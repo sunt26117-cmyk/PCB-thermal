@@ -14,6 +14,7 @@ from .nonmatching_direct import compact_layer_arcs
 from .nonmatching_session import IndependentSession
 from .independent_package import ladders
 from .independent_enclosure import plan
+from .independent_power import compile_schedule
 
 
 # Only accept the desktop's fixed thermal contract. Inactive editors (e.g.
@@ -28,6 +29,10 @@ thermal_rom
 
 
 def validate(d):
+    return _validated_inputs(d)[0]
+
+
+def _validated_inputs(d):
     if set(d) - _ALLOWED:
         raise ValueError('P3 未支持的输入项：' + ', '.join(sorted(set(d)-_ALLOWED)[:5]))
     cfg = d.get('independent_thermal')
@@ -35,11 +40,11 @@ def validate(d):
         raise ValueError('P3 需要明确的独立层网格间距')
     if not d.get('files') or len(d['files']) < 2 or d.get('vias'):
         raise ValueError('P3 仅支持至少两层的 Gerber，过孔须来自钻孔文件')
-    if (d.get('mode') != 'load' or d.get('runMode') not in ('steady', 'pulse')
+    if (d.get('mode') != 'load' or d.get('runMode') not in ('steady', 'pulse', 'multistage')
             or d.get('focus') or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') not in ('bare','metal','plastic')
             or d.get('auto_hybrid')
             or any((d.get(k) or {}).get('enabled') for k in ('electrical', 'thermal_rom', 'submodel'))):
-        raise ValueError('P3 仅支持固定功耗直算，不支持电热、STEP 或其它求解模式')
+        raise ValueError('P3 仅支持固定参数热分析直算，不支持电热、STEP 或其它求解模式')
     if any(not isinstance(p,(list,tuple)) or len(p)!=6 for p in d.get('pads',[])):
         raise ValueError('P3 散热接触区格式无效')
     env = d.get('environment') or {}
@@ -50,13 +55,15 @@ def validate(d):
             or (nl.get('radiation') or {}).get('enabled') or (nl.get('copperK') or {}).get('enabled')):
         raise ValueError('P3 需要固定材料和手动换热系数，关闭辐射、温变及功率模型')
     # P3 validates its own static and dynamic contacts in plan().
-    mp._check(dict(d,heatsinkBlocks=[]), None)
+    schedule = compile_schedule(d) if d['runMode'] == 'multistage' else None
+    # The mixed preflight checks the static board, not P3's time integration.
+    mp._check(dict(d, heatsinkBlocks=[], runMode='steady' if schedule else d['runMode']), None)
     ladders(d)
     if d['runMode'] == 'pulse':
         if (d.get('cool') != 0 or not isinstance(d.get('steps'), int) or not 4 <= d['steps'] <= 60
                 or not isinstance(d.get('heat'), (float, int)) or not .01 <= d['heat'] <= 100000):
             raise ValueError('P3 恒功率瞬态要求冷却时间 0，加热 0.01–100000 s，4–60 等步长')
-    return cfg['pitch_mm']
+    return cfg['pitch_mm'], schedule
 
 
 def _geometry(d, pitch):
@@ -68,7 +75,7 @@ def _geometry(d, pitch):
     _, interfaces = mb._footprints(dict(d,pads=[],heatsinkBlocks=[]), case)
     if boundary:
         interfaces.extend(item[2] for item in boundary['items'])
-    if not d.get('packages') and not any(row[-1] > 0 for row in d['sources']):
+    if d['runMode'] != 'multistage' and not d.get('packages') and not any(row[-1] > 0 for row in d['sources']):
         raise ValueError('P3 至少需要一个正功率热源')
     if len(case.copper) * math.ceil(case.bounds[2]/pitch) * math.ceil(case.bounds[3]/pitch) > 1500000:
         raise ValueError('P3 基础单元超过预算，请增大间距')
@@ -137,12 +144,26 @@ def _samplers(model, domain, outline, probes, w, h, nx, ny, images):
 def run(request):
     import engine
     started = monotonic()
-    pitch = validate(request)
+    pitch, schedule = _validated_inputs(request)
     d = mp._inputs(request, None)
-    n = d['steps'] if d['runMode'] == 'pulse' else 0
-    dt = d['heat']/n if n else None
+    if schedule:
+        # Mean powers define the separate steady reference only. Nominal device
+        # ratings never multiply a supplied sequence of absolute watts.
+        d['sources'] = [[*row[:6], p] for row,p in zip(d['sources'], schedule.mean)]
+        intervals = schedule.intervals
+    elif d['runMode'] == 'pulse':
+        dt = d['heat']/d['steps']
+        rated = tuple(row[6] for row in d['sources'])
+        intervals = [(i*dt, dt, rated) for i in range(1,d['steps']+1)]
+    else:
+        intervals = ()
+    n = len(intervals)
     progress.enter_phase('mesh', 'thermal_mesh', message='P3 · 解析实际铜、孔槽和热源')
     problem, case, outline, options, ports, notes = _geometry(d, pitch)
+    if schedule:
+        if len(options['sources']) != len(schedule.names):
+            raise ValueError('P3 多段功率每个热源需对应一个实际注热区')
+        options['reserve_sources'] = True
     packages = ladders(d)
     options['packages'] = packages
     names = ['Tj_'+name for _,name,_ in packages]
@@ -163,13 +184,15 @@ def run(request):
     guard()
     times, z, records = [], [], []
     power = sum(row[-1] for row in d['sources'])
-    energy = rejected = 0.
+    energy = rejected = supplied = 0.
+    profile = schedule.metadata() if schedule else None
     initial_fallbacks = fvm.pardiso_stats()['fallbacks']
     with IndependentSession(coarse_mm=10.) as session:
         progress.enter_phase('steady', message='P3 · 各层独立建网、重叠积分与稳态求解')
         ref = session.solve(**options, progress=guard)
         guard()
         model = session.model
+        steady_residual = float(np.max(abs(model.K@ref.rise-model.power)))
         if not math.isclose(ref.stats['watts'], power, rel_tol=1e-10, abs_tol=1e-12):
             raise ValueError('P3 注热功率与输入不符')
         if frames and not memory.check_desktop_growth('p3_sampling', pixels*120)[0]:
@@ -195,15 +218,21 @@ def run(request):
         frame_peaks = [d['ambient']+peak]
         peak_t = None
         if n:
-            progress.enter_phase('transient', message='P3 · 从环境温度开始等步长后向欧拉积分')
+            progress.enter_phase('transient', message='P3 · 从环境温度开始后向欧拉积分')
             peak = 0.
             previous = None
             aux.append([[0.]*len(aux_names)])
-            times = [i*dt for i in range(n+1)]
+            times = [0.] + [t for t,_,_ in intervals]
             z.append([[0.]*len(d['probes'])])
-            for i in range(1,n+1):
+            footprints = options['sources']
+            for i,(end,dt,watts) in enumerate(intervals, 1):
                 guard()
+                if schedule:
+                    options['sources'] = [(k,region,p) for (k,region,_),p in zip(footprints,watts)]
                 res = session.solve(**options, previous=previous, dt=dt, progress=guard)
+                if not res.stats['assembly_reused'] or not math.isclose(
+                        res.stats['watts'], math.fsum(watts), rel_tol=1.e-10, abs_tol=1.e-12):
+                    raise ValueError('P3 时序注热映射或板模型发生变化')
                 records.append(res.stats)
                 aux.append([res.rise[aux_ids].tolist()])
                 z.append(sample(res.field, images[i,0] if frames else None))
@@ -212,8 +241,14 @@ def run(request):
                     peak, peak_t = float(res.field.max()), times[i]
                 transfers.append(flux(res.rise))
                 rejected += dt*transfers[-1]['ambient_W']
-                error = abs(float(model.C @ res.rise)+rejected-times[i]*power)
-                if not np.isfinite(error) or error > 1.e-7*max(1., times[i]*power):
+                supplied += dt*math.fsum(watts)
+                stored = float(model.C @ res.rise)
+                error = abs(stored+rejected-supplied)
+                if schedule:
+                    profile['steps'].append(dict(t_s=end, dt_s=dt, source_W=list(watts),
+                                                 input_J=supplied, stored_J=stored, rejected_J=rejected))
+                scale = supplied if schedule else max(1., supplied)
+                if not np.isfinite(error) or error > 1.e-7*scale:
                     raise ValueError('P3 瞬态能量不闭合')
                 energy = max(energy, error)
                 previous = res
@@ -234,12 +269,19 @@ def run(request):
                      capacity_J_K=float(model.C.sum()), peak_energy_error_J=energy,
                      max_residual=max(r['residual'] for r in records), solves=records,
                      elapsed_s=monotonic()-started)
+        if schedule:
+            if not math.isclose(supplied, profile['total_J'], rel_tol=1.e-12):
+                raise ValueError('P3 时序输入能量与分段积分不符')
+            stats['schedule'] = profile
         if frames:
             from .independent_display import export_mesh
             stats['display_mesh'] = export_mesh(model)
     guard()
     notes.append('P3 实验 · 独立层固定参数，云图为逐层有限元插值，孔内显示最近孔壁。测点按 13×13 有效板材采样。')
-    if n:
+    if schedule:
+        notes.append('P3 多段 · 各段采用起点绝对功率，末行只标记结束。初始温度为环境温度，未自动平均开关周期。'
+                     '稳态对照使用各源全记录平均功率，瞬态按原断点积分，每步显示该步施加的功率。')
+    elif n:
         notes.append('P3 采用固定等步长，每步输出一帧，首帧为独立的持续加热稳态对照。')
     lim = float(d['nonlinear'].get('tLimitC',175))
     peak_tj = max((max(row[0][:len(names)]) for row in (aux if n else [aux_steady])), default=0.) if names else 0.
@@ -251,7 +293,7 @@ def run(request):
                   actual_grid=[w/nx,h/ny], stackup_gaps=list(problem.board.gap_thicknesses()*1000),
                   vias=[[v.x*1000,v.y*1000,v.diameter*1000] for v in problem.vias],
                   notes=notes, ports=ports, independent_thermal=stats, refinement_status='independent',
-                  steady=steady, balance=ref.stats['balance_W'], residual_W=float(np.max(abs(model.K@ref.rise-model.power))),
+                  steady=steady, balance=ref.stats['balance_W'], residual_W=steady_residual,
                   runMode=d['runMode'], time_kind='transient' if n else 'steady', nonlinearMode=False,
                   t=times, z=z, aux_names=aux_names, aux_steady=aux_steady, aux=aux,
                   transient_balance_W=max(r['balance_W'] for r in records),
@@ -272,7 +314,8 @@ def run(request):
         result.update(transient_board_peak_C=d['ambient']+peak, transient_board_peak_s=peak_t)
     if frames:
         result.update(fields_meta=dict(moments=frames, cases=1, layers=layers, ny=ny, nx=nx, dtype='float32'),
-                      moment_labels=['持续发热稳态']+[f'{t:.6g} s' for t in times[1:]],
+                      moment_labels=['记录平均功率稳态' if schedule else '持续发热稳态']+
+                      [f'{i} · {t:.9g} s' if schedule else f'{t:.6g} s' for i,t in enumerate(times[1:],1)],
                       moment_times_s=[None]+times[1:], default_moment_idx=n)
         if not memory.check_desktop_growth('p3_pack', images.nbytes*2)[0]:
             raise MemoryError('P3 帧打包超出内存预算')

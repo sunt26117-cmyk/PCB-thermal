@@ -115,7 +115,12 @@ class IndependentSession:
             if packages:
                 sources = tuple((k,r,1.) for k,r,_ in sources)
             adaptive = geometry.get('levels') is not None or geometry.get('detail') is not None
-            footprints = tuple((i, r, w if adaptive else bool(w > 0)) for i, r, w in sources)
+            # A time record reserves every declared footprint, including the
+            # currently inactive ones. Never change adaptive planning by fiat.
+            reserved = geometry.get('reserve_sources', False)
+            if reserved and adaptive:
+                raise ValueError('P3 scheduled loads require a fixed mesh plan')
+            footprints = tuple((i, r, w if adaptive else (reserved or w > 0)) for i, r, w in sources)
             key = _snapshot((board, domain, copper, pitch, footprints, probes, geometry, packages, self._coarse_mm))
             if previous is not None and (dt is None or not isinstance(previous, StepResult)
                                          or previous._key != key):
@@ -148,7 +153,7 @@ class IndependentSession:
                 np.testing.assert_allclose(power, model.power, rtol=1.e-10, atol=1.e-12)
             ready = perf_counter()
             rise, stats = self._solver.solve(power, dt=dt, maxiter=maxiter, progress=progress,
-                                            previous=None if previous is None else previous.rise)
+                                            previous=None if previous is None else previous.rise, incremental=reserved)
             model.power = power
             field = model.reconstruct(rise)
             rise.flags.writeable = field.flags.writeable = False

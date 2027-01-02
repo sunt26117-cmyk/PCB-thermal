@@ -96,7 +96,7 @@ class BlockSolve:
             result += self.P @ cho_solve(self.coarse, self.P.T@v, check_finite=True)
         return result
 
-    def solve(self, power, *, dt=None, previous=None, maxiter=400, progress=None):
+    def solve(self, power, *, dt=None, previous=None, maxiter=400, progress=None, incremental=False):
         from time import perf_counter
         before = perf_counter()
         model = self.model
@@ -108,13 +108,21 @@ class BlockSolve:
             raise ValueError('Invalid previous rise')
         reused = self._prepare(dt)
         K = self.matrix
-        rhs = power if previous is None else power + (model.C/dt)*previous
+        # For a short pulse on a hot board, solving for absolute rise makes
+        # C*T_old/dt dominate the CG tolerance and can erase the entire pulse.
+        # Solve the equivalent backward Euler equation for the change instead.
+        rhs = power
+        if previous is not None:
+            rhs = power - model.K@previous if incremental else power + (model.C/dt)*previous
         if not np.isfinite(rhs).all():
             raise ValueError('Nonfinite heat input')
         prepared = perf_counter()
         M = LinearOperator(K.shape, matvec=self._inverse, dtype=float)
         iteration = 0
-        norm = max(np.linalg.norm(rhs), 1.e-300)
+        norm = np.linalg.norm(rhs)
+        if not np.isfinite(norm) or (norm == 0 and rhs.any()):
+            raise ValueError('P3 功率向量超出有效数值范围')
+        norm = max(norm, 1.e-300)
 
         def report(x):
             nonlocal iteration
@@ -126,7 +134,9 @@ class BlockSolve:
         residual = float(np.linalg.norm(K@result-rhs)/norm)
         storage = 0.
         if dt is not None:
-            delta = result if previous is None else result-previous
+            delta = result if previous is None or incremental else result-previous
+            if previous is not None and incremental:
+                result = previous + delta
             storage = float(model.C@delta/dt)
         balance = float(abs(model.g@result + storage - power.sum()))
         if (info != 0 or not np.isfinite(result).all() or not np.isfinite([residual, balance]).all()

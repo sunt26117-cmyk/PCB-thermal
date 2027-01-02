@@ -44,7 +44,7 @@ class IndependentHeat:
 
 def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_vias=(),
                       slot_rims=(),walls=None,origin=None,levels=None,detail=None,meshes=None,backend=None,controls=False,fast_matching=False,overlap_workers=1,spatial_workers=1,mesh_workers=1,
-                      retain_sources=False, boundary=None):
+                      retain_sources=False, boundary=None, reserve_sources=False):
     L=board.layers
     if len(copper)!=L or L<2:
         raise ValueError('Prototype requires one geometry per plane, at least two layers')
@@ -125,7 +125,7 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
             _,length=_full_board_edges(m,[*vias,*passive_vias])
             g+=board.h_side*slab[k]*length
         q=np.zeros(counts[k])
-        rows=[(j,r,w) for j,(i,r,w) in enumerate(sources) if i==k and w>0.]
+        rows=[(j,r,w) for j,(i,r,w) in enumerate(sources) if i==k and (reserve_sources or w>0.)]
         projections=[]
         if rows:
             elements=element_geometry(m)
@@ -149,7 +149,7 @@ def build_independent(board,domain,copper,pitch,*,sources=(),vias=(),passive_via
         local=op.stiffness(sheet)+sp.diags(g)
         if controls:
             from .mixed_board import _control_mesh
-            local_sources=[(0,r,w) for i,r,w in sources if i==k]
+            local_sources=[(0,r,1. if reserve_sources else w) for i,r,w in sources if i==k]
             macro,P=_control_mesh(m,fill[None,:],min(.001,.16*pitch),
                                   sources=local_sources,guard_gaps=True,
                                   remote=None if levels is None else (pitch,levels,[r for _,r,_ in local_sources],True))
