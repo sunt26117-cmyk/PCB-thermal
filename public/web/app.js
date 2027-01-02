@@ -32,6 +32,7 @@ import { setupPackageLibrary } from './package-library-ui.js';
 import { initEcu, ecuResults } from './ecu-ui.js';
 import { initPcba } from './pcba-ui.js';
 import { ecuBoundary, ecuSummary, useEcuSettings, checkTim } from './ecu-model.js';
+import { independentThermalRequest } from './physics-utils.js';
 import { thermalRomDiagnostics, thermalRomEligible, thermalRomRequest } from './thermal-rom.js';
 import { automaticHybridRequest, automaticHybridSummary, initAutomaticHybrid, initHybridPatch, pureRegularGpuRequest } from './hybrid-patch.js';
 import { estimateHybridSizes, HYBRID_QUALITY_LABELS, hybridPeakCurrent, hybridSizeText,
@@ -1120,10 +1121,14 @@ function setupHybridPatch() {
     const native = !!window.__NATIVE_DESKTOP__;
     const pure = native && !el?.enabled;
     const step = !!project.ecu?.enabled;
-    const selected = step ? (project.submodel?.ecu_smart_board === true ? 'smart' : 'board')
+    const p3 = project.independent_pitch_mm != null;
+    const selected = p3 ? 'p3' : step ? (project.submodel?.ecu_smart_board === true ? 'smart' : 'board')
       : project.submodel?.enabled ? (project.submodel.smart_mesh === true ? 'smart' : 'local') : 'board';
     const primary = project.hybrid_primary !== false;
-    $('pureMeshChoice').hidden = !pure;
+    $('pureMeshChoice').hidden = !pure && !p3;
+    $('selPureThermalMesh').querySelector('[value="p3"]').disabled = !pure || step;
+    $('p3Pitch').hidden = !p3;
+    $('selP3Pitch').value = String(project.independent_pitch_mm ?? .6);
     $('legacySubmodelToggle').style.display = pure ? 'none' : '';
     $('selPureThermalMesh').value = selected;
     const local = $('selPureThermalMesh').querySelector('[value="local"]');
@@ -1140,13 +1145,14 @@ function setupHybridPatch() {
 
     $('subAutoContinueMesh').checked = project.submodel?.pause_after_mesh !== true;
     const smartRoute = `${primary ? '优先尝试整板混合网格，再尝试' : '先尝试'}整板四叉树。四叉树无法建网时尝试整板规则细网格，细网格建网失败时停止。`;
-    $('subSmartHint').textContent = selected === 'board' ? '使用整板基础步长。'
+    $('subSmartHint').textContent = p3 ? '实验 · CPU 独立层网格，基础步长不参与分层建网。仅多层 Gerber 裸板，固定材料、手动换热、同时发热，聚焦和冷却设 0。瞬态按等步长逐步输出，替代快照间隔。云图逐层插值，测点按 13×13 采样。'
+      : selected === 'board' ? '使用整板基础步长。'
       : step ? `PCB ${smartRoute}STEP 外壳使用独立的 ${project.ecu.pitch_mm} mm 分布式网格，接触位置按装配设置。`
       : selected === 'local' ? '粗板提供边界，只在选定的局部窗口使用细网格。'
       : primary
         ? smartRoute
         : '使用自适应热网格，保留局部窗口设置。勾选整板混合网格可优先使用三角形与四边形。';
-    if (pure) $('submodelFields').style.display = !step && selected !== 'board' && (selected !== 'smart' || project.hybrid_primary === false) ? 'flex' : 'none';
+    if (pure) $('submodelFields').style.display = !p3 && !step && selected !== 'board' && (selected !== 'smart' || project.hybrid_primary === false) ? 'flex' : 'none';
     qualityControls[0].panel.hidden = !pure || selected !== 'smart';
     qualityControls[1].panel.hidden = !native || !(el?.enabled && ['coupled', 'dc', 'ampacity'].includes(el.action) && el.thermal_mode === 'smart');
     const preview = board?.hybrid_sizes ?? board?.info?.hybrid_sizes;
@@ -1943,6 +1949,10 @@ async function runSimulation() {
   const p = store.state.project;
   const el = ensureElectrical();
 
+  let p3;
+  try { p3 = independentThermalRequest(p, window.__NATIVE_DESKTOP__); }
+  catch (error) { showToast(error.message, 6500); return; }
+
   // Route standalone electrical modes directly when electrical is enabled with dc/ampacity action
   if (el.enabled && (el.action === 'dc' || el.action === 'ampacity')) {
     return runElectricalAction(el.action);
@@ -1990,7 +2000,7 @@ async function runSimulation() {
     // Early validation above sees no desktop capabilities during startup.
     if (coldStart && useElectricalCoupled) elPayload = coupledElectricalPayload(p);
     const reviewMesh = configureElectricalRun(p, elPayload, window.__NATIVE_DESKTOP__, stageArchiveOption.selected());
-    const hybridRequest = automaticHybridRequest(p, elPayload, window.__NATIVE_DESKTOP__);
+    const hybridRequest = p3 ? {} : automaticHybridRequest(p, elPayload, window.__NATIVE_DESKTOP__);
     if (((reviewMesh && elPayload.pause_after_mesh) || hybridRequest.pause_after_mesh)
         && (!window.resumeDesktopMesh || !window.readDesktopStatus)) {
       throw Error('当前桌面引擎无法暂停检查网格，请勾选「网格生成后自动继续」。');
@@ -2010,7 +2020,7 @@ async function runSimulation() {
       showToast('已自动切换至「同时发热」实际功耗直算模式');
     }
     setWorkStage('检查网格与材料');
-    const payload = buildSolverPayload({
+    const payload = buildSolverPayload(p3 ?? {
       ...(useElectricalCoupled ? { electrical: elPayload } : thermalRomRequest(p, window.__NATIVE_DESKTOP__)),
       ...hybridRequest,
       ...pureRegularGpuRequest(p, useElectricalCoupled ? elPayload : null, window.__NATIVE_DESKTOP__),
@@ -2028,7 +2038,7 @@ async function runSimulation() {
         ? '电热耦合求解中'
         : payload.thermal_smart_board ? 'PCB 智能加密与 STEP 外壳求解中' : useSubmodel
           ? (payload.auto_hybrid ? '热分析智能加密求解中' : '局部子模型求解中')
-          : 'FVM 求解中',
+          : p3 ? 'P3 · 独立分层求解中' : 'FVM 求解中',
       lastSolve?.revision === revision ? lastSolve.duration : null
     );
     const res = await apiJson(useSubmodel ? '/submodel' : '/run', payload, { jobId });
@@ -2232,7 +2242,7 @@ function computeResultSummary(res, fieldData, project) {
       thermalFill(store.state.board, meta),
       localFieldMetadata(res)
     );
-    maxBoardC = b.maxC;
+    maxBoardC = res.independent_thermal?.frame_peak_C?.[mIdx] ?? b.maxC;
   }
 
   const maxTjC = getMaxTjForMoment(res, amb, mIdx, 0, project);
@@ -4654,7 +4664,8 @@ function renderKpiStrip() {
 
   $('kpiFrameLabel').textContent = transient
     ? (res.data.moment_labels?.[st.view.momentIdx]?.includes('稳态') ? '稳态对照板温' : '当前帧板温') : '板面最高';
-  $('kpiMaxBoard').textContent = Number.isFinite(bAll.maxC) ? `${bAll.maxC.toFixed(1)} °C` : '—';
+  const framePeak = res.data.independent_thermal?.frame_peak_C?.[st.view.momentIdx] ?? bAll.maxC;
+  $('kpiMaxBoard').textContent = Number.isFinite(framePeak) ? `${framePeak.toFixed(1)} °C` : '—';
   $('kpiPeak').hidden = !transient || !Number.isFinite(verdict.peakC);
   $('kpiPeak').textContent = Number.isFinite(verdict.peakC) ? `峰值 ${verdict.peakC.toFixed(1)} °C` : '';
   $('kpiDropMargin').hidden = !Number.isFinite(verdict.dropMargin);
@@ -7318,12 +7329,17 @@ function bindEvents() {
       showDesktopOptions();
       syncElectricalForm();
     }, { once: true });
+    $('selP3Pitch').onchange = event => {
+      store.state.project.independent_pitch_mm = Number(event.target.value);
+      store.markProjectDirty();
+    };
     $('selPureThermalMesh').onchange = event => {
+      store.state.project.independent_pitch_mm = event.target.value === 'p3' ? Number($('selP3Pitch').value) : null;
       const sub = ensureSub();
       if (store.state.project.ecu?.enabled) {
         sub.ecu_smart_board = event.target.value === 'smart';
       } else {
-        sub.enabled = event.target.value !== 'board';
+        sub.enabled = ['smart','local'].includes(event.target.value);
         sub.smart_mesh = event.target.value === 'smart';
       }
       if (sub.enabled && store.state.project.mode === 'unit') store.state.project.mode = 'load';

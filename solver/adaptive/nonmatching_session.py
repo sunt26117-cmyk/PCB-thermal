@@ -61,6 +61,18 @@ class IndependentSession:
     def __exit__(self, *exc):
         self.close()
 
+    @property
+    def fallbacks(self):
+        return tuple(self._backend.stats['thermal']['fallbacks'])
+
+    @property
+    def model(self):
+        """Read the current job's assembled mesh for probe and display operators."""
+        self._check_owner()
+        if self._solver is None:
+            raise RuntimeError('Independent model is not assembled')
+        return self._solver.model
+
     def _drop(self):
         if self._solver is not None:
             self._solver.close()

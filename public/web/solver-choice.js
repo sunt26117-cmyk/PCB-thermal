@@ -732,6 +732,10 @@ export function progressCgLabel(prog) {
 // Snapshot text from this job's accepted result only. The last IPC event
 // reports one factor, not cumulative work across a pulse or a local window.
 export function completedSolverReport(result, action) {
+  const p3 = result?.independent_thermal;
+  if (p3?.active) return {backend: `P3 实验 · CPU 分块 CG · ${p3.backend.join('/')}`, detail: [
+    `独立分层 ${p3.pitch_mm} mm，各层顶点数 ${p3.layer_vertices.join(' / ')}，云图逐层插值`,
+    `最大残差 ${p3.max_residual.toExponential(2)}，瞬态能量误差 ${p3.peak_energy_error_J.toExponential(2)} J`]};
   const el = result?.electrical;
   const mixed = mixedRoute(result) || mixedRoute(el);
   if (mixed) {

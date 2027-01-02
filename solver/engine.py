@@ -778,6 +778,11 @@ def run(d, preview=False):
     if preview:
         with progress.task_scope('preview', '预览板框与铜层'):
             return prepare(d, preview)
+    if 'independent_thermal' in d:
+        from adaptive.independent_board import run as independent_board
+        with progress.task_scope('thermal_steady' if d.get('runMode') == 'steady' else 'thermal_transient'):
+            result, LAST_FIELD_BYTES = independent_board(d)
+            return result
     if 'local_hybrid' in d:
         from adaptive.hybrid_patch import run as run_hybrid
         with progress.task_scope('local_hybrid', '局部混合网格复核'):

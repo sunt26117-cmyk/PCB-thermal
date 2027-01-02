@@ -41,6 +41,9 @@ const MESH_LABELS = new Map([
 ]);
 
 export function solvedMesh(data) {
+  const p3 = data.independent_thermal;
+  if (p3?.active) return {meshSource: 'independent', meshFallback: null,
+    meshLabel: `P3 实验 · 独立分层 ${p3.pitch_mm} mm · CPU 分块 CG · ${p3.backend.join('/')} · 云图逐层插值`};
   const mixed = data.mixed_mesh ?? data.electrical?.mixed_mesh;
   const adaptive = data.adaptive_mesh ?? data.electrical?.adaptive_mesh;
   const actual = [adaptive?.mode, data.electrical?.thermal_mesh]
@@ -76,14 +79,14 @@ export function calculationReport(snapshot) {
     tjConclusion: data.tj_conclusion ?? (hasCauerTj ? 'available' : '无结温结论'),
     meshSource,
     meshLabel,
-    meshDetails: mixed?.active ? {
+    meshDetails: data.independent_thermal ?? (mixed?.active ? {
       pitch_mm: mixed.pitch_mm, thermal_nodes: mixed.thermal_nodes,
       thermal_xy_tri: mixed.thermal_xy_tri, thermal_xy_quad: mixed.thermal_xy_quad,
       ...(mixed.enclosure?.model === 'distributed' && mixed.enclosure.mode === 'ecu'
         ? { ecu_pitch_mm: mixed.enclosure.pitch_mm, ecu_nodes: mixed.enclosure.nodes } : {}),
     } : adaptive ? {
       fine_cell_mm: adaptive.fine_cell_mm, ecu_pitch_mm: adaptive.ecu_pitch_mm, ecu_nodes: adaptive.ecu_nodes,
-    } : null,
+    } : null),
     meshDecision: data.window_decision ?? null,
     meshFallback,
     enclosureModel: mixed?.active ? mixed.enclosure ?? null : null,

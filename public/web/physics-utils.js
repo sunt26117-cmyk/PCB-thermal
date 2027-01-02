@@ -1315,6 +1315,17 @@ export function buildColormapLUT(name = 'turbo') {
  * Build clean starter sources, probes, packages, and multistage schedule sized to a newly
  * imported Gerber board so NO demo/previous board components leak onto the new Gerber.
  */
+export function independentThermalRequest(p, native) {
+  const pitch_mm = p.independent_pitch_mm;
+  if (pitch_mm == null) return null;
+  if (!native || ![.3,.4,.6,.8,1.2].includes(pitch_mm) || p.electrical?.enabled || p.ecu?.enabled ||
+      p.thermal_rom?.enabled || p.submodel?.enabled || p.mode !== 'load' || p.focus || !(p.files?.length >= 2))
+    throw new Error('P3 需桌面版多层 Gerber 裸板、同时发热直算和有效间距，请关闭聚焦、电热、外壳、子模型和降阶。');
+  if (p.runMode !== 'steady' && (p.runMode !== 'pulse' || p.cool !== 0))
+    throw new Error('P3 仅支持稳态或冷却时间为 0 的恒功率瞬态。');
+  return { independent_thermal: { pitch_mm } };
+}
+
 export function buildStarterBoardItems(wMm, hMm, layers = 2, isSampleBldc = false) {
   const w = Math.max(10, Number(wMm) || 100);
   const h = Math.max(10, Number(hMm) || 72);
@@ -1492,7 +1503,7 @@ export function createDefaultProject() {
       tLimitC: 175.0,
     },
     thermal_rom: { enabled: false },
-    hybrid_quality: 'balanced', hybrid_primary: true, mixed_backend: '', pure_thermal_backend: '',
+    hybrid_quality: 'balanced', hybrid_primary: true, mixed_backend: '', pure_thermal_backend: '', independent_pitch_mm: null,
     submodel: {
       enabled: false,
       ...submodelDesktopOptions(),
@@ -1531,6 +1542,7 @@ export function migrateProjectV061(raw) {
   p.hybrid_quality = normalizeHybridQuality(raw.hybrid_quality);
   p.hybrid_primary = raw.hybrid_primary !== false;
   p.mixed_backend = ['auto','direct','cg','amgcl','amgx','cudss','mkl'].includes(raw.mixed_backend) ? raw.mixed_backend : '';
+  p.independent_pitch_mm = raw.independent_pitch_mm ?? null;
   p.pure_thermal_backend = raw.pure_thermal_backend === 'cudss' ? 'cudss' : '';
 
   p.layers = Math.max(1, Math.min(12, Math.round(Number(p.layers || (p.cu ? p.cu.length : 2)))));

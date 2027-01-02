@@ -1,0 +1,102 @@
+"""Drive the normal desktop bridge from Edge with an isolated profile."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from time import sleep
+from urllib.request import urlopen
+
+from playwright.sync_api import sync_playwright
+
+root = Path(__file__).resolve().parents[1]
+out = Path(sys.argv[1]).resolve()
+out.mkdir(parents=True, exist_ok=False)
+cmd = [sys.argv[2]] if len(sys.argv) > 2 else [sys.executable, str(root/'desktop/app_desktop.py')]
+env = dict(os.environ, LOCALAPPDATA=str(out/'profile'))
+for k in list(env):
+    if k.startswith('PCB_THERMAL_') or k in ('PYTHONPATH','PYPARDISO_MKL_RT'):
+        del env[k]
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1',0))
+    port = sock.getsockname()[1]
+base = f'http://127.0.0.1:{port}'
+proc = subprocess.Popen(cmd+['--headless','--port',str(port)], env=env, cwd=out,
+                        stdout=(out/'server.log').open('wb'), stderr=subprocess.STDOUT)
+try:
+    for _ in range(120):
+        try:
+            with urlopen(base+'/health', timeout=2) as health:
+                assert json.load(health)['ok']
+            break
+        except OSError:
+            assert proc.poll() is None
+            sleep(.5)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel='msedge', headless=True)
+        page = browser.new_page(viewport={'width':1600,'height':960})
+        page.set_default_timeout(7000)
+        errors = []
+        page.on('pageerror',lambda e: errors.append(str(e)))
+        page.on('dialog',lambda d:d.accept())
+        def control(sel):
+            el = page.locator(sel)
+            for parent in el.locator('xpath=ancestor::details').all():
+                if not parent.evaluate('e => e.open'):
+                    parent.locator(':scope > summary').click()
+            return el
+        def fill(sel,v):
+            el = control(sel)
+            el.fill(str(v))
+            el.press('Tab')
+        try:
+            page.goto(base)
+            page.wait_for_function("window.__NATIVE_DESKTOP__ && document.querySelector('#offline').dataset.state==='ready'",timeout=90000)
+            page.set_input_files('#fileGerber',root/('public/sample/BLDC.zip' if os.getenv('P3_SIMPLE') else 'fixtures/gerber/Gerber_无刷驱动_2026-12-25.zip'))
+            page.wait_for_function("document.querySelector('#gerberReportItems').textContent.includes('铜厚暂按')",timeout=30000)
+            page.click('[data-rail="devices"]')
+            control('#btnAddSource').click()
+            fill('.src-f[data-col="6"]',1)
+            control('#chkCopperOnly').uncheck()
+            control('#btnAddProbe').click()
+            page.click('[data-rail="solve"]')
+            control('#selSolveMode').select_option('load')
+            control('#selPureThermalMesh').select_option('p3')
+            control('#selP3Pitch').select_option('0.6')
+            fill('#inFocusMm',0)
+            for mode in ('steady','pulse'):
+                control('#selRunMode').select_option(mode)
+                if mode == 'pulse':
+                    fill('#inHeatS',2)
+                    fill('#inCoolS',0)
+                    fill('#inSteps',8)
+                with page.expect_response('**/api/solve/run',timeout=240000) as got:
+                    page.click('#btnRunSolve')
+                    page.wait_for_timeout(2200)
+                    print('state',page.locator('body').inner_text()[-250:],flush=True)
+                r = got.value
+                d = r.request.post_data_json
+                (out/(mode+'-input.json')).write_text(json.dumps(d),encoding='utf8')
+                body = r.body()
+                assert r.ok, body[:500].decode(errors='replace')
+                size = int.from_bytes(body[:4],'little')
+                data = json.loads(body[4:4+size])
+                (out/(mode+'.json')).write_text(json.dumps(data),encoding='utf8')
+                assert d['sources'][0][-1]==1 and data['independent_thermal']['active']
+                assert data['steady'][0][0]>0 and data['layers']==(2 if os.getenv('P3_SIMPLE') else 4)
+                if mode=='pulse':
+                    assert data['t'][-1]==2 and len(data['z'])==9
+                page.wait_for_function("document.querySelector('#kpiMaxBoard').textContent.includes('°C')")
+                page.locator('#layerStrip .layer-btn').nth(data['layers']-1).click()
+                page.wait_for_timeout(500)
+                page.screenshot(path=out/(mode+'.png'))
+                print(mode,data['nodes'],data['peak_ref_C'],data['independent_thermal']['backend'],flush=True)
+            assert not errors,errors
+        finally:
+            print(errors,page.locator('body').inner_text()[-400:])
+            page.screenshot(path=out/'last.png')
+            browser.close()
+finally:
+    if proc.poll() is None:
+        subprocess.run(['taskkill','/PID',str(proc.pid),'/T','/F'],stdout=subprocess.DEVNULL)

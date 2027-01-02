@@ -1,0 +1,221 @@
+"""Explicit experimental P3 desktop route. No fallback or inter-job state."""
+import math
+from time import monotonic
+
+import numpy as np
+import shapely as s
+
+import progress
+from pcbthermal import memory
+from . import mixed_board as mb, mixed_primary as mp
+from .hybrid_fem import display_sampling, sampling
+from .hybrid_quality import compact_rims
+from .nonmatching_direct import compact_layer_arcs
+from .nonmatching_session import IndependentSession
+
+
+# Only accept the desktop's fixed thermal contract. Inactive editors (e.g.
+# periodic) travel with all requests and are gated by runMode.
+_ALLOWED = frozenset("""
+width height thick layers cu gaps kcu kxy kz rho cp rhoCu cpCu vias plate top bottom side ambient
+cell heat cool steps mode runMode focus copperOnly files edge drill pth parts silkscreen sources probes
+pads heatsinkBlocks packages environment multistage periodic nonlinear submodel snapshotStep
+snapshotMaxFrames independent_thermal auto_hybrid hybrid_primary rasterMM fields report electrical
+thermal_rom
+""".split())
+
+
+def validate(d):
+    if set(d) - _ALLOWED:
+        raise ValueError('P3 未支持的输入项：' + ', '.join(sorted(set(d)-_ALLOWED)[:5]))
+    cfg = d.get('independent_thermal')
+    if not isinstance(cfg, dict) or set(cfg) != {'pitch_mm'} or cfg['pitch_mm'] not in (.3, .4, .6, .8, 1.2):
+        raise ValueError('P3 需要明确的独立层网格间距')
+    if not d.get('files') or len(d['files']) < 2 or d.get('vias'):
+        raise ValueError('P3 仅支持至少两层的 Gerber，过孔须来自钻孔文件')
+    if (d.get('mode') != 'load' or d.get('runMode') not in ('steady', 'pulse')
+            or d.get('focus') or d.get('ecu') or (d.get('environment') or {}).get('mode','bare') != 'bare'
+            or any(d.get(k) for k in ('pads', 'heatsinkBlocks', 'packages', 'auto_hybrid'))
+            or any((d.get(k) or {}).get('enabled') for k in ('electrical', 'thermal_rom', 'submodel'))):
+        raise ValueError('P3 仅支持裸板、固定功耗直算，不支持电热、外壳、封装、TIM、接触或其它求解模式')
+    nl = d.get('nonlinear') or {}
+    if (nl.get('enabled') or nl.get('autoNaturalConv') or nl.get('powerModels')
+            or (nl.get('radiation') or {}).get('enabled') or (nl.get('copperK') or {}).get('enabled')):
+        raise ValueError('P3 需要固定材料和手动换热系数，关闭辐射、温变及功率模型')
+    mp._check(d, None)
+    if d['runMode'] == 'pulse':
+        if (d.get('cool') != 0 or not isinstance(d.get('steps'), int) or not 4 <= d['steps'] <= 60
+                or not isinstance(d.get('heat'), (float, int)) or not .01 <= d['heat'] <= 100000):
+            raise ValueError('P3 恒功率瞬态要求冷却时间 0，加热 0.01–100000 s，4–60 等步长')
+    return cfg['pitch_mm']
+
+
+def _geometry(d, pitch):
+    import engine
+    problem, notes = engine.board(d)
+    case, outline, indices, _ = mb._outline(d, problem)
+    mb._validate(d, case, outline)
+    _, interfaces = mb._footprints(d, case)
+    if case.contacts:
+        raise ValueError('P3 不支持外部热接触')
+    if not any(row[-1] > 0 for row in d['sources']):
+        raise ValueError('P3 至少需要一个正功率热源')
+    if len(case.copper) * math.ceil(case.bounds[2]/pitch) * math.ceil(case.bounds[3]/pitch) > 1500000:
+        raise ValueError('P3 基础单元超过预算，请增大间距')
+    # Preserve all injection footprints, including the inactive ones, during
+    # geometry preprocessing. Use the accepted strict physical CAD path.
+    original = case
+    case.sources = [(0, area, 0.) for area in interfaces]
+    case, walls, rim = compact_rims(case, pitch, adaptive=True, protected=(), reservations=None)
+    case, arcs = compact_layer_arcs(case, pitch, protected=interfaces)
+    case.sources = []
+    case.via_indices = indices
+    case.driven, case.driven_vias = original.driven, original.driven_vias
+    case.original_copper, case.curved_rims, case.relaxed_vias = original.copper, {}, set()
+    ports, _ = mb._loads(d, case)
+    if any(port['warnings'] for port in ports):
+        raise ValueError('P3 铜面注热覆盖不足，请调整热源范围或取消仅铜面注热')
+    options = dict(board=case.board_template, domain=case.domain, copper=case.copper,
+                   pitch=pitch, sources=case.sources, vias=case.vias, passive_vias=case.passive_vias,
+                   slot_rims=case.slot_rims, walls=walls, origin=case.bounds[:2], controls=True,
+                   fast_matching=True, spatial_workers=4, mesh_workers=2)
+    return problem, case, outline, options, ports, notes
+
+
+def _samplers(model, domain, outline, probes, w, h, nx, ny, images):
+    # Fixed 13 x 13 physical quadrature, identical to the convergence audit.
+    probe_rows = []
+    u = (np.arange(13)+.5)/13-.5
+    for name, layer, x, y, dx, dy in probes:
+        k = int(layer)-1
+        xx, yy = np.meshgrid(x+u*dx, y+u*dy)
+        pts = np.column_stack([xx.ravel(), yy.ravel()])
+        valid = s.contains_xy(domain, *pts.T) & (s.distance(domain.boundary, s.points(pts)) > 1.e-6)
+        if not valid.any():
+            raise ValueError(f'P3 测点 {name} 没有有效板材采样点')
+        matrix = sampling(model.meshes[k], pts[valid])
+        if not np.allclose(matrix.sum(axis=1), 1., rtol=0., atol=1.e-12):
+            raise ValueError('P3 测点插值未通过归一化检查')
+        probe_rows.append((k, matrix))
+
+    offsets = np.cumsum([0]+[len(m.xy) for m in model.meshes])
+    if images:
+        xx, yy = np.meshgrid((np.arange(nx)+.5)*w/nx, (np.arange(ny)+.5)*h/ny)
+        xy = np.column_stack([xx.ravel(), yy.ravel()])
+        active = s.intersects_xy(outline, *xy.T)
+        holes = active & ~s.intersects_xy(domain, *xy.T)
+        if holes.any():
+            xy[holes] = s.get_coordinates(s.get_point(s.shortest_line(s.points(xy[holes]), domain), -1))
+        # Pixel interpolation is never used in the energy or probe calculation.
+        maps = [display_sampling(m, xy, active, nx, ny, w, h) for m in model.meshes]
+
+    def sample(field, frame):
+        layers = [field[a:b] for a, b in zip(offsets[:-1], offsets[1:])]
+        if frame is not None:
+            for k, op in enumerate(maps):
+                frame[k].ravel()[active] = op @ layers[k]
+        return [[float((op @ layers[k]).mean()) for k, op in probe_rows]]
+    return sample, [op.shape[0] for _, op in probe_rows]
+
+
+def run(request):
+    import engine
+    started = monotonic()
+    pitch = validate(request)
+    d = mp._inputs(request, None)
+    n = d['steps'] if d['runMode'] == 'pulse' else 0
+    dt = d['heat']/n if n else None
+    progress.enter_phase('mesh', 'thermal_mesh', message='P3 · 解析实际铜、孔槽和热源')
+    problem, case, outline, options, ports, notes = _geometry(d, pitch)
+    w, h = case.bounds[2:]
+    layers = len(case.copper)
+    step = max(pitch, max(w,h)/512)
+    nx, ny = max(2, math.ceil(w/step)), max(2, math.ceil(h/step))
+    frames = n+1 if d.get('fields') is not False else 0
+    pixels = nx*ny*layers
+    if frames and (frames*pixels > 32000000 or not memory.check_desktop_growth(
+            'p3_display', pixels*(120+frames*12))[0]):
+        raise MemoryError('P3 显示帧超过预算，请减少步数或增大网格间距')
+    images = np.full((frames, 1, layers, ny, nx), np.nan, dtype='<f4') if frames else None
+    def guard(*_):
+        if monotonic()-started > 900:
+            raise TimeoutError('P3 求解超过 900 秒，请增大间距或减少步数')
+
+    guard()
+    times, z, records = [], [], []
+    power = sum(row[-1] for row in d['sources'])
+    energy = rejected = 0.
+    with IndependentSession(coarse_mm=10.) as session:
+        progress.enter_phase('steady', message='P3 · 各层独立建网、重叠积分与稳态求解')
+        ref = session.solve(**options, progress=guard)
+        guard()
+        model = session.model
+        if not math.isclose(ref.stats['watts'], power, rel_tol=1e-10, abs_tol=1e-12):
+            raise ValueError('P3 注热功率与输入不符')
+        if frames and not memory.check_desktop_growth('p3_sampling', pixels*120)[0]:
+            raise MemoryError('P3 独立层显示插值超出内存预算')
+        sample, counts = _samplers(model, case.domain, outline, d['probes'], w, h, nx, ny, frames)
+        steady = sample(ref.field, images[0,0] if frames else None)
+        records.append(ref.stats)
+        peak = float(ref.field.max())
+        frame_peaks = [d['ambient']+peak]
+        peak_t = None
+        if n:
+            progress.enter_phase('transient', message='P3 · 从环境温度开始等步长后向欧拉积分')
+            peak = 0.
+            previous = None
+            times = [i*dt for i in range(n+1)]
+            z.append([[0.]*len(d['probes'])])
+            for i in range(1,n+1):
+                guard()
+                res = session.solve(**options, previous=previous, dt=dt, progress=guard)
+                records.append(res.stats)
+                z.append(sample(res.field, images[i,0] if frames else None))
+                frame_peaks.append(d['ambient']+float(res.field.max()))
+                if res.field.max() > peak:
+                    peak, peak_t = float(res.field.max()), times[i]
+                rejected += dt*float(model.g @ res.rise)
+                error = abs(float(model.C @ res.rise)+rejected-times[i]*power)
+                if not np.isfinite(error) or error > 1.e-7*max(1., times[i]*power):
+                    raise ValueError('P3 瞬态能量不闭合')
+                energy = max(energy, error)
+                previous = res
+                progress.update(steps_done=i, steps_total=n)
+        routes = sorted({backend for row in records for backend in row['actual']})
+        if session.fallbacks:
+            raise ValueError('P3 后端回退，停止计算：' + '; '.join(session.fallbacks))
+        if not routes or set(routes)-{'pardiso','superlu'}:
+            raise ValueError('P3 未取得可验证的直接分解后端')
+        stats = dict(active=True, method='block_cg', frame_peak_C=frame_peaks, pitch_mm=pitch, backend=routes, fallback=False,
+                     layer_controls=np.diff(model.offsets).tolist(), probe_samples=counts,
+                     layer_vertices=[len(m.xy) for m in model.meshes],
+                     via_count=len(case.vias), passive_vias=len(case.passive_vias), slots=len(case.slot_rims),
+                     capacity_J_K=float(model.C.sum()), peak_energy_error_J=energy,
+                     max_residual=max(r['residual'] for r in records), solves=records,
+                     elapsed_s=monotonic()-started)
+    guard()
+    notes.append('P3 实验 · 独立层固定参数，云图为逐层有限元插值，孔内显示最近孔壁。测点按 13×13 有效板材采样。')
+    if n:
+        notes.append('P3 采用固定等步长，每步输出一帧，首帧为独立的持续加热稳态对照。')
+    lim = float(d['nonlinear'].get('tLimitC',175))
+    result = engine.evaluate_verdict(d['ambient']+peak, lim, converged=True, stop_reason='completed',
+                                     has_cauer_tj=False, fuse=False)
+    result.update(power_W=[power], w=w, h=h, layers=layers, nx=nx, ny=ny, nodes=ref.stats['thermal_dofs'],
+                  actual_grid=[w/nx,h/ny], stackup_gaps=list(problem.board.gap_thicknesses()*1000),
+                  vias=[[v.x*1000,v.y*1000,v.diameter*1000] for v in problem.vias],
+                  notes=notes, ports=ports, independent_thermal=stats, refinement_status='independent',
+                  steady=steady, balance=ref.stats['balance_W'], residual_W=float(np.max(abs(model.K@ref.rise-model.power))),
+                  runMode=d['runMode'], time_kind='transient' if n else 'steady', nonlinearMode=False,
+                  t=times, z=z, aux_names=[], aux_steady=[[]], aux=[[[]] for _ in times],
+                  transient_balance_W=max(r['balance_W'] for r in records),
+                  moment_labels=[], moment_times_s=[], default_moment_idx=0, snapshot_meta=None,
+                  boundary_flux=[], maps=[])
+    if n:
+        result.update(transient_board_peak_C=d['ambient']+peak, transient_board_peak_s=peak_t)
+    if frames:
+        result.update(fields_meta=dict(moments=frames, cases=1, layers=layers, ny=ny, nx=nx, dtype='float32'),
+                      moment_labels=['持续发热稳态']+[f'{t:.6g} s' for t in times[1:]],
+                      moment_times_s=[None]+times[1:], default_moment_idx=n)
+        if not memory.check_desktop_growth('p3_pack', images.nbytes*2)[0]:
+            raise MemoryError('P3 帧打包超出内存预算')
+    return result, images.tobytes() if frames else None
